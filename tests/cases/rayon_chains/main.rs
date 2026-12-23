@@ -67,6 +67,14 @@ pub fn run() -> String {
     let mut slots: Vec<u64> = (0..20).collect();
     let mut tasks: Vec<String> = (0..20).map(|i| format!("t{i}")).collect();
     slots.par_iter_mut().for_each(|s| *s += 100);
+    let mut grid = vec![0u64; 5000];
+    grid.par_iter_mut().enumerate().for_each(|(i, g)| {
+        if i % 7 != 0 {
+            *g = spin(i as u64) + extra[i % 500];
+        }
+    });
+    slots.par_iter_mut().for_each(|s| *s *= 3);
+    out += &format!("{} {:?}\n", grid.iter().sum::<u64>(), &grid[4990..]);
     let written: Vec<usize> = slots
         .par_iter_mut()
         .zip(tasks.par_iter_mut())
