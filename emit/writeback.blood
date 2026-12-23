@@ -1,0 +1,83 @@
+/// `ref mut` into an enum's payload. Blood binds a copy, so the arm works on that and stores it back
+/// through `defer` however it is left. That is Rust's answer only while nothing can look at the matched
+/// place in between, so anything that might is refused.
+namespace bloodclaat.emit
+
+/// Whether `p` takes the only field of a variant by `ref mut`.
+pub fn borrows_payload(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Deref { sub } => borrows_payload(sub[0]),
+        .Variant { subs, .. } => subs.len() == 1 && subs[0].kind is .Bind { by_ref, mutable, sub, .. } && by_ref && mutable && sub.len() == 0,
+        _ => false,
+    }
+}
+
+/// The pattern and the first lines of an arm that borrows from the payload of `on`. `arm` is where
+/// the arm sits in the source.
+pub fn World.write_back(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, p: bloodclaat.thir.Pat, arm: bloodclaat.thir.Loc) -> (str, str) {
+    if p.kind is .Deref { sub } { return w.write_back(b, mut c, on, sub[0], arm) }
+    let .Variant { path, index, subs, fields } = p.kind else { return (c.problem("`ref mut` binding").s, "") }
+    let .Bind { name, id, .. } = subs[0].kind else { return (c.problem("`ref mut` binding").s, "") }
+    if !is_place(b, on) || escapes(w, b, c, on, arm) { return (c.problem("`ref mut` binding into an enum").s, "") }
+    let pre = ""
+    let place = w.frozen(b, mut c, place_of(b, on), mut pre)
+    if pre.len() > 0 { return (c.problem("`ref mut` binding behind a changing index").s, "") }
+    let ty: view bloodclaat.thir.Ty = subs[0].ty.peel()
+    let found = c.fresh("found")
+    let pattern = w.variant_pat(mut c, path, index, [named(subs[0], found)], fields.clone())
+    let own = c.declare(id, name, subs[0].ty)
+    let stored = w.variant_pat(mut c, path, index, [named(subs[0], own)], fields.clone())
+    let copy = if w.copies(ty) { found } else { "$found.clone()" }
+    (pattern, "let $own = $copy\ndefer { $place = $stored }\n")
+}
+
+/// `p` as a plain binding that is spelled `name`.
+priv fn named(p: bloodclaat.thir.Pat, name: str) -> bloodclaat.thir.Pat {
+    let kind: bloodclaat.thir.PatKind = .Bind { name: name.clone(), id: bloodclaat.thir.NONE, by_ref: false, mutable: false, sub: [] }
+    bloodclaat.thir.Pat { kind, ty: p.ty.clone(), loc: bloodclaat.thir.no_loc() }
+}
+
+/// Whether the arm can reach the matched place by another way, or let the reference out.
+priv fn escapes(w: World, b: bloodclaat.thir.Body, c: Cx, on: u64, arm: bloodclaat.thir.Loc) -> bool {
+    let root = root_name(b, c, on)
+    if root.len() == 0 { return true }
+    for i in 0..b.exprs.len() {
+        let x: view bloodclaat.thir.Expr = b.exprs[i]
+        if !within(x.loc, arm) { continue }
+        let bad = match x.kind {
+            .Var { id } => c.names.lookup(id) is .Some(n) && first_word(n) == root,
+            .Closure { .. } => true,
+            .Return { value } | .Break { value, .. } => value != bloodclaat.thir.NONE && lends(b.exprs[value].ty),
+            .Adt { .. } | .Tuple { .. } | .Block { .. } | .Match { .. } | .If { .. } => lends(x.ty),
+            _ => false,
+        }
+        if bad { return true }
+    }
+    false
+}
+
+priv fn lends(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind == .RefMut { return true }
+    for a in t.args { if lends(a) { return true } }
+    false
+}
+
+/// The local or parameter the place `e` starts from.
+priv fn root_name(b: bloodclaat.thir.Body, c: Cx, e: u64) -> str {
+    match b.exprs[place_of(b, e)].kind {
+        .Var { id } => first_word(c.names.lookup(id) ?? ""),
+        .Field { of, .. } | .Index { of, .. } => root_name(b, c, of),
+        _ => "",
+    }
+}
+
+priv fn first_word(s: str) -> str {
+    let end: u64 = 0
+    while end < s.len() && s.byte(end) != '.' && s.byte(end) != '[' { end += 1 }
+    s[..end].clone()
+}
+
+priv fn within(a: bloodclaat.thir.Loc, outer: bloodclaat.thir.Loc) -> bool {
+    a.file == outer.file && (a.line > outer.line || a.line == outer.line && a.col >= outer.col)
+        && (a.end_line < outer.end_line || a.end_line == outer.end_line && a.end_col <= outer.end_col)
+}
