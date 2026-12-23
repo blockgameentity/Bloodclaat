@@ -53,6 +53,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `dyn Fn` outside a parameter | an enum per signature with a variant for each closure or function coerced into it, holding copies of the captures, and `call`; one that changes what it captured is a gap |
 | `Drop` | explicit `T.dispose` calls at every scope exit, `return`, `?`, `break` and reassignment; a value that moves on only some paths is copied out there and guarded by a flag; what cannot be placed exactly is a gap . A `Drop` that only takes its own value apart (no references, cells, statics, raw pointers or calls that could be seen) is not run |
 | atomics, `Cell<T: Copy>` | `std.sync.Atomic`, `std.cell.Cell`: both change through a read borrow, so `&self` stays as it is |
+| an atomic field of a struct | `rt.Atom`, the address of a cell of its own; see Atomic fields |
 | `?` | `match` with an early `return`; Rust errors stay ordinary `Result` values |
 | `Option` and `Result` methods | `match`, closure bodies spliced in; a closure that returns early stays a function |
 | `panic!` | `rt.panic`, which stops the program. It writes the message with `dbg`, which only a `blood build --dev` keeps: a release build stops without it |
@@ -191,6 +192,19 @@ static fails `blood check`, as one that reaches `Globals` does.
 The other forms tried: a layer that returns a view of its field is refused (`view_escapes`), a generic service
 operation is not built yet (`not_built_yet`), and a `const` cannot hold the atomics. Cells in C storage named
 by number would work, but would put every callsite behind a table and an untyped address.
+
+## Atomic fields
+
+Blood has no second name for one of its atomics, so a struct holding one could not be read out of a slot without
+losing what is written to it. A direct atomic field of a struct is therefore `rt.Atom`, a cell in C memory, which
+every copy of the struct reaches. Rust's atomics are not `Clone`, so each copy is one the translator made of the
+same value. A new cell is made only where Rust makes a new atomic: where one is put into its struct (also by a
+derived `Default`, then a function `T.default()` with `needs`). Calls on the field are C's atomics on the address
+(`rt.Mem`, sequentially consistent, which is at least what was asked for); borrowing or moving the field itself is a
+gap. Cells are never freed. A struct that a `static` or `const` holds or leads to keeps `std.sync.Atomic`, as does a
+C-laid one; atomics in a `Vec` or an array, and `Cell`s, are as before. A struct whose only shared state is such
+fields needs no slot behind an `Arc`: each holder has its own copy. Four threads doing ten million `fetch_add` each
+on one `Arc` took 0.45 to 0.61 s, against 0.41 to 0.55 s in Rust.
 
 ## Shared cells
 
