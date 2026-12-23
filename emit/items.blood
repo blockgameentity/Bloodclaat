@@ -18,6 +18,8 @@ struct Piece {
 struct Stub {
     refs: Vec<str>
     in_trait: bool
+    /// A constant has no body to stub: it goes, and what refers to it follows.
+    drops: bool
     was: str
     text: str
     lifted: str
@@ -312,6 +314,10 @@ fn World.fn_piece(w: World, f: bloodclaat.krate.FnDef, path: str, move b: bloodc
         let h: str = c.names.lookup(c.hasher) ?? "state"
         body = "${first}let $h: u64 = 0\n${w.tail(inner, mut c, e, true)}\n$h\n"
     }
+    if !in_trait {
+        w.undeclared(mut c, generics)
+        if generics.contains("Self,") || generics.contains("Self>") { let _ = c.problem("bound that names Self") }
+    }
     if c.conds.len() > 0 || c.binds.len() > 0 { let _ = c.problem("pattern in this position") }
     // A trait declares what its methods' results borrow; any other function says so itself.
     if c.lent && !in_trait && is_generic(f.output) && lenders.len() > 0 { head = head.replace(ret, "$ret from { ${std.text.join(lenders, ", ")} }") }
@@ -354,7 +360,7 @@ fn World.fn_piece(w: World, f: bloodclaat.krate.FnDef, path: str, move b: bloodc
         let panic = s.rt(w, "panic")
         let stub = "// Not translated: \u{5}\n$panic(\"$name is not translated\")\n"
         for u in s.uses.items_view() { uses.insert(u.clone()) }
-        piece.stubs.push(Stub { refs, in_trait: in_trait || std_how.len() > 0, was: piece.text.clone(), text: "$docs${w.defined(mut c, f, parts, "", stub)}", lifted: if in_trait { lifted.clone() } else { "" }, effect: s.effect.clone(), key, name: name.clone(), file: f.at.file.clone(), line: f.at.line })
+        piece.stubs.push(Stub { refs, in_trait: in_trait || std_how.len() > 0, drops: false, was: piece.text.clone(), text: "$docs${w.defined(mut c, f, parts, "", stub)}", lifted: if in_trait { lifted.clone() } else { "" }, effect: s.effect.clone(), key, name: name.clone(), file: f.at.file.clone(), line: f.at.line })
     }
     piece
 }
@@ -373,6 +379,19 @@ priv fn World.defined(w: World, mut c: Cx, f: bloodclaat.krate.FnDef, parts: Hea
 /// definition, or a trait's method that needs effects, by a stub, and answers how many there were.
 pub fn World.stub_dependents(w: World, from: u64, to: u64, root: str, needs: Map<str, Set<str>>, mut out: Output) -> u64 {
     let stubbed = 0u64
+    // Constants first, until no more go, so that functions see every one that has.
+    loop {
+        let gone = w.stub_pass(from, to, root, needs, true, mut out)
+        if gone == 0 { break }
+        stubbed += gone
+    }
+    stubbed += w.stub_pass(from, to, root, needs, false, mut out)
+    out.done -= stubbed
+    stubbed
+}
+
+priv fn World.stub_pass(w: World, from: u64, to: u64, root: str, needs: Map<str, Set<str>>, constants: bool, mut out: Output) -> u64 {
+    let stubbed = 0u64
     for n in 0..out.pieces.len() {
         let m = out.pieces[n].0
         if m < from || m >= to { continue }
@@ -384,7 +403,9 @@ pub fn World.stub_dependents(w: World, from: u64, to: u64, root: str, needs: Map
                     break
                 } }
                 let stub = out.pieces[n].1[i].stubs[j].clone()
-                let impure = stub.in_trait && needs.lookup(stub.key.clone()) is .Some(set) && set.len() > 0
+                if stub.drops != constants || stub.drops && out.absent.contains(stub.key) { continue }
+                // `Default` is a trait's method too.
+                let impure = (stub.in_trait || stub.was.contains("impl std.Default for ")) && needs.lookup(stub.key.clone()) is .Some(set) && set.len() > 0
                 if gone.len() == 0 && !impure { continue }
                 let why = if gone.len() > 0 { "use of $gone, which is not translated" } else { "effects in a trait method, which Blood keeps pure" }
                 let note = if gone.len() > 0 { "uses $gone" } else { why.clone() }
@@ -394,6 +415,7 @@ pub fn World.stub_dependents(w: World, from: u64, to: u64, root: str, needs: Map
                     let lifted = bloodclaat.layout.swap(out.pieces[n].1[i].lifted, stub.lifted, "")
                     out.pieces[n].1[i].lifted = lifted
                 }
+                if stub.drops { out.absent.insert(stub.key.clone()) }
                 out.effects.insert(stub.key.clone(), stub.effect.clone())
                 let file = if w.at == w.krate.name || stub.file.starts_with("/") { stub.file.clone() } else { std.path.join(root, stub.file) }
                 out.problems.push(Problem { what: why, file, line: stub.line, item: stub.name.clone() })
@@ -401,7 +423,6 @@ pub fn World.stub_dependents(w: World, from: u64, to: u64, root: str, needs: Map
             }
         }
     }
-    out.done -= stubbed
     stubbed
 }
 
@@ -460,6 +481,7 @@ priv fn World.const_piece(w: World, k: bloodclaat.krate.ConstDef, path: str, mut
     let e = b.exprs.len() - 1
     let v = w.value(b, mut c, e, true)
     let ty = w.let_ty(b, mut c, e, b.exprs[e].ty)
+    w.undeclared(mut c, "")
     // Blood has no constant that takes type parameters, and rustc names one by `T/#0`.
     if w.dump.bodies.lookup(path) is .Some(span) && w.dump.text[span.from..span.to].contains("/#0") { let _ = c.problem("constant of a generic impl") }
     out.total += 1
@@ -473,6 +495,10 @@ priv fn World.const_piece(w: World, k: bloodclaat.krate.ConstDef, path: str, mut
     }
     out.done += 1
     piece.text = "${doc_lines(k.docs)}${HOLE}const $name: $ty = ${v.s}\n"
+    let refs: Vec<str> = []
+    for r in c.effect.calls.items_view() { refs.push(r.clone()) }
+    refs.sort()
+    piece.stubs.push(Stub { refs, in_trait: false, drops: true, was: piece.text.clone(), text: "// Not translated: \u{5}\n", lifted: "", effect: Effect.new(), key: "${k.module}::$name", name: name.clone(), file: k.at.file.clone(), line: k.at.line })
     piece
 }
 
@@ -550,6 +576,12 @@ priv fn World.type_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) 
     }
     if d.derives.contains("std::Debug") { text.push("\n${w.derived_debug(mut c, i)}") }
     if w.defaults.lookup(d.path) is .Some(v) { text.push("\nimpl$generics std.Default for ${d.name}$generics {\nfn default() -> ${d.name}$generics { .${d.variants[v].name} }\n}\n") }
+    // A field of an associated type has no name to go by.
+    for a in c.assoc.items_view() {
+        if generics.contains(a) { continue }
+        let gap = w.untranslated(mut c, "associated type $a")
+        text = bloodclaat.layout.swap(text, ": $a\n", ": $gap\n")
+    }
     for u in c.uses.items_view() { uses.insert(u.clone()) }
     for p in c.problems { out.problems.push(p.clone()) }
     if c.problems.len() == 0 { out.done += 1 }
