@@ -292,6 +292,15 @@ A method that needs effects is left out too, since Blood keeps traits pure (`emi
 any implementation needs a service, each type has the method as a plain `Type.method` with `needs`, a call
 on a known type goes there and a call on `dyn` to `DynTrait.method`. A call on a type parameter is a gap.
 Which methods move shows only with the whole call graph, so calls and methods are written both ways.
+Copying the caller for its types (as for `std::io` below) would answer that call, but which methods need effects is known only when
+every crate is translated, after the copies are chosen; translating a second time would take too much of the time a run is given.
+
+`Default` is a trait of Blood's too, and needs no second trait: one that needs effects, written by hand or derived for a struct
+that holds a lock, is the plain function `Type.default`, which a call spells the same way (`tests/cases/default_effects.rs`). A
+derive that reaches such a field is written out, so that it passes the effects on. `T::default()` on a type parameter does not
+reach it, and Blood refuses such a type there.
+
+The formatting traits cannot do this, since formatting is reached through them: an effect in `fmt` stays a gap.
 
 A trait method with type parameters of its own is left out of the trait, which Blood allows no such
 method. Each implementation has it as a generic function of its type, `Type.method<W>`, defaults

@@ -482,6 +482,12 @@ priv fn World.stub_pass(w: World, from: u64, to: u64, root: str, needs: Needs, m
                 if stub.drops != constants || stub.drops && out.absent.contains(stub.key) { continue }
                 // `Default` and the formatting traits are traits of Blood too.
                 let impure = (stub.in_trait && !moved.contains(stub.method.clone()) || stub.was.contains("impl std.Default for ") || stub.was.contains("fn fmt_debug(") || stub.was.contains("fn fmt_display(")) && needs.any(stub.key.clone())
+                // Blood's `Default` is a trait and so pure: one that needs effects is a function of
+                // the type, which a call spells the same way.
+                if gone.len() == 0 && stub.was.contains("impl std.Default for ") {
+                    if impure { out.pieces[n].1[i].text = bloodclaat.layout.swap(out.pieces[n].1[i].text, stub.was, own_default(stub.was)) }
+                    continue
+                }
                 if gone.len() == 0 && !impure { continue }
                 let unbound = gone.starts_with("trait ")
                 let why = if unbound {
@@ -511,6 +517,17 @@ priv fn World.stub_pass(w: World, from: u64, to: u64, root: str, needs: Needs, m
         }
     }
     stubbed
+}
+
+/// `impl std.Default for T` as the function `T.default` alone.
+priv fn own_default(was: str) -> str {
+    let parts = std.text.split(was, "impl std.Default for ")
+    if parts.len() != 2 { return was.clone() }
+    let at = parts[1].find(" {\n") ?? return was.clone()
+    let name = parts[1][..at].clone()
+    let body = parts[1][at + 3..].clone()
+    if !body.ends_with("}\n") { return was.clone() }
+    "${parts[0]}${bloodclaat.layout.swap(body[..body.len() - 2], "fn default(", "pub fn $name.default(")}"
 }
 
 struct Head {
@@ -692,6 +709,16 @@ priv fn World.shows(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> bool
 }
 
 /// Whether a field of struct or enum `i` holds a generic type that writes `method` of `trait_name` itself.
+/// Whether the `default` of a `t` is one the program wrote, or one written out for it here.
+priv fn World.default_by_hand(w: World, t: bloodclaat.thir.Ty, depth: u64) -> bool {
+    if t.kind == .Tuple || t.kind == .Array { return (t.args.any { a => w.default_by_hand(a, depth + 1) }) }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || depth > 6 { return false }
+    for n in w.trait_fns.lookup(t.name) ?? [] { if w.krate.fns[n].of_trait == "std::Default" { return true } }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    !d.is_enum && d.derives.contains("std::Default") && (d.variants[0].fields.any { f => w.holds_handle(f.ty, mut Set.new()) || w.default_by_hand(f.ty, depth + 1) })
+}
+
 priv fn World.field_by_hand(w: World, i: u64, trait_name: str, method: str) -> bool {
     for v in w.krate.types[i].variants { for f in v.fields { if w.generic_by_hand(f.ty, trait_name, method) { return true } } }
     false
@@ -742,8 +769,8 @@ priv fn World.type_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) 
     if !d.is_enum && !shared && d.derives.contains("std::Default") {
         for f in d.variants[0].fields { if f.ty.kind == .Array || f.ty.peel().kind == .Slice { written = true } }
         if w.field_by_hand(i, "std::Default", "default") { written = true }
-        // Making a lock takes the `Cells` service, which `Default.default` cannot ask for.
-        if counted && d.derives.contains("std::Default") { let _ = c.problem("derived Default of a struct that holds a lock or a shared cell") }
+        // Making a lock takes effects, and so may a field's own `default`: only a written one can pass them on.
+        if counted || (d.variants[0].fields.any { f => w.default_by_hand(f.ty, 0) }) { written = true }
         if !written {
             let inner_atomics = false
             for f in d.variants[0].fields { inner_atomics = inner_atomics || w.holds_atomics(f.ty, mut Set.new()) }
@@ -788,12 +815,14 @@ priv fn World.type_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) 
             if w.omitted(i, n) { continue }
             values.push("${field_name(d.variants[0], n)}: ${w.default_of(mut c, f.ty).s}")
         }
-        let by_hand = "\nimpl$generics std.Default for ${d.name}$generics {\nfn default() -> ${d.name}$generics { ${d.name} { ${std.text.join(values, ", ")} } }\n}\n"
+        let key = "${d.module}::${d.name}.default"
+        let by_hand = "\nimpl$generics std.Default for ${d.name}$generics {\nfn default() -> ${d.name}$generics${slot(key)} { ${d.name} { ${std.text.join(values, ", ")} } }\n}\n"
         text.push(by_hand)
         let refs: Vec<str> = []
         for r in c.effect.calls.items_view() { refs.push(r.clone()) }
         refs.sort()
-        piece.stubs.push(Stub { refs, in_trait: false, drops: true, was: by_hand, text: "// Not translated: \u{5}\n", lifted: "", effect: Effect.new(), key: "${d.module}::${d.name}.default", name: "${d.name}.default", file: d.at.file.clone(), line: d.at.line })
+        piece.stubs.push(Stub { refs, in_trait: false, drops: true, was: by_hand, text: "// Not translated: \u{5}\n", lifted: "", effect: c.effect.clone(), key: key.clone(), name: "${d.name}.default", file: d.at.file.clone(), line: d.at.line })
+        out.effects.insert(key, c.effect.clone())
     }
     if !d.is_enum && d.generics.len() == 0 && !shared {
         let equal: Vec<str> = []
@@ -1003,7 +1032,7 @@ pub fn World.finish(w: World, mut out: Output, runtime: str, moved: Set<str>) {
         out.uses.insert(key)
     }
     for f in w.krate.fns {
-        if (f.of_trait == "std::Default" || w.trait_at(f.of_trait).is_some() && !is_generic_method(f) && !moved.contains("${f.of_trait}::${f.name}")) && needs.any("${f.module}::${w.fn_name(f)}") {
+        if w.trait_at(f.of_trait).is_some() && !is_generic_method(f) && !moved.contains("${f.of_trait}::${f.name}") && needs.any("${f.module}::${w.fn_name(f)}") {
             out.problems.push(Problem { what: "effects in a trait method, which Blood keeps pure", file: f.at.file.clone(), line: f.at.line, item: w.fn_name(f) })
         }
     }
