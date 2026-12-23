@@ -102,8 +102,19 @@ fn warn(why: &str, n: u64) {
     }
 }
 
+/// A static in a generic function is one for every copy of it.
+fn missing<const SLOT: usize>() -> u64 {
+    static SITE: DefaultCallsite = {
+        static META: Metadata = Metadata { name: "slot", names: &["slot"], id: Identifier(&SITE) };
+        DefaultCallsite::new(&META)
+    };
+    const BASE: u64 = 8;
+    SITE.interest() as u64 * 100 + SLOT as u64 * BASE
+}
+
 fn main() {
     warn("gone", 1);
     warn("still gone", 2);
     warn("last", 4);
+    println!("{} {} {}", missing::<1>(), missing::<2>(), missing::<1>());
 }
