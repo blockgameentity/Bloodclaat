@@ -337,6 +337,14 @@ out. A scoped thread that changes a local it borrows, a scope passed on to anoth
 - What the thread reaches is a `shareable` service.
 - Gaps: a closure over a value that changes in place without a shared handle, and a thread whose result has drop work.
 
+## Channels
+
+An end of an `mpsc` channel is a number, counted and ended where Rust clones and drops it (`runtime/channel.blood`). A message waits in a
+slot of the slab of its type, and a Blood `Channel` carries the slot's number, so it wakes whoever waits. The channel closes when one side
+has no end left, which gives Rust's errors; a dropped receiver ends the messages still queued. A rendezvous (`sync_channel(0)`) holds one
+message and its sender waits for it to be taken. `recv_timeout` looks and sleeps in turns, up to a millisecond apart. Iterating a receiver
+and `try_send` are gaps.
+
 ## Threads
 
 The translator works in stages, and each hands the next something that no longer changes:

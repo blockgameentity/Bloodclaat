@@ -1,0 +1,208 @@
+/// `std::sync::mpsc` and `crossbeam_channel` over Blood's channels. A message stays in its slot of
+/// the slab of its type and the channel carries the slot's number, so this file knows no types.
+/// The ends are counted here, and a channel closes when one side has none left.
+namespace bloodclaat.rt
+
+pub struct Sender { pub n: u64 }
+pub struct Receiver { pub n: u64 }
+
+/// The errors, which answer `Debug` and `Display` as Rust's do.
+pub struct SendError<T> { pub value: T }
+pub struct RecvError {}
+@derive(Copy, Eq)
+pub enum TryRecvError { Empty, Disconnected }
+@derive(Copy, Eq)
+pub enum RecvTimeoutError { Timeout, Disconnected }
+
+struct Ends { senders: u64, receivers: u64, sent: u64, taken: u64, rendezvous: bool }
+
+/// Every channel the program makes, by number.
+pub shareable service Chans {
+    fn create(bound: Option<u64>) -> u64
+    fn queue(n: u64) -> std.sync.Shared<std.sync.Channel<u64>>
+    fn add_sender(n: u64)
+    fn add_receiver(n: u64)
+    fn drop_sender(n: u64)
+    fn drop_receiver(n: u64)
+    fn heard(n: u64) -> bool
+    fn ticket(n: u64) -> u64
+    fn count_taken(n: u64)
+    fn taken(n: u64) -> u64
+    fn rendezvous(n: u64) -> bool
+}
+
+pub layer Chans.Store: Chans {
+    let queues: std.sync.Shared<std.sync.Mutex<Vec<std.sync.Shared<std.sync.Channel<u64>>>>> = std.sync.Shared.new_mutex<Vec<std.sync.Shared<std.sync.Channel<u64>>>>([]);
+    defer end_queues(move queues)
+    let ends: std.sync.Shared<std.sync.Mutex<Vec<Ends>>> = std.sync.Shared.new_mutex<Vec<Ends>>([]);
+
+    fn create(bound: Option<u64>) -> u64 {
+        // Blood's capacity 0 is unbounded, so a rendezvous holds one and its sender waits.
+        let cap: u64 = match bound {
+            .Some(n) => if n == 0 { 1 } else { n },
+            .None => 0,
+        }
+        let none = bound is .Some(0)
+        ends.with_mutex { mut all => all.push(Ends { senders: 1, receivers: 1, sent: 0, taken: 0, rendezvous: none }) }
+        queues.with_mutex { mut all =>
+            all.push(std.sync.Shared.new(std.sync.Channel.new<u64>(cap)))
+            all.len() - 1
+        }
+    }
+    fn queue(n: u64) -> std.sync.Shared<std.sync.Channel<u64>> { queues.with_mutex { mut all => std.sync.Shared.share(all[n]) } }
+    fn add_sender(n: u64) { ends.with_mutex { mut all => all[n].senders += 1 } }
+    fn add_receiver(n: u64) { ends.with_mutex { mut all => all[n].receivers += 1 } }
+    fn drop_sender(n: u64) {
+        let last = ends.with_mutex { mut all =>
+            all[n].senders -= 1
+            all[n].senders == 0
+        }
+        if last { queues.with_mutex { mut all => all[n].with { q => std.sync.Channel.close(q) } } }
+    }
+    fn drop_receiver(n: u64) {
+        let last = ends.with_mutex { mut all =>
+            all[n].receivers -= 1
+            all[n].receivers == 0
+        }
+        if last { queues.with_mutex { mut all => all[n].with { q => std.sync.Channel.close(q) } } }
+    }
+    fn heard(n: u64) -> bool { ends.with_mutex { mut all => all[n].receivers > 0 } }
+    fn ticket(n: u64) -> u64 {
+        ends.with_mutex { mut all =>
+            all[n].sent += 1
+            all[n].sent
+        }
+    }
+    fn count_taken(n: u64) { ends.with_mutex { mut all => all[n].taken += 1 } }
+    fn taken(n: u64) -> u64 { ends.with_mutex { mut all => all[n].taken } }
+    fn rendezvous(n: u64) -> bool { ends.with_mutex { mut all => all[n].rendezvous } }
+}
+
+fn end_queues(move queues: std.sync.Shared<std.sync.Mutex<Vec<std.sync.Shared<std.sync.Channel<u64>>>>>) {
+    std.sync.Shared.release_mutex_with(move queues) { move all =>
+        for q in move all { end_queue(move q) }
+    }
+}
+
+/// Lets go of one share of a channel.
+fn end_queue(move q: std.sync.Shared<std.sync.Channel<u64>>) {
+    std.sync.Shared.release_with(move q) { move c => let _ = std.sync.Channel.into_vec(move c) }
+}
+
+pub fn channel_new(bound: Option<u64>) -> (Sender, Receiver) needs { bloodclaat.rt.Chans } {
+    let n = bloodclaat.rt.Chans.create(bound)
+    (Sender { n }, Receiver { n })
+}
+
+pub fn channel_unbounded() -> (Sender, Receiver) needs { bloodclaat.rt.Chans } { channel_new(.None) }
+pub fn channel_bounded(cap: u64) -> (Sender, Receiver) needs { bloodclaat.rt.Chans } { channel_new(.Some(cap)) }
+
+pub fn sender_retain(s: view Sender) needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.add_sender(s.n) }
+pub fn receiver_retain(r: view Receiver) needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.add_receiver(r.n) }
+pub fn sender_close(move s: Sender) needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.drop_sender(s.n) }
+pub fn receiver_close(move r: Receiver) needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.drop_receiver(r.n) }
+
+/// Sends the slot `at`, waiting for room. False when no receiver is left, and the slot is the
+/// caller's to empty.
+pub fn channel_send(s: view Sender, at: u64) -> bool needs { bloodclaat.rt.Chans, std.sys.Clock } {
+    let n = s.n
+    if !bloodclaat.rt.Chans.heard(n) { return false }
+    let queue = bloodclaat.rt.Chans.queue(n)
+    let sent = queue.with { q => q.send(at).is_ok() }
+    end_queue(move queue)
+    if sent && bloodclaat.rt.Chans.rendezvous(n) {
+        let ticket = bloodclaat.rt.Chans.ticket(n)
+        let nanos: u64 = 1000
+        while bloodclaat.rt.Chans.taken(n) < ticket && bloodclaat.rt.Chans.heard(n) { nanos = backoff(nanos) }
+    }
+    sent
+}
+
+fn received(n: u64, at: u64) -> u64 needs { bloodclaat.rt.Chans } {
+    bloodclaat.rt.Chans.count_taken(n)
+    at
+}
+
+/// The next slot, waiting for one. None once the channel is empty and no sender is left.
+pub fn channel_recv(r: view Receiver) -> Option<u64> needs { bloodclaat.rt.Chans } {
+    let queue = bloodclaat.rt.Chans.queue(r.n)
+    let got = queue.with { q => try q.recv() }
+    end_queue(move queue)
+    match move got {
+        .Ok(at) => .Some(received(r.n, at)),
+        .Err(_) => .None,
+    }
+}
+
+pub fn channel_try_recv(r: view Receiver) -> Result<u64, TryRecvError> needs { bloodclaat.rt.Chans } {
+    let queue = bloodclaat.rt.Chans.queue(r.n)
+    let got = queue.with { q => q.try_recv() }
+    end_queue(move queue)
+    match move got {
+        .Ok(at) => .Ok(received(r.n, at)),
+        .Err(why) => if why is .Empty { .Err(.Empty) } else { .Err(.Disconnected) },
+    }
+}
+
+pub fn channel_recv_timeout(r: view Receiver, d: Duration) -> Result<u64, RecvTimeoutError> needs { bloodclaat.rt.Chans, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let secs = if d.secs < 9_000_000_000 { d.secs } else { 9_000_000_000 }
+    let most = secs * 1_000_000_000 + d.nanos.to_u64()
+    let nanos: u64 = 1000
+    loop {
+        match channel_try_recv(r) {
+            .Ok(at) => return .Ok(at),
+            .Err(why) => if why is .Disconnected { return .Err(.Disconnected) },
+        }
+        if std.sys.Clock.now() - started >= most { return .Err(.Timeout) }
+        nanos = backoff(nanos)
+    }
+}
+
+impl<T> Debug for SendError<T> {
+    fn fmt_debug(this: SendError<T>, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str("SendError { .. }")
+    }
+}
+
+impl<T> Display for SendError<T> {
+    fn fmt_display(this: SendError<T>, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str("sending on a closed channel")
+    }
+}
+
+impl Debug for RecvError {
+    fn fmt_debug(this: RecvError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str("RecvError")
+    }
+}
+
+impl Display for RecvError {
+    fn fmt_display(this: RecvError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str("receiving on a closed channel")
+    }
+}
+
+impl Debug for TryRecvError {
+    fn fmt_debug(this: TryRecvError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str(if this == .Empty { "Empty" } else { "Disconnected" })
+    }
+}
+
+impl Display for TryRecvError {
+    fn fmt_display(this: TryRecvError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str(if this == .Empty { "receiving on an empty channel" } else { "receiving on a closed channel" })
+    }
+}
+
+impl Debug for RecvTimeoutError {
+    fn fmt_debug(this: RecvTimeoutError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str(if this == .Timeout { "Timeout" } else { "Disconnected" })
+    }
+}
+
+impl Display for RecvTimeoutError {
+    fn fmt_display(this: RecvTimeoutError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str(if this == .Timeout { "timed out waiting on channel" } else { "channel is empty and sending half is closed" })
+    }
+}
