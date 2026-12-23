@@ -10,6 +10,8 @@ The result type-checks and gives Rust's answers on every opcode, apart from the 
 
 Not translated yet: crate-to-crate references, user generics and traits, `dyn`, `Drop`, raw pointers and `unsafe`,
 statics and thread-locals, 128-bit integers, inline assembly, SIMD, labelled breaks, function pointers and `async`.
+Across the 210 crates of the Bloody build, 42% of external items and 35% of its own go through without a reported gap.
+That is an upper bound: it does not mean the result passes `blood check`.
 Anything unsupported is listed with its file and line, and that function's body becomes a stub that panics.
 
 ## Use
@@ -30,3 +32,4 @@ need changes in `thir/`. Last used with 1.102.0-nightly (2026-12-13) and Blood 0
 - `emit/`: writes Blood
 - `runtime/rt.blood`: helpers copied into every translated package
 - `tools/rustc-dump`, `tools/census`: dump every crate of a cargo build, and count which constructs it uses
+- `tools/coverage`: translate every dumped crate and report how much of each went through
