@@ -331,6 +331,10 @@ parameter for (`A::Store` as `A_Store`) is such an argument.
 Reported: a call that gives such a parameter a closure, or a bare parameter from a generic impl, which
 is not yet copied.
 
+**A generic type with drop work** is ended by the drop made for its arguments, so a generic function that owns a
+value of one, as a parameter or a local, is copied for the parameters its arguments name, whether or not those
+have drop work themselves.
+
 **Drops in generic code.** What ends a value depends on its type, and Blood has nothing that would say
 so for a parameter. So a generic function is left generic only if it is a *keeper*: it hands on every
 value of a parameter's type it comes to own, or never owns one (`emit/silent.blood`); what it drops of
