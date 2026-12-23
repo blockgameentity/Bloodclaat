@@ -1,0 +1,259 @@
+/// A struct that holds a `&mut` owns the value while it lives: it takes the value as it is made and
+/// hands it back when the block that holds the struct ends. A write through the field is then a
+/// write of the struct's own value, as far as every struct is made where it can be handed back:
+/// in a local, or as the last expression of a function whose caller puts it in one.
+namespace bloodclaat.emit
+
+/// Whether field `n` of struct `i` holds the value its `&mut` points at. Text, a slice and a trait
+/// object have no size to hold, and C reads the fields of its structs as addresses.
+pub fn World.owned_field(w: World, i: u64, n: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || n >= d.variants[0].fields.len() || w.c_laid(i) { return false }
+    let ty: view bloodclaat.thir.Ty = d.variants[0].fields[n].ty
+    ty.kind == .RefMut && !(ty.args[0].kind is .Str | .Slice | .Dyn)
+}
+
+/// Whether struct `i` has such a field.
+pub fn World.holds_mut(w: World, i: u64) -> bool {
+    if w.krate.types[i].is_enum { return false }
+    for n in 0..w.krate.types[i].variants[0].fields.len() { if w.owned_field(i, n) { return true } }
+    false
+}
+
+/// What names expression `e` of body `b` as the one place a holder may be made.
+priv fn holder_key(b: bloodclaat.thir.Body, e: u64) -> str { "${b.path}#$e" }
+
+/// The expression a body answers with.
+priv fn answer_of(b: bloodclaat.thir.Body) -> u64 {
+    let e = strip(b, b.exprs.len() - 1)
+    while b.exprs[e].kind is .Block { id } && b.blocks[id].tail != bloodclaat.thir.NONE { e = strip(b, b.blocks[id].tail) }
+    e
+}
+
+/// For a function that answers with a struct whose `&mut` fields are its own parameters, which
+/// field each of those parameters ends up in.
+pub fn World.holder_params(w: World, n: u64, path: str) -> Vec<(u64, u64)> {
+    let none: Vec<(u64, u64)> = []
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.of_trait.len() > 0 || f.output.kind != .Adt { return none }
+    let i = w.type_def(f.output.name)
+    if i == bloodclaat.thir.NONE || !w.holds_mut(i) { return none }
+    let b = w.body(path)
+    if b.exprs.len() == 0 { return none }
+    let .Adt { fields, base, .. } = b.exprs[answer_of(b)].kind.clone() else { return none }
+    if base != bloodclaat.thir.NONE { return none }
+    let found: Vec<(u64, u64)> = []
+    for x in fields {
+        if !w.owned_field(i, x.field) { continue }
+        let .Some(at) = lender(b, x.value) else { return none }
+        let .Var { id } = b.exprs[at].kind else { return none }
+        for k in 0..b.params.len() {
+            if b.params[k].pat.kind is .Bind { id: bound, .. } && bound == id && b.params[k].ty.kind == .RefMut { found.push((x.field, k)) }
+        }
+    }
+    let taken: u64 = 0
+    for x in fields { if w.owned_field(i, x.field) { taken += 1 } }
+    if taken != found.len() { return none }
+    found
+}
+
+/// What the `&mut` that `e` makes or passes on points at.
+priv fn lender(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let at = place_of(b, e)
+    match b.exprs[at].kind {
+        .Borrow { of, .. } => .Some(place_of(b, of)),
+        .Var { .. } => .Some(at),
+        _ => .None,
+    }
+}
+
+/// Lets the function's last expression make the struct it answers with.
+pub fn World.allow_holder(w: World, b: bloodclaat.thir.Body, mut c: Cx, n: u64) {
+    if w.holders.contains(n) { let _ = c.holding.insert(holder_key(b, answer_of(b))) }
+}
+
+/// Whether `e` makes a holder, a struct with a `&mut` field, where nothing would hand the value back.
+pub fn World.strays(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> bool {
+    let holds = match b.exprs[e].kind {
+        .Adt { path, .. } => {
+            let i = w.type_def(path)
+            i != bloodclaat.thir.NONE && w.holds_mut(i)
+        }
+        .Call { path, .. } => w.fn_at.lookup(path) is .Some(n) && w.holders.contains(n),
+        _ => false,
+    }
+    holds && !c.holding.contains(holder_key(b, e))
+}
+
+/// `let x = S { field: &mut place }`, or the same from a function that makes one: the struct takes
+/// the value and a `defer` hands it back. Nothing when `init` makes no holder.
+pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, id: u64, name: str, init: u64) -> Option<str> {
+    let at = strip(b, only(b, strip(b, init)))
+    // Each owned field and what it borrows.
+    let lent: Vec<(str, u64)> = []
+    match b.exprs[at].kind {
+        .Adt { path, fields, base, .. } => {
+            let i = w.type_def(path)
+            if i == bloodclaat.thir.NONE || !w.holds_mut(i) || base != bloodclaat.thir.NONE { return .None }
+            for x in fields { if w.owned_field(i, x.field) { lent.push((field_name(w.krate.types[i].variants[0], x.field), x.value)) } }
+        }
+        .Call { path, args, .. } => {
+            let n = w.fn_at.lookup(path) ?? return .None
+            let params = w.holders.lookup(n) ?? return .None
+            let i = w.type_def(w.krate.fns[n].output.name)
+            for (field, k) in params { if k < args.len() { lent.push((field_name(w.krate.types[i].variants[0], field), args[k])) } }
+        }
+        _ => return .None,
+    }
+    if !stays_home(b, id) { return .Some(c.problem("a struct that holds a `&mut` and is passed on").s) }
+    let own = c.declare(id, name, pat.ty)
+    let back = ""
+    for (field, value) in lent {
+        if b.exprs[place_of(b, value)].ty.peel().kind is .Str | .Slice | .Dyn && b.exprs[place_of(b, value)].kind is .Borrow { .. } { return .Some(c.problem("a `&mut` of unsized data held in a struct").s) }
+        let .Some(of) = lender(b, value) else { return .Some(c.problem("a `&mut` from a call held in a struct").s) }
+        // A value made for the struct alone has no owner to hand it back to.
+        if !is_place(b, of) && !(b.exprs[of].kind is .Deref { .. }) && b.exprs[of].ty.kind != .RefMut { continue }
+        if !is_place(b, of) || w.changing_place(b, of) { return .Some(c.problem("a `&mut` of an element held in a struct").s) }
+        // The owner is handed its value back before it is next used, or as the block ends.
+        let point = used_again(b, c, of, init, c.after.clone())
+        let arm: bloodclaat.thir.Loc = c.after.clone()
+        if point is .Some((_, p)) {
+            if !done_by(b, id, c.after, p) { return .Some(c.problem("a `&mut` held in a struct while its owner is used").s) }
+            arm.end_line = p.line
+            arm.end_col = p.col
+        }
+        if escapes(w, b, c, of, arm) { return .Some(c.problem("a `&mut` held in a struct while its owner is used").s) }
+        let place = w.expr(b, mut c, of, true)
+        if place.pre.len() > 0 || place.s.contains("(") || place.s.contains("[") { return .Some(c.problem("a `&mut` of an element held in a struct").s) }
+        let line = "${place.s} = move $own.$field"
+        if point is .Some((key, _)) {
+            let before: str = c.restores.lookup(key) ?? ""
+            c.restores.insert(key.clone(), "$before$line\n")
+        } else {
+            back.push("defer { $line }\n")
+        }
+    }
+    c.holding.insert(holder_key(b, at))
+    let value = w.value(b, mut c, init, true)
+    .Some("${value.pre}let $own = ${value.s}\n$back")
+}
+
+/// Whether the place `e` is found through an index, which may answer another element by the time
+/// the value goes back.
+priv fn World.changing_place(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[place_of(b, e)].kind {
+        .Var { .. } => false,
+        .Field { of, .. } => w.changing_place(b, of),
+        _ => true,
+    }
+}
+
+/// Whether local `id` is only read, written and lent: every mention is of a field of it, or a
+/// borrow of it that a call takes. Anything else could move it away from the block that hands its
+/// values back, as would taking a `&mut` out of it other than to reborrow.
+priv fn stays_home(b: bloodclaat.thir.Body, id: u64) -> bool {
+    let fine: Set<u64> = Set.new()
+    let reborrowed: Set<u64> = Set.new()
+    for i in 0..b.exprs.len() {
+        match b.exprs[i].kind {
+            .Field { of, .. } => { let _ = fine.insert(place_of(b, of)) }
+            .Deref { of } => { let _ = reborrowed.insert(strip(b, of)) }
+            .Call { path, args, .. } => {
+                if path.starts_with("core::mem::") { continue }
+                for a in args { if b.exprs[strip(b, a)].kind is .Borrow { of, .. } { fine.insert(place_of(b, of)) } }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..b.exprs.len() {
+        if b.exprs[i].kind is .Var { id: read } && read == id && !fine.contains(i) { return false }
+        if b.exprs[i].kind is .Field { of, .. } && b.exprs[i].ty.kind == .RefMut && b.exprs[place_of(b, of)].kind is .Var { id: read } && read == id && !reborrowed.contains(i) { return false }
+    }
+    true
+}
+
+/// Whether `e` is itself a field that holds the value of its `&mut`: to write or lend it, without
+/// going through it, would be to point the `&mut` elsewhere.
+pub fn World.repoints(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let .Field { of, index, .. } = b.exprs[strip(b, e)].kind else { return false }
+    let i = w.local_type(b.exprs[of].ty)
+    i != bloodclaat.thir.NONE && w.owned_field(i, index)
+}
+
+/// What names statement `s` of body `b` among those that have lines before them.
+pub fn statement_key(b: bloodclaat.thir.Body, s: u64) -> str { "${b.path}:$s" }
+
+/// The same for the last expression `e` of a block.
+pub fn last_key(b: bloodclaat.thir.Body, e: u64) -> str { "${b.path}!$e" }
+
+/// Where the block of the `let` of `init` next uses the owner of the place `of`, which is after
+/// `after` starts: the key of the statement or last expression to put lines before, and a span
+/// that starts no later than it does. A statement a macro made has the macro's span, so it is
+/// taken to start where the statement before it ends.
+priv fn used_again(b: bloodclaat.thir.Body, c: Cx, of: u64, init: u64, after: bloodclaat.thir.Loc) -> Option<(str, bloodclaat.thir.Loc)> {
+    let root = root_name(b, c, of)
+    let .Some(use) = first_mention(b, c, root, after) else { return .None }
+    for n in 0..b.blocks.len() {
+        let blk: view bloodclaat.thir.Block = b.blocks[n]
+        for k in 0..blk.stmts.len() {
+            if !(b.stmts[blk.stmts[k]].kind is .Let { init: from, .. } && from == init) { continue }
+            // The span from where the last statement read so far ends.
+            let from = after.clone()
+            // The first statement since then that says nothing of where it is.
+            let unplaced = bloodclaat.thir.NONE
+            for j in k + 1..blk.stmts.len() {
+                let s: view bloodclaat.thir.Stmt = b.stmts[blk.stmts[j]]
+                let loc = match s.kind {
+                    .Eval { expr } => b.exprs[strip(b, expr)].loc.clone(),
+                    _ => s.loc.clone(),
+                }
+                if !within(loc, after) {
+                    if unplaced == bloodclaat.thir.NONE { unplaced = blk.stmts[j] }
+                    continue
+                }
+                if unplaced != bloodclaat.thir.NONE && starts_before(use, loc) { return .Some((statement_key(b, unplaced), from)) }
+                if starts_before(use, loc) || within(use, loc) { return .Some((statement_key(b, blk.stmts[j]), loc)) }
+                from.line = loc.end_line
+                from.col = loc.end_col
+                unplaced = bloodclaat.thir.NONE
+            }
+            if unplaced != bloodclaat.thir.NONE { return .Some((statement_key(b, unplaced), from)) }
+            if blk.tail == bloodclaat.thir.NONE { return .None }
+            return .Some((last_key(b, blk.tail), from))
+        }
+    }
+    .None
+}
+
+priv fn starts_before(a: bloodclaat.thir.Loc, other: bloodclaat.thir.Loc) -> bool {
+    a.line < other.line || a.line == other.line && a.col < other.col
+}
+
+/// The span of the first mention of the local spelled `root` within `arm`.
+priv fn first_mention(b: bloodclaat.thir.Body, c: Cx, root: str, arm: bloodclaat.thir.Loc) -> Option<bloodclaat.thir.Loc> {
+    let first: Option<bloodclaat.thir.Loc> = .None
+    for i in 0..b.exprs.len() {
+        if !(b.exprs[i].kind is .Var { id } && within(b.exprs[i].loc, arm) && c.names.lookup(id) is .Some(name) && first_word(name) == root) { continue }
+        let loc = b.exprs[i].loc.clone()
+        let earlier = if first is .Some(f) { starts_before(loc, f) } else { true }
+        if earlier { first = .Some(loc) }
+    }
+    first
+}
+
+/// Whether the holder `id` is last used before the point `at`, and nothing between `after`, the
+/// rest of its block, and that point leaves the block some other way.
+priv fn done_by(b: bloodclaat.thir.Body, id: u64, after: bloodclaat.thir.Loc, at: bloodclaat.thir.Loc) -> bool {
+    for i in 0..b.exprs.len() {
+        let x: view bloodclaat.thir.Expr = b.exprs[i]
+        if !within(x.loc, after) { continue }
+        let later = x.loc.line > at.line || x.loc.line == at.line && x.loc.col >= at.col
+        let bad = match x.kind {
+            .Var { id: read } => later && read == id,
+            .Return { .. } | .Break { .. } | .Continue { .. } => !later,
+            _ => false,
+        }
+        if bad { return false }
+    }
+    true
+}

@@ -141,6 +141,23 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 A copy that is stored back is allowed only where nothing in the rest of the block or arm can see the
 place it came from, other fields of the same value aside, and no `&mut` leaves it.
 
+## A struct that holds a `&mut`
+
+Blood has no `&mut` to keep in a field, and a copy would leave the owner unchanged, so the struct
+holds the value itself: it takes the value as it is made and hands it back to the owner. Methods then
+write the field as any other. That is right only if every such struct is handed back, so a struct with
+a `&mut` field may be made in two places only:
+
+- in a `let` of a local that stays there, being read, written and lent to calls but never moved, or
+- as the last expression of a function whose `&mut` parameters are what it holds; a call of that
+  function is then itself one of these two.
+
+The value goes back through `defer` as the block ends. Where the block uses the owner again, after
+its last use of the struct and with no `return` or `break` between, it goes back before that statement
+instead. A struct made anywhere else, moved, or held while its owner is used is a gap, as is pointing
+the field at something else. A field whose pointee is text, a slice or a trait object has no value to
+hold, and a struct C reads holds addresses: writing through those remains a gap.
+
 ## Statics with atomics
 
 Such a static is one value that never moves, is never copied and is never freed. It is a field of the generated
