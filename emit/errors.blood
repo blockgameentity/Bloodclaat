@@ -1,0 +1,434 @@
+/// `?`, `Option`, `Result`, error conversions and the panics that carry values.
+namespace bloodclaat.emit
+
+/// Whether `e` is the scrutinee rustc writes for `?`.
+pub fn is_try(b: bloodclaat.thir.Body, e: u64) -> bool {
+    b.exprs[strip(b, e)].kind is .Call { path, .. } && path.ends_with("::ops::try_trait::Try::branch")
+}
+
+/// `x?`: the value inside `x`, or an early return of what `x` held instead.
+pub fn World.question(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, on: u64, arms: Vec<u64>) -> Out {
+    let .Call { args, .. } = b.exprs[strip(b, on)].kind else { return c.problem("`?`") }
+    let from: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+    let to = bloodclaat.thir.Ty { kind: .Other }
+    for a in arms {
+        let arm: view bloodclaat.thir.Arm = b.arms[a]
+        if !(arm.pat.kind is .Variant { index, .. } && index == 1) { continue }
+        match b.exprs[strip(b, arm.body)].kind {
+            .Return { value } => to = b.exprs[value].ty.clone(),
+            .Break { .. } => return c.problem("`?` inside a `try` block"),
+            _ => {}
+        }
+    }
+    let scrutinee = w.owned(b, mut c, args[0])
+    let name = from.name
+    if to.kind != .Adt || to.name != name { return c.problem("`?` on ${from.name}") }
+    let (keep, leave) = match name {
+        "std::Option" => (".Some(v) => v", ".None => return .None"),
+        "std::Result" => {
+            let error = w.converted(mut c, from.args[1], to.args[1], "e")
+            (".Ok(v) => v", ".Err(e) => return .Err($error)")
+        }
+        "std::ControlFlow" => (".Continue(v) => v", ".Break(e) => return .Break(e)"),
+        _ => return c.problem("`?` on ${from.name}"),
+    }
+    let value: view bloodclaat.thir.Ty = b.exprs[e].ty
+    let kept = if value.is_unit() { bloodclaat.layout.swap(keep, "(v) => v", "(_) => {}") } else { keep }
+    w.picked(scrutinee, [kept, leave], !w.copies(value))
+}
+
+/// `e`, handed over to whatever reads it: `move` unless Blood copies it.
+pub fn World.owned(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Out {
+    let v = w.value(b, mut c, e, false)
+    if w.copies(b.exprs[e].ty) || v.s.starts_with("move ") { return v }
+    Out { pre: v.pre.clone(), s: "move ${v.under(ATOM)}", p: 1 }
+}
+
+/// A `match` as an expression. One whose value is owned says so, or Blood takes it for a borrow.
+pub fn World.picked(w: World, scrutinee: Out, arms: [str; 2], owned: bool) -> Out {
+    let _ = w
+    let line = "match ${scrutinee.under(1)} { ${arms[0]}, ${arms[1]} }"
+    let s = if line.len() > 90 || line.contains("\n") { "match ${scrutinee.under(1)} {\n${arms[0]},\n${arms[1]},\n}" } else { line }
+    if owned { Out { pre: scrutinee.pre.clone(), s: "move ($s)", p: 18 } } else { Out { pre: scrutinee.pre.clone(), s, p: 0 } }
+}
+
+/// `value` of type `from` as a `to`, by the `From` impl Rust would use.
+pub fn World.converted(w: World, mut c: Cx, from: bloodclaat.thir.Ty, to: bloodclaat.thir.Ty, value: str) -> str {
+    if same(from, to) { return value.clone() }
+    if from.kind == .Never || from.is_std("Infallible") { return "${c.rt(w, "panic")}(\"unreachable\")" }
+    if w.from_impl(mut c, from, to) is .Some(f) {
+        return "$f(${if w.rust_copy(from) { "" } else { "move " }}$value)"
+    }
+    let _ = c.problem("conversion from ${from.name} to ${to.name}")
+    value.clone()
+}
+
+/// The crate's own `impl From<from> for to`.
+pub fn World.from_impl(w: World, mut c: Cx, from: bloodclaat.thir.Ty, to: bloodclaat.thir.Ty) -> Option<str> {
+    if to.kind != .Adt { return .None }
+    let owner = w.type_def(to.name)
+    if owner == bloodclaat.thir.NONE { return .None }
+    for f in w.krate.fns {
+        if f.of_trait == "std::From" && f.owner == w.krate.types[owner].path && f.trait_args.len() == 1 && w.same_type(f.trait_args[0], from) {
+            c.called(f.module, w.fn_name(f))
+            return .Some(c.spell(f.module, w.fn_name(f)))
+        }
+    }
+    .None
+}
+
+priv fn same(a: bloodclaat.thir.Ty, b: bloodclaat.thir.Ty) -> bool {
+    if a.kind != b.kind || a.name != b.name || a.args.len() != b.args.len() { return false }
+    for i in 0..a.args.len() { if !same(a.args[i], b.args[i]) { return false } }
+    true
+}
+
+/// What a function handed to a combinator does with its arguments: the names to bind them to, and the result.
+struct Applied {
+    binds: Vec<str>
+    body: str
+}
+
+/// Function `f` applied to values of types `takes`. A closure is spliced in, unless it returns early:
+/// then it has to stay a function of its own.
+priv fn World.apply(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: u64, takes: Vec<bloodclaat.thir.Ty>, typed: bool) -> Applied {
+    let path = closure_at(b, f)
+    if path.len() > 0 {
+        let body = bloodclaat.thir.Body.read(w.dump, path)
+        if returns(body) { return w.apply_lifted(b, mut c, path, takes) }
+        let binds: Vec<str> = []
+        let first = ""
+        for p in closure_params(body) {
+            if p.pat.kind is .Bind { .. } | .Wild {
+                binds.push(w.pat(mut c, p.pat))
+            } else {
+                let name = c.fresh("arg")
+                first.push("let ${w.pat(mut c, p.pat)} = $name\n")
+                binds.push(name)
+            }
+        }
+        let text = "$first${w.tail(body, mut c, body.exprs.len() - 1, typed)}"
+        let line = text.trim()
+        let text_body = if line.len() == 0 { "{}" } else if !line.contains("\n") && !line.starts_with("//") && !line.starts_with("let ") { line.clone() } else { "{\n$text}" }
+        return Applied { binds, body: text_body }
+    }
+    let binds: Vec<str> = []
+    for i in 0..takes.len() { binds.push(c.fresh("v")) }
+    let parts: Vec<str> = []
+    for i in 0..takes.len() { parts.push(if w.copies(takes[i]) { binds[i].clone() } else { "move ${binds[i]}" }) }
+    let args = std.text.join(parts, ", ")
+    let at = place_of(b, f)
+    if b.exprs[at].kind is .Var { id } && c.closures.lookup(id) is .Some(n) {
+        return Applied { binds, body: w.lifted_call(mut c, n, args) }
+    }
+    let .Zst { path, targs } = b.exprs[at].kind else {
+        return Applied { binds, body: c.problem("function value").s }
+    }
+    let body = w.named_call(mut c, path, targs, takes, binds, args, typed)
+    Applied { binds, body }
+}
+
+priv fn World.apply_lifted(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, takes: Vec<bloodclaat.thir.Ty>) -> Applied {
+    let id = bloodclaat.thir.NONE + c.lifted.len()
+    let name = c.fresh("closure")
+    w.lift(mut c, id, name, path, "")
+    let binds: Vec<str> = []
+    let parts: Vec<str> = []
+    let params = closure_params(bloodclaat.thir.Body.read(w.dump, path))
+    for i in 0..takes.len() {
+        binds.push(c.fresh("v"))
+        parts.push(if i < params.len() && w.rust_copy(params[i].ty) { binds[i].clone() } else { "move ${binds[i]}" })
+    }
+    let body = w.lifted_call(mut c, c.closures.lookup(id) ?? 0, std.text.join(parts, ", "))
+    Applied { binds, body }
+}
+
+priv fn World.lifted_call(w: World, mut c: Cx, n: u64, args: str) -> str {
+    let _ = w
+    let l = c.lifted[n].clone()
+    let parts: Vec<str> = []
+    for i in 0..l.captures.len() {
+        let .Some(place) = c.names.lookup(l.captures[i]) else { return c.problem("closure capture out of scope").s }
+        parts.push(if l.muts[i] { "mut $place" } else { place })
+    }
+    if args.len() > 0 { parts.push(args.clone()) }
+    c.called(c.module.clone(), l.name)
+    "${l.name}(${std.text.join(parts, ", ")})"
+}
+
+/// A function named as a value: the crate's own, a constructor, or a conversion.
+priv fn World.named_call(w: World, mut c: Cx, path: str, targs: Vec<bloodclaat.thir.Ty>, takes: Vec<bloodclaat.thir.Ty>, binds: Vec<str>, args: str, typed: bool) -> str {
+    if w.fn_at.lookup(path) is .Some(i) {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        c.called(f.module, w.fn_name(f))
+        return "${c.spell(f.module, w.fn_name(f))}($args)"
+    }
+    if path.ends_with("::{constructor#0}") {
+        let item = path[..path.len() - "::{constructor#0}".len()].clone()
+        let name = last_name(item)
+        if item.starts_with("core::") && name is "Some" | "Ok" | "Err" {
+            return if typed { ".$name($args)" } else { "${if name == "Some" { "Option" } else { "Result" }}.$name($args)" }
+        }
+        let whole = w.type_def(item)
+        if whole != bloodclaat.thir.NONE && !w.krate.types[whole].is_enum {
+            let fields: Vec<str> = []
+            for i in 0..binds.len() { fields.push("f$i: ${if w.copies(takes[i]) { binds[i].clone() } else { "move ${binds[i]}" }}") }
+            return "${c.spell(w.krate.types[whole].module, w.krate.types[whole].name)} { ${std.text.join(fields, ", ")} }"
+        }
+        let t = w.type_def(item[..item.len() - std.num.min(name.len() + 2, item.len())])
+        if t != bloodclaat.thir.NONE {
+            return "${if typed { "" } else { c.spell(w.krate.types[t].module, w.krate.types[t].name) }}.$name($args)"
+        }
+    }
+    let how = short(path)
+    if how == "core::clone::Clone::clone" && binds.len() == 1 { return if w.copies(takes[0]) { binds[0].clone() } else { "${binds[0]}.clone()" } }
+    // `From::<T>::from` names the target first, `Into::<T>::into` the source.
+    if how is "core::convert::From::from" | "core::convert::Into::into" && targs.len() == 2 && binds.len() == 1 {
+        let into = how == "core::convert::Into::into"
+        let from: view bloodclaat.thir.Ty = targs[if into { 0u64 } else { 1u64 }]
+        let to: view bloodclaat.thir.Ty = targs[if into { 1u64 } else { 0u64 }]
+        if to.is_std("String") && from.peel().kind == .Str { return "${binds[0]}.clone()" }
+        if from.kind == .Prim && to.kind == .Prim { return w.cast(mut c, atom(binds[0]), from, to).s.clone() }
+        return w.converted(mut c, from, to, binds[0])
+    }
+    c.problem("function $how passed as a value").s
+}
+
+/// The receiver of a combinator. `as_ref` and friends only borrow, so a `match` can look straight at the place.
+priv fn World.receiver(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> (Out, bool) {
+    if b.exprs[strip(b, e)].kind is .Call { path, args, .. } {
+        let how = short(path)
+        if (how.starts_with("core::option::") || how.starts_with("core::result::")) && last_name(how) is "as_ref" | "as_deref" && is_place(b, args[0]) {
+            return (w.expr(b, mut c, args[0], false), true)
+        }
+    }
+    (w.owned(b, mut c, e), false)
+}
+
+/// Whether `e` can be moved past the things around it: reading it does nothing.
+priv fn trivial(b: bloodclaat.thir.Body, e: u64) -> bool {
+    b.exprs[place_of(b, e)].kind is .Int { .. } | .Float { .. } | .Bool { .. } | .Text { .. } | .Char { .. } | .Var { .. } | .Const { .. }
+}
+
+/// Methods whose result may be a bare `.None` or `.Ok(_)`, which needs its type written down.
+pub fn builds_variant(path: str) -> bool {
+    let how = short(path)
+    (how.starts_with("core::option::") || how.starts_with("core::result::"))
+        && last_name(how) is "map" | "map_err" | "and_then" | "or_else" | "ok" | "err" | "ok_or" | "ok_or_else" | "filter" | "and" | "or"
+}
+
+/// A method of `Option` or `Result`.
+pub fn World.call_enum(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, name: str, args: Vec<u64>, typed: bool) -> Out {
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    let result = on.is_std("Result")
+    if !result && !on.is_std("Option") || on.args.len() == 0 { return c.problem("call to $name on ${on.name}") }
+    let kind = if result { "Result" } else { "Option" }
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    let good: view bloodclaat.thir.Ty = on.args[0]
+    match name {
+        "is_some" | "is_none" | "is_ok" | "is_err" => return atom("${w.expr(b, mut c, args[0], false).under(ATOM)}.$name()"),
+        // Borrowing changes nothing in Blood: a value that is kept is a copy of the place.
+        "as_ref" | "as_deref" => return w.value(b, mut c, args[0], typed),
+        "copied" | "cloned" => {
+            let v = w.value(b, mut c, args[0], typed)
+            if w.copies(ty) || v.s.ends_with(".clone()") { return v }
+            return Out { pre: v.pre.clone(), s: "${v.under(ATOM)}.clone()", p: ATOM }
+        }
+        "take" | "replace" => {
+            let place = w.expr(b, mut c, args[0], false)
+            let new = if args.len() > 1 { ".Some(${w.arg(b, mut c, args[1])})" } else { ".None" }
+            return Out { pre: place.pre.clone(), s: "std.mem.replace(mut ${place.s}, $new)", p: ATOM }
+        }
+        "flatten" | "transpose" | "zip" => {
+            let parts: Vec<str> = []
+            for a in args { parts.push(w.owned(b, mut c, a).flat()) }
+            let helper = if name == "transpose" { "transpose_${if result { "result" } else { "option" }}" } else { name.clone() }
+            return atom("${c.rt(w, helper)}(${std.text.join(parts, ", ")})")
+        }
+        _ => {}
+    }
+    let (from, borrowed) = w.receiver(b, mut c, args[0])
+    let some = if result { "Ok" } else { "Some" }
+    let none = if result { ".Err(_)" } else { ".None" }
+    // Arms that build a variant need the type written where nothing around gives it.
+    let wrap = !typed && builds_variant("core::option::$name")
+    let owned = !w.copies(ty)
+    let view_of = if borrowed && !w.copies(good) { ".clone()" } else { "" }
+    // The receiver as an owned argument.
+    let given = if borrowed && !w.copies(on) { "${from.s}.clone()" } else { from.under(1) }
+    match name {
+        "unwrap" | "expect" if !result => {
+            let parts: Vec<str> = [given]
+            if name == "expect" { parts.push(w.expr(b, mut c, args[1], true).flat()) }
+            return Out { pre: from.pre.clone(), s: "${c.rt(w, name)}(${std.text.join(parts, ", ")})", p: ATOM }
+        }
+        "unwrap" | "expect" | "unwrap_err" | "expect_err" => {
+            let errs = name.ends_with("_err")
+            let shown: view bloodclaat.thir.Ty = on.args[if errs { 0u64 } else { 1u64 }]
+            let value = w.debugged(mut c, shown, "e")
+            let lead = if name.starts_with("expect") {
+                "$${${w.expr(b, mut c, args[1], true).flat()}}"
+            } else {
+                "called `Result::$name()` on an `${if errs { "Ok" } else { "Err" }}` value"
+            }
+            let kept = if errs { "Err" } else { "Ok" }
+            let lost = if errs { "Ok" } else { "Err" }
+            return w.picked(from, [".$kept(v) => v$view_of", ".$lost(e) => ${c.rt(w, "panic")}(\"$lead: $value\")"], owned)
+        }
+        "unwrap_or" | "unwrap_or_default" => {
+            let other = if name == "unwrap_or" { w.owned(b, mut c, args[1]) } else { w.default_of(mut c, ty) }
+            if name == "unwrap_or" && !trivial(b, args[1]) {
+                let call = if result { "${c.rt(w, "result_or")}($given, " } else { "($given).unwrap_or(" }
+                return Out { pre: from.pre.clone(), s: "$call${other.flat()})", p: ATOM }
+            }
+            return w.picked(from, [".$some(v) => v$view_of", "$none => ${other.flat()}"], owned)
+        }
+        _ => {}
+    }
+    // The rest take functions, or a second value Rust evaluates before looking at the first.
+    let err: view bloodclaat.thir.Ty = if result { on.args[1] } else { good }
+    let lost_view = if borrowed && !w.copies(err) { ".clone()" } else { "" }
+    let arms: [str; 2] = match name {
+        "map" => {
+            let f = w.apply(b, mut c, args[1], [good.to_owned()], true)
+            let other = if result { ".Err(e) => .Err(e$lost_view)" } else { ".None => .None" }
+            [".$some(${first_bind(f)}) => .$some(${f.body})", other]
+        }
+        "map_err" => {
+            let f = w.apply(b, mut c, args[1], [err.to_owned()], true)
+            [".Ok(v) => .Ok(v$view_of)", ".Err(${first_bind(f)}) => .Err(${f.body})"]
+        }
+        "and_then" => {
+            let f = w.apply(b, mut c, args[1], [good.to_owned()], typed)
+            let other = if result { ".Err(e) => .Err(e)" } else { ".None => .None" }
+            [".$some(${first_bind(f)}) => ${f.body}", other]
+        }
+        "or_else" => {
+            let f = w.apply(b, mut c, args[1], if result { [err.to_owned()] } else { [] }, typed)
+            let other = if result { ".Err(${first_bind(f)}) => ${f.body}" } else { ".None => ${f.body}" }
+            [".$some(v) => .$some(v$view_of)", other]
+        }
+        "unwrap_or_else" => {
+            let f = w.apply(b, mut c, args[1], if result { [err.to_owned()] } else { [] }, typed)
+            let other = if result { ".Err(${first_bind(f)}) => ${f.body}" } else { ".None => ${f.body}" }
+            [".$some(v) => v$view_of", other]
+        }
+        "is_some_and" | "is_ok_and" => {
+            let f = w.apply(b, mut c, args[1], [good.to_owned()], true)
+            [".$some(${first_bind(f)}) => ${f.body}", "$none => false"]
+        }
+        "is_err_and" => {
+            let f = w.apply(b, mut c, args[1], [err.to_owned()], true)
+            [".Err(${first_bind(f)}) => ${f.body}", ".Ok(_) => false"]
+        }
+        "is_none_or" => {
+            let f = w.apply(b, mut c, args[1], [good.to_owned()], true)
+            [".Some(${first_bind(f)}) => ${f.body}", ".None => true"]
+        }
+        "filter" => {
+            let f = w.apply(b, mut c, args[1], [good.to_owned()], true)
+            let held = first_bind(f)
+            [".Some($held) => if ${f.body} { .Some($held) } else { .None }", ".None => .None"]
+        }
+        "ok" => [".Ok(v) => .Some(v$view_of)", ".Err(_) => .None"],
+        "err" => [".Ok(_) => .None", ".Err(e) => .Some(e$lost_view)"],
+        "ok_or" | "ok_or_else" | "map_or" | "map_or_else" | "and" | "or" => return w.with_other(b, mut c, from, borrowed, name, on, ty, args, typed),
+        _ => return c.problem("call to $kind::$name"),
+    }
+    let out = w.picked(from, arms, owned)
+    if !wrap { return out }
+    w.annotated(mut c, out, ty)
+}
+
+/// Methods that take a second value or function beside the `Option`.
+priv fn World.with_other(w: World, b: bloodclaat.thir.Body, mut c: Cx, move from: Out, borrowed: bool, name: str, on: bloodclaat.thir.Ty, ty: bloodclaat.thir.Ty, args: Vec<u64>, typed: bool) -> Out {
+    if on.is_std("Result") && name is "and" | "or" { return c.problem("call to Result::$name") }
+    let result = on.is_std("Result")
+    let good: view bloodclaat.thir.Ty = on.args[0]
+    let some = if result { "Ok" } else { "Some" }
+    let none = if result { ".Err(_)" } else { ".None" }
+    let pre = from.pre.clone()
+    let lazy = name is "ok_or_else" | "map_or_else"
+    let other = ""
+    let binds = "_"
+    if lazy {
+        let f = w.apply(b, mut c, args[1], if result { [on.args[1].clone()] } else { [] }, true)
+        binds = first_bind(f)
+        other = f.body.clone()
+    } else {
+        let v = w.owned(b, mut c, args[1])
+        other = v.flat()
+        // Rust evaluates the receiver, then this argument, before it looks at either.
+        if !trivial(b, args[1]) {
+            let held = c.fresh("held")
+            let second = c.fresh("other")
+            pre.push("let $held = ${from.s}${if borrowed && !w.copies(on) { ".clone()" } else { "" }}\nlet $second = $other\n")
+            from = atom(if w.copies(on) { held } else { "move $held" })
+            other = if w.copies(b.exprs[args[1]].ty) { second } else { "move $second" }
+        }
+    }
+    let view_of = if borrowed && !w.copies(good) && from.s.len() > 0 { ".clone()" } else { "" }
+    let lost = if result { ".Err($binds)" } else { ".None" }
+    let arms: [str; 2] = match name {
+        "ok_or" | "ok_or_else" => [".Some(v) => .Ok(v$view_of)", "$lost => .Err($other)"],
+        "map_or" | "map_or_else" => {
+            let f = w.apply(b, mut c, args[2], [good.to_owned()], true)
+            [".$some(${first_bind(f)}) => ${f.body}", "${if lazy { lost } else { none.clone() }} => $other"]
+        }
+        "and" => [".$some(_) => $other", ".None => .None"],
+        _ => [".Some(v) => .Some(v)", ".None => $other"],
+    }
+    from.pre = pre
+    let out = w.picked(from, arms, !w.copies(ty))
+    if typed || !builds_variant("core::option::$name") { return out }
+    w.annotated(mut c, out, ty)
+}
+
+priv fn first_bind(f: Applied) -> str { if f.binds.len() == 0 { "_" } else { f.binds[0].clone() } }
+
+/// `o` under a `let` that writes its type, for places that give it none.
+priv fn World.annotated(w: World, mut c: Cx, o: Out, ty: bloodclaat.thir.Ty) -> Out {
+    let name = c.fresh("made")
+    let spelled = w.ty(mut c, ty)
+    Out { pre: o.pre.clone(), s: "{\nlet $name: $spelled = ${o.s}\n$name\n}", p: ATOM }
+}
+
+/// How `{:?}` shows `value`, as far as that is known here.
+pub fn World.debugged(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str) -> str {
+    let p = t.peel()
+    if p.is_int() && p.bits() <= 64 || p.is_prim("bool") { return "$${$value}" }
+    if p.kind == .Str || p.is_std("String") { return "$${${c.rt(w, "debug_str")}($value)}" }
+    if t.is_unit() { return "()" }
+    if p.kind == .Never || p.is_std("Infallible") { return "" }
+    let _ = c.problem("Debug format of ${p.name}")
+    ""
+}
+
+/// The failure of `assert_eq!` and `assert_ne!`.
+pub fn World.assert_failed(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>, typed: bool) -> Out {
+    let .Some(kind) = assert_kind(b, args[0]) else { return c.problem("assertion kind") }
+    let sign = if kind == 0 { "==" } else if kind == 1 { "!=" } else { return c.problem("assert_matches") }
+    let shown: Vec<str> = []
+    for i in 1..3u64 {
+        let v = w.expr(b, mut c, args[i], false)
+        shown.push(w.debugged(mut c, b.exprs[args[i]].ty.peel(), v.flat()))
+    }
+    let note = ""
+    let at = strip(b, args[3])
+    if b.exprs[at].kind is .Adt { fields, .. } && fields.len() == 1 {
+        let text = w.format(b, mut c, fields[0].value).s
+        if text.len() >= 2 { note = ": ${text[1..text.len() - 1]}" }
+    }
+    atom("${c.rt(w, "panic")}${if typed { "" } else { "<()>" }}(\"assertion `left $sign right` failed$note\\n  left: ${shown[0]}\\n right: ${shown[1]}\")")
+}
+
+/// The variant of the `AssertKind` local that `e` reads.
+priv fn assert_kind(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let .Var { id } = b.exprs[place_of(b, e)].kind else { return .None }
+    for s in b.stmts {
+        if s.kind is .Let { pat, init, .. } && pat.kind is .Bind { id: v, .. } && v == id {
+            if b.exprs[strip(b, init)].kind is .Adt { variant, .. } { return .Some(variant) }
+        }
+    }
+    .None
+}

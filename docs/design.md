@@ -32,6 +32,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `Drop` | explicit calls at every scope exit |
 | atomics, `Cell<T: Copy>` | `std.sync.Atomic`, `std.cell.Cell`: both change through a read borrow, so `&self` stays as it is |
 | `?` | `match` with an early `return`; Rust errors stay ordinary `Result` values |
+| `Option` and `Result` methods | `match`, closure bodies spliced in; a closure that returns early stays a function |
 | `panic!` | `rt.panic`, which stops the program |
 | I/O and other effects | `needs` on each function, computed over the call graph (`emit/effects.blood`); runtime helpers declare their own; trait methods must stay pure |
 | `u128`, `i128` | struct of two halves in `runtime/` |
