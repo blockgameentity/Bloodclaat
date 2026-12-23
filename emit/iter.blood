@@ -6,7 +6,7 @@
 namespace bloodclaat.emit
 
 /// What one step of an iterator yields: a value, or a tuple still in its parts.
-struct Item {
+pub struct Item {
     s: str
     parts: Vec<Item> = []
     /// `s` computes the value rather than naming storage.
@@ -15,7 +15,7 @@ struct Item {
     owned: bool = false
 }
 
-struct Stage {
+pub struct Stage {
     /// The adapter's name.
     kind: str
     /// Its closure or count argument.
@@ -25,7 +25,7 @@ struct Stage {
 }
 
 /// An iterator chain, not yet a loop. `mark` stands for the loop variable until it gets a name.
-struct Pipe {
+pub struct Pipe {
     pre: str
     mark: str
     /// What `for` walks directly, with the item it yields. Empty once positions are needed.
@@ -39,6 +39,8 @@ struct Pipe {
     /// The local that holds a `char` as a number, when `over` yields Blood's checked one.
     widen: str = ""
     stages: Vec<Stage> = []
+    /// What `chunks_exact` leaves over.
+    rest: str = ""
     bad: bool = false
 }
 
@@ -63,7 +65,8 @@ priv fn mark(mut c: Cx) -> str {
 
 /// Puts `s` in a local of its own unless it is already simple enough to repeat.
 priv fn hoist(mut c: Cx, mut pre: str, base: str, ty: str, s: str) -> str {
-    if is_simple(s) { return s.clone() }
+    // A stored chain runs later, when a local it names may have changed.
+    if is_simple(s) && !(c.storing && number(s) == .None) { return s.clone() }
     let name = c.fresh(base)
     pre.push("let $name: $ty = $s\n")
     name
@@ -129,7 +132,14 @@ priv fn World.range_source(w: World, b: bloodclaat.thir.Body, mut c: Cx, lo: u64
     let from = w.expr(b, mut c, lo, !open)
     let to = w.expr(b, mut c, hi, true)
     let spelled = w.ty(mut c, ty)
-    over_range(mut c, "${from.pre}${to.pre}", from.under(16), to.under(16), inclusive, spelled)
+    let pre = "${from.pre}${to.pre}"
+    let start = from.under(16)
+    let end = to.under(16)
+    if c.storing {
+        start = hoist(mut c, mut pre, "start", spelled, start)
+        end = hoist(mut c, mut pre, "end", spelled, end)
+    }
+    over_range(mut c, pre, start, end, inclusive, spelled)
 }
 
 /// The crate's own `next` for values of type `t`, if it implements `Iterator`.
@@ -146,7 +156,11 @@ pub fn World.own_next(w: World, t: bloodclaat.thir.Ty) -> bool {
 pub fn World.pipe(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Pipe {
     let at = strip(b, e)
     let x = b.exprs[at].clone()
-    if x.kind is .Borrow { of, .. } && b.exprs[strip(b, of)].kind is .Call { .. } | .Block { .. } { return w.pipe(b, mut c, of) }
+    if x.kind is .Borrow { of, .. } && (b.exprs[strip(b, of)].kind is .Call { .. } | .Block { .. } || chain_of(b, c, of) != bloodclaat.thir.NONE) { return w.pipe(b, mut c, of) }
+    let stored = chain_of(b, c, at)
+    if stored != bloodclaat.thir.NONE {
+        if c.chains.lookup(stored) is .Some(p) { return p.clone() }
+    }
     if x.kind is .Block { id } && !b.blocks[id].labelled && b.blocks[id].tail != bloodclaat.thir.NONE {
         let pre = ""
         for s in b.blocks[id].stmts { pre.push(w.stmt(b, mut c, b.stmts[s])) }
@@ -297,7 +311,9 @@ priv fn World.pieces(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: str, ar
         "windows" => ("std.num.max($xs.len() + 1, $k) - $k", "$xs[$m..$m + $k]"),
         _ => ("$xs.len() / $k", "$xs[$m * $k..$m * $k + $k]"),
     }
-    indexed(pre, m, len, Item { s: slice })
+    let p = indexed(pre, m, len, Item { s: slice })
+    if step is "chunks_exact" | "chunks_exact_mut" { p.rest = "$xs[$xs.len() / $k * $k..]" }
+    p
 }
 
 /// The keys, values or entries of a map or set.
@@ -884,6 +900,90 @@ priv fn World.try_fold(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: str, 
         "let $name: $spelled = if $failed is .Some($why) { .Err($why) } else { .Ok($done) }\n"
     }
     Out { pre: "$pre$before${close_pipe(mut c, l, body, m)}$after", s: name, p: ATOM }
+}
+
+/// The stored chain `e` names, as the local's number.
+priv fn chain_of(b: bloodclaat.thir.Body, c: Cx, e: u64) -> u64 {
+    let .Var { id } = b.exprs[place_of(b, e)].kind else { return bloodclaat.thir.NONE }
+    if c.chains.contains(id) { id } else { bloodclaat.thir.NONE }
+}
+
+priv fn is_iterator(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind != .Adt || !t.name.starts_with("std::") { return false }
+    t.name[5..] is "Iter" | "IterMut" | "IntoIter" | "Map" | "Filter" | "FilterMap" | "Enumerate" | "Zip" | "Chain" | "Rev" | "Skip" | "Take" | "StepBy" | "TakeWhile" | "SkipWhile" | "MapWhile" | "Inspect" | "FlatMap" | "Flatten" | "Copied" | "Cloned" | "Chunks" | "ChunksExact" | "ChunksMut" | "ChunksExactMut" | "Windows" | "Keys" | "Values" | "ValuesMut" | "Chars" | "Bytes"
+}
+
+priv fn is_remainder(path: str) -> bool {
+    path is "core::slice::iter::remainder" | "core::slice::iter::into_remainder"
+}
+
+/// Keeps `let it = chain` as a chain, to be written where it is consumed. Rust consumes an iterator
+/// once; a local that is stepped or consumed again needs a real iterator value and is not kept.
+pub fn World.defer(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, init: u64) -> Option<str> {
+    if !is_iterator(b.exprs[init].ty) || !consumed_once(b, id) { return .None }
+    c.storing = true
+    let p = w.pipe(b, mut c, init)
+    c.storing = false
+    // An index into the source could move before the loop runs, and so could a count.
+    if p.bad || p.over.contains("[") || p.len.contains("[") { return .None }
+    for s in p.stages {
+        if s.kind is "take" | "skip" | "step_by" && !(b.exprs[place_of(b, s.arg)].kind is .Int { .. }) { return .None }
+    }
+    let pre = std.mem.take(mut p.pre)
+    c.chains.insert(id, p)
+    .Some(pre)
+}
+
+priv fn consumed_once(b: bloodclaat.thir.Body, id: u64) -> bool {
+    let asked: Set<u64> = Set.new()
+    for x in b.exprs {
+        if x.kind is .Call { path, args, .. } && is_remainder(short(path)) {
+            let at = strip(b, args[0])
+            let _ = asked.insert(if b.exprs[at].kind is .Borrow { of, .. } { place_of(b, of) } else { place_of(b, at) })
+        }
+    }
+    let uses: Vec<u64> = []
+    for i in 0..b.exprs.len() {
+        if b.exprs[i].kind is .Var { id: v } && v == id && !asked.contains(i) { uses.push(i) }
+    }
+    if uses.len() != 1 { return false }
+    let borrowed = false
+    for x in b.exprs {
+        if x.kind is .Borrow { of, .. } && place_of(b, of) == uses[0] { borrowed = true }
+    }
+    // `for x in &mut it` runs it to the end, once, if the loop is not itself repeated.
+    !borrowed || loops_beside(b, id, uses[0])
+}
+
+/// Whether a `for` over `&mut` the use stands in the same block as the local's `let`.
+priv fn loops_beside(b: bloodclaat.thir.Body, id: u64, used: u64) -> bool {
+    for block in b.blocks {
+        let here = false
+        for s in block.stmts {
+            match b.stmts[s].kind {
+                .Let { pat, .. } => if pat.kind is .Bind { id: v, .. } && v == id { here = true },
+                .Eval { expr } => if here && loops_over(b, expr, used) { return true },
+            }
+        }
+        if here && block.tail != bloodclaat.thir.NONE && loops_over(b, block.tail, used) { return true }
+    }
+    false
+}
+
+priv fn loops_over(b: bloodclaat.thir.Body, e: u64, used: u64) -> bool {
+    let .Match { on, for_loop, .. } = b.exprs[strip(b, e)].kind else { return false }
+    if !for_loop { return false }
+    let at = strip(b, on)
+    if b.exprs[at].kind is .Call { args, .. } && args.len() == 1 { at = strip(b, args[0]) }
+    b.exprs[at].kind is .Borrow { of, .. } && place_of(b, of) == used
+}
+
+/// `chunks.remainder()`: the elements past the last whole piece.
+pub fn World.remainder(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Out {
+    let p = w.pipe(b, mut c, of)
+    if p.rest.len() == 0 { return c.problem("remainder of this iterator") }
+    // The stored chain's own lines are already written.
+    Out { pre: if chain_of(b, c, if b.exprs[strip(b, of)].kind is .Borrow { of: inner, .. } { inner } else { of }) == bloodclaat.thir.NONE { p.pre.clone() } else { "" }, s: p.rest.clone(), p: 16 }
 }
 
 /// `target.extend(chain)`.

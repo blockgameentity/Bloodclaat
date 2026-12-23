@@ -37,6 +37,47 @@ fn half(x: u64) -> Option<u64> {
     if x % 2 == 0 { Some(x / 2) } else { None }
 }
 
+/// Chains held in locals: built at the `let`, run where they are consumed.
+fn stored(out: &mut String) {
+    let mut v: Vec<u64> = (1..12).collect();
+    let mut bound = 4usize;
+    let range = (0..bound).map(|i| i as u64 * 10);
+    bound += 100;
+    let tens: Vec<u64> = range.collect();
+    line(out, "stored range", &tens);
+    out.push_str(&format!("{bound}\n"));
+
+    let mut seen = Vec::new();
+    let lazy = v.iter().map(|&x| x * 2).inspect(|&x| seen.push(x)).filter(|x| x % 3 == 0);
+    out.push_str("built\n");
+    for x in lazy {
+        out.push_str(&format!("got {x}\n"));
+        if x > 10 {
+            break;
+        }
+    }
+    line(out, "pulled", &seen);
+
+    let mut chunks = v.chunks_exact(4);
+    let tail = chunks.remainder();
+    line(out, "tail", tail);
+    for c in &mut chunks {
+        line(out, "chunk", c);
+    }
+    line(out, "tail again", chunks.remainder());
+
+    let mut pieces = v.chunks_exact_mut(3);
+    for p in &mut pieces {
+        line(out, "three", p);
+    }
+    let left = pieces.into_remainder();
+    line(out, "left", left);
+
+    let flat = v.iter().take(3).flat_map(|&x| [x, x + 1]);
+    let total: u64 = flat.sum();
+    out.push_str(&format!("flat {total}\n"));
+}
+
 pub fn run() -> String {
     let mut out = String::new();
     let v: Vec<u64> = vec![3, 1, 4, 1, 5, 9, 2, 6];
@@ -179,5 +220,6 @@ pub fn run() -> String {
     line(&mut out, "chars", &codes);
     let back: String = text.chars().filter(|&c| c != 'l').collect();
     out.push_str(&back);
+    stored(&mut out);
     out
 }
