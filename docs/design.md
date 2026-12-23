@@ -310,6 +310,8 @@ drop work that names none of them (`for _ in`) binds each, so it ends with its t
 - An associated constant is a function without parameters, `Shape.SIDES<S>()`.
 - A trait with parameters cannot hold a function that neither takes nor returns `Self` or them:
   those, and its constants, are in a second trait, `ShapeStatic`, bounded and implemented with it.
+- A function that takes the trait's parameters but not `Self` is called with `Self` written, `Shape.make<S>(x)`: a type
+  implements a trait once in Blood, whatever its arguments are.
 - Supertraits are listed beside the trait in each bound.
 - A default method is written out in every `impl` that does not override it, with `Self` made
   concrete: Blood lets a trait's own body call no other trait on `Self`.
