@@ -146,7 +146,7 @@ Such a static is one value that never moves, is never copied and is never freed.
 `Sites` layer, its atomics inline as `std.sync.Atomic`, which changes through a read borrow. A layer may not
 lend its state as a return value, so a call that takes the static runs in a closure the layer lends it to
 (`Sites.with_NAME({ s => .. })`), and the answer comes out through a local. The same is done for a call that takes a
-part of the static (`wait(&STATS.waits)`), and for a read of a plain field of it, which is copied out. Any
+part of the static (`wait(&STATS.waits)`, a closure too), and for a read of a plain field of it, which is copied out. A `let` that borrows a part (`let st = &STATS[site]`) only names it: the index is worked out there, and each use of the name is written where the static is lent. Any
 other use of the static is a gap. A lock inside takes its slot from the `Cells` service as the layer starts, so
 the function that makes the starting value and the layer both need `Cells`; `Cells` is not shareable, and
 neither is `Sites` then. A static that holds a `Cell` or a `RefCell` is not one of these.
