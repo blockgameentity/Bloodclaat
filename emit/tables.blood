@@ -1,0 +1,229 @@
+/// Statics that C reads by address, such as a protocol's descriptions: integers, pointers, arrays
+/// and `repr(C)` structs, pointing at each other. They are C data in `statics.c`, and Rust code
+/// gets no more from them than their address.
+namespace bloodclaat.emit
+
+pub struct Table {
+    /// Its place in `krate.consts`, which names it in C.
+    pub at: u64
+    pub ctype: str
+    pub init: str
+    /// The tables it points at.
+    pub uses: Vec<str>
+    /// C declarations of what it points at in C libraries.
+    pub outside: Vec<str>
+}
+
+/// What an initialiser points at.
+struct Reached {
+    uses: Vec<str>
+    outside: Vec<str>
+}
+
+/// Makes a table of each static of the open crate that could not be a `const` and is one.
+pub fn Program.find_tables(mut p: Program, o: Open, here: Set<str>) {
+    let added: Vec<str> = []
+    for i in 0..p.krate.consts.len() {
+        let k: view bloodclaat.krate.ConstDef = p.krate.consts[i]
+        if !k.is_static || !here.contains(k.module) { continue }
+        let w = p.world(o)
+        let path = w.native_path(i)
+        if w.natives.contains(path) || !k.mutable && !w.changes(k.ty, 0) { continue }
+        let body = w.body(path)
+        if body.exprs.len() == 0 { continue }
+        let e = body.exprs.len() - 1
+        let .Some(ctype) = w.table_type(body.exprs[e].ty, 0) else { continue }
+        if !ctype.contains("void *") { continue }
+        let reached = Reached { uses: [], outside: [] }
+        let .Some(init) = w.table_value(body, e, mut reached, 0) else { continue }
+        p.tables.insert(path.clone(), Table { at: i, ctype, init, uses: reached.uses.clone(), outside: reached.outside.clone() })
+        added.push(path)
+    }
+    // One that points at something that is no table is none either.
+    loop {
+        let dropped = false
+        for path in added {
+            let lost = if p.tables.lookup(path) is .Some(t) { p.lacks(t.uses) } else { false }
+            if lost {
+                let _ = p.tables.remove(path)
+                dropped = true
+            }
+        }
+        if !dropped { break }
+    }
+}
+
+priv fn Program.lacks(p: Program, uses: Vec<str>) -> bool {
+    for u in uses { if !p.tables.contains(u) { return true } }
+    false
+}
+
+/// The C type laid out as Rust lays out `t`, if C has one.
+priv fn World.table_type(w: World, t: bloodclaat.thir.Ty, depth: u64) -> Option<str> {
+    if depth > 8 { return .None }
+    if t.kind == .Ptr && t.args.len() == 1 && !(t.args[0].kind is .Slice | .Str | .Dyn) { return .Some("const void *") }
+    if t.kind == .FnPtr && t.name.len() > 0 { return .Some("const void *") }
+    if t.kind == .Prim { return if t.is_int() && t.bits() <= 64 || t.is_prim("bool") { if crossing(t) is .Some(x) { .Some(x.c.clone()) } else { .None } } else { .None } }
+    if t.kind == .Array && t.args.len() == 1 {
+        let n = (try std.num.parse_u64(t.name)).ok() ?? return .None
+        let of = w.table_type(t.args[0], depth + 1) ?? return .None
+        return .Some("struct { __typeof__($of) a[$n]; }")
+    }
+    if t.kind != .Adt { return .None }
+    if t.is_std("Option") && t.args.len() == 1 && t.args[0].kind == .FnPtr { return w.table_type(t.args[0], depth + 1) }
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE { return .None }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || d.variants.len() != 1 { return .None }
+    // A struct of one field is laid out as the field.
+    if d.variants[0].fields.len() == 1 {
+        if d.generics.len() == 0 { return w.table_type(d.variants[0].fields[0].ty, depth + 1) }
+        if d.generics.len() == 1 && t.args.len() == 1 && d.variants[0].fields[0].ty.kind == .Param { return w.table_type(t.args[0], depth + 1) }
+        return .None
+    }
+    if d.generics.len() > 0 || d.repr.kind != "c" || d.repr.packed > 0 || d.repr.align > 0 { return .None }
+    let fields = ""
+    for n in 0..d.variants[0].fields.len() {
+        let of = w.table_type(d.variants[0].fields[n].ty, depth + 1) ?? return .None
+        fields.push("__typeof__($of) f$n; ")
+    }
+    .Some("struct { $fields}")
+}
+
+priv fn World.one_field(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && w.krate.types[i].variants.len() == 1 && w.krate.types[i].variants[0].fields.len() == 1
+}
+
+/// The C initialiser of the value `e`, or nothing where C cannot say the same.
+priv fn World.table_value(w: World, b: bloodclaat.thir.Body, e: u64, mut reached: Reached, depth: u64) -> Option<str> {
+    if e >= b.exprs.len() || depth > 40 { return .None }
+    let x = b.exprs[e].clone()
+    if x.ty.is_int() || x.ty.is_prim("bool") {
+        let bits: Vec<u64> = []
+        return if w.evaluate(b, e, mut bits, 0) && bits.len() == 1 { .Some("${bits[0]}ULL") } else { .None }
+    }
+    match x.kind {
+        .Wrap { of } | .Coerce { of, .. } => w.table_value(b, of, mut reached, depth + 1),
+        .Cast { of } => {
+            let v = w.table_value(b, of, mut reached, depth + 1) ?? return .None
+            .Some(if b.exprs[of].ty.is_int() { "(const void *)$v" } else { v })
+        }
+        .Borrow { of, .. } | .RawBorrow { of } => w.table_place(b, of, mut reached, depth + 1),
+        .Static { path } => {
+            if path.contains("::{extern#") {
+                let name = last_name(path)
+                let label = w.shim_name("outside_$name")
+                reached.outside.push("extern char $label[] __asm__(\"$name\");\n")
+                return .Some("(const void *)$label")
+            }
+            let i = w.const_at.lookup(path) ?? return .None
+            reached.uses.push(w.native_path(i))
+            .Some("(const void *)&${w.table_symbol(i)}")
+        }
+        .Block { id } => if b.blocks[id].stmts.len() == 0 { w.table_value(b, b.blocks[id].tail, mut reached, depth + 1) } else { .None },
+        .Const { path, .. } => {
+            let body = w.body(path)
+            if body.stmts.len() > 0 || body.exprs.len() == 0 { return .None }
+            w.table_value(body, body.exprs.len() - 1, mut reached, depth + 1)
+        }
+        .Bytes { bytes } => {
+            let out = "(const void *)\""
+            for byte in bytes { out.push("\\${byte / 64}${byte / 8 % 8}${byte % 8}") }
+            out.push("\"")
+            .Some(out)
+        }
+        .Call { path, args, .. } => {
+            let name = last_name(path)
+            if args.len() == 0 && name is "null" | "null_mut" { return .Some("0") }
+            if args.len() == 1 && name is "as_ptr" | "as_mut_ptr" { return w.table_value(b, args[0], mut reached, depth + 1) }
+            .None
+        }
+        .Adt { fields, base, .. } => {
+            if base != bloodclaat.thir.NONE { return .None }
+            if x.ty.is_std("Option") { return if fields.len() == 0 { .Some("0") } else { w.table_value(b, fields[0].value, mut reached, depth + 1) } }
+            if fields.len() == 1 && w.one_field(x.ty) { return w.table_value(b, fields[0].value, mut reached, depth + 1) }
+            let parts: Vec<str> = []
+            for _ in 0..fields.len() { parts.push("") }
+            for f in fields {
+                if f.field >= parts.len() { return .None }
+                parts[f.field] = w.table_value(b, f.value, mut reached, depth + 1) ?? return .None
+            }
+            .Some("{${std.text.join(parts, ", ")}}")
+        }
+        .Array { items } => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(w.table_value(b, item, mut reached, depth + 1) ?? return .None) }
+            .Some("{{${std.text.join(parts, ", ")}}}")
+        }
+        .Repeat { value, count } => {
+            let n = (try std.num.parse_u64(count)).ok() ?? return .None
+            if n > 4096 { return .None }
+            let one = w.table_value(b, value, mut reached, depth + 1) ?? return .None
+            let parts: Vec<str> = []
+            for _ in 0..n { parts.push(one.clone()) }
+            .Some("{{${std.text.join(parts, ", ")}}}")
+        }
+        _ => .None,
+    }
+}
+
+/// The C address of the place `e`.
+priv fn World.table_place(w: World, b: bloodclaat.thir.Body, e: u64, mut reached: Reached, depth: u64) -> Option<str> {
+    if depth > 40 { return .None }
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } => w.table_place(b, of, mut reached, depth + 1),
+        .Deref { of } => w.table_value(b, of, mut reached, depth + 1),
+        .Field { of, .. } => if w.one_field(b.exprs[of].ty.peel()) { w.table_place(b, of, mut reached, depth + 1) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn World.table_symbol(w: World, i: u64) -> str { w.shim_name("table_$i") }
+
+/// The table the place `e` is all of.
+pub fn World.placed_table(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<str> {
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } => w.placed_table(b, of),
+        .Deref { of } => w.pointed_table(b, of),
+        .Field { of, .. } => if w.one_field(b.exprs[of].ty.peel()) { w.placed_table(b, of) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The table the reference or pointer `e` points at.
+pub fn World.pointed_table(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<str> {
+    match b.exprs[e].kind.clone() {
+        .Static { path } => if w.tables.contains(path) { .Some(path.clone()) } else { .None },
+        .Borrow { of, .. } | .RawBorrow { of } => w.placed_table(b, of),
+        .Wrap { of } | .Coerce { of, .. } | .Cast { of } => if b.exprs[of].ty.kind is .Ref | .RefMut | .Ptr { w.pointed_table(b, of) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn World.table_address(w: World, mut c: Cx, path: str) -> Out {
+    let .Some(t) = w.tables.lookup(path) else { return c.problem("static $path") }
+    let symbol = w.table_symbol(t.at)
+    let shim = w.shim_name("addr_table_${t.at}")
+    let code = "extern char ${shim}_to[] __asm__(\"$symbol\");\nuint64_t $shim(void) { return (uint64_t)${shim}_to; }\n"
+    let call = w.shim(mut c, shim, [], "u64", code)
+    atom("${c.rt(w, "Ptr")} { addr: $call() }")
+}
+
+/// The C definitions of every table, declared first since they point both ways.
+pub fn World.table_c(w: World) -> str {
+    let paths: Vec<str> = []
+    w.tables.for_each { path, _ => paths.push(path.clone()) }
+    paths.sort()
+    let declared = ""
+    let defined = ""
+    let seen: Set<str> = Set.new()
+    for path in paths {
+        let .Some(t) = w.tables.lookup(path) else { continue }
+        for d in t.outside { if seen.insert(d.clone()) { declared.push(d) } }
+        let symbol = w.table_symbol(t.at)
+        declared.push("typedef __typeof__(${t.ctype}) ${symbol}_t;\nextern ${symbol}_t $symbol;\n")
+        defined.push("${symbol}_t $symbol = ${t.init};\n")
+    }
+    "$declared$defined"
+}
