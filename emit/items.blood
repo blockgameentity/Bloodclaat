@@ -10,9 +10,26 @@ struct Piece {
     text: str
     /// Functions that go before the item.
     lifted: str
+    /// What takes a function's place if it refers to something that turns out to have no definition.
+    stubs: Vec<Stub> = []
+}
+
+/// The stub for one function: `text` for `was`, without the closures `lifted` out of it.
+struct Stub {
+    refs: Vec<str>
+    was: str
+    text: str
+    lifted: str
+    effect: Effect
+    key: str
+    name: str
+    file: str
+    line: u64
 }
 
 pub struct Output {
+    /// Functions and constants without a definition, as `module::name`.
+    absent: Set<str>
     pub files: Vec<File>
     pub problems: Vec<Problem>
     pub effects: Map<str, Effect>
@@ -30,7 +47,7 @@ pub struct Output {
 
 /// `runtime` is the text of the package's `rt` namespace, whose helpers declare their own `needs`.
 pub fn Output.new(runtime: str) -> Output {
-    let out = Output { files: [], helpers: "", problems: [], effects: Map.new(), done: 0, total: 0, uses: Set.new(), pieces: [], machine: Machine.new() }
+    let out = Output { files: [], helpers: "", problems: [], effects: Map.new(), done: 0, total: 0, uses: Set.new(), pieces: [], machine: Machine.new(), absent: Set.new() }
     declared(runtime, mut out.effects)
     out
 }
@@ -261,21 +278,79 @@ fn World.fn_piece(w: World, f: bloodclaat.krate.FnDef, path: str, move b: bloodc
     out.effects.insert("${f.module}::$name", c.effect.clone())
     let lifted = ""
     for t in c.lifted_text { lifted.push("$t\n") }
-    if in_trait {
-        piece.lifted = lifted
-        piece.text = if signed { "$docs$wrap$head {\n$body}\n" } else { "// Not translated: $name\n" }
+    let key = "${f.module}::$name"
+    if !signed {
+        out.absent.insert(key.clone())
+        piece.text = "// Not translated: $name\n"
+        if in_trait { piece.lifted = lifted }
         return piece
     }
-    if !signed { piece.text = "// Not translated: $name\n" } else if f.of_trait == "std::Default" {
-        let owner = last_name(f.owner)
-        piece.text = "$lifted${docs}impl std.Default for $owner {\n$head {\n$body}\n}\n"
-    } else if how.len() > 0 {
-        let own = if b.params.len() > 0 { w.ty(mut c, b.params[0].ty.peel()) } else { "" }
-        piece.text = "$lifted$docs${w.fmt_impl_text(mut c, f, generics, own, head, body)}"
-    } else {
-        piece.text = "$lifted$docs$wrap$HOLE$head {\n$body}\n"
+    let own = if how.len() > 0 && b.params.len() > 0 { w.ty(mut c, b.params[0].ty.peel()) } else { "" }
+    let parts = Head { generics, own, head, in_trait }
+    let before = if in_trait { "" } else { lifted.clone() }
+    piece.text = "$before$docs${w.defined(mut c, f, parts, wrap, body)}"
+    if in_trait { piece.lifted = lifted.clone() }
+    if c.problems.len() == 0 {
+        let refs: Vec<str> = []
+        for r in c.effect.calls.items_view() { refs.push(r.clone()) }
+        c.inner.for_each { _, e => for r in e.calls.items_view() { refs.push(r.clone()) } }
+        refs.sort()
+        let s = Cx.new(f.module, name)
+        let panic = s.rt(w, "panic")
+        let stub = "// Not translated: uses \u{5}\n$panic(\"$name is not translated\")\n"
+        for u in s.uses.items_view() { uses.insert(u.clone()) }
+        piece.stubs.push(Stub { refs, was: piece.text.clone(), text: "$docs${w.defined(mut c, f, parts, "", stub)}", lifted: if in_trait { lifted.clone() } else { "" }, effect: s.effect.clone(), key, name: name.clone(), file: f.at.file.clone(), line: f.at.line })
     }
     piece
+}
+
+/// A function around its body: on its own, or in the `impl` its trait needs.
+priv fn World.defined(w: World, mut c: Cx, f: bloodclaat.krate.FnDef, parts: Head, wrap: str, body: str) -> str {
+    let head: view str = parts.head
+    if parts.in_trait { return "$wrap$head {\n$body}\n" }
+    if f.of_trait == "std::Default" { return "impl std.Default for ${last_name(f.owner)} {\n$head {\n$body}\n}\n" }
+    if w.fmt_how(f).len() > 0 { return w.fmt_impl_text(mut c, f, parts.generics.clone(), parts.own.clone(), head.to_owned(), body.clone()) }
+    "$wrap$HOLE$head {\n$body}\n"
+}
+
+/// Replaces each function of the modules `from..to` that refers to something without a
+/// definition by a stub, and answers how many there were.
+pub fn World.stub_dependents(w: World, from: u64, to: u64, root: str, mut out: Output) -> u64 {
+    let stubbed = 0u64
+    for n in 0..out.pieces.len() {
+        let m = out.pieces[n].0
+        if m < from || m >= to { continue }
+        for i in 0..out.pieces[n].1.len() {
+            for j in 0..out.pieces[n].1[i].stubs.len() {
+                let gone = ""
+                for r in out.pieces[n].1[i].stubs[j].refs { if out.absent.contains(r) {
+                    gone = bloodclaat.layout.swap(r, "::", ".")
+                    break
+                } }
+                if gone.len() == 0 { continue }
+                let stub = out.pieces[n].1[i].stubs[j].clone()
+                let text = bloodclaat.layout.swap(out.pieces[n].1[i].text, stub.was, bloodclaat.layout.swap(stub.text, "\u{5}", gone))
+                out.pieces[n].1[i].text = text
+                if stub.lifted.len() > 0 {
+                    let lifted = bloodclaat.layout.swap(out.pieces[n].1[i].lifted, stub.lifted, "")
+                    out.pieces[n].1[i].lifted = lifted
+                }
+                out.effects.insert(stub.key.clone(), stub.effect.clone())
+                let file = if w.at == w.krate.name || stub.file.starts_with("/") { stub.file.clone() } else { std.path.join(root, stub.file) }
+                out.problems.push(Problem { what: "use of $gone, which is not translated", file, line: stub.line, item: stub.name.clone() })
+                stubbed += 1
+            }
+        }
+    }
+    out.done -= stubbed
+    stubbed
+}
+
+struct Head {
+    generics: str
+    own: str
+    head: str
+    in_trait: bool
 }
 
 /// ` -> T`, or nothing for unit. A literal slice comes back as the array it is.
@@ -298,11 +373,14 @@ priv fn World.const_piece(w: World, k: bloodclaat.krate.ConstDef, path: str, mut
     let e = b.exprs.len() - 1
     let v = w.value(b, mut c, e, true)
     let ty = w.let_ty(b, mut c, e, b.exprs[e].ty)
+    // Blood has no constant that takes type parameters, and rustc names one by `T/#0`.
+    if w.dump.bodies.lookup(path) is .Some(span) && w.dump.text[span.from..span.to].contains("/#0") { let _ = c.problem("constant of a generic impl") }
     out.total += 1
     for u in c.uses.items_view() { uses.insert(u.clone()) }
     for p in c.problems { out.problems.push(p.clone()) }
     if c.machine.ops.len() > 0 { let _ = c.problem("constant that calls C") }
     if c.problems.len() > 0 || v.pre.len() > 0 {
+        out.absent.insert("${k.module}::$name")
         piece.text = "// Not translated: $name\n"
         return piece
     }
@@ -381,7 +459,11 @@ pub fn World.emit_crate(w: World, from: u64, to: u64, root: str, mut out: Output
                 let i = all[j]
                 if w.foreign_const(w.krate.consts[i]) { continue }
                 if w.held_apart(i, mut out) { continue }
-                if w.const_body.lookup(i) is .Some(body) { list.push(w.const_piece(w.krate.consts[i], body, mut out, mut uses)) } else { missing(mut out, w.krate.consts[i].name, w.krate.consts[i].at) }
+                if w.const_body.lookup(i) is .Some(body) { list.push(w.const_piece(w.krate.consts[i], body, mut out, mut uses)) } else {
+                    let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+                    out.absent.insert("${k.module}::${const_name(k)}")
+                    missing(mut out, k.name, k.at)
+                }
             }
         }
         if w.fns_in.get_view(path) is .Some(all) {
@@ -389,7 +471,11 @@ pub fn World.emit_crate(w: World, from: u64, to: u64, root: str, mut out: Output
                 let i = all[j]
                 if w.trait_at(w.krate.fns[i].of_trait).is_some() { continue }
                 if w.krate.fns[i].foreign { continue }
-                if w.fn_body.lookup(i) is .Some(body) { list.push(w.fn_piece(w.krate.fns[i], body, w.body(body), mut out, mut uses)) } else { missing(mut out, w.krate.fns[i].name, w.krate.fns[i].at) }
+                if w.fn_body.lookup(i) is .Some(body) { list.push(w.fn_piece(w.krate.fns[i], body, w.body(body), mut out, mut uses)) } else {
+                    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+                    out.absent.insert("${f.module}::${w.fn_name(f)}")
+                    missing(mut out, f.name, f.at)
+                }
             }
         }
         for i in 0..w.krate.traits.len() { if w.krate.traits[i].module == path { list.push(w.trait_piece(i, mut out, mut uses)) } }

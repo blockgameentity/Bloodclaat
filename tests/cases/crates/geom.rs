@@ -33,3 +33,13 @@ impl Segment {
         }
     }
 }
+
+/// A closure named inside a generic function, which captures what its parameters are typed by.
+pub fn first_match<T: Clone + PartialEq>(items: Vec<T>, wanted: T) -> usize {
+    let hit = |i: usize| items[i] == wanted;
+    let mut i = 0;
+    while i < items.len() && !hit(i) {
+        i += 1;
+    }
+    i
+}

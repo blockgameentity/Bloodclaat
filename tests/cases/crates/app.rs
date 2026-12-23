@@ -32,5 +32,6 @@ pub fn run() -> String {
     out.push_str(&format!("{}\n", spent()));
     let v = Vertex::new(3, 4);
     out.push_str(&format!("{} {}\n", v.twice_x(), v.twice_y()));
+    out.push_str(&format!("{} {}\n", geom::first_match(vec![4, 5, 6], 6), geom::first_match(vec!['a'], 'z')));
     out
 }
