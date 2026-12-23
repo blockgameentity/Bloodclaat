@@ -58,3 +58,21 @@ pub fn run() -> String {
     let c = arms(1);
     format!("{a} {b} {c}\n")
 }
+
+impl Loud {
+    fn find(&self) -> Option<u32> {
+        println!("find {}", self.id);
+        None
+    }
+}
+
+/// Before 2024 an `if let` holds its scrutinee's temporaries through the `else`.
+pub fn otherwise() -> u32 {
+    let n = if let Some(v) = loud(9).find() {
+        v
+    } else {
+        say(3)
+    };
+    println!("after else");
+    n
+}

@@ -54,11 +54,12 @@ fn arms(x: u32) -> u32 {
 
 pub fn run() -> String {
     let first = old::run();
+    let other = old::otherwise();
     println!("=");
     let a = inner();
     println!("-");
     let b = whole();
     println!("-");
     let c = arms(1);
-    format!("{first}{a} {b} {c}\n")
+    format!("{first}{a} {b} {c} {other}\n")
 }
