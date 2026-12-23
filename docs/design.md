@@ -88,8 +88,8 @@ parameter's type settles them. Const generics are not translated.
 - Supertraits are listed beside the trait in each bound.
 - A default method is written out in every `impl` that does not override it, with `Self` made
   concrete: Blood lets a trait's own body call no other trait on `Self`.
-- A trait method whose result has a type an implementer chooses declares `from { params }`, and so
-  does a function that returns such a result.
+- A trait method declares `from { params }` only for a result holding a reference. A type an
+  implementer chooses, returned by value, is owned: a body that reads it out of `self` clones it.
 - A value of an implementer's type passed by value is `move`d, or cloned where Rust copies it.
 
 Reported, not translated: generic methods in a trait, blanket impls, impls for references, two

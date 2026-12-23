@@ -162,6 +162,12 @@ fn describe(s: &impl Shape) -> u32 {
     s.describe()
 }
 
+/// A local typed by an associated type of the `impl Trait` argument.
+fn measures(s: &impl Shape) -> usize {
+    let both = [s.scaled(1), s.scaled(2)];
+    both.len()
+}
+
 fn zeros<Z: Zero>(v: &[Z]) -> (u32, bool) {
     let mut n = 0;
     for x in v {
@@ -189,5 +195,6 @@ pub fn run() -> String {
     out.push_str(&format!("{a} {b} {c} {d} {}\n", u32::zero()));
     let count = Count { seen: 0, last: 0 };
     out.push_str(&format!("{} {}\n", fill(count), Square::SIDES));
+    out.push_str(&format!("{} {}\n", measures(&squares[0]), measures(&t)));
     out
 }
