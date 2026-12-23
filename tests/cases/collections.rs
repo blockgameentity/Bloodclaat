@@ -1,4 +1,5 @@
 //! `Vec`, slices and arrays: copying, filling, searching, sorting and resizing.
+use std::collections::VecDeque;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct P {
     key: u32,
@@ -22,6 +23,36 @@ fn or_none(o: Option<u32>) -> u32 {
         Some(x) => x,
         None => 999,
     }
+}
+
+/// A deque pushed and popped at both ends, so both halves get turned round.
+fn deques(out: &mut String) {
+    let mut d: VecDeque<u64> = VecDeque::new();
+    for i in 0..5 {
+        d.push_back(i);
+        d.push_front(i + 10);
+    }
+    out.push_str(&format!("deque {} {:?} {:?}\n", d.len(), d.front(), d.back()));
+    let a = d.pop_front();
+    let b = d.pop_back();
+    out.push_str(&format!("{a:?} {b:?} {}\n", d[2]));
+    while d.len() > 2 {
+        let a = d.pop_back();
+        let b = d.pop_back();
+        out.push_str(&format!("back {a:?} {b:?} {:?}\n", d.get(1)));
+    }
+    d.push_front(99);
+    out.push_str(&format!("{} {} {:?}\n", d.contains(&99), d.is_empty(), d.get(9)));
+    for x in &d {
+        out.push_str(&format!("in {x}\n"));
+    }
+    let copied: VecDeque<u64> = d.iter().map(|x| x * 2).collect();
+    let all: Vec<u64> = copied.into_iter().collect();
+    out.push_str(&format!("{all:?}\n"));
+    let drained: Vec<u64> = d.drain(..).collect();
+    out.push_str(&format!("{drained:?} {}\n", d.len()));
+    let empty = d.pop_front();
+    out.push_str(&format!("{empty:?} {:?}\n", d.back()));
 }
 
 pub fn run() -> String {
@@ -108,5 +139,6 @@ pub fn run() -> String {
     let drained: u32 = w.drain(..2).count() as u32;
     show(&mut out, "i", &w);
     out.push_str(&format!("{drained}\n"));
+    deques(&mut out);
     out
 }
