@@ -8,6 +8,8 @@ namespace bloodclaat.names
 pub struct Names {
     /// Identities of types.
     pub types: Set<str>
+    /// Every module, crate roots included.
+    pub modules: Set<str>
     /// Identity of a type alias to what it stands for.
     pub aliases: Map<str, bloodclaat.krate.Alias>
     /// `module::name` of a `use` to the path it imports.
@@ -18,7 +20,7 @@ pub struct Names {
     pub externs: Map<str, str>
 }
 
-pub fn Names.new() -> Names { Names { types: Set.new(), aliases: Map.new(), uses: Map.new(), globs: Map.new(), externs: Map.new() } }
+pub fn Names.new() -> Names { Names { types: Set.new(), modules: Set.new(), aliases: Map.new(), uses: Map.new(), globs: Map.new(), externs: Map.new() } }
 
 /// `path` as printed inside crate `at`, with its first segment made a crate key.
 pub fn Names.rooted(n: Names, at: str, path: str) -> str {
@@ -30,34 +32,60 @@ pub fn Names.rooted(n: Names, at: str, path: str) -> str {
 /// The identity of the type that crate `at` prints as `path`; `path` itself when nothing matches.
 pub fn Names.resolve(n: Names, at: str, path: str) -> str {
     if path.starts_with("std::") { return path.clone() }
-    if n.find("$at::$path", 0) is .Some(p) { return p }
-    if n.find(n.rooted(at, path), 0) is .Some(p) { return p }
+    if n.find("$at::$path") is .Some(p) { return p }
+    if n.find(n.rooted(at, path)) is .Some(p) { return p }
     path.clone()
 }
 
 /// `resolve` for a path as rustc wrote it: the crate's own items come before the standard
 /// library's, which are known by one spelling.
 pub fn Names.identity(n: Names, at: str, path: str) -> str {
-    if n.find("$at::$path", 0) is .Some(p) { return p }
+    if n.find("$at::$path") is .Some(p) { return p }
     n.resolve(at, bloodclaat.thir.std_path(path))
 }
 
-/// Follows the imports in `path`, the longest prefix first.
-priv fn Names.find(n: Names, path: str, depth: u64) -> Option<str> {
-    if n.types.contains(path) || n.aliases.contains(path) { return .Some(path.clone()) }
-    if depth > 16 { return .None }
-    let end = path.len()
-    loop {
-        let head = path[..end].clone()
-        let rest = path[end..].clone()
-        if n.uses.lookup(head) is .Some(to) {
-            if n.find("$to$rest", depth + 1) is .Some(p) { return .Some(p) }
-        }
-        if rest.len() > 0 && n.globs.get_view(head) is .Some(all) {
-            for i in 0..all.len() { if n.find("${all[i]}$rest", depth + 1) is .Some(p) { return .Some(p) } }
-        }
-        end = head.rfind("::") ?? return .None
+/// The type or alias that `path` names.
+priv fn Names.find(n: Names, path: str) -> Option<str> { n.follow(path, false, mut Map.new()) }
+
+/// The module (or, without `module`, the type) at `path`, looked up one segment at a time from
+/// its crate, as Rust does. `tried` holds the answers so far; imports that lead in a circle find
+/// the empty one there.
+priv fn Names.follow(n: Names, path: str, module: bool, mut tried: Map<str, Option<str>>) -> Option<str> {
+    if n.holds(path, module) { return .Some(path.clone()) }
+    let end = path.find("::") ?? return .None
+    let at = path[..end].clone()
+    while end < path.len() {
+        let rest = path[end + 2..].clone()
+        let len = rest.find("::") ?? rest.len()
+        let last = len == rest.len()
+        at = n.member(at, rest[..len], module || !last, mut tried) ?? return .None
+        end += len + 2
     }
+    .Some(at)
+}
+
+priv fn Names.holds(n: Names, path: str, module: bool) -> bool {
+    if module { n.modules.contains(path) } else { n.types.contains(path) || n.aliases.contains(path) }
+}
+
+/// What `name` means inside the module `at`: its own item, then what it imports by name, then by glob.
+priv fn Names.member(n: Names, at: str, name: str, module: bool, mut tried: Map<str, Option<str>>) -> Option<str> {
+    let slot = "$at::$name"
+    if n.holds(slot, module) { return .Some(slot) }
+    let asked = if module { "$slot::" } else { slot.clone() }
+    if tried.lookup(asked) is .Some(known) { return known }
+    tried.insert(asked.clone(), .None)
+    let found: Option<str> = .None
+    if n.uses.lookup(slot) is .Some(to) { found = n.follow(to, module, mut tried) }
+    if found.is_none() && n.globs.get_view(at) is .Some(all) {
+        for i in 0..all.len() {
+            let from = n.follow(all[i], true, mut tried) ?? continue
+            found = n.member(from, name, module, mut tried)
+            if found.is_some() { break }
+        }
+    }
+    tried.insert(asked, found.clone())
+    found
 }
 
 /// Rewrites every type in `t`, written by crate `at`, to its identity.
@@ -75,6 +103,7 @@ pub fn Names.fix(n: Names, at: str, mut t: bloodclaat.thir.Ty) {
 
 test "a type is found through re-exports and globs" {
     let n = Names.new()
+    for m in ["b", "b::table", "b_2", "b_2::table"] { n.modules.insert(m.clone()) }
     n.types.insert("b::table::Table")
     n.externs.insert("a/b", "b_2")
     n.types.insert("b_2::table::Table")
@@ -87,4 +116,18 @@ test "a type is found through re-exports and globs" {
     n.types.insert("a::alloc::Global")
     assert n.identity("a", "alloc::Global") == "a::alloc::Global"
     assert n.identity("a", "alloc::vec::Vec") == "std::Vec"
+}
+
+test "modules that import everything from each other end the search" {
+    let n = Names.new()
+    let all: Vec<str> = []
+    for i in 0u64..40 { all.push("c::m$i") }
+    n.modules.insert("c")
+    for m in all {
+        n.modules.insert(m.clone())
+        n.globs.insert(m.clone(), all.clone())
+    }
+    assert n.resolve("c", "m0::Missing") == "m0::Missing"
+    n.types.insert("c::m39::Found")
+    assert n.resolve("c", "m0::Found") == "c::m39::Found"
 }
