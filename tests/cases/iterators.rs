@@ -113,6 +113,30 @@ fn stepping(out: &mut String) {
     out.push_str(&format!("{}\n", opt(v.iter().skip(2).filter(|&&x| x > 4).copied().next())));
 }
 
+/// Text split once and then stepped, or walked twice.
+fn words(out: &mut String) {
+    let text = String::from("run 12  7 end\nsecond line");
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default();
+    let mut words = first.split_whitespace();
+    let head = words.next().unwrap_or_default();
+    let a = words.next().and_then(|v| v.parse::<u64>().ok());
+    let b: u64 = words.next().unwrap_or("0").parse().unwrap_or(1);
+    out.push_str(&format!("{head} {} {b}\n", opt(a)));
+    for w in words {
+        out.push_str(&format!("left {w}\n"));
+    }
+    for l in lines {
+        let mut parts = l.split(' ');
+        while let Some(p) = parts.next() {
+            out.push_str(&format!("part {p}\n"));
+        }
+    }
+    let spaced = first.split(' ');
+    let n = spaced.filter(|p| p.is_empty()).count();
+    out.push_str(&format!("{n}\n"));
+}
+
 pub fn run() -> String {
     let mut out = String::new();
     let v: Vec<u64> = vec![3, 1, 4, 1, 5, 9, 2, 6];
@@ -257,5 +281,6 @@ pub fn run() -> String {
     out.push_str(&back);
     stored(&mut out);
     stepping(&mut out);
+    words(&mut out);
     out
 }
