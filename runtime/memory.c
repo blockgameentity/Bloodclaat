@@ -204,3 +204,13 @@ int64_t bc_write_at(int32_t fd, const uint8_t *from, size_t len, uint64_t at) {
 }
 
 _Bool bc_is_terminal(int32_t fd) { return isatty(fd); }
+
+int32_t bc_hard_link(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
+    char *f = terminated(from, from_len), *t = terminated(to, to_len);
+    int32_t failed = !f || !t ? EINVAL : link(f, t) ? errno : 0;
+    free(f);
+    free(t);
+    return failed;
+}
+
+int32_t bc_sync(int32_t fd, _Bool data) { return (data ? fdatasync(fd) : fsync(fd)) ? errno : 0; }
