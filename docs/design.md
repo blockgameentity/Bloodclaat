@@ -104,7 +104,11 @@ parameter's type settles them. Const generics are not translated.
   implementer chooses, returned by value, is owned: a body that reads it out of `self` clones it.
 - A value of an implementer's type passed by value is `move`d, or cloned where Rust copies it.
 
-Reported, not translated: generic methods in a trait, blanket impls, impls for references, two
+A trait method with type parameters of its own is left out of the trait, which Blood allows no such
+method. Each implementation has it as a generic function of its type, `Type.method<W>`, defaults
+included; a call that knows the type reaches it there. Such a call on a type parameter is a gap.
+
+Reported, not translated: blanket impls, impls for references, two
 impls of one generic trait for one type (also `usize` beside `u64`), and trait methods with effects.
 Blood itself refuses a generic `impl` whose method stores a type parameter into `Self`.
 
