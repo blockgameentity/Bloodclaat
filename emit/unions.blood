@@ -1,0 +1,99 @@
+/// Unions whose fields are integers, floats and thin pointers: the fields share their low bytes, so
+/// one is a struct of the widest of them as an unsigned integer, `bits`. A field is read out of the
+/// bits and written into them. A union of anything else is not translated.
+namespace bloodclaat.emit
+
+/// The bits a member of type `t` takes, or 0 for one that no integer holds.
+priv fn member_bits(t: bloodclaat.thir.Ty) -> u64 {
+    if t.kind == .FnPtr { return if t.name.len() > 0 { 64 } else { 0 } }
+    if t.kind == .Ptr { return if t.args.len() == 1 && !(t.args[0].kind is .Slice | .Str | .Dyn) { 64 } else { 0 } }
+    if t.kind != .Prim { return 0 }
+    if t.is_int() { return if t.bits() <= 64 { t.bits() } else { 0 } }
+    match t.name {
+        "f32" => 32,
+        "f64" => 64,
+        _ => 0,
+    }
+}
+
+/// Gives each such union its `bits`, and forgets the others.
+pub fn Program.find_unions(mut p: Program) {
+    for i in 0..p.krate.types.len() {
+        if p.krate.types[i].members.len() == 0 { continue }
+        let widest = 0u64
+        let whole = p.krate.types[i].generics.len() == 0
+        for m in p.krate.types[i].members {
+            let n = member_bits(m.ty)
+            whole = whole && n > 0
+            widest = std.num.max(widest, n)
+        }
+        if !whole {
+            let _ = p.krate.type_at.remove(p.krate.types[i].path)
+            continue
+        }
+        p.krate.types[i].variants[0].fields[0].ty = bloodclaat.thir.Ty.prim("u$widest")
+    }
+}
+
+/// Whether type `i` is a union, and one that was forgotten.
+pub fn World.is_union(w: World, i: u64) -> bool { w.krate.types[i].members.len() > 0 }
+
+pub fn World.lost_union(w: World, i: u64) -> bool { w.is_union(i) && w.krate.types[i].variants[0].fields[0].ty.is_unit() }
+
+/// The union `ty` is, when it is one that was translated.
+pub fn World.union_of(w: World, ty: bloodclaat.thir.Ty) -> Option<u64> {
+    if ty.kind != .Adt { return .None }
+    let i = w.type_def(ty.name)
+    if i != bloodclaat.thir.NONE && w.is_union(i) { .Some(i) } else { .None }
+}
+
+/// The bits of `value`, a member of type `t`, in an integer of the member's own width.
+priv fn World.own_bits(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: Out) -> str {
+    if t.kind == .Ptr { return "${value.under(ATOM)}.addr" }
+    if t.kind == .FnPtr { return value.flat() }
+    if t.is_float() { return "${value.under(ATOM)}.to_bits()" }
+    if !t.is_signed() { return value.flat() }
+    w.cast(mut c, value, t, bloodclaat.thir.Ty.prim("u${member_bits(t)}")).flat()
+}
+
+/// The `bits` of union `i` made of `value` for its member `n`.
+pub fn World.union_bits(w: World, mut c: Cx, i: u64, n: u64, value: Out) -> str {
+    let t: view bloodclaat.thir.Ty = w.krate.types[i].members[n].ty
+    let low = w.own_bits(mut c, t, value)
+    let width = w.krate.types[i].variants[0].fields[0].ty.bits()
+    if member_bits(t) == width { return low }
+    "${w.cast(mut c, atom(low), bloodclaat.thir.Ty.prim("u${member_bits(t)}"), bloodclaat.thir.Ty.prim("u$width")).flat()}"
+}
+
+/// Member `n` of union `i`, whose value is `of`.
+pub fn World.union_read(w: World, mut c: Cx, i: u64, n: u64, of: str) -> Out {
+    let t: view bloodclaat.thir.Ty = w.krate.types[i].members[n].ty
+    let width = w.krate.types[i].variants[0].fields[0].ty.bits()
+    let whole = bloodclaat.thir.Ty.prim("u$width")
+    let bits = atom("$of.bits")
+    if t.kind == .Ptr { return atom("${c.rt(w, "Ptr")} { addr: ${w.cast(mut c, bits, whole, bloodclaat.thir.Ty.prim("u64")).flat()} }") }
+    if t.kind == .FnPtr { return w.cast(mut c, bits, whole, bloodclaat.thir.Ty.prim("u64")) }
+    let low = bloodclaat.thir.Ty.prim("u${member_bits(t)}")
+    let own = if member_bits(t) == width { bits } else { w.cast(mut c, bits, whole, low.clone()) }
+    if t.is_float() { return atom("std.${t.name}.from_bits(${own.flat()})") }
+    if t.is_signed() { return w.cast(mut c, own, low, t.to_owned()) }
+    own
+}
+
+/// `u.member = rhs`, when `lhs` is a member of a union: the other bytes stay.
+pub fn World.union_write(w: World, b: bloodclaat.thir.Body, mut c: Cx, lhs: u64, rhs: u64) -> Option<Out> {
+    let .Field { of, index, .. } = b.exprs[strip(b, lhs)].kind else { return .None }
+    let i = w.union_of(b.exprs[of].ty.peel()) ?? return .None
+    if w.part_behind_pointer(b, lhs) || reached(b, lhs) { return .Some(c.problem("write to a union field behind a raw pointer")) }
+    let place = w.expr(b, mut c, of, true)
+    let value = w.value(b, mut c, rhs, false)
+    let pre = "${value.pre}${place.pre}"
+    let width = w.krate.types[i].variants[0].fields[0].ty.bits()
+    let own = member_bits(w.krate.types[i].members[index].ty)
+    let new = w.union_bits(mut c, i, index, atom(value.s.clone()))
+    let at = place.under(ATOM)
+    if own == width { return .Some(Out { pre, s: "$at.bits = $new", p: 0 }) }
+    // The bytes above the member, with its new ones below them.
+    let mask = (1u64 << own) - 1
+    .Some(Out { pre, s: "$at.bits = ($at.bits - ($at.bits & $mask)) | ($new)", p: 0 })
+}

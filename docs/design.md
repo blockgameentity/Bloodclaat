@@ -90,6 +90,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | struct declared in a body or `const _`, as `bitflags!` writes | a tuple struct of the module: fields read off what builds and reads it, methods off their bodies, their trait off the `impl` line |
 | `fmt::Arguments` as a value | `rt.Arguments`, holding the text made where `format_args!` is: the formatting impls are pure, so when they run cannot be told |
 | `std::ffi::c_int` and kin | the x86-64 Linux integer |
+| a union of integers, floats and thin pointers | a struct of its bits; reading and writing a field takes its bytes of them |
 | immutable `static` | `const` |
 | a `&'static` list in a field of a struct | a `Vec` of its own |
 | statics that name each other in a circle | functions that make them; a field that leads round holds the function, and reading it makes the value |
