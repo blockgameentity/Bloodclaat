@@ -68,7 +68,20 @@ impl<I: Copy, O, E, F: Parser<I, Output = O, Error = E>, G: Parser<I, Output = O
     }
 }
 
+trait Feed {
+    type Token;
+    fn feed(&self, take: impl Fn(Self::Token) -> u32) -> u32;
+}
+
+impl Feed for Lit {
+    type Token = u32;
+    fn feed(&self, take: impl Fn(Self::Token) -> u32) -> u32 {
+        take(self.0)
+    }
+}
+
 fn main() {
+    println!("{}", Lit(6).feed(|n| n + 1));
     let either = Or { f: Lit(8), g: Lit(1) };
     println!("{:?} {:?}", either.process(9), either.process(3));
     let both = Wrap { inner: Lit(2) }.and(Lit(5));
