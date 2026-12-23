@@ -55,6 +55,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `asm!` | a C function of GNU extended `asm` per block; the translator picks the registers and writes their names into the template; blocks naming `rsp` or `rbp` are gaps |
 | `global_asm!`, naked functions | generated `.S`; a naked function is called like a foreign one, and calls into the assembly pass the Rust functions it names, so Blood keeps them |
 | raw pointers across the C boundary | the address, as `u64` |
+| x86 vector types and intrinsics | `rt.V128` and `rt.V256`; each intrinsic is a C function that runs the real one, built for its feature |
 | `extern` blocks, C-ABI calls, variadics | a generated C shim per callee, declared in the `bc_native` service |
 | C function pointer | its address, `u64`; calls through it go to a C shim |
 | C function pointer to a Rust function | C definition in front of an `@c_fn`, which Blood keeps only while something names it |
