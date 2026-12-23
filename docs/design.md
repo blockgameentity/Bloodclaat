@@ -36,7 +36,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | atomics, `Cell<T: Copy>` | `std.sync.Atomic`, `std.cell.Cell`: both change through a read borrow, so `&self` stays as it is |
 | `?` | `match` with an early `return`; Rust errors stay ordinary `Result` values |
 | `Option` and `Result` methods | `match`, closure bodies spliced in; a closure that returns early stays a function |
-| `panic!` | `rt.panic`, which stops the program |
+| `panic!` | `rt.panic`, which stops the program. It writes the message with `dbg`, which only a `blood build --dev` keeps: a release build stops without it |
 | I/O and other effects | `needs` on each function, computed over the call graph (`emit/effects.blood`); runtime helpers declare their own; trait methods must stay pure |
 | `std::time`, `env`, `fs`, `path`, `io` | runtime helpers named after type and method (`emit/system.blood`); `Path` is `str`; files go through the same system calls as Rust, so errors carry its `errno` |
 | binary crate, `fn main` | `rust_main`, run by a generated `main` that provides every service and answers Rust's exit status |
