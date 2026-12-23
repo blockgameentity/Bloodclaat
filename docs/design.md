@@ -223,6 +223,10 @@ rounds and is a gap.
 Reported: a call that gives such a parameter a closure, or a type that itself has a parameter (from a
 generic impl, which is not yet copied).
 
+A value of a generic type that is dropped from outside has a drop function for its arguments, written
+where they are known (`Guard.dispose_u64`): what its fields hold depends on them. Inside generic code
+this is a gap.
+
 ### Traits
 
 - Methods are called through the trait, `Shape.area(x)`; a dot call is ambiguous when names are shared.
