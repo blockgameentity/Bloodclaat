@@ -115,9 +115,9 @@ priv fn World.derived_variant(w: World, mut c: Cx, name: str, v: bloodclaat.krat
 }
 
 /// A call into `core::fmt`.
-pub fn World.call_fmt(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, name: str, args: Vec<u64>) -> Out {
+pub fn World.call_fmt(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, name: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Out {
     let on: view bloodclaat.thir.Ty = unwrapped(b.exprs[args[0]].ty)
-    if path.starts_with("core::fmt::builders::") { return w.call_builder(b, mut c, name, args) }
+    if path.starts_with("core::fmt::builders::") { return w.call_builder(b, mut c, name, targs, args) }
     let owner = path[..path.len() - name.len() - 2].clone()
     let how = how_of("std::${last_name(owner)}")
     if name == "fmt" && how.len() > 0 {
@@ -182,7 +182,7 @@ priv fn World.stable(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Ou
 }
 
 /// A call on a `DebugStruct` and friends. The builder is named by the value; a chain of calls hoists each step.
-priv fn World.call_builder(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Out {
+priv fn World.call_builder(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Out {
     let builder = w.expr(b, mut c, place_of(b, args[0]), true)
     let f = c.hints.lookup("builder") ?? return c.problem("Debug builder from elsewhere")
     let d = builder.s.clone()
@@ -214,36 +214,46 @@ priv fn World.call_builder(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: s
         pre.push(key.pre)
         let value = w.stable(b, mut c, args[2])
         pre.push(value.pre)
-        let k = c.fresh("done")
-        let r = c.fresh("done")
-        let write_key = w.write_value(mut c, b.exprs[place_of(b, args[1])].ty, key.s, "debug", f)
-        let write_value = w.write_value(mut c, b.exprs[place_of(b, args[2])].ty, value.s, "debug", f)
-        pre.push("if $d.entry(mut $f) {\nlet $k = $write_key\nif $d.value(mut $f, $k) {\nlet $r = $write_value\n$d.end(mut $f, $r)\n}\n}\n")
+        pre.push(w.pair_lines(mut c, d, b.exprs[place_of(b, args[1])].ty, key.s, b.exprs[place_of(b, args[2])].ty, value.s, f))
     } else if name == "entries" && args.len() == 2 {
-        let list = w.elements(b, args[1])
-        if list == bloodclaat.thir.NONE { return c.problem("Debug entries from an iterator") }
-        let xs = w.stable(b, mut c, list)
-        pre.push(xs.pre)
-        let t: view bloodclaat.thir.Ty = unwrapped(b.exprs[place_of(b, list)].ty)
-        if t.args.len() == 0 { return c.problem("Debug entries of an aliased list type") }
-        let x = c.fresh("x")
-        pre.push("for $x in ${xs.s} {\n${w.entry_lines(mut c, "$d.entry(mut $f)", d, t.args[0], x, f)}}\n")
+        // `DebugMap::entries<K, V, I>` writes each pair as key and value, the others `entries<V, I>` each item.
+        let map = b.exprs[args[0]].ty.peel().name == "std::DebugMap"
+        if targs.len() < (if map { 2u64 } else { 1 }) { return c.problem("Debug entries from an iterator") }
+        let p = w.pipe(b, mut c, args[1])
+        if p.bad { return c.problem("Debug entries from an iterator") }
+        let m = p.mark.clone()
+        let (open, l) = w.open_loop(b, mut c, move p)
+        pre.push(open)
+        let item = l.item.clone()
+        let lines = ""
+        if map {
+            let k = c.fresh("key")
+            let v = c.fresh("value")
+            if item.parts.len() == 2 {
+                k = item.parts[0].s.clone()
+                v = item.parts[1].s.clone()
+            } else {
+                lines.push("let ($k, $v) = ${item.s}\n")
+            }
+            lines.push(w.pair_lines(mut c, d, targs[0], k, targs[1], v, f))
+        } else {
+            let x = if item.parts.len() > 0 { w.kept(item, targs[0]) } else { item.s.clone() }
+            lines.push(w.entry_lines(mut c, "$d.entry(mut $f)", d, targs[0], x, f))
+        }
+        pre.push(close_pipe(mut c, l, lines, m))
     } else {
         return c.problem("call to a Debug builder's $name")
     }
     Out { pre, s: d, p: ATOM }
 }
 
-/// The slice, array or `Vec` behind `xs.iter()`, or `NONE`.
-priv fn World.elements(w: World, b: bloodclaat.thir.Body, e: u64) -> u64 {
-    let _ = w
-    let at = place_of(b, e)
-    let t: view bloodclaat.thir.Ty = unwrapped(b.exprs[at].ty)
-    if t.kind == .Slice || t.kind == .Array || t.is_std("Vec") { return at }
-    if b.exprs[at].kind is .Call { path, args, .. } {
-        if args.len() == 1 && (short(path) is "core::slice::iter" | "core::iter::traits::collect::IntoIterator::into_iter") { return w.elements(b, args[0]) }
-    }
-    bloodclaat.thir.NONE
+/// Writes a map's entry: the key, then the value if the key went well.
+priv fn World.pair_lines(w: World, mut c: Cx, d: str, key_ty: bloodclaat.thir.Ty, key: str, value_ty: bloodclaat.thir.Ty, value: str, f: str) -> str {
+    let k = c.fresh("done")
+    let r = c.fresh("done")
+    let write_key = w.write_value(mut c, key_ty, key, "debug", f)
+    let write_value = w.write_value(mut c, value_ty, value, "debug", f)
+    "if $d.entry(mut $f) {\nlet $k = $write_key\nif $d.value(mut $f, $k) {\nlet $r = $write_value\n$d.end(mut $f, $r)\n}\n}\n"
 }
 
 /// `x.to_string()`.
