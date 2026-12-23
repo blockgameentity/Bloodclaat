@@ -1,0 +1,121 @@
+/// Function values: items, closures and pointers, wherever Rust hands one around.
+///
+/// Blood stores `fn(A) -> B` values that capture nothing. A closure that captures is only
+/// written where it is passed to a call, so a parameter bounded by `Fn` becomes a `(A) -> B`.
+/// [`World.apply`] opens any of them up over names for its parameters.
+namespace bloodclaat.emit
+
+/// The mode a parameter of Rust type `t` has in Blood.
+pub fn World.mode(w: World, t: bloodclaat.thir.Ty) -> str {
+    if t.kind == .RefMut { "mut " } else if t.kind == .Ref || w.rust_copy(t) { "" } else { "move " }
+}
+
+/// `fn(..)` or `(..) -> ..` for a function type, `args` being its parameters and result.
+pub fn World.fn_ty(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> str {
+    if t.name == "extern" { return c.problem("foreign function pointer").s }
+    if t.args.len() == 0 { return c.problem("function type").s }
+    let parts: Vec<str> = []
+    for i in 0..t.args.len() - 1 {
+        let a = t.args[i].clone()
+        let spelled = if a.kind == .Ref || a.kind == .RefMut { w.ty(mut c, a.args[0]) } else { w.ty(mut c, a) }
+        parts.push("${w.mode(a)}$spelled")
+    }
+    let list = std.text.join(parts, ", ")
+    let out = t.args[t.args.len() - 1].clone()
+    if t.kind == .Callable { return "($list) -> ${w.ty(mut c, out)}" }
+    if out.is_unit() { "fn($list)" } else { "fn($list) -> ${w.ty(mut c, out)}" }
+}
+
+/// The parameters of the function type `sig`, without its result.
+priv fn taken(sig: bloodclaat.thir.Ty) -> Vec<bloodclaat.thir.Ty> {
+    let out: Vec<bloodclaat.thir.Ty> = []
+    for i in 0..sig.args.len() - 1 { out.push(sig.args[i].clone()) }
+    out
+}
+
+/// `{ a, b => .. }`, to pass where a function of type `sig` is asked for.
+priv fn World.inline(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, sig: bloodclaat.thir.Ty) -> str {
+    let takes = taken(sig)
+    let f = w.apply(b, mut c, e, takes, true)
+    let binds: Vec<str> = []
+    for i in 0..f.binds.len() {
+        let owned = i < takes.len() && w.mode(takes[i]) == "move "
+        binds.push(if owned { "move ${f.binds[i]}" } else { f.binds[i].clone() })
+    }
+    let head = if binds.len() == 0 { "=>" } else { "${std.text.join(binds, ", ")} =>" }
+    "{ $head ${f.body} }"
+}
+
+/// The argument `e` of a parameter that takes the closure `sig`.
+pub fn World.callable(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, sig: bloodclaat.thir.Ty) -> str {
+    if b.exprs[place_of(b, e)].kind is .Var { id } && c.callables.contains(id) {
+        if c.names.lookup(id) is .Some(name) { return name }
+    }
+    w.inline(b, mut c, e, sig)
+}
+
+/// The function `e` as a value of the pointer type `ptr`.
+pub fn World.pointer(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, ptr: bloodclaat.thir.Ty) -> Out {
+    if ptr.kind != .FnPtr || ptr.args.len() == 0 || ptr.name == "extern" { return c.problem("foreign function pointer") }
+    let x: view bloodclaat.thir.Expr = b.exprs[place_of(b, e)]
+    if x.ty.kind == .FnDef && w.fn_at.lookup(x.ty.name) is .Some(i) {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if f.generics.len() == 0 {
+            c.called(f.module, w.fn_name(f))
+            return atom(w.spell(mut c, f.module, w.fn_name(f)))
+        }
+    }
+    atom(w.inline(b, mut c, e, ptr))
+}
+
+/// A call of `callee`, which is not a function named at the call.
+pub fn World.apply_value(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, callee: u64, args: Vec<u64>, typed: bool) -> Out {
+    let at = place_of(b, callee)
+    let x: view bloodclaat.thir.Expr = b.exprs[at]
+    let ty: view bloodclaat.thir.Ty = x.ty.peel()
+    if ty.kind == .FnDef { return w.call(b, mut c, e, ty.name, [], bloodclaat.thir.NONE, args, typed) }
+    if ty.kind == .FnPtr && ty.name == "extern" { return c.problem("call through a foreign function pointer") }
+    // A closure called where it is written.
+    if closure_at(b, at).len() > 0 {
+        let takes: Vec<bloodclaat.thir.Ty> = []
+        for a in args { takes.push(b.exprs[a].ty.clone()) }
+        let pre = ""
+        let values: Vec<str> = []
+        for a in args {
+            let v = w.value(b, mut c, a, true)
+            pre.push(v.pre)
+            values.push(v.s.clone())
+        }
+        let f = w.apply(b, mut c, at, takes, typed)
+        for i in 0..std.num.min(f.binds.len(), values.len()) { pre.push("let ${f.binds[i]} = ${values[i]}\n") }
+        return Out { pre, s: f.body.clone(), p: ATOM }
+    }
+    let parts: Vec<str> = []
+    for a in args { parts.push(w.arg(b, mut c, a)) }
+    let list = std.text.join(parts, ", ")
+    if x.kind is .Var { id } {
+        if c.closures.lookup(id) is .Some(n) { return atom(w.lifted_call(mut c, n, list)) }
+        if c.callables.contains(id) || ty.kind == .FnPtr {
+            if c.names.lookup(id) is .Some(name) { return atom("$name($list)") }
+        }
+    }
+    if ty.kind != .FnPtr { return c.problem("call through a closure value") }
+    let o = w.expr(b, mut c, at, true)
+    let name = c.fresh("f")
+    Out { pre: "${o.pre}let $name = ${o.s}\n", s: "$name($list)", p: ATOM }
+}
+
+/// A function value as an iterator step on `item`, a place or the loop variable.
+pub fn World.apply_step(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: u64, item: str) -> str {
+    let x: view bloodclaat.thir.Expr = b.exprs[place_of(b, f)]
+    if x.ty.kind == .FnDef && w.fn_at.lookup(x.ty.name) is .Some(i) {
+        let d: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if d.params.len() == 1 && d.generics.len() == 0 {
+            let t = d.params[0].clone()
+            let arg = if t.kind == .RefMut { "mut $item" } else if t.kind == .Ref || w.rust_copy(t) { item.clone() } else { "$item.clone()" }
+            c.called(d.module, w.fn_name(d))
+            return "${w.spell(mut c, d.module, w.fn_name(d))}($arg)"
+        }
+    }
+    c.problem("function value as an iterator step").s.clone()
+}

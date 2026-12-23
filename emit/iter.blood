@@ -10,7 +10,8 @@ struct Item {
 struct Stage {
     /// `map` or `filter`.
     is_map: bool
-    path: str
+    /// The function it was given.
+    f: u64
 }
 
 /// An iterator chain, not yet a loop. `mark` stands for the loop variable until it gets a name.
@@ -71,9 +72,7 @@ pub fn World.pipe(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Pipe 
                 }
                 "filter" | "map" => {
                     let p = w.pipe(b, mut c, args[0])
-                    let path = closure_at(b, args[1])
-                    if path.len() == 0 { return bad(mut c, "$step with a function value") }
-                    p.stages.push(Stage { is_map: step == "map", path })
+                    p.stages.push(Stage { is_map: step == "map", f: args[1] })
                     return p
                 }
                 _ => return bad(mut c, "iterator adapter $step"),
@@ -110,7 +109,8 @@ pub fn World.sliced(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, unique
     let pre = s.pre.clone()
     if !is_place(b, e) && !(b.exprs[place_of(b, e)].kind is .Const { .. }) {
         xs = c.fresh("items")
-        pre.push("let $xs = ${s.s}\n")
+        let ty = if is_open(b, e) { ": ${w.let_ty(b, mut c, e, b.exprs[e].ty)}" } else { "" }
+        pre.push("let $xs$ty = ${s.s}\n")
     }
     Pipe { pre, mark: m.clone(), over: "${if unique { "mut " } else { "" }}$xs", limits: ["$xs.len()"], counted: false, item: Item { s: m }, stages: [], bad: false }
 }
@@ -135,7 +135,7 @@ priv fn renamed(i: Item, from: str, to: str) -> Item {
 }
 
 /// The `for` line, with filters and maps opened inside it. `closes` counts the braces to close.
-pub fn World.open_pipe(w: World, mut c: Cx, move p: Pipe, mut closes: u64) -> (str, Item) {
+pub fn World.open_pipe(w: World, b: bloodclaat.thir.Body, mut c: Cx, move p: Pipe, mut closes: u64) -> (str, Item) {
     let over = p.over.clone()
     if p.counted {
         let len = p.limits[0].clone()
@@ -147,10 +147,16 @@ pub fn World.open_pipe(w: World, mut c: Cx, move p: Pipe, mut closes: u64) -> (s
     closes = 1
     let item = p.item.clone()
     for s in p.stages {
-        let body = w.body(s.path)
-        if returns(body) { let _ = c.problem("return inside an iterator closure") }
-        for q in closure_params(body) { text.push(w.bind_item(mut c, q.pat, item)) }
-        let o = w.expr(body, mut c, body.exprs.len() - 1, false)
+        let path = closure_at(b, s.f)
+        let o = if path.len() > 0 {
+            let body = w.body(path)
+            if returns(body) { let _ = c.problem("return inside an iterator closure") }
+            for q in closure_params(body) { text.push(w.bind_item(mut c, q.pat, item)) }
+            w.expr(body, mut c, body.exprs.len() - 1, false)
+        } else {
+            if item.parts.len() > 0 { let _ = c.problem("a whole tuple from an iterator") }
+            atom(w.apply_step(b, mut c, s.f, item.s))
+        }
         text.push(o.pre)
         if s.is_map {
             let name = c.fresh("item")
@@ -218,7 +224,7 @@ pub fn World.for_loop(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, arm
     let m = p.mark.clone()
     let pre = p.pre.clone()
     let closes: u64 = 0
-    let (text, item) = w.open_pipe(mut c, move p, mut closes)
+    let (text, item) = w.open_pipe(b, mut c, move p, mut closes)
     text.push(w.bind_item(mut c, subs[0], item))
     c.enter(b.exprs[lp].scope, b.exprs[lp].ty)
     text.push(w.tail(b, mut c, some.body, false))
@@ -234,15 +240,23 @@ pub fn World.consume(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: str, ar
     let spelled = w.ty(mut c, ty)
     if step == "count" || step == "sum" || step == "collect" {
         if step == "collect" && !ty.is_std("Vec") { return c.problem("collect into ${ty.name}") }
-        let (text, item) = w.open_pipe(mut c, move p, mut closes)
+        let (text, item) = w.open_pipe(b, mut c, move p, mut closes)
         let name = c.fresh(if step == "collect" { "out" } else { "total" })
         if step == "sum" && ty.is_int() { c.wraps = true }
         let first = if step == "collect" { "[]" } else if ty.is_float() { "0.0" } else { "0" }
         text.push(if step == "count" { "$name += 1\n" } else if step == "sum" { "$name += ${item.s}\n" } else { "$name.push(${item.s})\n" })
         return Out { pre: "${pre}let $name: $spelled = $first\n${close_pipe(mut c, text, m, closes)}", s: name, p: ATOM }
     }
-    let path = closure_at(b, args[args.len() - 1])
-    if path.len() == 0 { return c.problem("$step with a function value") }
+    let f = args[args.len() - 1]
+    let path = closure_at(b, f)
+    if path.len() == 0 {
+        let takes_function = args.len() > 1 && b.exprs[place_of(b, f)].ty.peel().kind is .FnDef | .FnPtr
+        if !(takes_function && step is "for_each" | "find" | "any" | "all") { return c.problem("iterator method $step") }
+        let (text, item) = w.open_pipe(b, mut c, move p, mut closes)
+        if item.parts.len() > 0 { return c.problem("a whole tuple from an iterator") }
+        let hit = atom(w.apply_step(b, mut c, f, item.s))
+        return search(mut c, step, pre, text, item, hit, spelled, m, closes)
+    }
     let body = w.body(path)
     if returns(body) { return c.problem("return inside an iterator closure") }
     let params = closure_params(body)
@@ -250,7 +264,7 @@ pub fn World.consume(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: str, ar
     if step == "fold" {
         let init = w.value(b, mut c, args[1], true)
         let .Bind { name, id, .. } = params[0].pat.kind else { return c.problem("fold over a pattern") }
-        let (text, item) = w.open_pipe(mut c, move p, mut closes)
+        let (text, item) = w.open_pipe(b, mut c, move p, mut closes)
         let acc = c.declare(id, name, params[0].pat.ty)
         text.push(w.bind_item(mut c, params[1].pat, item))
         let next = w.value(body, mut c, last, true)
@@ -258,9 +272,14 @@ pub fn World.consume(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: str, ar
         c.keep(acc)
         return Out { pre: "$pre${init.pre}let $acc: $spelled = ${init.s}\n${close_pipe(mut c, text, m, closes)}", s: acc, p: ATOM }
     }
-    let (text, item) = w.open_pipe(mut c, move p, mut closes)
+    let (text, item) = w.open_pipe(b, mut c, move p, mut closes)
     for q in params { text.push(w.bind_item(mut c, q.pat, item)) }
     let hit = w.expr(body, mut c, last, false)
+    search(mut c, step, pre, text, item, hit, spelled, m, closes)
+}
+
+/// The end of a loop that runs `hit` on every item: `for_each`, `find`, `any` or `all`.
+priv fn search(mut c: Cx, step: str, pre: str, move text: str, item: Item, hit: Out, spelled: str, m: str, closes: u64) -> Out {
     text.push(hit.pre)
     if step == "for_each" {
         text.push("${hit.s}\n")

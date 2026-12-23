@@ -18,7 +18,10 @@ pub enum TyKind {
     /// `name` is the closure's path.
     Closure
     FnDef
+    /// `args` are the parameters and then the result. `name` is `extern` for a foreign one.
     FnPtr
+    /// A closure parameter bounded by `Fn`, with the same `args`.
+    Callable
     Dyn
     Param
     /// Anything this parser does not know; `name` is the text.
@@ -86,8 +89,46 @@ priv fn skip_group(s: str, mut at: u64) {
     }
 }
 
+/// Moves past a lifetime after its `'`: `a`, `{erased}` or `^0.Named(..)`.
+priv fn skip_region(s: str, mut at: u64) {
+    if at < s.len() && s.byte(at) == '{' {
+        skip_group(s, mut at)
+        return
+    }
+    while at < s.len() && (word_byte(s.byte(at)) || s.byte(at) == '^' || s.byte(at) == '.') { at += 1 }
+    if at < s.len() && s.byte(at) == '(' { skip_group(s, mut at) }
+}
+
 priv fn word_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == ':' || b == '#' || b == '/'
+}
+
+priv fn parse_fn(s: str, mut at: u64) -> Ty {
+    if std.text.matches_at(s, at, "for<") {
+        at += 3
+        skip_group(s, mut at)
+        skip_spaces(s, mut at)
+    }
+    let _ = eat(s, mut at, "unsafe ")
+    let abi = ""
+    if eat(s, mut at, "extern ") {
+        abi = "extern"
+        at = (s.find_from("fn(", at) ?? s.len())
+    }
+    if !eat(s, mut at, "fn(") {
+        at = s.len()
+        return Ty { kind: .Other, name: s.clone() }
+    }
+    let args: Vec<Ty> = []
+    loop {
+        skip_spaces(s, mut at)
+        if at >= s.len() || eat(s, mut at, ")") { break }
+        args.push(parse_ty(s, mut at))
+        skip_spaces(s, mut at)
+        let _ = eat(s, mut at, ",")
+    }
+    args.push(if eat(s, mut at, " -> ") { parse_ty(s, mut at) } else { Ty { kind: .Tuple } })
+    Ty { kind: .FnPtr, name: abi, args }
 }
 
 priv fn parse_ty(s: str, mut at: u64) -> Ty {
@@ -95,7 +136,7 @@ priv fn parse_ty(s: str, mut at: u64) -> Ty {
     let from = at
     if at >= s.len() { return Ty { kind: .Other } }
     if eat(s, mut at, "&'") {
-        if at < s.len() && s.byte(at) == '{' { skip_group(s, mut at) } else { while at < s.len() && word_byte(s.byte(at)) { at += 1 } }
+        skip_region(s, mut at)
         skip_spaces(s, mut at)
         let kind: TyKind = if eat(s, mut at, "mut ") { .RefMut } else { .Ref }
         return Ty { kind, args: [parse_ty(s, mut at)] }
@@ -107,6 +148,11 @@ priv fn parse_ty(s: str, mut at: u64) -> Ty {
     if eat(s, mut at, "*const ") { return Ty { kind: .Ptr, args: [parse_ty(s, mut at)] } }
     if eat(s, mut at, "*mut ") { return Ty { kind: .Ptr, name: "mut", args: [parse_ty(s, mut at)] } }
     if eat(s, mut at, "!") { return Ty { kind: .Never } }
+    if eat(s, mut at, "Binder { value: ") {
+        let inner = parse_ty(s, mut at)
+        at = s.len()
+        return inner
+    }
     if eat(s, mut at, "(") {
         let args: Vec<Ty> = []
         loop {
@@ -152,10 +198,8 @@ priv fn parse_ty(s: str, mut at: u64) -> Ty {
         skip_group(s, mut at)
         return Ty { kind, name }
     }
-    if std.text.matches_at(s, at, "fn(") || std.text.matches_at(s, at, "extern ") || std.text.matches_at(s, at, "unsafe ") {
-        let name = s[at..].clone()
-        at = s.len()
-        return Ty { kind: .FnPtr, name }
+    if std.text.matches_at(s, at, "fn(") || std.text.matches_at(s, at, "for<") || std.text.matches_at(s, at, "extern ") || std.text.matches_at(s, at, "unsafe ") {
+        return parse_fn(s, mut at)
     }
     while at < s.len() && word_byte(s.byte(at)) { at += 1 }
     let name = s[from..at].clone()
@@ -171,7 +215,7 @@ priv fn parse_ty(s: str, mut at: u64) -> Ty {
             if at >= s.len() || eat(s, mut at, ">") { break }
             if s.byte(at) == '\'' {
                 at += 1
-                if at < s.len() && s.byte(at) == '{' { skip_group(s, mut at) } else { while at < s.len() && word_byte(s.byte(at)) { at += 1 } }
+                skip_region(s, mut at)
             } else {
                 args.push(parse_ty(s, mut at))
             }
@@ -214,6 +258,9 @@ test "types parse" {
     assert t.is_std("Option") && t.args[0].kind == .Tuple && t.args[0].args[1].kind == .RefMut
     let a = Ty.parse("&'{erased} [[u32; 64_usize]; 256_usize]")
     assert a.peel().kind == .Array && a.peel().name == "256" && a.peel().args[0].name == "64"
+    let f = Ty.parse("Binder { value: fn(&'{erased} mut u32, u8) -> bool, bound_vars: [] }")
+    assert f.kind == .FnPtr && f.args.len() == 3 && f.args[0].kind == .RefMut && f.args[2].is_prim("bool")
+    assert Ty.parse("std::option::Option<unsafe extern \"C\" fn()>").args[0].name == "extern"
     assert Ty.parse("std::slice::Iter<'{erased}, program::Reg>").args.len() == 1
     assert Ty.parse("Closure(DefId(0:4 ~ k[1]::f::{closure#0}), [i8])").name == "k::f::{closure#0}"
 }

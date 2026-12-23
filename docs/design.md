@@ -28,7 +28,10 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | associated type | extra type parameter of the trait |
 | `Box<T>` | `T`; `Box<[T]>` is `Vec<T>` |
 | `Deref` and `DerefMut` that borrow a field | the field, at every use |
-| `dyn Trait`, stored closure | enum of all implementers or closures in the program, with a dispatch function |
+| closure passed to a call | inline `{ x => .. }`; one bound to a local or returning early becomes a function taking its captures |
+| `F: Fn`, `impl Fn`, `&dyn Fn` parameter | parameter of type `(A) -> B`, which can be called and passed on but not stored |
+| function item, `fn(..)` pointer | `fn(A) -> B` value, or a closure literal around the call where Blood needs one |
+| `dyn Trait`, stored capturing closure | enum of all implementers or closures in the program, with a dispatch function |
 | `Drop` | explicit calls at every scope exit |
 | atomics, `Cell<T: Copy>` | `std.sync.Atomic`, `std.cell.Cell`: both change through a read borrow, so `&self` stays as it is |
 | `?` | `match` with an early `return`; Rust errors stay ordinary `Result` values |
