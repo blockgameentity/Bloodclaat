@@ -56,6 +56,8 @@ pub fn Program.find_needs(mut p: Program, o: Open, from: u64, to: u64) needs { s
 /// package writes, with what `Self` and the trait's names stand for in the body.
 struct Defaulted {
     key: str
+    /// The key of the block's defaults, less the method's name.
+    block: str
     path: str
     f: bloodclaat.krate.FnDef
     with: Map<str, bloodclaat.thir.Ty>
@@ -88,7 +90,7 @@ priv fn Program.generic_defaults(p: Program, o: Open, from: u64, to: u64) -> Vec
             let with = standing(block, t)
             let renamed = renamed_params(block, m)
             for key in renamed.keys_view() { if renamed.lookup(key) is .Some(ty) { with.insert(key.clone(), ty.clone()) } }
-            all.push(Defaulted { key: default_key(block, m.name), path, f: w.default_method(block, t, m, on), with })
+            all.push(Defaulted { key: default_key(block, m.name), block: "${block.module} ${block.at.id}", path, f: w.default_method(block, t, m, on), with })
         }
     }
     all
@@ -99,16 +101,52 @@ priv fn Program.add_defaults(mut p: Program, o: Open, move defaults: Vec<Default
     let numbers: Vec<u64> = []
     for n in 0..defaults.len() { numbers.push(n) }
     let found = std.tasks.par_map_dynamic(numbers, 8) { n => p.needs_of_default(o, defaults[n]) }
-    let k = 0u64
-    for d in move defaults {
+    let by_key: Map<str, u64> = Map.new()
+    for n in 0..defaults.len() { by_key.insert(defaults[n].key.clone(), n) }
+    let wants: Vec<Vec<str>> = []
+    for k in 0..defaults.len() {
         let wanted: Vec<str> = found[k].0.clone()
         for (callee, targs) in found[k].1 {
             let g: view bloodclaat.krate.FnDef = p.krate.fns[callee]
             if targs.len() != g.generics.len() { continue }
             for name in p.needs.lookup(callee) ?? [] {
-                for n in 0..g.generics.len() { if g.generics[n].name == name { params_in(targs[n], d.f, mut wanted) } }
+                for n in 0..g.generics.len() { if g.generics[n].name == name { params_in(targs[n], defaults[k].f, mut wanted) } }
             }
         }
+        wants.push(wanted)
+    }
+    // A default that calls another of its block on `self` needs what that one does.
+    loop {
+        let grew = false
+        for k in 0..defaults.len() {
+            for (name, targs) in found[k].2 {
+                let .Some(to) = by_key.lookup("${defaults[k].block} $name") else { continue }
+                let theirs = wants[to].clone()
+                let had = wants[k].len()
+                let more = wants[k].clone()
+                for n in 0..defaults[to].f.generics.len() {
+                    if !theirs.contains(defaults[to].f.generics[n].name) { continue }
+                    let outer = defaults[to].f.outer
+                    if n < outer {
+                        let own: str = defaults[to].f.generics[n].name.clone()
+                        if !more.contains(own) { more.push(own) }
+                    } else {
+                        // The method's own parameters stand last among the call's types.
+                        let back = defaults[to].f.generics.len() - n
+                        if back <= targs.len() { params_in(targs[targs.len() - back], defaults[k].f, mut more) }
+                    }
+                }
+                if more.len() > had {
+                    wants[k] = more
+                    grew = true
+                }
+            }
+        }
+        if !grew { break }
+    }
+    let k = 0u64
+    for d in move defaults {
+        let wanted: Vec<str> = wants[k].clone()
         k += 1
         let all: Vec<str> = []
         for g in d.f.generics { if !g.is_const && wanted.contains(g.name) { all.push(g.name.clone()) } }
@@ -125,13 +163,30 @@ priv fn Program.add_defaults(mut p: Program, o: Open, move defaults: Vec<Default
     }
 }
 
-priv fn Program.needs_of_default(p: Program, o: Open, d: Defaulted) -> (Vec<str>, Vec<(u64, Vec<bloodclaat.thir.Ty>)>) {
+priv fn Program.needs_of_default(p: Program, o: Open, d: Defaulted) -> (Vec<str>, Vec<(u64, Vec<bloodclaat.thir.Ty>)>, Vec<(str, Vec<bloodclaat.thir.Ty>)>) {
     let direct: Vec<str> = []
     let calls: Vec<(u64, Vec<bloodclaat.thir.Ty>)> = []
     let w = p.world(o)
     w.subst = d.with.clone()
     w.needs_in(d.path, d.f, mut direct, mut calls)
-    (direct, calls)
+    let siblings: Vec<(str, Vec<bloodclaat.thir.Ty>)> = []
+    if d.with.lookup("Self") is .Some(on) { w.calls_on(d.path, written(on.clone()), mut siblings) }
+    (direct, calls, siblings)
+}
+
+/// The trait methods that the body at `path` calls on the type written `on`, with their types.
+priv fn World.calls_on(w: World, path: str, on: str, mut into: Vec<(str, Vec<bloodclaat.thir.Ty>)>) {
+    let b = w.read_body(path)
+    for x in b.exprs {
+        match x.kind {
+            .Closure { path: inner } => if w.has_body(inner) { w.calls_on(inner, on.clone(), mut into) },
+            .Call { path: callee, targs, .. } => {
+                let .Some((_, name)) = w.trait_item(callee) else { continue }
+                if targs.len() > 0 && written(targs[0].peel().clone()) == on { into.push((name.clone(), targs.clone())) }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The parameters function `n` calls a generic trait method on, and the functions it calls with
