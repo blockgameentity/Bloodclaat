@@ -201,6 +201,24 @@ that a declaration names by a constant of its own module takes that constant's v
 Reported: a value written as any other expression in a declaration (`[u8; N * 2]`), and a trait that
 itself takes const generics.
 
+### Copies for types
+
+A function, method, struct or impl stays generic wherever Blood can say it. Where it cannot, the item
+is copied for the types the program gives it, with the machinery of the const generics: requests,
+rounds and names. A type parameter a function is copied for is gone from the copy, so every call in it
+on that type is direct and every drop known.
+
+So far that is a function or method that calls a generic trait method on one of its type parameters, or
+hands one to a function that does (`emit/type_copies.blood`); its other parameters stay. A call that
+gives the parameters types asks for the copy. The name says the types, `parse_u8_str`: each kind
+of type says how many follow it, and a type name that two types go by is spelled in full. A generic
+trait method is copied as a plain function of its type. An item counts once, when all its copies
+translate; one that nothing gives types counts neither way. Growth without end stops at a limit of
+rounds and is a gap.
+
+Reported: a call that gives such a parameter a closure, or a type that itself has a parameter (from a
+generic impl, which is not yet copied).
+
 ### Traits
 
 - Methods are called through the trait, `Shape.area(x)`; a dot call is ambiguous when names are shared.

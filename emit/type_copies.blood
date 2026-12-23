@@ -1,0 +1,285 @@
+/// What Blood cannot say generically is copied for the types the program gives it.
+///
+/// A function that calls a generic trait method on one of its type parameters, or hands one to a
+/// function that does, has no translation as it stands. Its parameters in question are its
+/// `needs`; a call that gives them types asks for a copy, a `#G index types` among what an item
+/// uses, which `Program.specialise` makes along with the const generic ones.
+namespace bloodclaat.emit
+
+/// Finds what the generic functions of the crates `from..to` need. Those they call in earlier
+/// crates are already known.
+pub fn Program.find_needs(mut p: Program, o: Open, from: u64, to: u64) needs { std.tasks.Tasks } {
+    let once: Set<str> = Set.new()
+    for d in p.krate.types {
+        if d.path.contains("#") { continue }
+        if !once.insert(last_name(d.path)) { let _ = p.twice.insert(last_name(d.path)) }
+    }
+    let open: Vec<u64> = []
+    for m in from..to {
+        for n in p.fns_in.lookup(p.krate.modules[m].path) ?? [] {
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[n]
+            if f.foreign || !(f.generics.any { g => !g.is_const }) { continue }
+            let w = p.world(o)
+            if w.is_const_fn(f) || !(f.of_trait.len() == 0 || is_generic_method(f) && w.block_method_name(f).is_some()) { continue }
+            open.push(n)
+        }
+    }
+    let found = std.tasks.par_map_dynamic(open, 8) { n => p.needs_of(o, n) }
+    loop {
+        let grew = false
+        for k in 0..open.len() {
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[open[k]]
+            let had: Vec<str> = p.needs.lookup(open[k]) ?? []
+            let wanted: Vec<str> = found[k].0.clone()
+            for (callee, targs) in found[k].1 {
+                let g: view bloodclaat.krate.FnDef = p.krate.fns[callee]
+                if targs.len() != g.generics.len() { continue }
+                for name in p.needs.lookup(callee) ?? [] {
+                    for n in 0..g.generics.len() { if g.generics[n].name == name { params_in(targs[n], f, mut wanted) } }
+                }
+            }
+            // In the order of the declaration.
+            let all: Vec<str> = []
+            for g in f.generics { if !g.is_const && (had.contains(g.name) || wanted.contains(g.name)) { all.push(g.name.clone()) } }
+            if all.len() > had.len() {
+                p.needs.insert(open[k], all)
+                grew = true
+            }
+        }
+        if !grew { break }
+    }
+}
+
+/// The parameters function `n` calls a generic trait method on, and the functions it calls with
+/// their type arguments.
+priv fn Program.needs_of(p: Program, o: Open, n: u64) -> (Vec<str>, Vec<(u64, Vec<bloodclaat.thir.Ty>)>) {
+    let direct: Vec<str> = []
+    let calls: Vec<(u64, Vec<bloodclaat.thir.Ty>)> = []
+    let .Some(path) = p.fn_body.lookup(n) else { return (direct, calls) }
+    if !o.dump.has(path) { return (direct, calls) }
+    let w = p.world(o)
+    w.needs_in(path, w.krate.fns[n], mut direct, mut calls)
+    (direct, calls)
+}
+
+priv fn World.needs_in(w: World, path: str, f: bloodclaat.krate.FnDef, mut direct: Vec<str>, mut calls: Vec<(u64, Vec<bloodclaat.thir.Ty>)>) {
+    for x in w.read_body(path).exprs {
+        match x.kind {
+            .Closure { path: inner } => if w.dump.has(inner) { w.needs_in(inner, f, mut direct, mut calls) },
+            .Call { path: callee, targs, .. } => {
+                if w.fn_at.lookup(callee) is .Some(g) {
+                    calls.push((g, targs.clone()))
+                    continue
+                }
+                let .Some((i, name)) = w.trait_item(callee) else { continue }
+                for m in w.krate.traits[i].methods {
+                    if m.name != name || !is_generic_method(m) || targs.len() == 0 { continue }
+                    if targs[0].peel().kind == .Param {
+                        // The implementation may need the method's own types too.
+                        for t in targs { params_in(t, f, mut direct) }
+                    } else if w.generic_target(i, m, targs) is .Ok(target) && target.at != bloodclaat.thir.NONE {
+                        calls.push((target.at, target.targs.clone()))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The type parameters of `f` that `t` names.
+priv fn params_in(t: bloodclaat.thir.Ty, f: bloodclaat.krate.FnDef, mut into: Vec<str>) {
+    if t.kind == .Param {
+        let base: view str = t.name[..t.name.find("/") ?? t.name.len()]
+        for g in f.generics {
+            // `T::Output` is one of `T`'s, and `impl Trait` goes by the text of its bound.
+            if !(base == g.name || base.starts_with("${g.name}::") || g.synthetic && t.name.starts_with(g.name)) { continue }
+            if !into.contains(g.name) { into.push(g.name.clone()) }
+        }
+    }
+    for a in t.args { params_in(a, f, mut into) }
+}
+
+/// Whether only copies of function `i` are written.
+pub fn World.is_copied(w: World, i: u64) -> bool { w.needs.contains(i) || w.is_const_fn(w.krate.fns[i]) }
+
+/// The copy of function `i` that `targs` names, asked for, and those of `targs` it still takes.
+pub fn World.asked_copy(w: World, mut c: Cx, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> Result<(bloodclaat.krate.FnDef, Vec<bloodclaat.thir.Ty>), str> {
+    if !w.needs.contains(i) {
+        return match w.const_copy(mut c, i, targs) {
+            .Some(copy) => .Ok(copy),
+            .None => .Err("const generic value that is not known"),
+        }
+    }
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if targs.len() != f.generics.len() { return .Err("generic function that is copied per type, called without its types") }
+    let needs: Vec<str> = w.needs.lookup(i) ?? []
+    let types: Vec<bloodclaat.thir.Ty> = []
+    let kept: Vec<bloodclaat.thir.Ty> = []
+    for k in 0..targs.len() {
+        if !needs.contains(f.generics[k].name) {
+            kept.push(targs[k].clone())
+            continue
+        }
+        if targs[k].kind is .Closure | .FnDef | .Callable { return .Err("generic function that is copied per type, given a closure") }
+        if !closed(targs[k]) { return .Err("generic function that is copied per type, given a type without a name") }
+        types.push(targs[k].clone())
+    }
+    let (copy, _) = w.type_copy(i, types) ?? return .Err("generic function that is copied per type")
+    let text = ""
+    for t in types { encode(t, mut text) }
+    c.uses.insert("#G $i $text")
+    .Ok((copy, kept))
+}
+
+/// A call of function `i`, of which only copies are written: of the one its arguments name.
+pub fn World.call_copy(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Out {
+    match w.asked_copy(mut c, i, targs) {
+        .Ok((copy, kept)) => w.call_def(b, mut c, copy, kept, args),
+        .Err(why) => c.problem(why),
+    }
+}
+
+/// Whether `t` names no parameter and nothing that only rustc can name.
+priv fn closed(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind is .Param | .Closure | .FnDef | .Callable | .Other { return false }
+    if t.kind == .Const && !bloodclaat.thir.is_literal(t.name) { return false }
+    for a in t.args { if !closed(a) { return false } }
+    true
+}
+
+/// Function `i` with `types` in place of the parameters it needs, and what stands for what.
+pub fn World.type_copy(w: World, i: u64, types: Vec<bloodclaat.thir.Ty>) -> Option<(bloodclaat.krate.FnDef, Map<str, bloodclaat.thir.Ty>)> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    let needs: Vec<str> = w.needs.lookup(i) ?? return .None
+    if needs.len() != types.len() { return .None }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    let tags: Vec<str> = []
+    for k in 0..needs.len() {
+        with.insert(needs[k].clone(), types[k].clone())
+        tags.push(w.tag_of(types[k]))
+    }
+    let kept: Vec<bloodclaat.krate.Generic> = []
+    let outer = 0u64
+    for k in 0..f.generics.len() {
+        if with.lookup(f.generics[k].name) is .Some(ty) {
+            for bound in f.generics[k].bounds { w.bind_associated(bound, f.generics[k].name, ty.clone(), mut with, 0) }
+            continue
+        }
+        kept.push(f.generics[k].clone())
+        if k < f.outer { outer += 1 }
+    }
+    let copy = w.krate.fns[i].clone()
+    for k in 0..kept.len() {
+        for n in 0..kept[k].bounds.len() { kept[k].bounds[n] = substituted(kept[k].bounds[n].clone(), with) }
+    }
+    copy.generics = kept
+    copy.outer = outer
+    for k in 0..copy.params.len() { copy.params[k] = substituted(copy.params[k].clone(), with) }
+    for k in 0..copy.trait_args.len() { copy.trait_args[k] = substituted(copy.trait_args[k].clone(), with) }
+    copy.output = substituted(copy.output.clone(), with)
+    copy.on = substituted(copy.on.clone(), with)
+    // The copy is a function of no trait, under the name the original has with its types.
+    let full = w.fn_name(f)
+    let dot = full.find(".") ?? full.len()
+    let own: str = if dot == full.len() { full.clone() } else { full[dot + 1..].clone() }
+    if own.starts_with("r#") { own = own[2..].clone() }
+    copy.name = "${own}_${std.text.join(tags, "_")}"
+    if dot == full.len() { copy.owner = "" }
+    copy.of_trait = ""
+    .Some((copy, with))
+}
+
+/// Adds to `with` what the associated types of `bound` on parameter `name` are when that is `ty`.
+priv fn World.bind_associated(w: World, bound: bloodclaat.thir.Ty, name: str, ty: bloodclaat.thir.Ty, mut with: Map<str, bloodclaat.thir.Ty>, depth: u64) {
+    let n = w.trait_at(bound.name) ?? return
+    let t: view bloodclaat.krate.Trait = w.krate.traits[n]
+    for of in t.types {
+        let is = w.associated_in(bound.name, of, ty)
+        if is.kind != .Other { with.insert("$name::$of", is) }
+    }
+    if depth < 16 { for s in t.supers { w.bind_associated(s, name, ty, mut with, depth + 1) } }
+}
+
+/// `t` as part of a name. Each kind says how many follow it, so two types do not read alike.
+priv fn World.tag_of(w: World, t: bloodclaat.thir.Ty) -> str {
+    let head: str = match t.kind {
+        .Prim => t.name.clone(),
+        .Str => "str",
+        .Never => "never",
+        .Ref => "ref",
+        .RefMut => "mut",
+        .Ptr => "ptr",
+        .Slice => "slice",
+        .Array => "array${t.name}",
+        .Tuple => "tuple${t.args.len()}",
+        .FnPtr => "fn${t.args.len()}",
+        .Adt => {
+            let last = last_name(t.name)
+            name_part(if w.twice.contains(last) { t.name.replace("::", "_") } else { last })
+        }
+        _ => name_part(t.name),
+    }
+    for a in t.args {
+        head.push("_")
+        head.push(w.tag_of(a))
+    }
+    head
+}
+
+/// `text` with whatever a name cannot hold made a `_`.
+priv fn name_part(text: str) -> str {
+    let out = ""
+    for k in 0..text.len() {
+        let b = text.byte(k)
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' { out.push(text[k..k + 1]) } else { out.push("_") }
+    }
+    out
+}
+
+const KINDS: [bloodclaat.thir.TyKind; 18] = [
+    .Prim, .Str, .Never, .Adt, .Ref, .RefMut, .Ptr, .Slice, .Array, .Tuple, .Closure, .FnDef, .FnPtr, .Callable, .Dyn, .Param, .Const, .Other,
+]
+
+/// Writes `t` so that `decode` reads it back: kind, length of the name, name, number of arguments.
+priv fn encode(t: bloodclaat.thir.Ty, mut into: str) {
+    let kind = 0u64
+    while kind + 1 < 18 && KINDS[kind] != t.kind { kind += 1 }
+    into.push("$kind:${t.name.len()}:${t.name}${t.args.len()}:")
+    for a in t.args { encode(a, mut into) }
+}
+
+priv fn number_to_colon(text: str, mut at: u64) -> Option<u64> {
+    let n = 0u64
+    let from = at
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' {
+        n = n * 10 + (text.byte(at) - '0').to_u64()
+        at += 1
+    }
+    if at == from || at >= text.len() || text.byte(at) != ':' { return .None }
+    at += 1
+    .Some(n)
+}
+
+priv fn decode(text: str, mut at: u64) -> Option<bloodclaat.thir.Ty> {
+    let kind = number_to_colon(text, mut at) ?? return .None
+    let len = number_to_colon(text, mut at) ?? return .None
+    if kind >= 18 || at + len > text.len() { return .None }
+    let name: str = text[at..at + len].clone()
+    at += len
+    let count = number_to_colon(text, mut at) ?? return .None
+    let args: Vec<bloodclaat.thir.Ty> = []
+    for _ in 0..count { args.push(decode(text, mut at) ?? return .None) }
+    .Some(bloodclaat.thir.Ty { kind: KINDS[kind], name, args })
+}
+
+/// The types that a `#G` request names.
+pub fn decode_types(text: str) -> Vec<bloodclaat.thir.Ty> {
+    let out: Vec<bloodclaat.thir.Ty> = []
+    let at = 0u64
+    while at < text.len() {
+        let .Some(t) = decode(text, mut at) else { break }
+        out.push(t)
+    }
+    out
+}
