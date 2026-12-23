@@ -1,0 +1,145 @@
+/// Unions with a struct or an array among their members, as `XEvent`: the union is the words C lays
+/// it out in, and each member is read out of them and written into them at the offsets of the C ABI.
+/// A write that goes through a member, `u.key.x = 1`, would change a copy and is reported instead.
+namespace bloodclaat.emit
+
+/// Whether a value of type `t` is bytes at C's offsets: integers, floats, thin pointers, and structs
+/// with C's layout and arrays of them.
+priv fn World.overlaid(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> bool {
+    if t.kind == .Ptr { return t.args.len() == 1 && !w.unsized(t.args[0]) }
+    if t.kind == .FnPtr { return t.name.len() > 0 }
+    if t.kind == .Prim { return t.is_int() && t.bits() <= 64 || t.name is "f32" | "f64" }
+    if t.kind == .Array { return t.args.len() == 1 && (std.text.parse_u64(t.name) ?? 0) > 0 && w.overlaid(t.args[0], mut seen) }
+    if t.kind != .Adt { return false }
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE { return false }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || d.members.len() > 0 || d.generics.len() > 0 || d.repr.packed != 0 || d.repr.align != 0 || !(d.repr.kind is "c" | "transparent") { return false }
+    if !seen.insert(i) { return false }
+    let whole = true
+    for f in d.variants[0].fields { whole = whole && w.overlaid(f.ty, mut seen) }
+    let _ = seen.remove(i)
+    whole
+}
+
+/// The words union `i` takes, or nothing for one that is not held this way.
+pub fn World.overlay_words(w: World, i: u64) -> Option<u64> {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.generics.len() > 0 { return .None }
+    let size = 0u64
+    for m in d.members {
+        if !w.overlaid(m.ty, mut Set.new()) { return .None }
+        let (s, a) = w.layout(m.ty) ?? return .None
+        if a > 8 { return .None }
+        size = std.num.max(size, s)
+    }
+    .Some((size + 7) / 8)
+}
+
+pub fn World.is_overlay(w: World, i: u64) -> bool {
+    w.is_union(i) && w.krate.types[i].variants[0].fields[0].ty.kind == .Array
+}
+
+/// The value of type `t` at byte `at` of `words`.
+priv fn World.decoded(w: World, mut c: Cx, t: bloodclaat.thir.Ty, words: str, at: u64) -> str {
+    if t.kind == .Array {
+        let (size, _) = w.layout(t.args[0]) ?? (0u64, 1u64)
+        let parts: Vec<str> = []
+        for k in 0..(std.text.parse_u64(t.name) ?? 0) { parts.push(w.decoded(mut c, t.args[0], words, at + k * size)) }
+        return "[${std.text.join(parts, ", ")}]"
+    }
+    if t.kind == .Adt {
+        let i = w.type_def(t.name)
+        let head = w.ty(mut c, t)
+        let v: view bloodclaat.krate.Variant = w.krate.types[i].variants[0]
+        let parts: Vec<str> = []
+        let offset = 0u64
+        for f in v.fields {
+            let (size, align) = w.layout(f.ty) ?? (0u64, 1u64)
+            offset = (offset + align - 1) / align * align
+            let one = w.decoded(mut c, f.ty, words, at + offset)
+            parts.push(if v.shape == .Named { "${ident(f.name)}: $one" } else { "f${f.name}: $one" })
+            offset += size
+        }
+        return "$head { ${std.text.join(parts, ", ")} }"
+    }
+    let (size, _) = w.layout(t) ?? (8u64, 8u64)
+    let word = "$words[${at / 8}]"
+    let bits = if at % 8 == 0 { word } else { "($word >> ${at % 8 * 8})" }
+    let u64t = bloodclaat.thir.Ty.prim("u64")
+    let low = bloodclaat.thir.Ty.prim("u${size * 8}")
+    let own = if size == 8 { atom(bits.clone()) } else { w.cast(mut c, atom("($bits & ${(1u64 << size * 8) - 1})"), u64t, low.clone()) }
+    if t.kind == .Ptr { return "${c.rt(w, "Ptr")} { addr: ${own.flat()} }" }
+    if t.kind == .FnPtr { return own.flat() }
+    if t.is_float() { return "std.${t.name}.from_bits(${own.flat()})" }
+    if t.is_signed() { return w.cast(mut c, own, low, t.clone()).flat() }
+    own.flat()
+}
+
+/// The statements that put `value`, of type `t`, at byte `at` of `words`. The other bytes stay.
+priv fn World.encoded(w: World, mut c: Cx, t: bloodclaat.thir.Ty, words: str, at: u64, value: str, mut out: str) {
+    if t.kind == .Array {
+        let (size, _) = w.layout(t.args[0]) ?? (0u64, 1u64)
+        for k in 0..(std.text.parse_u64(t.name) ?? 0) { w.encoded(mut c, t.args[0], words, at + k * size, "$value[$k]", mut out) }
+        return
+    }
+    if t.kind == .Adt {
+        let v: view bloodclaat.krate.Variant = w.krate.types[w.type_def(t.name)].variants[0]
+        let offset = 0u64
+        for f in v.fields {
+            let (size, align) = w.layout(f.ty) ?? (0u64, 1u64)
+            offset = (offset + align - 1) / align * align
+            w.encoded(mut c, f.ty, words, at + offset, if v.shape == .Named { "$value.${ident(f.name)}" } else { "$value.f${f.name}" }, mut out)
+            offset += size
+        }
+        return
+    }
+    let (size, _) = w.layout(t) ?? (8u64, 8u64)
+    let u64t = bloodclaat.thir.Ty.prim("u64")
+    let unsigned = bloodclaat.thir.Ty.prim("u${size * 8}")
+    let own = if t.kind == .Ptr { "$value.addr" } else if t.kind == .FnPtr { value.clone() } else if t.is_float() { "$value.to_bits()" } else if t.is_signed() { w.cast(mut c, atom(value.clone()), t.clone(), unsigned.clone()).flat() } else { value.clone() }
+    let word = "$words[${at / 8}]"
+    if size == 8 {
+        out.push("$word = $own\n")
+        return
+    }
+    let wide = w.cast(mut c, atom(own), unsigned, u64t).flat()
+    let shift = at % 8 * 8
+    let mask = ((1u64 << size * 8) - 1) << shift
+    out.push("$word = ($word - ($word & $mask)) | ${if shift == 0 { "($wide)" } else { "(($wide) << $shift)" }}\n")
+}
+
+/// The functions that read, write and make each member of union `i`, after its type.
+pub fn World.overlay_functions(w: World, i: u64, mut uses: Set<str>) -> str {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let c = Cx.new(d.module, d.name.clone())
+    let name: str = d.name.clone()
+    let words = w.overlay_words(i) ?? 0
+    let out = ""
+    for m in d.members {
+        let ty = w.ty(mut c, m.ty)
+        out.push("\npub fn $name.read_${m.name}(this: $name) -> $ty {\n${w.decoded(mut c, m.ty, "this.words", 0)}\n}\n")
+        let body = ""
+        w.encoded(mut c, m.ty, "this.words", 0, "value", mut body)
+        out.push("\npub fn $name.write_${m.name}(mut this: $name, value: $ty) {\n$body}\n")
+        out.push("\npub fn $name.of_${m.name}(value: $ty) -> $name {\nlet made = $name { words: [0u64; $words] }\n$name.write_${m.name}(mut made, value)\nmade\n}\n")
+    }
+    for u in c.uses.items_view() { uses.insert(u.clone()) }
+    out
+}
+
+/// Whether the place at `e` is reached through a member of a union held this way, which is a copy.
+pub fn World.through_member(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = strip(b, e)
+    let next = match b.exprs[at].kind {
+        .Field { of, .. } => {
+            if w.union_of(b.exprs[of].ty.peel()) is .Some(i) && w.is_overlay(i) { return true }
+            of
+        }
+        .Index { of, .. } => of,
+        .Deref { of } => of,
+        .Borrow { of, .. } => of,
+        _ => return false,
+    }
+    w.through_member(b, next)
+}

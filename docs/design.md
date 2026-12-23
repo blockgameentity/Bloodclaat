@@ -95,6 +95,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `fmt::Arguments` as a value | `rt.Arguments`, holding the text made where `format_args!` is: the formatting impls are pure, so when they run cannot be told |
 | `std::ffi::c_int` and kin | the x86-64 Linux integer |
 | a union of integers, floats and thin pointers | a struct of its bits; reading and writing a field takes its bytes of them |
+| a union with a C struct or an array among its fields, as `XEvent` | a struct of its words; a field is read and written at its C offsets, as a copy, and a write through a field (`u.key.x = 1`, `as_mut`) is a reported gap |
 | immutable `static` | `const` |
 | a `&'static` list in a field of a struct | a `Vec` of its own |
 | statics that name each other in a circle | functions that make them; a field that leads round holds the function, and reading it makes the value |
