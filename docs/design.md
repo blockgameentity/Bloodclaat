@@ -335,6 +335,7 @@ out. A scoped thread that changes a local it borrows, a scope passed on to anoth
   (a task may be run inside another on one OS thread).
 - A panic ends the program. In Rust it ends the thread, and `join` answers `Err`: `Panicked` is that error's type, never made.
 - What the thread reaches is a `shareable` service.
+- `park`, `unpark` and `park_timeout` look and sleep in turns. `catch_unwind` answers `Ok` of what its closure returns, or the program ends.
 - Gaps: a closure over a value that changes in place without a shared handle, and a thread whose result has drop work.
 
 ## Channels
