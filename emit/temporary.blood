@@ -14,13 +14,24 @@ pub fn World.name_temporaries(w: World, mut b: bloodclaat.thir.Body, mut p: Pass
                 p.close(b, expr)
                 w.scope_temporaries(mut b, mut p, expr)
             }
-            .Let { pat, init, .. } => {
+            .Let { pat, init, otherwise } => {
                 p.close(b, init)
                 held = held || w.takes_drop(pat)
                 if init != bloodclaat.thir.NONE && b.exprs[strip(b, init)].kind.clone() is .Borrow { of, .. } && !lasting(b, of) && w.needs_drop(b.exprs[of].ty) {
                     let (before, inner) = w.hoisted(mut b, mut p, of)
                     for l in before { stmts.push(l) }
                     stmts.push(held_in(mut b, mut p, inner))
+                    held = true
+                } else if otherwise != bloodclaat.thir.NONE && !w.takes_drop(pat) && !lasting(b, init) && w.needs_drop(b.exprs[init].ty) {
+                    // A `let ... else` drops what does not match before its `else`. The local that
+                    // holds it lasts longer where it does match, so nothing there may be left over.
+                    if w.leaves(pat) { p.give_up(init, "a temporary with drop work") }
+                    let (before, inner) = w.hoisted(mut b, mut p, init)
+                    before.push(held_in(mut b, mut p, inner))
+                    let first = drops_of(mut b, inner, before, 0)
+                    for l in b.blocks[otherwise].stmts { first.push(l) }
+                    b.blocks[otherwise].stmts = first
+                    for l in before { stmts.push(l) }
                     held = true
                 } else if init != bloodclaat.thir.NONE {
                     w.scope_temporaries(mut b, mut p, init)
@@ -53,14 +64,65 @@ pub fn World.scope_temporaries(w: World, mut b: bloodclaat.thir.Body, mut p: Pas
 }
 
 /// The temporaries of the scrutinee of `if let` last to the end of the `if`; from 2024 on they end
-/// before its `else`, so one that does something leaves them where they are. `while let` is such an
-/// `if` with a `break` for its `else`.
+/// before its `else`, so one that does something drops them first. `while let` is such an `if` with
+/// a `break` for its `else`.
 priv fn World.scrutinee_temporaries(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, mut lets: Vec<u64>) {
     let .If { cond, no, .. } = b.exprs[strip(b, e)].kind.clone() else { return }
     let .Is { value, pat } = b.exprs[strip(b, cond)].kind.clone() else { return }
-    if !w.old && no != bloodclaat.thir.NONE && !only_breaks(b, no) { return }
+    let ends = !w.old && no != bloodclaat.thir.NONE && !only_breaks(b, no)
+    // What the pattern takes is moved out of the temporary, which `walk_if` sees to.
+    if ends && w.takes_drop(pat) { return }
+    let before = lets.len()
     let ran: Vec<u64> = []
     if w.takes_drop(pat) { let _ = w.hoist(mut b, mut p, value, mut lets, mut ran) } else { let _ = w.hoist_from(mut b, mut p, value, mut lets, mut ran) }
+    if !ends { return }
+    let first = drops_of(mut b, no, lets, before)
+    if first.len() == 0 { return }
+    let copy = b.exprs[no].clone()
+    b.exprs.push(move copy)
+    let inner = b.exprs.len() - 1
+    into_block(mut b, no, move first, inner)
+}
+
+/// Statements that drop the locals the `let`s of `lets` from `before` on made, the last first, to
+/// stand where `e` does. One that a later `let` moved into its value is dropped with that.
+priv fn drops_of(mut b: bloodclaat.thir.Body, e: u64, lets: Vec<u64>, before: u64) -> Vec<u64> {
+    let stmts: Vec<u64> = []
+    let loc = b.exprs[e].loc.clone()
+    loc.expanded = true
+    loc.line = 0
+    let scope = b.exprs[e].scope
+    let stmts: Vec<u64> = []
+    let k = lets.len()
+    while k > before {
+        k -= 1
+        let .Let { pat, .. } = b.stmts[lets[k]].kind.clone() else { continue }
+        let .Bind { id, .. } = pat.kind else { continue }
+        let moved = false
+        for later in k + 1..lets.len() {
+            if b.stmts[lets[later]].kind is .Let { init } && moves(b, init, id) { moved = true }
+        }
+        if moved { continue }
+        b.exprs.push(bloodclaat.thir.Expr { kind: .Var { id }, ty: pat.ty.clone(), scope, loc: loc.clone() })
+        let args: Vec<u64> = [b.exprs.len() - 1]
+        let gone: bloodclaat.thir.Kind = .Call { path: "core::mem::drop", targs: [], fun: bloodclaat.thir.NONE, args }
+        b.exprs.push(bloodclaat.thir.Expr { kind: gone, ty: bloodclaat.thir.Ty { kind: .Tuple }, scope, loc: loc.clone() })
+        b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: b.exprs.len() - 1 }, loc: bloodclaat.thir.no_loc() })
+        stmts.push(b.stmts.len() - 1)
+    }
+    stmts
+}
+
+/// Whether evaluating `e` moves local `id` into its value.
+priv fn moves(b: bloodclaat.thir.Body, e: u64, id: u64) -> bool {
+    if e >= b.exprs.len() { return false }
+    match b.exprs[strip(b, e)].kind {
+        .Var { id: v } => v == id,
+        .Tuple { items } | .Array { items } => items.any { i => moves(b, i, id) },
+        .Adt { fields, .. } => fields.any { f => moves(b, f.value, id) },
+        .Call { args, .. } => args.any { a => moves(b, a, id) },
+        _ => false,
+    }
 }
 
 priv fn only_breaks(b: bloodclaat.thir.Body, e: u64) -> bool {

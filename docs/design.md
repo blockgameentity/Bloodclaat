@@ -263,6 +263,11 @@ A value of a generic type that is dropped from outside has a drop function for i
 where they are known (`Guard.dispose_u64`): what its fields hold depends on them. Inside generic code
 this is a gap.
 
+**What a pattern leaves of a temporary.** A temporary with drop work is held by a `let` where Rust ends it
+(`emit/temporary.blood`). What an `if let` or `let ... else` does not take is dropped before its `else`, so
+the `else` starts by dropping it (before 2024 an `if let` keeps it to the end). A `for` over items with
+drop work that names none of them (`for _ in`) binds each, so it ends with its turn of the loop.
+
 ### Traits
 
 - Methods are called through the trait, `Shape.area(x)`; a dot call is ambiguous when names are shared.
