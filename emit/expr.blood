@@ -1,0 +1,370 @@
+/// Expressions.
+namespace bloodclaat.emit
+
+/// `e` without the wrappers that mean nothing in Blood.
+pub fn strip(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    if e >= b.exprs.len() { return e }
+    match b.exprs[e].kind {
+        .Wrap { of } => strip(b, of),
+        _ => e,
+    }
+}
+
+/// `e` without wrappers, borrows, dereferences or unsizing: the place itself.
+pub fn place_of(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    if e >= b.exprs.len() { return e }
+    match b.exprs[e].kind {
+        .Wrap { of } | .Deref { of } => place_of(b, of),
+        .Borrow { of, .. } => place_of(b, of),
+        .Coerce { of, .. } => place_of(b, of),
+        _ => e,
+    }
+}
+
+/// Whether `e` names storage rather than making a value.
+pub fn is_place(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[place_of(b, e)].kind {
+        .Var { .. } | .Field { .. } | .Index { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether `e` leaves its own type open, so that something around it has to say.
+pub fn is_open(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[place_of(b, e)].kind {
+        .Int { .. } | .Float { .. } | .Array { .. } | .Repeat { .. } => true,
+        .Adt { fields, .. } => fields.len() == 0 || b.exprs[place_of(b, e)].ty.is_std("Option"),
+        .Unary { arg, .. } => is_open(b, arg),
+        .Binary { op, lhs, rhs } => !is_compare(op) && is_open(b, lhs) && is_open(b, rhs),
+        .Tuple { items } => {
+            for i in items { if is_open(b, i) { return true } }
+            false
+        }
+        .Call { path, .. } => path.ends_with("::box_assume_init_into_vec_unsafe"),
+        .If { .. } | .Match { .. } | .Block { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn is_compare(op: str) -> bool { op is "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge" }
+
+priv fn op_text(op: str) -> (str, u64) {
+    match op {
+        "Mul" => ("*", 17),
+        "Div" => ("/", 17),
+        "Rem" => ("%", 17),
+        "Add" => ("+", 16),
+        "Sub" => ("-", 16),
+        "Shl" => ("<<", 15),
+        "Shr" => (">>", 15),
+        "BitAnd" => ("&", 14),
+        "BitXor" => ("^", 13),
+        "BitOr" => ("|", 12),
+        "Lt" => ("<", 11),
+        "Le" => ("<=", 11),
+        "Gt" => (">", 11),
+        "Ge" => (">=", 11),
+        "Eq" => ("==", 10),
+        "Ne" => ("!=", 10),
+        _ => ("", 0),
+    }
+}
+
+/// `e` as a value the caller owns: a read of storage that Blood does not copy is cloned.
+pub fn World.value(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: bool) -> Out {
+    let o = w.expr(b, mut c, e, typed)
+    if e >= b.exprs.len() || w.copies(b.exprs[e].ty) || !is_place(b, e) { return o }
+    let t: view bloodclaat.thir.Ty = b.exprs[e].ty.peel()
+    if t.kind == .Slice || t.kind == .Dyn || t.kind == .Closure { return o }
+    // Rust moves a plain local out, and so does Blood.
+    if b.exprs[strip(b, e)].kind is .Var { .. } && !w.rust_copy(b.exprs[e].ty) { return o }
+    Out { pre: o.pre.clone(), s: "${o.under(ATOM)}.clone()", p: ATOM }
+}
+
+/// `e` as Blood. `typed` says the surroundings already fix its type.
+pub fn World.expr(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: bool) -> Out {
+    if e >= b.exprs.len() { return c.problem("missing expression") }
+    let x = b.exprs[e].clone()
+    if x.loc.line > 0 { c.loc = x.loc.clone() }
+    match x.kind {
+        .Wrap { of } | .Deref { of } => w.expr(b, mut c, of, typed),
+        .Borrow { of, .. } => w.expr(b, mut c, of, typed),
+        .Coerce { of, how } => {
+            if how == "Unsize" || how.starts_with("MutToConst") { return w.expr(b, mut c, of, typed) }
+            c.problem("coercion $how")
+        }
+        .Var { id } => {
+            let .Some(name) = c.names.lookup(id) else { return c.problem("closure used as a value") }
+            atom(name)
+        }
+        .Bool { yes } => atom(if yes { "true" } else { "false" }),
+        .Int { digits, neg } => w.int(mut c, digits, neg, x, typed),
+        .Float { digits, neg } => {
+            let s = bloodclaat.layout.swap(digits, "_", "")
+            if s.ends_with(".") { s.push("0") }
+            if !s.contains(".") && !s.contains("e") { s.push(".0") }
+            if !typed { s.push(x.ty.name) }
+            if neg { bind("-$s", 18) } else { atom(s) }
+        }
+        .Text { escaped } => atom("\"${blood_escapes(escaped)}\""),
+        .Bytes { bytes } => {
+            let parts: Vec<str> = []
+            for v in bytes { parts.push("$v") }
+            atom("[${bloodclaat.layout.fill(parts, ",", 100)}]")
+        }
+        .Char { escaped } => {
+            let v = char_value(escaped)
+            if v == bloodclaat.thir.NONE { return c.problem("character literal '$escaped'") }
+            atom(if typed { "$v" } else { "${v}u32" })
+        }
+        .Call { path, targs, fun, args } => w.call(b, mut c, e, path, targs, fun, args, typed),
+        .Adt { path, variant, fields, base } => w.construct(b, mut c, path, variant, fields, base, typed),
+        .Field { of, variant, index } => w.field(b, mut c, of, variant, index),
+        .Binary { op, lhs, rhs } => w.binary(b, mut c, op, lhs, rhs, typed),
+        .Logic { and, lhs, rhs } => {
+            let p: u64 = if and { 8 } else { 7 }
+            let l = w.expr(b, mut c, lhs, false)
+            let r = w.expr(b, mut c, rhs, false)
+            bind("${l.under(p)} ${if and { "&&" } else { "||" }} ${r.under(p + 1)}", p)
+        }
+        .Unary { not, arg } => {
+            let a = w.expr(b, mut c, arg, typed)
+            if !not {
+                if x.ty.is_int() { c.wraps = true }
+                return bind("-${a.under(18)}", 18)
+            }
+            bind("${if x.ty.is_prim("bool") { "!" } else { "~" }}${a.under(18)}", 18)
+        }
+        .Cast { of } => {
+            let a = w.expr(b, mut c, of, false)
+            w.cast(mut c, a, b.exprs[of].ty, x.ty)
+        }
+        .Is { value, pat } => {
+            let v = w.expr(b, mut c, value, false)
+            w.test(mut c, v, pat)
+        }
+        .If { .. } | .Match { .. } | .Block { .. } | .Loop { .. } => w.control(b, mut c, e, typed),
+        .Break { label, value } => {
+            if c.loops.len() == 0 || c.loops[c.loops.len() - 1] != label { return c.problem("break out of an outer loop or block") }
+            if value == bloodclaat.thir.NONE { return bind("break", 0) }
+            let v = w.value(b, mut c, value, false)
+            Out { pre: v.pre.clone(), s: "break ${v.s}", p: 0 }
+        }
+        .Continue { label } => {
+            if c.loops.len() == 0 || c.loops[c.loops.len() - 1] != label { return c.problem("continue of an outer loop") }
+            bind("continue", 0)
+        }
+        .Return { value } => {
+            if value == bloodclaat.thir.NONE { return bind("return", 0) }
+            let v = w.value(b, mut c, value, true)
+            Out { pre: v.pre.clone(), s: "return ${v.s}", p: 0 }
+        }
+        .Assign { lhs, rhs } => {
+            let l = w.expr(b, mut c, lhs, true)
+            let r = w.value(b, mut c, rhs, true)
+            Out { pre: "${l.pre}${r.pre}", s: "${l.s} = ${r.s}", p: 0 }
+        }
+        .OpAssign { op, lhs, rhs } => w.op_assign(b, mut c, op, lhs, rhs),
+        .Index { of, at } => {
+            let a = w.expr(b, mut c, of, false)
+            let i = w.expr(b, mut c, at, true)
+            atom("${a.under(ATOM)}[${i.flat()}]")
+        }
+        .Array { items } => w.array(b, mut c, items, typed),
+        .Repeat { value, count } => {
+            let v = w.value(b, mut c, value, typed)
+            atom("[${v.flat()}; $count]")
+        }
+        .Tuple { items } => {
+            let parts: Vec<str> = []
+            for i in items { parts.push(w.value(b, mut c, i, typed).flat()) }
+            atom("(${std.text.join(parts, ", ")})")
+        }
+        .Const { path, .. } => w.named(mut c, path, x.ty),
+        .Closure { .. } => c.problem("closure used as a value"),
+        .Zst => c.problem("function used as a value"),
+        .Unknown { name } => c.problem("expression: $name"),
+    }
+}
+
+pub fn World.int(w: World, mut c: Cx, digits: str, neg: bool, x: bloodclaat.thir.Expr, typed: bool) -> Out {
+    if x.ty.bits() > 64 { return c.problem("128-bit integer") }
+    let s = digits.clone()
+    let seen = w.snippet(x.loc)
+    if number(seen) is .Some(n) && "$n" == digits { s = bare_number(seen) }
+    if !typed { s.push(w.ty(mut c, x.ty)) }
+    if neg { bind("-$s", 18) } else { atom(s) }
+}
+
+/// Rust's escapes are Blood's, except that Blood interpolates `$`.
+pub fn blood_escapes(s: str) -> str { bloodclaat.layout.swap(bloodclaat.layout.swap(s, "$$", "$$$$"), "\\'", "'") }
+
+priv fn char_value(s: str) -> u64 {
+    match s {
+        "\\n" => return 10,
+        "\\r" => return 13,
+        "\\t" => return 9,
+        "\\\\" => return 92,
+        "\\'" => return 39,
+        "\\0" => return 0,
+        _ => {}
+    }
+    if s.starts_with("\\") { return bloodclaat.thir.NONE }
+    for ch in s.chars() { return ch.to_u64() }
+    bloodclaat.thir.NONE
+}
+
+pub fn World.binary(w: World, b: bloodclaat.thir.Body, mut c: Cx, op: str, lhs: u64, rhs: u64, typed: bool) -> Out {
+    let (sign, p) = op_text(op)
+    if p == 0 { return c.problem("operator $op") }
+    let ty: view bloodclaat.thir.Ty = b.exprs[lhs].ty
+    let shift = op is "Shl" | "Shr"
+    if ty.is_int() && op is "Add" | "Sub" | "Mul" | "Shl" | "Shr" { c.wraps = true }
+    if shift {
+        let l = w.expr(b, mut c, lhs, false)
+        return bind("${side(l, p, p)} $sign ${side(w.shift_count(b, mut c, ty, rhs), p, p + 1)}", p)
+    }
+    let lo = is_open(b, lhs)
+    let ro = is_open(b, rhs)
+    let l = w.expr(b, mut c, lhs, if ro { lo && typed && !is_compare(op) } else { lo })
+    let r = w.expr(b, mut c, rhs, ro)
+    if is_compare(op) { return bind("${l.under(12)} $sign ${r.under(12)}", p) }
+    bind("${side(l, p, p)} $sign ${side(r, p, p + 1)}", p)
+}
+
+/// An operand. Bitwise operators mixed with others get parentheses even where precedence allows none.
+priv fn side(o: Out, p: u64, least: u64) -> str {
+    if o.p != p && o.p >= 12 && o.p <= 17 && (p <= 15 || o.p <= 15) { "(${o.flat()})" } else { o.under(least) }
+}
+
+/// A shift count in a type Blood accepts beside `ty`: the same one, or a narrower unsigned one.
+pub fn World.shift_count(w: World, b: bloodclaat.thir.Body, mut c: Cx, ty: bloodclaat.thir.Ty, rhs: u64) -> Out {
+    let have: view bloodclaat.thir.Ty = b.exprs[rhs].ty
+    if is_open(b, rhs) && b.exprs[place_of(b, rhs)].kind is .Int { .. } { return w.expr(b, mut c, rhs, true) }
+    let n = w.expr(b, mut c, rhs, false)
+    let fits = if ty.is_signed() || have.is_signed() { ty.name == have.name } else { have.bits() <= ty.bits() }
+    if fits { n } else { w.cast(mut c, n, have, ty) }
+}
+
+pub fn World.op_assign(w: World, b: bloodclaat.thir.Body, mut c: Cx, op: str, lhs: u64, rhs: u64) -> Out {
+    let plain = if op.ends_with("Assign") { op[..op.len() - 6].clone() } else { op.clone() }
+    let (sign, p) = op_text(plain)
+    let ty: view bloodclaat.thir.Ty = b.exprs[lhs].ty
+    if p == 0 { return c.problem("operator $op") }
+    if ty.is_int() && plain is "Add" | "Sub" | "Mul" | "Shl" | "Shr" { c.wraps = true }
+    let l = w.expr(b, mut c, lhs, true)
+    let r = if plain is "Shl" | "Shr" { w.shift_count(b, mut c, ty, rhs) } else { w.expr(b, mut c, rhs, is_open(b, rhs)) }
+    Out { pre: r.pre.clone(), s: "${l.s} $sign= ${r.s}", p: 0 }
+}
+
+/// `x as T`.
+pub fn World.cast(w: World, mut c: Cx, a: Out, from: bloodclaat.thir.Ty, to: bloodclaat.thir.Ty) -> Out {
+    if from.kind != .Prim || to.kind != .Prim { return c.problem("cast from ${from.name} to ${to.name}") }
+    let have = w.ty(mut c, from)
+    let want = w.ty(mut c, to)
+    if have == want { return a.clone() }
+    if have == "bool" {
+        let bit = "${c.rt(w, "bit")}(${a.flat()})"
+        return atom(if want == "u32" { bit } else { "$bit.to_$want()" })
+    }
+    atom("${a.under(ATOM)}.to_$want()")
+}
+
+pub fn World.field(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, variant: u64, index: u64) -> Out {
+    let ty: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
+    let o = w.expr(b, mut c, of, false)
+    if ty.kind == .Tuple { return atom("${o.under(ATOM)}.$index") }
+    let i = if ty.kind == .Adt { w.type_def(ty.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || variant != 0 || w.krate.types[i].is_enum || index >= w.krate.types[i].variants[0].fields.len() { return c.problem("field of ${ty.name}") }
+    atom("${o.under(ATOM)}.${field_name(w.krate.types[i].variants[0], index)}")
+}
+
+/// A tuple struct's fields are called `f0`, `f1`...
+pub fn field_name(v: bloodclaat.krate.Variant, i: u64) -> str { if v.shape == .Tuple { "f$i" } else { ident(v.fields[i].name) } }
+
+pub fn World.construct(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, variant: u64, fields: Vec<bloodclaat.thir.FieldInit>, base: u64, typed: bool) -> Out {
+    let known = std_variant(path, variant)
+    if known.len() > 0 {
+        let head = if typed { ".$known" } else if path == "std::FpCategory" { "${c.rt(w, "FpCategory")}.$known" } else { "${path[5..]}.$known" }
+        if fields.len() == 0 { return atom(head) }
+        return atom("$head(${w.value(b, mut c, fields[0].value, typed).flat()})")
+    }
+    if path == "std::Range" { return c.problem("range used as a value") }
+    let i = w.type_def(path)
+    if i == bloodclaat.thir.NONE { return c.problem("value of type $path") }
+    let name = c.spell(w.krate.types[i].module, w.krate.types[i].name)
+    if variant >= w.krate.types[i].variants.len() { return c.problem("value of type $path") }
+    let v = w.krate.types[i].variants[variant].clone()
+    let head = if !w.krate.types[i].is_enum { name } else if typed { ".${v.name}" } else { "$name.${v.name}" }
+    let parts: Vec<str> = []
+    if v.shape == .Unit { return atom(if w.krate.types[i].is_enum { head } else { "$head {}" }) }
+    let named = v.shape == .Named || !w.krate.types[i].is_enum
+    let many = false
+    let pre = ""
+    for f in fields {
+        let o = w.value(b, mut c, f.value, true)
+        let s = o.flat()
+        if !named {
+            parts.push(s)
+            continue
+        }
+        let field = field_name(v, f.field)
+        parts.push(if s == field { field } else { "$field: $s" })
+    }
+    if base != bloodclaat.thir.NONE { parts.push("..${w.value(b, mut c, base, true).flat()}") }
+    let line = std.text.join(parts, ", ")
+    if line.len() > 150 || line.contains("\n") { many = true }
+    if !named { return atom("$head($line)") }
+    Out { pre, s: if many { "$head {\n${std.text.join(parts, ",\n")},\n}" } else { "$head { $line }" }, p: ATOM }
+}
+
+/// An array keeps the line breaks and the comments its source had.
+pub fn World.array(w: World, b: bloodclaat.thir.Body, mut c: Cx, items: Vec<u64>, typed: bool) -> Out {
+    let parts: Vec<str> = []
+    let split = false
+    let noted = false
+    let last: u64 = 0
+    for i in 0..items.len() {
+        parts.push(w.value(b, mut c, items[i], typed || i > 0).flat())
+        let l: view bloodclaat.thir.Loc = b.exprs[items[i]].loc
+        if !l.expanded {
+            if last != 0 && l.line != last { split = true }
+            if tail_comment(w.line(l.file, l.line)).len() > 0 { noted = true }
+            last = l.line
+        }
+    }
+    if !split { return atom(if parts.len() > 12 { "[\n${bloodclaat.layout.fill(parts, ",", 110)},\n]" } else { "[${std.text.join(parts, ", ")}]" }) }
+    if !noted { return atom("[\n${bloodclaat.layout.fill(parts, ",", 110)},\n]") }
+    let s = "[\n"
+    for i in 0..items.len() {
+        let l: view bloodclaat.thir.Loc = b.exprs[items[i]].loc
+        let note = tail_comment(w.line(l.file, l.line))
+        s.push(if note.len() > 0 { "${parts[i]}, $note\n" } else { "${parts[i]},\n" })
+    }
+    s.push("]")
+    atom(s)
+}
+
+priv fn tail_comment(line: str) -> str {
+    let at = line.find("// ") ?? return ""
+    if line[..at].contains("\"") { "" } else { line[at..].trim() }
+}
+
+/// A named constant.
+pub fn World.named(w: World, mut c: Cx, path: str, ty: bloodclaat.thir.Ty) -> Out {
+    if w.const_at.lookup(path) is .Some(i) {
+        let d: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+        return atom(c.spell(d.module, const_name(d)))
+    }
+    let name = path[(path.rfind("::") ?? 0) + 2..].clone()
+    if path.starts_with("core::") || path.starts_with("std::") {
+        if name is "MAX" | "MIN" && ty.is_int() || ty.is_float() && name is "MAX" | "MIN" | "MIN_POSITIVE" | "EPSILON" | "INFINITY" | "NEG_INFINITY" | "NAN" | "PI" | "TAU" | "E" {
+            return atom("std.${w.ty(mut c, ty)}.$name")
+        }
+    }
+    c.problem("constant $path")
+}
+
+pub fn const_name(d: bloodclaat.krate.ConstDef) -> str {
+    if d.owner.len() == 0 { ident(d.name) } else { "${d.owner[(d.owner.rfind("::") ?? 0) + 2..]}.${d.name}" }
+}

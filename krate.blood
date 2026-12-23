@@ -1,0 +1,400 @@
+/// A crate's items, read from rustdoc's JSON: everything a typed body leaves out.
+namespace bloodclaat.krate
+
+pub struct Krate {
+    pub name: str
+    pub modules: Vec<Module>
+    pub types: Vec<TypeDef>
+    pub fns: Vec<FnDef>
+    pub consts: Vec<ConstDef>
+    /// Type path to its place in `types`.
+    pub type_at: Map<str, u64>
+}
+
+pub struct Module {
+    pub path: str
+    pub docs: str
+}
+
+pub struct Field {
+    pub name: str
+    pub ty: bloodclaat.thir.Ty
+    pub docs: str
+    pub public: bool
+}
+
+@derive(Copy, Eq)
+pub enum Shape {
+    Unit
+    Tuple
+    Named
+}
+
+pub struct Variant {
+    pub name: str
+    pub docs: str
+    pub shape: Shape
+    pub fields: Vec<Field>
+}
+
+/// A struct is a type with one variant and `is_enum` false.
+pub struct TypeDef {
+    pub path: str
+    pub module: str
+    pub name: str
+    pub docs: str
+    pub public: bool
+    pub is_enum: bool
+    pub generic: bool
+    pub variants: Vec<Variant>
+    /// Traits with a derived implementation.
+    pub derives: Vec<str>
+    pub at: Where
+}
+
+pub struct Where {
+    pub file: str
+    pub line: u64
+    pub end: u64
+    pub id: u64
+}
+
+pub struct FnDef {
+    pub module: str
+    /// The type this is a method or companion of, as a path.
+    pub owner: str
+    /// The implemented trait's path, when it is a trait's method.
+    pub of_trait: str
+    pub trait_args: Vec<bloodclaat.thir.Ty>
+    pub name: str
+    pub docs: str
+    pub public: bool
+    pub generic: bool
+    pub has_self: bool
+    pub params: Vec<bloodclaat.thir.Ty>
+    pub output: bloodclaat.thir.Ty
+    pub at: Where
+}
+
+pub struct ConstDef {
+    pub module: str
+    pub owner: str
+    pub name: str
+    pub docs: str
+    pub public: bool
+    pub ty: bloodclaat.thir.Ty
+    pub at: Where
+}
+
+/// The JSON's items by id, full paths by id, and what each type alias stands for.
+struct Index {
+    items: Map<str, u64>
+    paths: Map<str, str>
+    aliases: Map<str, bloodclaat.thir.Ty>
+}
+
+pub fn Krate.read(name: str, json: str) -> Krate fails { std.json.Bad } {
+    let root = std.json.Value.parse(json)?
+    let k = Krate { name: name.clone(), modules: [], types: [], fns: [], consts: [], type_at: Map.new() }
+    let x = Index { items: Map.new(), paths: Map.new(), aliases: Map.new() }
+    let .Some(list) = root.get_view("index") else { return k }
+    read_index(root, list, mut x)
+    walk_module(list, num(root, "root"), name, mut k, x)
+    for i in 0..k.types.len() { k.type_at.insert(k.types[i].path.clone(), i) }
+    k.fns.sort_by { a, b => a.at.line.cmp(b.at.line).then(a.at.id.cmp(b.at.id)) }
+    k
+}
+
+priv fn read_index(root: std.json.Value, list: std.json.Value, mut x: Index) {
+    if list is .Object { keys, .. } { for i in 0..keys.len() { x.items.insert(keys.get(i).clone(), i) } }
+    if root.get_view("paths") is .Some(paths) {
+        if paths is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let .Some(parts) = values.get(i).get_view("path") else { continue }
+                let path = ""
+                for n in 0..parts.len() {
+                    if n > 0 { path.push("::") }
+                    path.push(text_at(parts, n))
+                }
+                x.paths.insert(keys.get(i).clone(), bloodclaat.thir.std_path(path))
+            }
+        }
+    }
+    // Twice, so an alias of an alias resolves whichever comes first.
+    for _ in 0..2 {
+        if list is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let .Some(inner) = values.get(i).get_view("inner") else { continue }
+                let .Some(alias) = inner.get_view("type_alias") else { continue }
+                let ty = ty_under(alias, "type", x)
+                x.aliases.insert(keys.get(i).clone(), ty)
+            }
+        }
+    }
+}
+
+priv fn entry(list: std.json.Value, at: u64) -> view std.json.Value {
+    match list {
+        .Object { values, .. } => values.get(at),
+        _ => list,
+    }
+}
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    let .Some(s) = v.get_view(key) else { return "" }
+    let .Some(t) = s.as_str() else { return "" }
+    t
+}
+
+priv fn text_at(v: std.json.Value, i: u64) -> str {
+    let .Some(s) = v.at_view(i) else { return "" }
+    let .Some(t) = s.as_str() else { return "" }
+    t
+}
+
+/// A numeric id as the text the JSON uses for keys.
+priv fn num(v: std.json.Value, key: str) -> str {
+    let .Some(s) = v.get_view(key) else { return "" }
+    let .Some(n) = s.as_u64() else { return "" }
+    "$n"
+}
+
+priv fn num_at(v: std.json.Value, i: u64) -> str {
+    let .Some(s) = v.at_view(i) else { return "" }
+    let .Some(n) = s.as_u64() else { return "" }
+    "$n"
+}
+
+priv fn where_of(it: std.json.Value) -> Where {
+    let id = std.text.parse_u64(num(it, "id")) ?? 0
+    let .Some(span) = it.get_view("span") else { return Where { file: "", line: 0, end: 0, id } }
+    let line: u64 = 0
+    let end: u64 = 0
+    if span.get_view("begin") is .Some(b) { line = std.text.parse_u64(num_at(b, 0)) ?? 0 }
+    if span.get_view("end") is .Some(b) { end = std.text.parse_u64(num_at(b, 0)) ?? 0 }
+    Where { file: text(span, "filename"), line, end, id }
+}
+
+priv fn is_public(it: std.json.Value) -> bool {
+    let v = text(it, "visibility")
+    v != "default" && v != ""  || it.get_view("visibility") is .Some(o) && o.is_object()
+}
+
+priv fn generic(inner: std.json.Value) -> bool {
+    let .Some(g) = inner.get_view("generics") else { return false }
+    let .Some(ps) = g.get_view("params") else { return false }
+    for i in 0..ps.len() {
+        if ps.at_view(i) is .Some(p) {
+            if p.get_view("kind") is .Some(kind) {
+                if kind.get_view("lifetime") is .None { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Visits every item of module `id`, whose path is `path`.
+priv fn walk_module(list: std.json.Value, id: str, path: str, mut k: Krate, x: Index) {
+    let .Some(at) = x.items.lookup(id) else { return }
+    let it = entry(list, at)
+    k.modules.push(Module { path: path.clone(), docs: text(it, "docs") })
+    let .Some(inner) = it.get_view("inner") else { return }
+    let .Some(m) = inner.get_view("module") else { return }
+    let .Some(kids) = m.get_view("items") else { return }
+    for i in 0..kids.len() { walk(list, num_at(kids, i), path, mut k, x) }
+}
+
+/// Visits item `id`, which lives in `module`.
+priv fn walk(list: std.json.Value, id: str, module: str, mut k: Krate, x: Index) {
+    let items: view Map<str, u64> = x.items
+    let .Some(at) = items.lookup(id) else { return }
+    let it = entry(list, at)
+    if num(it, "crate_id") != "0" { return }
+    let .Some(inner) = it.get_view("inner") else { return }
+    let name = text(it, "name")
+    if inner.get_view("module") is .Some(_) {
+        walk_module(list, id, "$module::$name", mut k, x)
+        return
+    }
+    if inner.get_view("struct") is .Some(s) {
+        let fields: Vec<Field> = []
+        let shape: Shape = .Unit
+        if s.get_view("kind") is .Some(kind) {
+            if kind.get_view("plain") is .Some(p) {
+                shape = .Named
+                if p.get_view("fields") is .Some(ids) { fields = read_fields(list, items, ids, x) }
+            } else if kind.get_view("tuple") is .Some(ids) {
+                shape = .Tuple
+                fields = read_fields(list, items, ids, x)
+            }
+        }
+        let v: Variant = Variant { name: name.clone(), docs: "", shape, fields }
+        push_type(list, items, it, s, module, false, [v], mut k, x)
+        return
+    }
+    if inner.get_view("enum") is .Some(e) {
+        let variants: Vec<Variant> = []
+        if e.get_view("variants") is .Some(ids) {
+            for i in 0..ids.len() {
+                let .Some(vat) = items.lookup(num_at(ids, i)) else { continue }
+                variants.push(read_variant(list, items, entry(list, vat), x))
+            }
+        }
+        push_type(list, items, it, e, module, true, move variants, mut k, x)
+        return
+    }
+    if inner.get_view("function") is .Some(f) {
+        k.fns.push(read_fn(it, f, module, "", "", [], x))
+        return
+    }
+    if inner.get_view("constant") is .Some(c) {
+        k.consts.push(ConstDef { module: module.clone(), owner: "", name, docs: text(it, "docs"), public: is_public(it), ty: ty_under(c, "type", x), at: where_of(it) })
+    }
+}
+
+priv fn read_fields(list: std.json.Value, items: Map<str, u64>, ids: std.json.Value, x: Index) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for i in 0..ids.len() {
+        let .Some(at) = items.lookup(num_at(ids, i)) else { continue }
+        let it = entry(list, at)
+        let .Some(inner) = it.get_view("inner") else { continue }
+        out.push(Field { name: text(it, "name"), ty: ty_under(inner, "struct_field", x), docs: text(it, "docs"), public: is_public(it) })
+    }
+    out
+}
+
+priv fn read_variant(list: std.json.Value, items: Map<str, u64>, it: std.json.Value, x: Index) -> Variant {
+    let v = Variant { name: text(it, "name"), docs: text(it, "docs"), shape: .Unit, fields: [] }
+    let .Some(inner) = it.get_view("inner") else { return v }
+    let .Some(var) = inner.get_view("variant") else { return v }
+    let .Some(kind) = var.get_view("kind") else { return v }
+    if kind.get_view("tuple") is .Some(ids) {
+        v.shape = .Tuple
+        v.fields = read_fields(list, items, ids, x)
+    } else if kind.get_view("struct") is .Some(s) {
+        v.shape = .Named
+        if s.get_view("fields") is .Some(ids) { v.fields = read_fields(list, items, ids, x) }
+    }
+    v
+}
+
+priv fn push_type(list: std.json.Value, items: Map<str, u64>, it: std.json.Value, def: std.json.Value, module: str, is_enum: bool, move variants: Vec<Variant>, mut k: Krate, x: Index) {
+    let name = text(it, "name")
+    let path = "$module::$name"
+    let derives: Vec<str> = []
+    if def.get_view("impls") is .Some(ids) {
+        for i in 0..ids.len() {
+            let .Some(at) = items.lookup(num_at(ids, i)) else { continue }
+            read_impl(list, items, entry(list, at), path, module, mut derives, mut k, x)
+        }
+    }
+    k.types.push(TypeDef { path, module: module.clone(), name, docs: text(it, "docs"), public: is_public(it), is_enum, generic: generic(def), variants, derives, at: where_of(it) })
+}
+
+priv fn derived(it: std.json.Value) -> bool {
+    let .Some(attrs) = it.get_view("attrs") else { return false }
+    attrs.encode().contains("automatically_derived")
+}
+
+priv fn read_impl(list: std.json.Value, items: Map<str, u64>, it: std.json.Value, owner: str, module: str, mut derives: Vec<str>, mut k: Krate, x: Index) {
+    let .Some(inner) = it.get_view("inner") else { return }
+    let .Some(imp) = inner.get_view("impl") else { return }
+    let at = where_of(it)
+    if at.line == 0 || at.file.starts_with("/rustc/") { return }
+    if imp.get_view("blanket_impl") is .Some(b) && !b.is_null() { return }
+    let of_trait = ""
+    let trait_args: Vec<bloodclaat.thir.Ty> = []
+    if imp.get_view("trait") is .Some(t) && !t.is_null() {
+        let ty = named(t, x)
+        of_trait = ty.name.clone()
+        for a in ty.args { trait_args.push(a.clone()) }
+    }
+    if derived(it) {
+        derives.push(of_trait)
+        return
+    }
+    let .Some(kids) = imp.get_view("items") else { return }
+    for i in 0..kids.len() {
+        let .Some(n) = items.lookup(num_at(kids, i)) else { continue }
+        let m = entry(list, n)
+        let .Some(mi) = m.get_view("inner") else { continue }
+        if mi.get_view("function") is .Some(f) {
+            k.fns.push(read_fn(m, f, module, owner, of_trait, trait_args.clone(), x))
+        } else if mi.get_view("assoc_const") is .Some(c) {
+            k.consts.push(ConstDef { module: module.clone(), owner: owner.clone(), name: text(m, "name"), docs: text(m, "docs"), public: is_public(m), ty: ty_under(c, "type", x), at: where_of(m) })
+        }
+    }
+}
+
+priv fn read_fn(it: std.json.Value, f: std.json.Value, module: str, owner: str, of_trait: str, move trait_args: Vec<bloodclaat.thir.Ty>, x: Index) -> FnDef {
+    let params: Vec<bloodclaat.thir.Ty> = []
+    let has_self = false
+    let output = bloodclaat.thir.Ty { kind: .Tuple }
+    if f.get_view("sig") is .Some(sig) {
+        if sig.get_view("inputs") is .Some(ins) {
+            for i in 0..ins.len() {
+                let .Some(pair) = ins.at_view(i) else { continue }
+                if i == 0 && text_at(pair, 0) == "self" { has_self = true }
+                if pair.at_view(1) is .Some(t) { params.push(ty_of(t, x)) }
+            }
+        }
+        if sig.get_view("output") is .Some(o) && !o.is_null() { output = ty_of(o, x) }
+    }
+    FnDef {
+        module: module.clone(), owner: owner.clone(), of_trait: of_trait.clone(), trait_args, name: text(it, "name"), docs: text(it, "docs"),
+        public: is_public(it) || of_trait.len() > 0, generic: generic(f), has_self, params, output, at: where_of(it),
+    }
+}
+
+priv fn ty_under(v: std.json.Value, key: str, x: Index) -> bloodclaat.thir.Ty {
+    let .Some(t) = v.get_view(key) else { return bloodclaat.thir.Ty { kind: .Other } }
+    ty_of(t, x)
+}
+
+/// A `{ path, id, args }` object, seen through any alias.
+priv fn named(v: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
+    let id = num(v, "id")
+    if x.aliases.lookup(id) is .Some(t) { return t }
+    let path = x.paths.lookup(id) ?? text(v, "path")
+    let args: Vec<bloodclaat.thir.Ty> = []
+    if v.get_view("args") is .Some(a) {
+        if a.get_view("angle_bracketed") is .Some(b) {
+            if b.get_view("args") is .Some(list) {
+                for i in 0..list.len() {
+                    let .Some(one) = list.at_view(i) else { continue }
+                    if one.get_view("type") is .Some(t) { args.push(ty_of(t, x)) }
+                }
+            }
+        }
+    }
+    bloodclaat.thir.Ty { kind: .Adt, name: path, args }
+}
+
+pub fn ty_of(v: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
+    if v.get_view("primitive") is .Some(p) {
+        let .Some(name) = p.as_str() else { return bloodclaat.thir.Ty { kind: .Other } }
+        if name == "str" { return bloodclaat.thir.Ty { kind: .Str } }
+        if name == "never" { return bloodclaat.thir.Ty { kind: .Never } }
+        return bloodclaat.thir.Ty { kind: .Prim, name }
+    }
+    if v.get_view("resolved_path") is .Some(p) { return named(p, x) }
+    if v.get_view("borrowed_ref") is .Some(r) {
+        let unique = r.get_view("is_mutable") is .Some(m) && m.as_bool() is .Some(true)
+        return bloodclaat.thir.Ty { kind: if unique { .RefMut } else { .Ref }, args: [ty_under(r, "type", x)] }
+    }
+    if v.get_view("raw_pointer") is .Some(r) { return bloodclaat.thir.Ty { kind: .Ptr, args: [ty_under(r, "type", x)] } }
+    if v.get_view("slice") is .Some(s) { return bloodclaat.thir.Ty { kind: .Slice, args: [ty_of(s, x)] } }
+    if v.get_view("array") is .Some(a) { return bloodclaat.thir.Ty { kind: .Array, name: text(a, "len"), args: [ty_under(a, "type", x)] } }
+    if v.get_view("tuple") is .Some(t) {
+        let args: Vec<bloodclaat.thir.Ty> = []
+        for i in 0..t.len() { if t.at_view(i) is .Some(e) { args.push(ty_of(e, x)) } }
+        return bloodclaat.thir.Ty { kind: .Tuple, args }
+    }
+    if v.get_view("generic") is .Some(g) {
+        let .Some(name) = g.as_str() else { return bloodclaat.thir.Ty { kind: .Other } }
+        return bloodclaat.thir.Ty { kind: .Param, name }
+    }
+    if v.get_view("function_pointer") is .Some(_) { return bloodclaat.thir.Ty { kind: .FnPtr } }
+    if v.get_view("dyn_trait") is .Some(_) { return bloodclaat.thir.Ty { kind: .Dyn } }
+    bloodclaat.thir.Ty { kind: .Other }
+}

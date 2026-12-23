@@ -1,0 +1,128 @@
+/// `format!`, `panic!` and friends, back from the byte template rustc compiles them to.
+namespace bloodclaat.emit
+
+/// The string literal for format arguments `e`, or an empty string after reporting a problem.
+pub fn World.format(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Out {
+    let lets: Map<u64, u64> = Map.new()
+    let at = open_args(b, e, mut lets)
+    if b.exprs[at].kind is .Text { escaped } { return atom("\"${blood_escapes(escaped)}\"") }
+    let .Call { path, args, .. } = b.exprs[at].kind else { return c.problem("format arguments") }
+    let name = short(path)
+    if name == "core::fmt::from_str" || name == "core::fmt::new_const" {
+        let s = place_of(b, args[0])
+        if b.exprs[s].kind is .Text { escaped } { return atom("\"${blood_escapes(escaped)}\"") }
+        return c.problem("format arguments")
+    }
+    if name != "core::fmt::new" { return c.problem("format arguments from $name") }
+    let .Bytes { bytes } = b.exprs[place_of(b, args[0])].kind else { return c.problem("format template") }
+    let list = args_list(b, args[1], lets)
+    let out = "\""
+    let i: u64 = 0
+    let next: u64 = 0
+    while i < bytes.len() && bytes[i] != 0 {
+        let op = bytes[i]
+        i += 1
+        if op < 128 {
+            out.push(literal(bytes, i, op.to_u64()))
+            i += op.to_u64()
+            continue
+        }
+        if op == 128 {
+            let n = bytes[i].to_u64() | bytes[i + 1].to_u64() << 8
+            out.push(literal(bytes, i + 2, n))
+            i += 2 + n
+            continue
+        }
+        if op < 192 || op >= 208 { return c.problem("format spec") }
+        let flags: u64 = 0
+        let width: u64 = 0
+        if op & 1 != 0 {
+            for n in 0u64..4 { flags |= bytes[i + n].to_u64() << (n * 8) }
+            i += 4
+        }
+        if op & 2 != 0 {
+            width = bytes[i].to_u64() | bytes[i + 1].to_u64() << 8
+            i += 2
+        }
+        if op & 4 != 0 { return c.problem("format precision") }
+        if op & 8 != 0 {
+            next = bytes[i].to_u64() | bytes[i + 1].to_u64() << 8
+            i += 2
+        }
+        if next >= list.len() { return c.problem("format argument") }
+        out.push(w.one_arg(b, mut c, list[next], lets, flags, width))
+        next += 1
+    }
+    out.push("\"")
+    atom(out)
+}
+
+/// Walks through the blocks and `let`s around the arguments.
+priv fn open_args(b: bloodclaat.thir.Body, e: u64, mut lets: Map<u64, u64>) -> u64 {
+    let at = place_of(b, e)
+    if b.exprs[at].kind is .Block { id } {
+        for s in b.blocks[id].stmts {
+            if b.stmts[s].kind is .Let { pat, init, .. } { if pat.kind is .Bind { id: v, .. } { lets.insert(v, init) } }
+        }
+        if b.blocks[id].tail != bloodclaat.thir.NONE { return open_args(b, b.blocks[id].tail, mut lets) }
+    }
+    at
+}
+
+priv fn literal(bytes: Vec<u8>, from: u64, n: u64) -> str {
+    let raw = std.text.from_utf8_lossy(bytes.view_of()[from..from + n])
+    let out = ""
+    for ch in raw.chars() {
+        if ch == '"' { out.push("\\\"") } else if ch == '\\' { out.push("\\\\") } else if ch == '\n' { out.push("\\n") } else if ch == '\t' { out.push("\\t") } else if ch == '$' { out.push("$$") } else { out.push(std.text.from_scalar(ch)) }
+    }
+    out
+}
+
+/// The `Argument::new_*` calls behind the argument slice.
+priv fn args_list(b: bloodclaat.thir.Body, e: u64, lets: Map<u64, u64>) -> Vec<u64> {
+    let at = place_of(b, e)
+    match b.exprs[at].kind {
+        .Var { id } => if lets.lookup(id) is .Some(init) { args_list(b, init, lets) } else { [] },
+        .Array { items } => items.clone(),
+        _ => [],
+    }
+}
+
+pub fn World.one_arg(w: World, b: bloodclaat.thir.Body, mut c: Cx, call: u64, lets: Map<u64, u64>, flags: u64, width: u64) -> str {
+    let .Call { path, args, .. } = b.exprs[place_of(b, call)].kind else { return c.problem("format argument").s }
+    let how = short(path)
+    let at = place_of(b, args[0])
+    if b.exprs[at].kind is .Field { of, index, .. } {
+        if b.exprs[place_of(b, of)].kind is .Var { id } && lets.lookup(id) is .Some(init) {
+            if b.exprs[place_of(b, init)].kind is .Tuple { items } { at = place_of(b, items[index]) }
+        }
+    }
+    let ty: view bloodclaat.thir.Ty = b.exprs[at].ty.peel()
+    let v = w.expr(b, mut c, at, false)
+    if how == "core::fmt::rt::new_lower_hex" || how == "core::fmt::rt::new_upper_hex" {
+        if !ty.is_int() || ty.bits() > 64 { return c.problem("hex format of ${ty.name}").s }
+        let same = if ty.is_signed() { w.cast(mut c, v, ty, bloodclaat.thir.Ty.prim("u${ty.bits()}")) } else { v }
+        let wide = if ty.bits() == 64 { same } else { atom("${same.under(ATOM)}.to_u64()") }
+        let zero = flags >> 24 & 1 == 1
+        return "$${${c.rt(w, "hex")}(${wide.s}, $width, ${flags >> 23 & 1 == 1}, $zero, ${how.ends_with("upper_hex")})}"
+    }
+    if flags != 0 || width != 0 { return c.problem("format spec").s }
+    if how == "core::fmt::rt::new_display" && (ty.kind == .Str || ty.is_std("String") || ty.is_int() && ty.bits() <= 64 || ty.is_prim("bool")) || how == "core::fmt::rt::new_debug" && (ty.is_int() && ty.bits() <= 64 || ty.is_prim("bool")) {
+        return "$${${v.flat()}}"
+    }
+    c.problem("format of ${ty.name}").s
+}
+
+/// `core::num::{impl#8}::wrapping_add` to `core::num::wrapping_add`.
+pub fn short(path: str) -> str {
+    let out = path.clone()
+    while (try out.find("::{impl#")).ok() is .Some(at) {
+        let end = out.find_from("}", at) ?? out.len() - 1
+        out = "${out[..at]}${out[end + 1..]}"
+    }
+    out
+}
+
+test "impl numbers drop out of paths" {
+    assert short("core::num::{impl#8}::wrapping_add") == "core::num::wrapping_add"
+}

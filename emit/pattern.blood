@@ -1,0 +1,222 @@
+/// Patterns.
+namespace bloodclaat.emit
+
+/// The names of a standard enum's variants, in declaration order.
+priv fn std_variant(path: str, i: u64) -> str {
+    match path {
+        "std::Option" => if i == 0 { "None" } else { "Some" },
+        "std::Result" => if i == 0 { "Ok" } else { "Err" },
+        "std::Ordering" => if i == 0 { "Less" } else if i == 1 { "Equal" } else { "Greater" },
+        "std::FpCategory" => match i {
+            0 => "Nan",
+            1 => "Infinite",
+            2 => "Zero",
+            3 => "Subnormal",
+            _ => "Normal",
+        },
+        _ => "",
+    }
+}
+
+/// Text for the constant `hex` of type `ty`, as the source at `loc` spells it if it can be found.
+pub fn World.constant(w: World, mut c: Cx, hex: str, ty: bloodclaat.thir.Ty, loc: bloodclaat.thir.Loc) -> str {
+    let t = ty.peel()
+    let v = parse_hex(hex)
+    if t.is_prim("bool") { return if v == 0 { "false" } else { "true" } }
+    if t.is_prim("char") { return "$v" }
+    if !t.is_int() || t.bits() > 64 { return c.problem("constant pattern of type ${t.name}").s }
+    let seen = w.snippet(loc)
+    if number(seen) is .Some(n) && n == v { return bare_number(seen) }
+    if t.is_signed() {
+        let half: u64 = 1u64 << (t.bits() - 1)
+        if v >= half {
+            let below = if t.bits() == 64 { std.u64.MAX - v } else { half - (v - half) - 1 }
+            return "-${below + 1}"
+        }
+    }
+    if v > 9 && hex_in_source(w, loc) { "0x${lower_hex(v)}" } else { "$v" }
+}
+
+priv fn hex_in_source(w: World, loc: bloodclaat.thir.Loc) -> bool { w.snippet(loc).contains("0x") }
+
+pub fn lower_hex(v: u64) -> str {
+    let out = std.text.Builder.new()
+    let digits: u64 = 1
+    while digits < 16 && v >> (digits * 4) != 0 { digits += 1 }
+    out.push_hex(v, digits, .Lower)
+    out.finish()
+}
+
+priv fn parse_hex(s: str) -> u64 {
+    let v: u64 = 0
+    for i in 2..s.len() { v = v << 4 | digit(s.byte(i)) }
+    v
+}
+
+priv fn digit(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u64() + 10 }
+    99
+}
+
+/// A Rust integer literal without its type suffix.
+pub fn bare_number(s: str) -> str {
+    for t in ["usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8"] {
+        if s.ends_with(t) {
+            let cut = s[..s.len() - t.len()].clone()
+            return if cut.ends_with("_") { cut[..cut.len() - 1].clone() } else { cut }
+        }
+    }
+    s.clone()
+}
+
+/// The value of a Rust integer literal.
+pub fn number(s: str) -> Option<u64> {
+    let t = bare_number(s)
+    if t.len() == 0 { return .None }
+    let base: u64 = if t.starts_with("0x") { 16 } else if t.starts_with("0b") { 2 } else if t.starts_with("0o") { return .None } else { 10 }
+    let v: u64 = 0
+    for i in (if base == 10 { 0u64 } else { 2u64 })..t.len() {
+        if t.byte(i) == '_' { continue }
+        let d = digit(t.byte(i))
+        if d >= base { return .None }
+        v = v.wrapping_mul(base).wrapping_add(d)
+    }
+    .Some(v)
+}
+
+/// Whether `p` needs a guard because Blood has no range patterns.
+pub fn has_range(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Range { .. } => true,
+        .Or { pats } => {
+            for q in pats { if has_range(q) { return true } }
+            false
+        }
+        .Deref { sub } => has_range(sub[0]),
+        _ => false,
+    }
+}
+
+/// A test of the scalar `s` against `p`, as a condition.
+pub fn World.test(w: World, mut c: Cx, s: Out, p: bloodclaat.thir.Pat) -> Out {
+    match p.kind {
+        .Deref { sub } => w.test(mut c, s, sub[0]),
+        .Range { lo, hi, inclusive } => {
+            let v = s.under(12)
+            let low = parse_hex(lo)
+            let signed = p.ty.peel().is_signed()
+            let parts: Vec<str> = []
+            if lo.len() > 0 && (signed || low != 0) { parts.push("$v >= ${w.end(mut c, lo, p, true)}") }
+            if hi.len() > 0 { parts.push("$v ${if inclusive { "<=" } else { "<" }} ${w.end(mut c, hi, p, false)}") }
+            if parts.len() == 0 { return atom("true") }
+            bind(std.text.join(parts, " && "), if parts.len() == 1 { 11 } else { 8 })
+        }
+        .Or { pats } => {
+            let plain: Vec<str> = []
+            let parts: Vec<str> = []
+            for q in pats { if has_range(q) { parts.push(w.test(mut c, s, q).under(8)) } else { plain.push(w.pat(mut c, q)) } }
+            if plain.len() > 0 { parts.push("${s.under(10)} is ${bloodclaat.layout.fill(plain, " | ", 110)}") }
+            bind(std.text.join(parts, " || "), if parts.len() == 1 { 9 } else { 7 })
+        }
+        .Wild => atom("true"),
+        _ => bind("${s.under(10)} is ${w.pat(mut c, p)}", 9),
+    }
+}
+
+/// One end of a range, in the base the source used.
+pub fn World.end(w: World, mut c: Cx, hex: str, p: bloodclaat.thir.Pat, first: bool) -> str {
+    let seen = w.snippet(p.loc)
+    let v = parse_hex(hex)
+    if (try seen.find("..")).ok() is .Some(at) {
+        let half = seen[..at].clone()
+        if !first {
+            let rest = seen[at + 2..].clone()
+            half = bloodclaat.layout.swap(rest, "=", "")
+        }
+        let side = half.trim()
+        if number(side) is .Some(n) && n == v { return bare_number(side) }
+    }
+    w.constant(mut c, hex, p.ty, p.loc)
+}
+
+/// The Blood pattern for `p`; declares the locals it binds.
+pub fn World.pat(w: World, mut c: Cx, p: bloodclaat.thir.Pat) -> str {
+    match p.kind {
+        .Wild => "_",
+        .Deref { sub } => w.pat(mut c, sub[0]),
+        .Bind { name, id, by_ref, mutable, sub } => {
+            if sub.len() > 0 { return c.problem("`name @ pattern`").s }
+            if by_ref && mutable { return c.problem("`ref mut` binding").s }
+            c.declare(id, name, p.ty)
+        }
+        .Const { hex } => w.constant(mut c, hex, p.ty, p.loc),
+        .Text { escaped } => "\"$escaped\"",
+        .Or { pats } => {
+            let parts: Vec<str> = []
+            for q in pats { parts.push(w.pat(mut c, q)) }
+            bloodclaat.layout.fill(parts, " | ", 110)
+        }
+        .Range { .. } => c.problem("range inside a larger pattern").s,
+        .Variant { path, index, subs, fields } => w.variant_pat(mut c, path, index, subs, fields),
+        .Leaf { subs, fields } => w.leaf_pat(mut c, p, subs, fields),
+        .Unknown { name } => {
+            let seen = w.snippet(p.loc)
+            if name == "string constant" && seen.starts_with("\"") { return seen }
+            c.problem("pattern: $name").s
+        }
+    }
+}
+
+pub fn World.variant_pat(w: World, mut c: Cx, path: str, index: u64, subs: Vec<bloodclaat.thir.Pat>, fields: Vec<u64>) -> str {
+    let known = std_variant(path, index)
+    if known.len() > 0 {
+        if subs.len() == 0 { return if path is "std::Option" && index == 0 || path is "std::Ordering" | "std::FpCategory" { ".$known" } else { ".$known(_)" } }
+        return ".$known(${w.pat(mut c, subs[0])})"
+    }
+    let t = w.type_def(path)
+    if t == bloodclaat.thir.NONE || index >= w.krate.types[t].variants.len() { return c.problem("pattern on $path").s }
+    let v = w.krate.types[t].variants[index].clone()
+    match v.shape {
+        .Unit => ".${v.name}",
+        .Tuple => ".${v.name}(${std.text.join(w.positional(mut c, v.fields.len(), subs, fields), ", ")})",
+        .Named => ".${v.name} ${w.braced(mut c, v, subs, fields)}",
+    }
+}
+
+pub fn World.positional(w: World, mut c: Cx, count: u64, subs: Vec<bloodclaat.thir.Pat>, fields: Vec<u64>) -> Vec<str> {
+    let parts = Vec.filled<str>(count, "_")
+    for i in 0..subs.len() { if fields[i] < count { parts[fields[i]] = w.pat(mut c, subs[i]) } }
+    parts
+}
+
+pub fn World.braced(w: World, mut c: Cx, v: bloodclaat.krate.Variant, subs: Vec<bloodclaat.thir.Pat>, fields: Vec<u64>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..subs.len() {
+        let name = ident(v.fields[fields[i]].name)
+        let sub = w.pat(mut c, subs[i])
+        parts.push(if sub == name { name } else { "$name: $sub" })
+    }
+    if subs.len() < v.fields.len() { parts.push("..") }
+    "{ ${std.text.join(parts, ", ")} }"
+}
+
+pub fn World.leaf_pat(w: World, mut c: Cx, p: bloodclaat.thir.Pat, subs: Vec<bloodclaat.thir.Pat>, fields: Vec<u64>) -> str {
+    let t = p.ty.peel()
+    if t.kind == .Tuple { return "(${std.text.join(w.positional(mut c, t.args.len(), subs, fields), ", ")})" }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE { return c.problem("pattern on ${t.name}").s }
+    let d = w.krate.types[i].variants[0].clone()
+    let name = c.spell(w.krate.types[i].module, w.krate.types[i].name)
+    if d.shape == .Tuple { return c.problem("tuple struct pattern").s }
+    "$name ${w.braced(mut c, d, subs, fields)}"
+}
+
+test "integer literals read back" {
+    assert number("0x7f_ffu32") == .Some(0x7fff)
+    assert number("0b10") == .Some(2)
+    assert number("name") is .None
+    assert bare_number("12_usize") == "12" && bare_number("0xffu8") == "0xff"
+    assert lower_hex(0x1f) == "1f"
+}

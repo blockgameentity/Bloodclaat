@@ -1,0 +1,301 @@
+/// Turns typed Rust bodies into Blood source.
+namespace bloodclaat.emit
+
+/// Everything fixed about the crate being translated.
+pub struct World {
+    pub krate: bloodclaat.krate.Krate
+    pub dump: bloodclaat.thir.Dump
+    /// Source files by the path rustc prints, split into lines.
+    pub sources: Map<str, Vec<str>>
+    /// Body path to its place in `krate.fns`.
+    pub fn_at: Map<str, u64>
+    /// Body path to its place in `krate.consts`.
+    pub const_at: Map<str, u64>
+    /// Enum path to the variant its derived `Default` picks.
+    pub defaults: Map<str, u64>
+}
+
+/// Something the translator does not handle yet.
+pub struct Problem {
+    pub what: str
+    pub file: str
+    pub line: u64
+    pub item: str
+}
+
+/// A generated expression. `pre` holds lines that must run first; `p` is how tightly `s` binds.
+pub struct Out {
+    pub pre: str
+    pub s: str
+    pub p: u64
+}
+
+pub const ATOM: u64 = 20
+
+/// A closure that became a function: its name, and the variables it closed over.
+struct Lifted {
+    name: str
+    captures: Vec<u64>
+    muts: Vec<bool>
+}
+
+/// The state of one function's translation.
+pub struct Cx {
+    pub module: str
+    pub item: str
+    /// How each Rust local is spelled now. An alias spells out the place it borrows.
+    pub names: Map<u64, str>
+    pub rust_names: Map<u64, str>
+    pub tys: Map<u64, bloodclaat.thir.Ty>
+    /// First words of live aliases: a new local must not take one of these names.
+    pub roots: Set<str>
+    pub closures: Map<u64, u64>
+    pub lifted: Vec<Lifted>
+    pub lifted_text: Vec<str>
+    pub loops: Vec<u64>
+    pub hints: Map<str, str>
+    pub counter: u64
+    pub wraps: bool
+    pub problems: Vec<Problem>
+    /// Items used from other modules, which must therefore be public.
+    pub uses: Set<str>
+    pub loc: bloodclaat.thir.Loc
+    /// Lines whose comments are already out.
+    pub noted: Set<u64>
+    /// Comments waiting for the statement they belong to.
+    pub pending: str
+}
+
+pub fn Cx.new(module: str, item: str) -> Cx {
+    Cx {
+        module: module.clone(), item: item.clone(), names: Map.new(), rust_names: Map.new(), tys: Map.new(), roots: Set.new(),
+        closures: Map.new(), lifted: [], lifted_text: [], loops: [], hints: Map.new(), counter: 0, wraps: false, problems: [],
+        uses: Set.new(), loc: bloodclaat.thir.no_loc(), noted: Set.new(), pending: "",
+    }
+}
+
+pub fn Cx.problem(mut c: Cx, what: str) -> Out {
+    c.problems.push(Problem { what: what.clone(), file: c.loc.file.clone(), line: c.loc.line, item: c.item.clone() })
+    atom("UNSUPPORTED")
+}
+
+pub fn atom(s: str) -> Out { Out { pre: "", s: s.clone(), p: ATOM } }
+
+pub fn bind(s: str, p: u64) -> Out { Out { pre: "", s: s.clone(), p } }
+
+/// `o` as an operand of something that binds at `p`.
+pub fn Out.under(o: Out, p: u64) -> str { if o.p < p { "(${o.flat()})" } else { o.flat() } }
+
+/// `o` as a single expression, its leading lines wrapped in a block.
+pub fn Out.flat(o: Out) -> str { if o.pre.len() == 0 { o.s.clone() } else { "{\n${o.pre}${o.s}\n}" } }
+
+/// `victory::op::Op` to `victory.op.Op`.
+pub fn dotted(path: str) -> str { path.replace("::", ".") }
+
+const KEYWORDS: [str; 44] = [
+    "all", "assert", "break", "bundle", "catch", "const", "continue", "defer", "else", "ensures", "enum", "errdefer", "extern",
+    "fail", "fails", "false", "fn", "for", "fork", "if", "impl", "in", "is", "layer", "let", "linear", "loop", "match", "move", "mut",
+    "namespace", "needs", "provide", "race", "recur", "region", "requires", "return", "scope", "service", "struct", "test", "trait", "try",
+]
+
+/// A Rust name as a Blood one.
+pub fn ident(name: str) -> str {
+    if name == "self" { return "this" }
+    for k in KEYWORDS { if k == name { return "r#$name" } }
+    if name is "true" | "type" | "view" | "where" | "while" | "dyn" { return "r#$name" }
+    name.clone()
+}
+
+/// A path from inside `module`: siblings go by their short name, everything else in full.
+pub fn Cx.spell(mut c: Cx, module: str, name: str) -> str {
+    if module == c.module { return name.clone() }
+    c.uses.insert("$module::$name")
+    "${dotted(module)}.$name"
+}
+
+pub fn Cx.rt(c: Cx, w: World, name: str) -> str {
+    let _ = c
+    "${w.krate.name}.rt.$name"
+}
+
+/// A name no other local has.
+pub fn Cx.fresh(mut c: Cx, base: str) -> str {
+    c.counter += 1
+    "${base}_${c.counter}"
+}
+
+/// Gives local `id` a name of its own and answers it.
+pub fn Cx.declare(mut c: Cx, id: u64, name: str, ty: bloodclaat.thir.Ty) -> str {
+    let own = ident(name)
+    if c.roots.contains(own) { own = c.fresh(name) }
+    c.names.insert(id, own.clone())
+    c.rust_names.insert(id, name.clone())
+    c.tys.insert(id, ty.clone())
+    own
+}
+
+/// Makes local `id` another spelling of `place`.
+pub fn Cx.alias(mut c: Cx, id: u64, name: str, place: str, ty: bloodclaat.thir.Ty) {
+    c.names.insert(id, place.clone())
+    c.rust_names.insert(id, name.clone())
+    c.tys.insert(id, ty.clone())
+    c.keep(place)
+}
+
+/// Stops later locals from shadowing any word of `place`.
+pub fn Cx.keep(mut c: Cx, place: str) {
+    let word = ""
+    for i in 0..=place.len() {
+        let b: u8 = if i < place.len() { place.byte(i) } else { ' ' }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' {
+            word.push_ascii(b)
+        } else {
+            if word.len() > 0 { c.roots.insert(word) }
+            word = ""
+            if b == '.' && i > 0 { return }
+        }
+    }
+}
+
+/// The type `path` names here: rustc prints local paths without the crate.
+pub fn World.type_def(w: World, path: str) -> u64 {
+    if w.krate.type_at.lookup(path) is .Some(i) { return i }
+    w.krate.type_at.lookup("${w.krate.name}::$path") ?? bloodclaat.thir.NONE
+}
+
+/// Whether Rust copies `t`.
+pub fn World.rust_copy(w: World, t: bloodclaat.thir.Ty) -> bool {
+    match t.kind {
+        .Prim | .Ref | .Ptr | .Never | .FnPtr | .FnDef => true,
+        .Array | .Tuple => {
+            for a in t.args { if !w.rust_copy(a) { return false } }
+            true
+        }
+        .Adt => {
+            if t.is_std("Option") || t.is_std("Result") {
+                for a in t.args { if !w.rust_copy(a) { return false } }
+                return true
+            }
+            if t.name is "std::Ordering" | "std::FpCategory" { return true }
+            let i = w.type_def(t.name)
+            i != bloodclaat.thir.NONE && w.krate.types[i].derives.contains("std::Copy")
+        }
+        _ => false,
+    }
+}
+
+/// Whether Blood copies the translated `t`. Text never copies there.
+pub fn World.copies(w: World, t: bloodclaat.thir.Ty) -> bool {
+    match t.kind {
+        .Prim | .Never => true,
+        .Ref => t.args.len() == 1 && w.copies(t.args[0]),
+        .Array | .Tuple => {
+            for a in t.args { if !w.copies(a) { return false } }
+            true
+        }
+        .Adt => {
+            if t.is_std("Option") || t.is_std("Result") {
+                for a in t.args { if !w.copies(a) { return false } }
+                return true
+            }
+            if t.name is "std::Ordering" | "std::FpCategory" { return true }
+            let i = w.type_def(t.name)
+            i != bloodclaat.thir.NONE && w.type_copies(i)
+        }
+        _ => false,
+    }
+}
+
+pub fn World.type_copies(w: World, i: u64) -> bool {
+    let d = w.krate.types[i]
+    if !d.derives.contains("std::Copy") { return false }
+    for v in d.variants { for f in v.fields { if !w.copies(f.ty) { return false } } }
+    true
+}
+
+/// The Blood spelling of `t`.
+pub fn World.ty(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> str {
+    match t.kind {
+        .Prim => match t.name {
+            "usize" => "u64",
+            "isize" => "i64",
+            "char" => "u32",
+            "u128" | "i128" | "f16" | "f128" => c.problem("type ${t.name}").s,
+            _ => t.name.clone(),
+        },
+        .Str => "str",
+        .Ref | .RefMut => if w.copies(t.args[0]) || t.args[0].kind == .Str || t.args[0].kind == .Slice { w.ty(mut c, t.args[0]) } else { "view ${w.ty(mut c, t.args[0])}" },
+        .Slice => "[${w.ty(mut c, t.args[0])}]",
+        .Array => "[${w.ty(mut c, t.args[0])}; ${t.name}]",
+        .Tuple => {
+            let parts: Vec<str> = []
+            for a in t.args { parts.push(w.ty(mut c, a)) }
+            "(${std.text.join(parts, ", ")})"
+        }
+        .Adt => {
+            let name = match t.name {
+                "std::Option" => "Option",
+                "std::Result" => "Result",
+                "std::Vec" => "Vec",
+                "std::Box" => "Box",
+                "std::String" => return "str",
+                "std::Ordering" => return "Ordering",
+                "std::FpCategory" => return c.rt(w, "FpCategory"),
+                "std::HashMap" | "std::BTreeMap" => "Map",
+                "std::HashSet" => "Set",
+                _ => {
+                    let i = w.type_def(t.name)
+                    if i == bloodclaat.thir.NONE { return c.problem("type ${t.name}").s }
+                    c.spell(w.krate.types[i].module, w.krate.types[i].name)
+                }
+            }
+            let parts: Vec<str> = []
+            for a in t.args { if a.name != "std::Global" { parts.push(w.ty(mut c, a)) } }
+            if parts.len() == 0 { name } else { "$name<${std.text.join(parts, ", ")}>" }
+        }
+        .Never => "()",
+        .Param => t.name.clone(),
+        .Ptr | .Closure | .FnDef | .FnPtr | .Dyn | .Other => c.problem("type kind ${kind_name(t.kind)} ${t.name}").s,
+    }
+}
+
+priv fn kind_name(k: bloodclaat.thir.TyKind) -> str {
+    match k {
+        .Ptr => "raw pointer",
+        .Closure => "closure",
+        .FnDef => "function item",
+        .FnPtr => "function pointer",
+        .Dyn => "dyn",
+        _ => "unknown",
+    }
+}
+
+/// The source text of `l`, when it sits on one line and no macro made it.
+pub fn World.snippet(w: World, l: bloodclaat.thir.Loc) -> str {
+    if l.expanded || l.line != l.end_line { return "" }
+    let line = w.line(l.file, l.line)
+    if l.end_col < 1 || l.end_col - 1 > line.len() || l.col < 1 || l.col > l.end_col { return "" }
+    if !line.is_char_boundary(l.col - 1) || !line.is_char_boundary(l.end_col - 1) { return "" }
+    line[l.col - 1..l.end_col - 1].clone()
+}
+
+/// Line `n` of `file`, counting from one.
+pub fn World.line(w: World, file: str, n: u64) -> str {
+    let .Some(lines) = w.sources.get_view(file) else { return "" }
+    if n == 0 || n > lines.len() { "" } else { lines[n - 1].clone() }
+}
+
+/// The `//` comment lines right above `l`, the first time it is asked.
+pub fn World.comments(w: World, mut c: Cx, l: bloodclaat.thir.Loc) -> str {
+    if l.line == 0 || !c.noted.insert(l.line) { return "" }
+    let from = l.line
+    while from > 1 && is_comment(w.line(l.file, from - 1)) { from -= 1 }
+    let out = ""
+    for n in from..l.line { out.push("${w.line(l.file, n).trim()}\n") }
+    out
+}
+
+priv fn is_comment(line: str) -> bool {
+    let t = line.trim()
+    t.starts_with("//") && !t.starts_with("///") && !t.starts_with("//!")
+}

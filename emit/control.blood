@@ -1,0 +1,259 @@
+/// Blocks, statements, branches and loops.
+namespace bloodclaat.emit
+
+/// The lines of block `id`, its tail value last.
+pub fn World.block(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, typed: bool) -> str {
+    let blk: view bloodclaat.thir.Block = b.blocks[id]
+    if blk.labelled { return c.problem("labelled block").s }
+    let out = ""
+    for i in 0..blk.stmts.len() {
+        let s: view bloodclaat.thir.Stmt = b.stmts[blk.stmts[i]]
+        // A last statement that never returns stands where the value would.
+        let ends = i + 1 == blk.stmts.len() && blk.tail == bloodclaat.thir.NONE && s.kind is .Eval { expr } && b.exprs[strip(b, expr)].ty.kind == .Never
+        if ends && s.kind is .Eval { expr } { out.push(w.tail(b, mut c, expr, typed)) } else { out.push(w.stmt(b, mut c, s)) }
+    }
+    if blk.tail != bloodclaat.thir.NONE { out.push(w.tail(b, mut c, blk.tail, typed)) }
+    out
+}
+
+/// `e` as the last thing in a block. A nested block dissolves into the one around it.
+pub fn World.tail(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: bool) -> str {
+    let at = strip(b, e)
+    if b.exprs[at].kind is .Block { id } && !b.blocks[id].labelled { return w.block(b, mut c, id, typed) }
+    let note = w.comments(mut c, b.exprs[at].loc)
+    let o = w.value(b, mut c, e, typed)
+    if b.exprs[e].ty.is_unit() && o.s == "()" { return "$note${o.pre}" }
+    "$note${o.pre}${o.s}\n"
+}
+
+/// `e` as the body of a branch, in braces.
+pub fn World.braces(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: bool) -> str {
+    let s = w.tail(b, mut c, e, typed)
+    let line = s.trim()
+    if line.len() == 0 { return "{}" }
+    if !line.contains("\n") && line.len() < 60 && !line.starts_with("//") && !line.starts_with("let ") { return "{ $line }" }
+    "{\n$s}"
+}
+
+pub fn World.stmt(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: bloodclaat.thir.Stmt) -> str {
+    match s.kind {
+        .Eval { expr } => {
+            let at = strip(b, expr)
+            let loc = b.exprs[at].loc.clone()
+            c.loc = loc.clone()
+            let note = w.comments(mut c, loc)
+            if b.exprs[at].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail == bloodclaat.thir.NONE { return note }
+            let o = w.expr(b, mut c, expr, false)
+            "$note${o.pre}${o.s}\n"
+        }
+        .Let { pat, init, otherwise } => {
+            if s.loc.line > 0 { c.loc = s.loc.clone() }
+            c.pending = w.comments(mut c, s.loc)
+            let text = w.bind_let(b, mut c, pat, init, otherwise)
+            "${std.mem.take(mut c.pending)}$text"
+        }
+    }
+}
+
+pub fn World.bind_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, init: u64, otherwise: u64) -> str {
+    if otherwise != bloodclaat.thir.NONE {
+        let v = w.expr(b, mut c, init, false)
+        let other = w.block(b, mut c, otherwise, false)
+        return "${v.pre}let ${w.pat(mut c, pat)} = ${v.s} else {\n$other}\n"
+    }
+    if pat.kind is .Bind { name, id, .. } {
+        if init == bloodclaat.thir.NONE {
+            let zero = w.default_of(mut c, pat.ty).s
+            let ty = w.ty(mut c, pat.ty)
+            return "let ${c.declare(id, name, pat.ty)}: $ty = $zero\n"
+        }
+        let at = strip(b, init)
+        if b.exprs[at].kind is .Closure { path } {
+            let note = std.mem.take(mut c.pending)
+            w.lift(mut c, id, name, path, note)
+            return ""
+        }
+        let ty: view bloodclaat.thir.Ty = pat.ty
+        let borrows = ty.kind == .RefMut || ty.kind == .Ref && !w.copies(ty) && ty.args[0].kind != .Str
+        if borrows && is_place(b, init) {
+            let pre = ""
+            let place = w.frozen(b, mut c, place_of(b, init), mut pre)
+            c.alias(id, name, place, pat.ty)
+            return pre
+        }
+        let v = w.value(b, mut c, init, true)
+        let note = if is_open(b, init) { ": ${w.let_ty(b, mut c, init, pat.ty)}" } else { "" }
+        if !is_open(b, init) { v = w.value(b, mut c, init, false) }
+        return "${v.pre}let ${c.declare(id, name, pat.ty)}$note = ${v.s}\n"
+    }
+    if init == bloodclaat.thir.NONE { return c.problem("pattern without a value").s }
+    let open = is_open(b, init)
+    let v = w.value(b, mut c, init, open)
+    let ty = if open { ": ${w.ty(mut c, pat.ty)}" } else { "" }
+    "${v.pre}let ${w.pat(mut c, pat)}$ty = ${v.s}\n"
+}
+
+/// The place `e` with any changing index saved first, so the alias keeps meaning the same place.
+pub fn World.frozen(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, mut pre: str) -> str {
+    match b.exprs[e].kind {
+        .Index { of, at } => {
+            let base = w.frozen(b, mut c, place_of(b, of), mut pre)
+            let i = w.expr(b, mut c, at, true)
+            if b.exprs[strip(b, at)].kind is .Int { .. } { return "$base[${i.s}]" }
+            let name = c.fresh("at")
+            pre.push("${i.pre}let $name: u64 = ${i.s}\n")
+            "$base[$name]"
+        }
+        .Field { of, .. } => {
+            let base = w.frozen(b, mut c, place_of(b, of), mut pre)
+            let whole = w.expr(b, mut c, e, true).s
+            let inner = w.expr(b, mut c, of, true).s
+            "$base${whole[inner.len()..]}"
+        }
+        _ => w.expr(b, mut c, e, true).s,
+    }
+}
+
+/// If, match, block and loop.
+pub fn World.control(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: bool) -> Out {
+    let x = b.exprs[e].clone()
+    match x.kind {
+        .If { cond, yes, no } => {
+            let t = w.expr(b, mut c, cond, false)
+            let s = "if ${t.flat()} ${w.braces(b, mut c, yes, typed)}"
+            if no != bloodclaat.thir.NONE {
+                let at = only(b, no)
+                if b.exprs[at].kind is .If { .. } { s.push(" else ${w.control(b, mut c, at, typed).s}") } else { s.push(" else ${w.braces(b, mut c, no, typed)}") }
+            }
+            bind(s, 0)
+        }
+        .Match { on, arms, for_loop } => if for_loop { w.for_loop(b, mut c, on, arms) } else { w.match_on(b, mut c, on, arms, typed, x.ty) },
+        .Block { id } => {
+            let blk: view bloodclaat.thir.Block = b.blocks[id]
+            if blk.stmts.len() == 0 && blk.tail != bloodclaat.thir.NONE && !blk.labelled { return w.value(b, mut c, blk.tail, typed) }
+            bind("{\n${w.block(b, mut c, id, typed)}}", 0)
+        }
+        .Loop { body } => {
+            c.loops.push(x.scope)
+            let inner = only(b, body)
+            let out = if b.exprs[inner].kind is .If { cond, yes, no } && no != bloodclaat.thir.NONE && just_breaks(b, no) {
+                let t = w.expr(b, mut c, cond, false)
+                "while ${t.flat()} ${w.braces(b, mut c, yes, false)}"
+            } else {
+                "loop ${w.braces(b, mut c, body, false)}"
+            }
+            let _ = c.loops.pop() ?? 0
+            bind(out, 0)
+        }
+        _ => c.problem("control flow"),
+    }
+}
+
+/// The one expression a block holds, or `e` itself.
+priv fn only(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = strip(b, e)
+    if b.exprs[at].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE && !b.blocks[id].labelled {
+        return only(b, b.blocks[id].tail)
+    }
+    at
+}
+
+/// Whether `e` is the `else { break }` a `while` turns into.
+priv fn just_breaks(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = strip(b, e)
+    if b.exprs[at].kind is .Block { id } {
+        let blk: view bloodclaat.thir.Block = b.blocks[id]
+        if blk.stmts.len() == 1 && blk.tail == bloodclaat.thir.NONE && b.stmts[blk.stmts[0]].kind is .Eval { expr } {
+            return b.exprs[strip(b, expr)].kind is .Break { .. } && b.exprs[at].loc.expanded
+        }
+    }
+    false
+}
+
+priv fn is_bool(b: bloodclaat.thir.Body, e: u64, want: bool) -> bool { b.exprs[strip(b, e)].kind is .Bool { yes } && yes == want }
+
+pub fn World.match_on(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, arms: Vec<u64>, typed: bool, ty: bloodclaat.thir.Ty) -> Out {
+    let s = w.expr(b, mut c, on, false)
+    // `matches!`
+    if arms.len() == 2 {
+        let a: view bloodclaat.thir.Arm = b.arms[arms[0]]
+        let z: view bloodclaat.thir.Arm = b.arms[arms[1]]
+        if is_bool(b, a.body, true) && is_bool(b, z.body, false) && z.pat.kind is .Wild {
+            let t = w.test(mut c, s, a.pat)
+            if a.guard == bloodclaat.thir.NONE { return t }
+            return bind("${t.under(8)} && ${w.expr(b, mut c, a.guard, false).under(9)}", 8)
+        }
+    }
+    let pre = s.pre.clone()
+    let ranged = false
+    for a in arms { if has_range(b.arms[a].pat) { ranged = true } }
+    if ranged && !is_place(b, on) {
+        let key = c.fresh("key")
+        pre.push("let $key = ${s.s}\n")
+        s = atom(key)
+    }
+    let consumed = !w.copies(b.exprs[on].ty) && is_place(b, on) && b.exprs[on].ty.kind != .Ref && b.exprs[on].ty.kind != .RefMut && moves_out(w, b, arms)
+    let out = "match ${if consumed { "move " } else { "" }}${s.under(1)} {\n"
+    let total = false
+    for i in arms {
+        let a: view bloodclaat.thir.Arm = b.arms[i]
+        c.loc = a.loc.clone()
+        out.push(w.comments(mut c, a.loc))
+        let head = if has_range(a.pat) { "_ if ${w.test(mut c, s, a.pat).s}" } else { w.pat(mut c, a.pat) }
+        if a.guard != bloodclaat.thir.NONE {
+            let g = w.expr(b, mut c, a.guard, false)
+            head = if has_range(a.pat) { "$head && ${g.under(8)}" } else { "$head if ${g.flat()}" }
+        } else if a.pat.kind is .Wild | .Bind { .. } {
+            total = true
+        }
+        out.push("$head => ${w.arm_body(b, mut c, a.body, typed)},\n")
+    }
+    let scalar = b.exprs[on].ty.peel()
+    if ranged && !total { out.push("_ => ${c.rt(w, "panic")}(\"unreachable\"),\n") }
+    let _ = scalar
+    let _ = ty
+    out.push("}")
+    Out { pre, s: out, p: 0 }
+}
+
+/// Whether some arm binds a payload that has to leave the matched value.
+priv fn moves_out(w: World, b: bloodclaat.thir.Body, arms: Vec<u64>) -> bool {
+    for a in arms { if takes(w, b.arms[a].pat) { return true } }
+    false
+}
+
+priv fn takes(w: World, p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Bind { by_ref, .. } => !by_ref && !w.copies(p.ty) && p.ty.kind != .Ref && p.ty.kind != .RefMut,
+        .Variant { subs, .. } | .Leaf { subs, .. } => {
+            for s in subs { if takes(w, s) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn World.arm_body(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: bool) -> str {
+    let at = strip(b, e)
+    let inner = only(b, e)
+    let plain = match b.exprs[inner].kind {
+        .Assign { .. } | .OpAssign { .. } => false,
+        .Block { .. } => false,
+        _ => true,
+    }
+    let note = w.comments(mut c, b.exprs[inner].loc)
+    if plain && note.len() == 0 || b.exprs[at].kind is .Tuple { .. } {
+        let v = w.value(b, mut c, inner, typed)
+        if v.pre.len() == 0 { return if v.s == "()" { "{}" } else { v.s.clone() } }
+        return "{\n${v.pre}${v.s}\n}"
+    }
+    let s = w.braces(b, mut c, e, typed)
+    if note.len() > 0 { "{\n$note${s[1..]}" } else { s }
+}
+
+/// The type to write on a `let`. A borrowed array literal keeps its length.
+pub fn World.let_ty(w: World, b: bloodclaat.thir.Body, mut c: Cx, init: u64, ty: bloodclaat.thir.Ty) -> str {
+    let t = ty.peel()
+    if t.kind == .Slice && b.exprs[place_of(b, init)].kind is .Array { items } { return "[${w.ty(mut c, t.args[0])}; ${items.len()}]" }
+    w.ty(mut c, ty)
+}

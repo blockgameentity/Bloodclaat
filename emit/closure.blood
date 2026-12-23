@@ -1,0 +1,126 @@
+/// Closures: Blood only takes them inline, so a named one becomes a function beside its owner.
+namespace bloodclaat.emit
+
+/// Translates the closure bound to local `id` as a function of its captures and parameters.
+pub fn World.lift(w: World, mut c: Cx, id: u64, name: str, path: str, note: str) {
+    let body = bloodclaat.thir.Body.read(w.dump, path)
+    let caps: Vec<u64> = []
+    let muts: Vec<bool> = []
+    w.captures(c, body, mut caps, mut muts)
+    let own = "${c.item.replace(".", "_")}_$name"
+    let params: Vec<str> = []
+    let sub = Cx.new(c.module, own)
+    sub.closures = c.closures.clone()
+    sub.lifted = c.lifted.clone()
+    for i in 0..caps.len() {
+        let ty = c.tys.lookup(caps[i]) ?? bloodclaat.thir.Ty { kind: .Other }
+        let local = c.rust_names.lookup(caps[i]) ?? "x"
+        let spelled = sub.declare(caps[i], local, ty)
+        params.push("${if muts[i] { "mut " } else { "" }}$spelled: ${w.ty(mut sub, ty.peel())}")
+        if c.names.lookup(caps[i]) is .Some(place) { c.keep(place) }
+    }
+    let first = ""
+    for p in closure_params(body) { params.push(w.param(mut sub, p, mut first)) }
+    let e = body.exprs.len() - 1
+    let ret = body.exprs[e].ty.clone()
+    let text = "$first${w.tail(body, mut sub, e, true)}"
+    let head = if sub.wraps { "@overflow(wrap)\n" } else { "" }
+    let arrow = if ret.is_unit() { "" } else { " -> ${w.ty(mut sub, ret)}" }
+    for t in sub.lifted_text { c.lifted_text.push(t.clone()) }
+    c.lifted_text.push("${bloodclaat.layout.swap(note, "// ", "/// ")}${head}priv fn $own(${std.text.join(params, ", ")})$arrow {\n$text}\n")
+    for p in sub.problems { c.problems.push(p.clone()) }
+    for u in sub.uses.items_view() { c.uses.insert(u.clone()) }
+    c.closures.insert(id, c.lifted.len())
+    c.lifted.push(Lifted { name: own, captures: caps, muts })
+}
+
+/// A closure's own parameters, without the environment.
+pub fn closure_params(body: bloodclaat.thir.Body) -> Vec<bloodclaat.thir.Param> {
+    let out: Vec<bloodclaat.thir.Param> = []
+    for p in body.params { if p.ty.peel().kind != .Closure { out.push(p.clone()) } }
+    out
+}
+
+/// The outer locals `body` reads, seeing through closures it calls.
+pub fn World.captures(w: World, c: Cx, body: bloodclaat.thir.Body, mut caps: Vec<u64>, mut muts: Vec<bool>) {
+    for i in 0..body.exprs.len() {
+        match body.exprs[i].kind {
+            .Var { id } => {
+                if c.closures.lookup(id) is .Some(n) {
+                    for k in 0..c.lifted[n].captures.len() { note_capture(c.lifted[n].captures[k], c.lifted[n].muts[k], mut caps, mut muts) }
+                } else if c.names.contains(id) {
+                    note_capture(id, false, mut caps, mut muts)
+                }
+            }
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => note_write(c, body, lhs, mut caps, mut muts),
+            .Borrow { unique, of } => if unique { note_write(c, body, of, mut caps, mut muts) },
+            .Closure { path } => w.captures(c, bloodclaat.thir.Body.read(w.dump, path), mut caps, mut muts),
+            _ => {}
+        }
+    }
+}
+
+priv fn note_write(c: Cx, body: bloodclaat.thir.Body, e: u64, mut caps: Vec<u64>, mut muts: Vec<bool>) {
+    let at = place_of(body, e)
+    match body.exprs[at].kind {
+        .Var { id } => if c.names.contains(id) { note_capture(id, true, mut caps, mut muts) },
+        .Field { of, .. } => note_write(c, body, of, mut caps, mut muts),
+        .Index { of, .. } => note_write(c, body, of, mut caps, mut muts),
+        _ => {}
+    }
+}
+
+priv fn note_capture(id: u64, write: bool, mut caps: Vec<u64>, mut muts: Vec<bool>) {
+    for i in 0..caps.len() {
+        if caps[i] == id {
+            if write { muts[i] = true }
+            return
+        }
+    }
+    caps.push(id)
+    muts.push(write)
+}
+
+/// A call to a closure that `lift` turned into a function.
+pub fn World.call_lifted(w: World, b: bloodclaat.thir.Body, mut c: Cx, callee: u64, tuple: u64) -> Out {
+    let .Var { id } = b.exprs[place_of(b, callee)].kind else { return c.problem("call through a closure value") }
+    let .Some(n) = c.closures.lookup(id) else { return c.problem("call through a closure value") }
+    let l = c.lifted[n].clone()
+    let parts: Vec<str> = []
+    for i in 0..l.captures.len() {
+        let .Some(place) = c.names.lookup(l.captures[i]) else { return c.problem("closure capture out of scope") }
+        parts.push(if l.muts[i] { "mut $place" } else { place })
+    }
+    let .Tuple { items } = b.exprs[place_of(b, tuple)].kind else { return c.problem("closure arguments") }
+    for a in items { parts.push(w.arg(b, mut c, a)) }
+    atom("${l.name}(${std.text.join(parts, ", ")})")
+}
+
+/// Whether a closure body leaves early, which it cannot do once it is spliced into its caller.
+pub fn returns(body: bloodclaat.thir.Body) -> bool {
+    for x in body.exprs { if x.kind is .Return { .. } { return true } }
+    false
+}
+
+/// The closure literal at `e`, if it is one.
+pub fn closure_at(b: bloodclaat.thir.Body, e: u64) -> str {
+    match b.exprs[place_of(b, e)].kind {
+        .Closure { path } => path.clone(),
+        _ => "",
+    }
+}
+
+/// Closure `e` as a Blood closure literal for an inline argument.
+pub fn World.inline_closure(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> str {
+    let path = closure_at(b, e)
+    if path.len() == 0 { return c.problem("function passed as a value").s }
+    let body = bloodclaat.thir.Body.read(w.dump, path)
+    if returns(body) { return c.problem("return inside an inline closure").s }
+    let binds: Vec<str> = []
+    for p in closure_params(body) { binds.push(w.pat(mut c, p.pat)) }
+    let text = w.tail(body, mut c, body.exprs.len() - 1, true)
+    if binds.len() == 0 { return "{ =>\n$text}" }
+    let line = text.trim()
+    if !line.contains("\n") { return "{ ${std.text.join(binds, ", ")} => $line }" }
+    "{ ${std.text.join(binds, ", ")} =>\n$text}"
+}
