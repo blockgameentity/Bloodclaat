@@ -50,12 +50,20 @@ pub struct Program {
     pub kept: Vec<u64>
     /// Functions translated with the parameters of the closure they return after their own.
     pub makers: Set<u64>
+    /// What earlier crates' dumps had that later crates translate: see [`Program.keep_defaults`].
+    pub kept_bodies: bloodclaat.thir.Dump
+    /// The source files of those bodies, by full path.
+    pub kept_sources: Map<str, Vec<str>>
+    /// The directory of each crate that bodies were kept from.
+    pub kept_roots: Map<str, str>
 }
 
 /// One crate's dump and its source files, by the path rustc prints and split into lines.
 pub struct Open {
     /// The crate's key.
     pub at: str
+    /// The directory the crate's relative paths start from.
+    pub root: str
     pub dump: bloodclaat.thir.Dump
     pub sources: Map<str, Vec<str>>
 }
@@ -91,16 +99,19 @@ pub struct World {
     pub assembled: view str
     pub kept: view Vec<u64>
     pub makers: view Set<u64>
+    pub kept_bodies: view bloodclaat.thir.Dump
+    pub kept_sources: view Map<str, Vec<str>>
+    pub kept_roots: view Map<str, str>
     pub at: view str
     pub dump: view bloodclaat.thir.Dump
     pub sources: view Map<str, Vec<str>>
 }
 
 pub fn Program.world(p: Program, o: Open) -> World {
-    World { krate: p.krate, names: p.names, fn_at: p.fn_at, const_at: p.const_at, defaults: p.defaults, fn_body: p.fn_body, const_body: p.const_body, fns_named: p.fns_named, consts_named: p.consts_named, fns_in: p.fns_in, consts_in: p.consts_in, types_in: p.types_in, trait_fns: p.trait_fns, trait_places: p.trait_places, impls_of: p.impls_of, none: p.none, droppers: p.droppers, projections: p.projections, helpers: p.helpers, renamed: p.renamed, natives: p.natives, globals: p.globals, tops: p.tops, foreign_at: p.foreign_at, symbol_at: p.symbol_at, assembled: p.assembled, kept: p.kept, makers: p.makers, at: o.at, dump: o.dump, sources: o.sources }
+    World { krate: p.krate, names: p.names, fn_at: p.fn_at, const_at: p.const_at, defaults: p.defaults, fn_body: p.fn_body, const_body: p.const_body, fns_named: p.fns_named, consts_named: p.consts_named, fns_in: p.fns_in, consts_in: p.consts_in, types_in: p.types_in, trait_fns: p.trait_fns, trait_places: p.trait_places, impls_of: p.impls_of, none: p.none, droppers: p.droppers, projections: p.projections, helpers: p.helpers, renamed: p.renamed, natives: p.natives, globals: p.globals, tops: p.tops, foreign_at: p.foreign_at, symbol_at: p.symbol_at, assembled: p.assembled, kept: p.kept, makers: p.makers, kept_bodies: p.kept_bodies, kept_sources: p.kept_sources, kept_roots: p.kept_roots, at: o.at, dump: o.dump, sources: o.sources }
 }
 
-pub fn Open.none(key: str) -> Open { Open { at: key.clone(), dump: bloodclaat.thir.Dump.read(""), sources: Map.new() } }
+pub fn Open.none(key: str) -> Open { Open { at: key.clone(), root: "", dump: bloodclaat.thir.Dump.read(""), sources: Map.new() } }
 
 pub fn Program.new(name: str) -> Program {
     Program {
@@ -108,6 +119,7 @@ pub fn Program.new(name: str) -> Program {
         fn_body: Map.new(), const_body: Map.new(), fns_named: Map.new(), consts_named: Map.new(), fns_in: Map.new(),
         consts_in: Map.new(), types_in: Map.new(), trait_fns: Map.new(), trait_places: Map.new(), impls_of: Map.new(), none: [], projections: Map.new(), helpers: Set.new(), renamed: Map.new(), tops: ["std"], droppers: Set.new(), natives: Map.new(), globals: Map.new(),
         foreign_at: Map.new(), symbol_at: Map.new(), assembled: "", kept: [], makers: Set.new(),
+        kept_bodies: bloodclaat.thir.Dump.read(""), kept_sources: Map.new(), kept_roots: Map.new(),
     }
 }
 
@@ -142,48 +154,61 @@ pub fn World.blocks_of(w: World, path: str) -> [u64] from { w } {
     all.view_of()
 }
 
-/// The typed body at `path`, its types named by identity.
+/// Whether there is a body at `path`, in the open dump or among those kept from earlier ones.
+pub fn World.has_body(w: World, path: str) -> bool { w.dump.has(path) || w.kept_bodies.has(path) }
+
+/// The body at `path` as its dump has it.
+pub fn World.thir(w: World, path: str) -> bloodclaat.thir.Body {
+    bloodclaat.thir.Body.read(if w.dump.has(path) { w.dump } else { w.kept_bodies }, path)
+}
+
+/// The typed body at `path`, its types named by identity, as the crate that wrote it names them.
 pub fn World.read_body(w: World, path: str) -> bloodclaat.thir.Body {
-    let b = bloodclaat.thir.Body.read(w.dump, path)
+    let b = w.thir(path)
+    let at = w.at.to_owned()
+    if !w.dump.has(path) && w.kept_bodies.has(path) {
+        at = path[..path.find("::") ?? path.len()].clone()
+        rooted_at(mut b, w.kept_roots.lookup(at) ?? "")
+    }
     for i in 0..b.params.len() {
-        w.names.fix(w.at, mut b.params[i].ty)
-        w.fix_pat(mut b.params[i].pat)
+        w.names.fix(at, mut b.params[i].ty)
+        w.fix_pat(at, mut b.params[i].pat)
     }
     for i in 0..b.exprs.len() {
-        w.names.fix(w.at, mut b.exprs[i].ty)
+        w.names.fix(at, mut b.exprs[i].ty)
         if b.exprs[i].kind is .Call { path: to, targs, fun, args } {
-            b.exprs[i].kind = .Call { path: to.clone(), targs: w.identities(targs), fun, args: args.clone() }
+            b.exprs[i].kind = .Call { path: to.clone(), targs: w.identities(at, targs), fun, args: args.clone() }
         } else if b.exprs[i].kind is .Const { path: to, targs } {
-            b.exprs[i].kind = .Const { path: to.clone(), targs: w.identities(targs) }
+            b.exprs[i].kind = .Const { path: to.clone(), targs: w.identities(at, targs) }
         } else if b.exprs[i].kind is .Zst { path: to, targs } {
-            b.exprs[i].kind = .Zst { path: to.clone(), targs: w.identities(targs) }
+            b.exprs[i].kind = .Zst { path: to.clone(), targs: w.identities(at, targs) }
         } else if b.exprs[i].kind is .Adt { path: of, variant, fields, base } {
-            b.exprs[i].kind = .Adt { path: w.names.identity(w.at, of), variant, fields: fields.clone(), base }
+            b.exprs[i].kind = .Adt { path: w.names.identity(at, of), variant, fields: fields.clone(), base }
         } else if b.exprs[i].kind is .Is { value, pat } {
             let fixed = pat.clone()
-            w.fix_pat(mut fixed)
+            w.fix_pat(at, mut fixed)
             b.exprs[i].kind = .Is { value, pat: fixed }
         }
     }
     for i in 0..b.stmts.len() {
         if b.stmts[i].kind is .Let { pat, init, otherwise } {
             let fixed = pat.clone()
-            w.fix_pat(mut fixed)
+            w.fix_pat(at, mut fixed)
             b.stmts[i].kind = .Let { pat: fixed, init, otherwise }
         }
     }
-    for i in 0..b.arms.len() { w.fix_pat(mut b.arms[i].pat) }
+    for i in 0..b.arms.len() { w.fix_pat(at, mut b.arms[i].pat) }
     b
 }
 
-priv fn World.identities(w: World, types: Vec<bloodclaat.thir.Ty>) -> Vec<bloodclaat.thir.Ty> {
+priv fn World.identities(w: World, at: str, types: Vec<bloodclaat.thir.Ty>) -> Vec<bloodclaat.thir.Ty> {
     let out = types.clone()
-    for i in 0..out.len() { w.names.fix(w.at, mut out[i]) }
+    for i in 0..out.len() { w.names.fix(at, mut out[i]) }
     out
 }
 
-priv fn World.fix_pat(w: World, mut p: bloodclaat.thir.Pat) {
-    w.names.fix(w.at, mut p.ty)
+priv fn World.fix_pat(w: World, at: str, mut p: bloodclaat.thir.Pat) {
+    w.names.fix(at, mut p.ty)
     let subs: Vec<bloodclaat.thir.Pat> = match p.kind {
         .Bind { sub, .. } => sub.clone(),
         .Variant { subs, .. } => subs.clone(),
@@ -192,14 +217,26 @@ priv fn World.fix_pat(w: World, mut p: bloodclaat.thir.Pat) {
         .Deref { sub } => sub.clone(),
         _ => return,
     }
-    for i in 0..subs.len() { w.fix_pat(mut subs[i]) }
+    for i in 0..subs.len() { w.fix_pat(at, mut subs[i]) }
     p.kind = match p.kind {
         .Bind { name, id, by_ref, mutable, .. } => .Bind { name: name.clone(), id, by_ref, mutable, sub: move subs },
-        .Variant { path, index, fields, .. } => .Variant { path: w.names.identity(w.at, path), index, subs: move subs, fields: fields.clone() },
+        .Variant { path, index, fields, .. } => .Variant { path: w.names.identity(at, path), index, subs: move subs, fields: fields.clone() },
         .Leaf { fields, .. } => .Leaf { subs: move subs, fields: fields.clone() },
         .Or { .. } => .Or { pats: move subs },
         _ => .Deref { sub: move subs },
     }
+}
+
+/// Makes the relative source paths of `b` start at `root`, so that they name one file among all crates'.
+priv fn rooted_at(mut b: bloodclaat.thir.Body, root: str) {
+    for i in 0..b.exprs.len() { rooted_loc(mut b.exprs[i].loc, root) }
+    for i in 0..b.stmts.len() { rooted_loc(mut b.stmts[i].loc, root) }
+    for i in 0..b.arms.len() { rooted_loc(mut b.arms[i].loc, root) }
+    for i in 0..b.blocks.len() { rooted_loc(mut b.blocks[i].loc, root) }
+}
+
+priv fn rooted_loc(mut l: bloodclaat.thir.Loc, root: str) {
+    if l.file.len() > 0 && !l.file.starts_with("/") { l.file = std.path.join(root, l.file) }
 }
 
 /// Something the translator does not handle yet.
@@ -554,9 +591,12 @@ pub fn World.snippet(w: World, l: bloodclaat.thir.Loc) -> str {
 
 /// Line `n` of `file`, counting from one.
 pub fn World.line(w: World, file: str, n: u64) -> str {
-    let .Some(lines) = w.sources.get_view(file) else { return "" }
-    if n == 0 || n > lines.len() { "" } else { lines[n - 1].clone() }
+    if w.sources.get_view(file) is .Some(lines) { return line_of(lines, n) }
+    if w.kept_sources.get_view(file) is .Some(lines) { return line_of(lines, n) }
+    ""
 }
+
+priv fn line_of(lines: Vec<str>, n: u64) -> str { if n == 0 || n > lines.len() { "" } else { lines[n - 1].clone() } }
 
 /// The `//` comment lines right above `l`, the first time it is asked.
 pub fn World.comments(w: World, mut c: Cx, l: bloodclaat.thir.Loc) -> str {
