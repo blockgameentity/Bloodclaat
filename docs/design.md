@@ -148,6 +148,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | `chain` where a side has no positions, as a mapped one | that side is collected into a list first, when its closures change nothing, cannot panic and run none of the program's code |
 | `x.as_mut()` opened by `if let`, `match`, `let else` or `?` | the same as matching `&mut x` |
 | `x.as_mut().map(f)`, `and_then(f)`, `is_some_and(f)` | what `x` carries is moved out for `f` and put back as it ends; one whose answer borrows from it is a gap |
+| `if let Some(x) = o.as_mut() && more`, without an `else` | the chain is written as one `if` in another, so the first `let` stores back as a lone one does |
 | `ref mut` into an enum variant | the arm binds copies and stores the variant back through `defer` |
 | `*(if c { &mut a } else { &mut b }) = v` | the assignment goes into each branch |
 | `let x = if c { &mut a } else { &mut b }`, or a `match` of places | the number of the branch is kept; `x` is a copy of the value there, stored back through `defer` |
