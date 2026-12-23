@@ -81,8 +81,8 @@ pub fn World.slot_copy(w: World, mut c: Cx, value: bloodclaat.thir.Ty, held: str
 /// `std::thread::LocalKey` on a thread-local held in a slot.
 pub fn World.call_slot_local(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, l: ThreadValue, name: str, args: Vec<u64>, ty: bloodclaat.thir.Ty) -> Out {
     let held = w.local_slot(mut c, path)
-    if name == "with" { return w.with_slot(b, mut c, l, held, args[1]) }
-    if name is "with_borrow" | "with_borrow_mut" { return w.borrow_slot(b, mut c, l, held, args[1], name == "with_borrow_mut") }
+    if name == "with" { return w.with_slot(b, mut c, path, l, held, args[1]) }
+    if name is "with_borrow" | "with_borrow_mut" { return w.borrow_slot(b, mut c, path, l, held, args[1], name == "with_borrow_mut") }
     if !l.cell { return c.problem("call to $name on a thread-local") }
     if name == "get" { return atom(w.slot_copy(mut c, l.value, held)) }
     let new = if name is "set" | "replace" {
@@ -99,7 +99,7 @@ pub fn World.call_slot_local(w: World, b: bloodclaat.thir.Body, mut c: Cx, path:
 }
 
 /// `with`: the closure's parameter is the handle of a cell, or a copy of a value that never changes.
-priv fn World.with_slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, l: ThreadValue, held: str, f: u64) -> Out {
+priv fn World.with_slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, l: ThreadValue, held: str, f: u64) -> Out {
     let closure = closure_at(b, f)
     if closure.len() == 0 { return c.problem("function passed as a value") }
     let body = w.body(closure)
@@ -109,6 +109,7 @@ priv fn World.with_slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, l: ThreadV
         let slot = bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [l.value.clone()] }
         body = w.body_with(closure, .Some((id, slot.clone())))
         if passes_on(body, id) { return c.problem("thread-local cell passed on") }
+        if w.stays_out(closure, path) { lend_once(mut body, id) }
         for i in 0..body.params.len() {
             if body.params[i].pat.kind is .Bind { id: bound, .. } && bound == id { body.params[i].ty = slot.clone() }
         }
@@ -135,7 +136,7 @@ priv fn passes_on(b: bloodclaat.thir.Body, id: u64) -> bool {
 
 /// `with_borrow` and `with_borrow_mut`: the closure works on what a guard of the slot holds, so a
 /// borrow that Rust would refuse panics.
-priv fn World.borrow_slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, l: ThreadValue, held: str, f: u64, unique: bool) -> Out {
+priv fn World.borrow_slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, l: ThreadValue, held: str, f: u64, unique: bool) -> Out {
     if !l.cell { return c.problem("call to with_borrow on a thread-local") }
     let closure = closure_at(b, f)
     if closure.len() == 0 { return c.problem("function passed as a value") }
@@ -149,10 +150,47 @@ priv fn World.borrow_slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, l: Threa
     } else if !(params[0].pat.kind is .Wild) {
         return c.problem("pattern on a thread-local")
     }
-    let open = w.cell_op(mut c, l.value, if unique { "take" } else { "read" })
+    let open = w.cell_op(mut c, l.value, if unique { "take" } else if w.stays_out(closure, path) { "lend" } else { "read" })
     let close = w.cell_op(mut c, l.value, if unique { "back" } else { "unread" })
     let result = c.fresh("result")
     atom("{\nlet $guard = $open($held)\nlet $result = {\n${w.tail(body, mut c, body.exprs.len() - 1, true)}\n}\n$close(move $guard)\n$result\n}")
+}
+
+/// Whether the closure at `closure` cannot come back to the thread-local at `path`: it names it
+/// nowhere and runs no code of the program's, only the standard library's on its own types.
+priv fn World.stays_out(w: World, closure: str, path: str) -> bool {
+    let b = w.read_body(closure)
+    for x in b.exprs {
+        match x.kind {
+            .Call { path: callee, args, fun, .. } => {
+                let name = short(callee)
+                // A call whose callee is no function named there goes where only running it tells.
+                if fun == bloodclaat.thir.NONE || !(b.exprs[fun].kind is .Zst { .. }) || w.fn_at.lookup(callee) is .Some(_) || name.starts_with("core::ops::function::") { return false }
+                if !(name.starts_with("core::") || name.starts_with("alloc::") || name.starts_with("std::")) { return false }
+                for a in args {
+                    let t: view bloodclaat.thir.Ty = b.exprs[a].ty.peel()
+                    if t.kind == .Adt && !t.name.starts_with("std::") { return false }
+                }
+            }
+            .Const { path: named, .. } | .Static { path: named } => if named == path { return false },
+            .Closure { path: inner } => if !w.stays_out(inner, path) { return false },
+            .Dispose { .. } => return false,
+            _ => {},
+        }
+    }
+    true
+}
+
+/// Makes the one `borrow` of the cell `id`, where there is one, a loan of the value itself.
+priv fn lend_once(mut b: bloodclaat.thir.Body, id: u64) {
+    let reads: Vec<u64> = []
+    for e in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if path == "bc::read" && b.exprs[place_of(b, args[0])].kind is .Var { id: used } && used == id { reads.push(e) }
+    }
+    if reads.len() != 1 { return }
+    let .Call { targs, fun, args, .. } = b.exprs[reads[0]].kind.clone() else { return }
+    b.exprs[reads[0]].kind = .Call { path: "bc::lend", targs: targs.clone(), fun, args: args.clone() }
 }
 
 /// The thread-locals the program touches, in a settled order.
