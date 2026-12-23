@@ -1,0 +1,232 @@
+/// `thread_local!` values that are not plain numbers. Blood has no thread-local storage, so each
+/// thread's value is a slot of the slab of its type and C keeps, per thread, which slot that is.
+namespace bloodclaat.emit
+
+/// A thread-local whose value each thread makes on first use.
+pub struct ThreadValue {
+    /// The type of the value in the slot.
+    pub value: bloodclaat.thir.Ty
+    /// It is declared as a `Cell` or `RefCell`, so it changes through the shared reference Rust lends.
+    pub cell: bool
+    /// The initialiser, and the argument of `new` for a cell.
+    pub body: str
+    pub maker: u64
+}
+
+/// The thread-local at `path`, whose initialiser is `body`, if a slot can hold its value.
+pub fn Program.find_local(mut p: Program, o: Open, path: str, body: bloodclaat.thir.Body) {
+    let e = body.exprs.len() - 1
+    let value: bloodclaat.thir.Ty = body.exprs[e].ty.clone()
+    let maker = bloodclaat.thir.NONE
+    let cell = value.is_std("Cell") || value.is_std("RefCell")
+    if cell {
+        if value.args.len() != 1 { return }
+        value = value.args[0].clone()
+        let .Call { args, .. } = body.exprs[sole(body, e)].kind.clone() else { return }
+        if args.len() != 1 { return }
+        maker = args[0]
+    }
+    let w = p.world(o)
+    if w.changes(value, 0) || w.needs_drop(value) { return }
+    p.locals.insert(path.clone(), ThreadValue { value, cell, body: body.path.clone(), maker })
+}
+
+/// The function of the `Statics` service doing `op` for the thread-local at `path`.
+priv fn World.local_op(w: World, mut c: Cx, path: str, op: str) -> str {
+    let service = "${w.krate.name}.$SERVICE"
+    c.need(service)
+    c.uses.insert("$path#local")
+    "$service.${w.operation(path, op)}"
+}
+
+/// The slot this thread's value of the thread-local at `path` is in, made on the first call.
+pub fn World.local_slot(w: World, mut c: Cx, path: str) -> str {
+    let at = path.split("::")
+    let name = "${at[at.len() - 1]}_force"
+    let module = path[..path.len() - at[at.len() - 1].len() - 2].clone()
+    // Whatever making the value needs, its caller needs too.
+    c.called(module, name)
+    "${w.spell(mut c, module, name)}()"
+}
+
+/// The function behind `local_slot`. A thread that makes its value also lets go of the slots that
+/// ended threads held.
+pub fn World.local_text(w: World, mut c: Cx, path: str, l: ThreadValue) -> str {
+    let body = w.body(l.body)
+    let value = if l.maker == bloodclaat.thir.NONE {
+        w.tail(body, mut c, body.exprs.len() - 1, true)
+    } else {
+        w.value(body, mut c, l.maker, true).flat()
+    }
+    let ty = w.ty(mut c, l.value)
+    let handle = c.rt(w, "Handle")
+    let get = w.local_op(mut c, path, "get")
+    let set = w.local_op(mut c, path, "set")
+    let reap = w.local_op(mut c, path, "reap")
+    let put = w.cell_op(mut c, l.value, "put")
+    let release = w.cell_op(mut c, l.value, "release")
+    let at = path.split("::")
+    let key = "${path[..path.len() - at[at.len() - 1].len() - 2]}::${at[at.len() - 1]}_force"
+    "fn ${at[at.len() - 1]}_force() -> $handle ${slot(key)} {\nlet held = $get()\nif held != 0u64 { return $handle { at: held - 1u64 } }\nloop {\nlet gone = $reap()\nif gone == 0u64 { break }\nlet _ = $release($handle { at: gone - 1u64 })\n}\nlet given: $ty = {\n${value.trim()}\n}\nlet made = $put(given)\n$set(made.at + 1u64)\nmade\n}\n"
+}
+
+/// A copy of the value in the slot `held`.
+pub fn World.slot_copy(w: World, mut c: Cx, value: bloodclaat.thir.Ty, held: str) -> str {
+    let read = w.cell_op(mut c, value, "read")
+    let unread = w.cell_op(mut c, value, "unread")
+    let guard = c.fresh("guard")
+    "{\nlet $guard = $read($held)\nlet found = $guard.value.clone()\n$unread(move $guard)\nfound\n}"
+}
+
+/// `std::thread::LocalKey` on a thread-local held in a slot.
+pub fn World.call_slot_local(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, l: ThreadValue, name: str, args: Vec<u64>, ty: bloodclaat.thir.Ty) -> Out {
+    let held = w.local_slot(mut c, path)
+    if name == "try_with" {
+        // A thread's value outlives all the code that can reach it here.
+        let done = w.call_slot_local(b, mut c, path, l, "with", args, ty.clone())
+        let result = c.fresh("done")
+        return Out { pre: done.pre.clone(), s: "{\nlet $result: ${w.ty(mut c, ty)} = .Ok(${done.s})\n$result\n}", p: ATOM }
+    }
+    if name == "with" { return w.with_slot(b, mut c, l, held, args[1]) }
+    if name is "with_borrow" | "with_borrow_mut" { return w.borrow_slot(b, mut c, l, held, args[1], name == "with_borrow_mut") }
+    if !l.cell { return c.problem("call to $name on a thread-local") }
+    if name == "get" { return atom(w.slot_copy(mut c, l.value, held)) }
+    let new = if name is "set" | "replace" {
+        w.value(b, mut c, args[1], true).flat()
+    } else if name == "take" && l.value.is_std("Option") {
+        ".None"
+    } else if name == "take" && l.value.is_std("Vec") {
+        "[]"
+    } else {
+        return c.problem("call to $name on a thread-local")
+    }
+    let replace = w.cell_op(mut c, l.value, "replace")
+    atom(if name == "set" { "{\nlet _ = $replace($held, $new)\n}" } else { "$replace($held, $new)" })
+}
+
+/// `with`: the closure's parameter is the handle of a cell, or a copy of a value that never changes.
+priv fn World.with_slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, l: ThreadValue, held: str, f: u64) -> Out {
+    let closure = closure_at(b, f)
+    if closure.len() == 0 { return c.problem("function passed as a value") }
+    let body = w.body(closure)
+    let params = closure_params(body)
+    if params.len() != 1 || !(params[0].pat.kind is .Bind { .. } | .Wild) { return c.problem("pattern on a thread-local") }
+    if returns(body) { return c.problem("return inside a thread-local closure") }
+    let bound = w.pat(mut c, params[0].pat)
+    let text = ""
+    if l.cell {
+        if params[0].pat.kind is .Bind { id, .. } {
+            let slot = bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [l.value.clone()] }
+            body = w.body_with(closure, .Some((id, slot)))
+            if passes_on(body, id) { return c.problem("thread-local cell passed on") }
+        }
+        text.push("let $bound = $held\n")
+    } else {
+        text.push("let $bound = ${w.slot_copy(mut c, l.value, held)}\n")
+    }
+    text.push(w.tail(body, mut c, body.exprs.len() - 1, true))
+    atom("{\n$text\n}")
+}
+
+/// Whether the local `id` goes anywhere but into what is done to a cell.
+priv fn passes_on(b: bloodclaat.thir.Body, id: u64) -> bool {
+    for x in b.exprs.clone() {
+        let .Call { path, args, .. } = x.kind else { continue }
+        if path.starts_with("bc::") { continue }
+        for a in args {
+            if b.exprs[place_of(b, a)].kind is .Var { id: used } && used == id { return true }
+        }
+    }
+    false
+}
+
+/// `with_borrow` and `with_borrow_mut`: the closure works on what a guard of the slot holds, so a
+/// borrow that Rust would refuse panics.
+priv fn World.borrow_slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, l: ThreadValue, held: str, f: u64, unique: bool) -> Out {
+    if !l.cell { return c.problem("call to with_borrow on a thread-local") }
+    let closure = closure_at(b, f)
+    if closure.len() == 0 { return c.problem("function passed as a value") }
+    let body = w.body(closure)
+    let params = closure_params(body)
+    if params.len() != 1 { return c.problem("pattern on a thread-local") }
+    if returns(body) { return c.problem("return inside a thread-local closure") }
+    let guard = c.fresh("guard")
+    if params[0].pat.kind is .Bind { name, id, .. } {
+        c.alias(id, name.clone(), "$guard.value", params[0].pat.ty)
+    } else if !(params[0].pat.kind is .Wild) {
+        return c.problem("pattern on a thread-local")
+    }
+    let open = w.cell_op(mut c, l.value, if unique { "take" } else { "read" })
+    let close = w.cell_op(mut c, l.value, if unique { "back" } else { "unread" })
+    let result = c.fresh("result")
+    atom("{\nlet $guard = $open($held)\nlet $result = {\n${w.tail(body, mut c, body.exprs.len() - 1, true)}\n}\n$close(move $guard)\n$result\n}")
+}
+
+/// The thread-locals the program touches, in a settled order.
+priv fn World.used_locals(w: World, uses: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    w.locals.for_each { path, _ => if uses.contains("$path#local") { out.push(path.clone()) } }
+    out.sort()
+    out
+}
+
+/// The declarations the `Statics` service has for thread-locals.
+pub fn World.local_decls(w: World, uses: Set<str>) -> str {
+    let out = ""
+    for path in w.used_locals(uses) {
+        for (op, params, result) in [("get", "", " -> u64"), ("set", "v: u64", ""), ("reap", "", " -> u64")] {
+            let name = w.operation(path, op)
+            out.push("fn $name($params)$result = \"bc_${w.krate.name}_$name\"\n")
+        }
+    }
+    out
+}
+
+/// The C side of the thread-locals: which slot is this thread's, and the slots of ended threads.
+pub fn World.local_c(w: World, uses: Set<str>) -> str {
+    let out = ""
+    for path in w.used_locals(uses) {
+        let id = "bc_${w.krate.name}_${w.short_name(path)}"
+        out.push(bloodclaat.layout.swap(THREAD_C, "ID", id))
+    }
+    out
+}
+
+/// The C behind one thread-local, `ID` standing for its name.
+const THREAD_C: str = r#"
+static _Thread_local uint64_t ID;
+static pthread_key_t ID_key;
+static pthread_once_t ID_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t ID_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t *ID_dead;
+static size_t ID_len, ID_cap;
+static void ID_end(void *slot) {
+    pthread_mutex_lock(&ID_lock);
+    if (ID_len == ID_cap) {
+        ID_cap = 2 * ID_cap + 8;
+        ID_dead = realloc(ID_dead, ID_cap * sizeof *ID_dead);
+        if (!ID_dead) abort();
+    }
+    ID_dead[ID_len++] = (uintptr_t)slot;
+    pthread_mutex_unlock(&ID_lock);
+}
+static void ID_make(void) { pthread_key_create(&ID_key, ID_end); }
+uint64_t ID_get(void) { return ID; }
+void ID_set(uint64_t v) {
+    ID = v;
+    pthread_once(&ID_once, ID_make);
+    pthread_setspecific(ID_key, (void *)(uintptr_t)v);
+}
+uint64_t ID_reap(void) {
+    pthread_mutex_lock(&ID_lock);
+    uint64_t slot = ID_len ? ID_dead[--ID_len] : 0;
+    pthread_mutex_unlock(&ID_lock);
+    return slot;
+}
+"#
+
+/// The expression `e` amounts to, inside blocks that do nothing else.
+priv fn sole(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = place_of(b, e)
+    if b.exprs[at].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { sole(b, b.blocks[id].tail) } else { at }
+}

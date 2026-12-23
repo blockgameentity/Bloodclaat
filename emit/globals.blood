@@ -1,4 +1,4 @@
-/// `OnceLock`, `OnceCell`, `LazyLock` and lazy `thread_local!` statics. Their values live in a
+/// `LazyLock`, `Once` and lock statics. Their values live in a
 /// generated `Globals` service and cross it as copies, which answers as Rust does because nothing
 /// can change a value through the shared reference Rust lends.
 namespace bloodclaat.emit
@@ -10,8 +10,6 @@ pub struct Global {
     /// The body and argument that make a lazy value, empty for a cell the program fills.
     pub body: str
     pub maker: u64
-    /// A `RefCell`, which counts its borrows.
-    pub borrowed: bool
     /// A `Once`: only how far it has got is kept.
     pub once: bool = false
 }
@@ -27,7 +25,6 @@ pub fn Program.find_global(mut p: Program, o: Open, i: u64, path: str, body: blo
     let value = whole.clone()
     let from = ""
     let maker = bloodclaat.thir.NONE
-    let borrowed = false
     let once = whole.is_std("Once")
     if once {
         value = bloodclaat.thir.Ty { kind: .Tuple }
@@ -39,22 +36,13 @@ pub fn Program.find_global(mut p: Program, o: Open, i: u64, path: str, body: blo
         if args.len() != 1 { return }
         from = body.path.clone()
         maker = args[0]
-    } else if k.ty.is_std("LocalKey") && whole.is_std("RefCell") && whole.args.len() == 1 {
-        value = whole.args[0].clone()
-        let .Call { args, .. } = body.exprs[sole(body, e)].kind.clone() else { return }
-        if args.len() != 1 { return }
-        from = body.path.clone()
-        maker = args[0]
-        borrowed = true
-    } else if k.ty.is_std("LocalKey") {
-        from = body.path.clone()
     } else {
         return
     }
     let w = p.world(o)
     // A lock changes in its slot, which the copies here only name, and a static is never dropped.
     if value.kind == .Ptr || !is_slot(value) && (w.changes(value, 0) || w.needs_drop(value)) { return }
-    p.globals.insert(path.clone(), Global { value, body: from, maker, borrowed, once })
+    p.globals.insert(path.clone(), Global { value, body: from, maker, once })
 }
 
 /// The global `e` names: the static itself, or the parameter of a thread-local's `with`.
@@ -121,8 +109,6 @@ pub fn World.force_text(w: World, mut c: Cx, path: str, g: Global) -> Option<str
     let body = w.body(g.body)
     let value = if g.maker == bloodclaat.thir.NONE {
         w.tail(body, mut c, body.exprs.len() - 1, true)
-    } else if g.borrowed {
-        w.value(body, mut c, g.maker, true).flat()
     } else {
         w.apply(body, mut c, g.maker, [], true).body
     }
@@ -185,76 +171,10 @@ pub fn World.global_service(w: World, mut c: Cx, uses: Set<str>) -> str {
         let fill = w.operation(path, "fill")
         decls.push("fn $fill(move v: $t) -> $t\n")
         ops.push("fn $fill(move v: $t) -> $t {\n${lock("Option<$t>", held, t, "if slot is .None { slot = .Some(v.clone()) }\nslot.clone() ?? v.clone()")}}\n")
-        if g.borrowed {
-            let count = "count_${w.short_name(path)}"
-            fields.push("let $count: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex<i64>(0i64);\n")
-            let lend = w.operation(path, "lend")
-            decls.push("fn $lend(unique: bool) -> bool\n")
-            ops.push("fn $lend(unique: bool) -> bool {\n${lock("i64", count, "bool", "if slot < 0i64 || unique && slot > 0i64 {\nfalse\n} else {\nslot = if unique { -1i64 } else { slot + 1i64 }\ntrue\n}")}}\n")
-            let release = w.operation(path, "release")
-            decls.push("fn $release()\n")
-            ops.push("fn $release() {\n${lock("i64", count, "()", "slot = if slot < 0i64 { 0i64 } else { slot - 1i64 }")}}\n")
-            let put = w.operation(path, "put")
-            decls.push("fn $put(move v: $t)\n")
-            ops.push("fn $put(move v: $t) {\n${lock("Option<$t>", held, "()", "slot = .Some(v.clone())")}}\n")
-        }
     }
-
     if decls.len() == 0 { return "" }
     "\n/// The statics whose values are made while the program runs.\npub service $GLOBALS {\n$decls}\n\npub layer $GLOBALS.Store: $GLOBALS {\n$fields$ops}\n"
 }
 
-/// `with` on a thread-local the service holds: its parameter is the value, or names the cell.
-pub fn World.local_global(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, name: str, args: Vec<u64>) -> Out {
-    let .Some(g) = w.globals.lookup(path) else { return c.problem("thread-local $path") }
-    if g.borrowed { return w.borrow_global(b, mut c, path, name, args) }
-    let closure = if name == "with" { closure_at(b, args[1]) } else { "" }
-    if closure.len() == 0 { return c.problem("call to $name on a thread-local") }
-    let body = w.body(closure)
-    if returns(body) { return c.problem("return inside a thread-local closure") }
-    let text = ""
-    for p in closure_params(body) {
-        if g.body.len() > 0 {
-            text.push("let ${w.pat(mut c, p.pat)} = ${w.force(mut c, path).s}\n")
-        } else {
-            let .Bind { id, .. } = p.pat.kind else { return c.problem("pattern on a thread-local") }
-            c.statics.insert(id, path.clone())
-        }
-    }
-    text.push(w.tail(body, mut c, body.exprs.len() - 1, true))
-    let line = text.trim()
-    atom(if line.contains("\n") { "{\n$text}" } else { line.clone() })
-}
-
 /// Whether the program needs the `Globals` service.
 pub fn World.uses_global(w: World, uses: Set<str>) -> bool { w.used_globals(uses).len() > 0 }
-
-/// `with_borrow` and `with_borrow_mut` on a thread-local `RefCell`: the closure works on a copy,
-/// which a mutable borrow puts back, and a conflicting borrow panics as Rust's does.
-pub fn World.borrow_global(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, name: str, args: Vec<u64>) -> Out {
-    if !(name is "with_borrow" | "with_borrow_mut") { return c.problem("call to $name on a thread-local RefCell") }
-    let closure = closure_at(b, args[1])
-    if closure.len() == 0 { return c.problem("function passed as a value") }
-    let body = w.body(closure)
-    if returns(body) { return c.problem("return inside a thread-local closure") }
-    let params = closure_params(body)
-    if params.len() != 1 || !(params[0].pat.kind is .Bind { .. } | .Wild) { return c.problem("pattern on a thread-local") }
-    let unique = name == "with_borrow_mut"
-    let held = w.pat(mut c, params[0].pat)
-    if held == "_" { held = c.fresh("held") }
-    let value = w.force(mut c, path).s
-    let lend = w.global_op(mut c, path, "lend")
-    let release = w.global_op(mut c, path, "release")
-    let text = "if !$lend($unique) { ${c.rt(w, "panic")}<()>(\"RefCell already borrowed\") }\nlet $held = $value\n"
-    let result = c.fresh("result")
-    text.push("let $result = {\n${w.tail(body, mut c, body.exprs.len() - 1, true)}}\n")
-    if unique { text.push("${w.global_op(mut c, path, "put")}(move $held)\n") }
-    text.push("$release()\n$result")
-    atom("{\n$text\n}")
-}
-
-/// The expression `e` amounts to, inside blocks that do nothing else.
-priv fn sole(b: bloodclaat.thir.Body, e: u64) -> u64 {
-    let at = place_of(b, e)
-    if b.exprs[at].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { sole(b, b.blocks[id].tail) } else { at }
-}
