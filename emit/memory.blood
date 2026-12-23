@@ -40,6 +40,7 @@ pub fn World.layout(w: World, t: bloodclaat.thir.Ty) -> Option<(u64, u64)> {
         .Tuple => if t.args.len() == 0 { .Some((0, 1)) } else { .None },
         .Adt => {
             if t.name == "std::c_void" { return .Some((1, 1)) }
+            if t.name == "std::PhantomData" { return .Some((0, 1)) }
             if t.name == "std::NonNull" { return .Some((if w.unsized(t.args[0]) { 16 } else { 8 }, 8)) }
             if t.name is "std::ManuallyDrop" | "std::MaybeUninit" | "std::UnsafeCell" | "std::Cell" | "std::Wrapping" { return w.layout(t.args[0]) }
             let i = w.type_def(t.name)
@@ -49,7 +50,7 @@ pub fn World.layout(w: World, t: bloodclaat.thir.Ty) -> Option<(u64, u64)> {
     }
 }
 
-/// The layout of a local type whose `repr` settles it.
+/// The layout of a local type.
 priv fn World.type_layout(w: World, i: u64) -> Option<(u64, u64)> {
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     if d.generics.len() > 0 { return .None }
@@ -64,20 +65,20 @@ priv fn World.type_layout(w: World, i: u64) -> Option<(u64, u64)> {
         }
         return .Some((n, n))
     }
-    if d.repr.kind != "c" && d.repr.kind != "transparent" { return .None }
     let size: u64 = 0
     let align: u64 = 1
     for f in d.variants[0].fields {
         let (s, a) = w.layout(f.ty) ?? return .None
         if d.repr.packed != 0 { a = std.num.min(a, d.repr.packed) }
-        size = round_up(size, a) + s
+        // In the order chosen for `repr(Rust)` no field needs padding before it.
+        size = if d.repr.kind == "rust" { size + s } else { round_up(size, a) + s }
         align = std.num.max(align, a)
     }
     align = std.num.max(align, d.repr.align)
     .Some((round_up(size, align), align))
 }
 
-priv fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+pub fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
 
 /// A number whose type the surroundings may or may not fix.
 priv fn number_of(n: u64, typed: bool) -> Out { atom(if typed { "$n" } else { "${n}u64" }) }
@@ -261,8 +262,7 @@ pub fn World.through_pointer(w: World, b: bloodclaat.thir.Body, place: u64) -> O
     if b.exprs[strip(b, place)].kind is .Deref { of } && b.exprs[of].ty.kind == .Ptr && !is_static(b, of) { .Some(of) } else { .None }
 }
 
-/// `*pointer` as a value. Only numbers and pointers: a write to a part of a larger value read
-/// this way would be lost.
+/// `*pointer` as a value. A copy: whatever writes a part of it goes to the address instead.
 pub fn World.load(w: World, b: bloodclaat.thir.Body, mut c: Cx, pointer: u64) -> Out {
     let of: view bloodclaat.thir.Ty = b.exprs[pointer].ty.args[0]
     let p = w.expr(b, mut c, pointer, false)
@@ -270,14 +270,29 @@ pub fn World.load(w: World, b: bloodclaat.thir.Body, mut c: Cx, pointer: u64) ->
     Out { pre: p.pre.clone(), s: read, p: ATOM }
 }
 
-/// Reads an `of` at `at`: a scalar, or a `repr(transparent)` wrapper of one, rebuilt around it.
-priv fn World.read_value(w: World, mut c: Cx, of: bloodclaat.thir.Ty, at: str) -> Option<str> {
+/// Reads an `of` at `at`: a scalar, or a struct or array of them, rebuilt around them.
+pub fn World.read_value(w: World, mut c: Cx, of: bloodclaat.thir.Ty, at: str) -> Option<str> {
     if scalar_in_memory(of) { return .Some("${c.rt(w, "read")}<${w.ty(mut c, of)}>($at)") }
-    let (i, field) = w.wrapper(of) ?? return .None
-    let v: view bloodclaat.krate.Variant = w.krate.types[i].variants[0]
-    let inner = w.read_value(mut c, v.fields[field].ty, at) ?? return .None
-    let name = w.spell(mut c, w.krate.types[i].module, w.krate.types[i].name)
-    .Some("$name { ${field_name(v, field)}: $inner }")
+    if of.is_std("PhantomData") { return .Some("()") }
+    let base = if at.contains("(") { c.fresh("whole") } else { at.clone() }
+    let parts: Vec<str> = []
+    let made = if of.kind == .Array {
+        let (size, _) = w.layout(of.args[0]) ?? return .None
+        let n = std.text.parse_u64(of.name) ?? return .None
+        if n > 64 { return .None }
+        for k in 0..n { parts.push(w.read_value(mut c, of.args[0], moved_by(base, k * size)) ?? return .None) }
+        "[${std.text.join(parts, ", ")}]"
+    } else {
+        let i = w.plain_struct(of) ?? return .None
+        let v: view bloodclaat.krate.Variant = w.krate.types[i].variants[0]
+        for k in 0..v.fields.len() {
+            let offset = w.field_offset(of, k) ?? return .None
+            parts.push("${field_name(v, k)}: ${w.read_value(mut c, v.fields[k].ty, moved_by(base, offset)) ?? return .None}")
+        }
+        let name = w.spell(mut c, w.krate.types[i].module, w.krate.types[i].name)
+        if parts.len() == 0 { "$name {}" } else { "$name { ${std.text.join(parts, ", ")} }" }
+    }
+    .Some(if base == at { made } else { "{\nlet $base = $at\n$made\n}" })
 }
 
 /// The scalar type in memory for `of`, and how to get it out of the value `value`.
@@ -340,11 +355,12 @@ pub fn World.zero(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> Option<str> {
     .Some(if parts.len() == 0 { "$name {}" } else { "$name { ${std.text.join(parts, ", ")} }" })
 }
 
-/// `*pointer = rhs`, or `*pointer op= rhs`. Rust works out `rhs` before the place.
-pub fn World.assign_through(w: World, b: bloodclaat.thir.Body, mut c: Cx, pointer: u64, sign: str, rhs: u64) -> Out {
-    let of: view bloodclaat.thir.Ty = b.exprs[pointer].ty.args[0]
-    if w.stored_value(of, "") is .None { return c.problem("write through a raw pointer to ${of.name}") }
-    if sign.len() > 0 && !scalar_in_memory(of) { return c.problem("compound write through a raw pointer to ${of.name}") }
+/// `place = rhs`, or `place op= rhs`, for a place behind a raw pointer. Rust works out `rhs`
+/// before the place.
+pub fn World.assign_behind(w: World, b: bloodclaat.thir.Body, mut c: Cx, place: u64, sign: str, rhs: u64) -> Out {
+    let of: view bloodclaat.thir.Ty = b.exprs[place].ty
+    let lost = "write through a raw pointer to ${of.name}"
+    if sign.len() > 0 && !scalar_in_memory(of) { return c.problem("compound $lost") }
     let value = w.value(b, mut c, rhs, true)
     let pre = value.pre.clone()
     let by = value.s.clone()
@@ -353,21 +369,47 @@ pub fn World.assign_through(w: World, b: bloodclaat.thir.Body, mut c: Cx, pointe
         pre.push("let $name: ${w.ty(mut c, of)} = $by\n")
         by = name
     }
-    let p = w.expr(b, mut c, pointer, false)
-    pre.push(p.pre)
-    let at = p.s.clone()
-    let .Some((stored, part)) = w.stored_value(of, by) else { return c.problem("write through a raw pointer to ${of.name}") }
-    by = part
-    let ty = w.ty(mut c, stored)
-    if sign.len() > 0 {
-        if !(b.exprs[strip(b, pointer)].kind is .Var { .. }) {
-            let name = c.fresh("at")
-            pre.push("let $name = $at\n")
-            at = name
-        }
-        by = "${c.rt(w, "read")}<$ty>($at) $sign $by"
+    let at = w.address_at(b, mut c, place, mut pre) ?? return c.problem(lost)
+    // An address used more than once is worked out once.
+    if (sign.len() > 0 || w.stored_value(of, by) is .None) && at.contains("(") {
+        let name = c.fresh("at")
+        pre.push("let $name = $at\n")
+        at = name
     }
-    Out { pre, s: "${c.rt(w, "write")}<$ty>($at, $by)", p: 0 }
+    if sign.len() > 0 { by = "${c.rt(w, "read")}<${w.ty(mut c, of)}>($at) $sign $by" }
+    let writes = w.memory_write(mut c, of, at, by) ?? return c.problem(lost)
+    Out { pre, s: writes.trim().clone(), p: 0 }
+}
+
+/// The lines that write `value` of type `of` at `at`, part by part where it is a struct or array.
+priv fn World.memory_write(w: World, mut c: Cx, of: bloodclaat.thir.Ty, at: str, value: str) -> Option<str> {
+    if w.stored_value(of, value) is .Some((stored, part)) {
+        return .Some("${c.rt(w, "write")}<${w.ty(mut c, stored)}>($at, $part)\n")
+    }
+    if of.is_std("PhantomData") { return .Some("") }
+    let out = ""
+    if of.kind == .Array {
+        let (size, _) = w.layout(of.args[0]) ?? return .None
+        let n = std.text.parse_u64(of.name) ?? return .None
+        if n > 64 { return .None }
+        for k in 0..n { out.push(w.memory_write(mut c, of.args[0], moved_by(at, k * size), "$value[$k]") ?? return .None) }
+        return .Some(out)
+    }
+    let i = w.plain_struct(of) ?? return .None
+    let v: view bloodclaat.krate.Variant = w.krate.types[i].variants[0]
+    for k in 0..v.fields.len() {
+        let offset = w.field_offset(of, k) ?? return .None
+        out.push(w.memory_write(mut c, v.fields[k].ty, moved_by(at, offset), "$value.${field_name(v, k)}") ?? return .None)
+    }
+    .Some(out)
+}
+
+/// The local struct without parameters that `t` names.
+priv fn World.plain_struct(w: World, t: bloodclaat.thir.Ty) -> Option<u64> {
+    if t.kind != .Adt { return .None }
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || w.krate.types[i].generics.len() > 0 { return .None }
+    .Some(i)
 }
 
 /// The methods that reach memory, on the pointer `r` to `of`.
