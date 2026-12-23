@@ -528,6 +528,19 @@ priv fn World.shows(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> bool
     t.peel().kind != .Adt || of == bloodclaat.thir.NONE || w.shows_fields(of, mut seen)
 }
 
+/// Whether a field of struct or enum `i` holds a generic type that writes `method` of `trait_name` itself.
+priv fn World.field_by_hand(w: World, i: u64, trait_name: str, method: str) -> bool {
+    for v in w.krate.types[i].variants { for f in v.fields { if w.generic_by_hand(f.ty, trait_name, method) { return true } } }
+    false
+}
+
+priv fn World.generic_by_hand(w: World, t: bloodclaat.thir.Ty, trait_name: str, method: str) -> bool {
+    let of = w.type_def(t.name)
+    if t.kind == .Adt && t.args.len() > 0 && of != bloodclaat.thir.NONE && w.has_method(of, trait_name, method) { return true }
+    for a in t.args { if w.generic_by_hand(a, trait_name, method) { return true } }
+    false
+}
+
 priv fn World.type_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) -> Piece {
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     let c = Cx.new(d.module, d.name)
@@ -543,12 +556,17 @@ priv fn World.type_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) 
     if w.type_copies(i) { derives.push("Copy") }
     let shared = false
     for v in d.variants { for f in v.fields { if interior(f.ty) { shared = true } } }
-    for (rust, blood) in [("std::PartialEq", "Eq"), ("std::PartialOrd", "Ord"), ("std::Hash", "Hash")] { if !shared && d.derives.contains(rust) && !(blood == "Ord" && w.has_method(i, "std::Ord", "cmp")) { derives.push(blood.clone()) } }
+    // `@derive` does not see a generic impl written by hand, so what needs one is written out.
+    let eq_by_hand = d.derives.contains("std::PartialEq") && w.field_by_hand(i, "std::PartialEq", "eq")
+    let hash_by_hand = d.derives.contains("std::Hash") && w.field_by_hand(i, "std::Hash", "hash")
+    if (eq_by_hand || hash_by_hand) && (d.is_enum || d.generics.len() > 0) { let _ = c.problem("derive over a generic impl written by hand") }
+    for (rust, blood) in [("std::PartialEq", "Eq"), ("std::PartialOrd", "Ord"), ("std::Hash", "Hash")] { if !shared && d.derives.contains(rust) && !(blood == "Ord" && w.has_method(i, "std::Ord", "cmp")) && !(blood == "Eq" && eq_by_hand) && !(blood == "Hash" && hash_by_hand) { derives.push(blood.clone()) } }
     if !shared && w.shows_fields(i, mut Set.new()) { derives.push("Show") }
     // Blood has no `Default` for an array, so such an impl is written out.
     let written = false
     if !d.is_enum && !shared && d.derives.contains("std::Default") {
         for f in d.variants[0].fields { if f.ty.kind == .Array { written = d.generics.len() == 0 } }
+        if w.field_by_hand(i, "std::Default", "default") { written = d.generics.len() == 0 }
         if !written { derives.push("Default") }
     }
     let text = doc_lines(d.docs)
@@ -581,7 +599,23 @@ priv fn World.type_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) 
             let f: view bloodclaat.krate.Field = d.variants[0].fields[n]
             values.push("${field_name(d.variants[0], n)}: ${w.default_of(mut c, f.ty).s}")
         }
-        text.push("\nimpl std.Default for ${d.name} {\nfn default() -> ${d.name} { ${d.name} { ${std.text.join(values, ", ")} } }\n}\n")
+        let by_hand = "\nimpl std.Default for ${d.name} {\nfn default() -> ${d.name} { ${d.name} { ${std.text.join(values, ", ")} } }\n}\n"
+        text.push(by_hand)
+        let refs: Vec<str> = []
+        for r in c.effect.calls.items_view() { refs.push(r.clone()) }
+        refs.sort()
+        piece.stubs.push(Stub { refs, in_trait: false, drops: true, was: by_hand, text: "// Not translated: \u{5}\n", lifted: "", effect: Effect.new(), key: "${d.module}::${d.name}.default", name: "${d.name}.default", file: d.at.file.clone(), line: d.at.line })
+    }
+    if !d.is_enum && d.generics.len() == 0 && !shared {
+        let equal: Vec<str> = []
+        let hashed = "    let h = 0u64\n"
+        for n in 0..d.variants[0].fields.len() {
+            let name = field_name(d.variants[0], n)
+            equal.push("this.$name == other.$name")
+            hashed.push("    let h = std.Hash.hash((h, this.$name.hash()))\n")
+        }
+        if eq_by_hand { text.push("\nimpl std.Eq for ${d.name} {\nfn eq(this: ${d.name}, other: ${d.name}) -> bool {\n    ${std.text.join(equal, " && ")}\n}\n}\n") }
+        if hash_by_hand { text.push("\nimpl std.Hash for ${d.name} {\nfn hash(this: ${d.name}) -> u64 {\n$hashed    h\n}\n}\n") }
     }
     if d.derives.contains("std::Debug") { text.push("\n${w.derived_debug(mut c, i)}") }
     if w.defaults.lookup(d.path) is .Some(v) { text.push("\nimpl$generics std.Default for ${d.name}$generics {\nfn default() -> ${d.name}$generics { .${d.variants[v].name} }\n}\n") }
