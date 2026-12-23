@@ -15,13 +15,62 @@ pub fn World.site_struct(w: World, t: bloodclaat.thir.Ty) -> bool {
     false
 }
 
-/// Whether the static at `path` is one of these.
+/// Whether the static at `path` is one value for good that changes through `&`: it holds atomics or
+/// locks, itself or in its fields and elements. A lock alone, or a number or list of them that C
+/// holds, is kept another way.
 pub fn World.site_static(w: World, path: str) -> bool {
+    if w.natives.contains(path) { return false }
     let .Some(i) = w.const_at.lookup(path) else { return false }
     let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
     if !k.is_static || k.mutable || !w.has_body(path) { return false }
     let b = w.body(path)
-    b.exprs.len() > 0 && w.site_struct(b.exprs[b.exprs.len() - 1].ty)
+    if b.exprs.len() == 0 { return false }
+    let t: view bloodclaat.thir.Ty = b.exprs[b.exprs.len() - 1].ty
+    if is_slot(t) { return false }
+    w.site_struct(t) || w.shared_parts(t, mut Set.new()) is .Some((shared, _)) && shared
+}
+
+/// Whether a `t` has atomics or locks by value, and locks among them. None if it has a cell, which
+/// changes in a way a value lent out cannot.
+fn World.shared_parts(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> Option<(bool, bool)> {
+    if atomic_of(t).len() > 0 { return .Some((true, false)) }
+    if is_slot(t) { return .Some((true, true)) }
+    if t.is_std("Cell") || t.is_std("RefCell") || t.is_std("UnsafeCell") { return .None }
+    let shared = false
+    let locks = false
+    let inside: Vec<bloodclaat.thir.Ty> = []
+    if t.kind is .Array | .Tuple { for a in t.args { inside.push(a.clone()) } }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && seen.insert(w.krate.types[i].path.clone()) {
+        for f in w.krate.types[i].variants[0].fields { inside.push(f.ty.clone()) }
+    }
+    for part in inside {
+        let .Some((a, l)) = w.shared_parts(part, mut seen) else { return .None }
+        if a { shared = true }
+        if l { locks = true }
+    }
+    .Some((shared, locks))
+}
+
+/// The static the place `e` is, or is a part of.
+priv fn World.site_root(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<str> {
+    let at = place_of(b, e)
+    match b.exprs[at].kind {
+        .Field { of, .. } | .Index { of, .. } => w.site_root(b, of),
+        _ => w.site_named(b, at),
+    }
+}
+
+/// The static the layer has yet to lend so that `e` can be written: one a call takes a part of, or
+/// one a plain value is read from.
+pub fn World.lends_static(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> Option<str> {
+    let x: view bloodclaat.thir.Expr = b.exprs[e]
+    match x.kind {
+        .Call { args, .. } => for a in args { if w.site_root(b, a) is .Some(path) && !c.sites.contains(path) { return .Some(path) } },
+        .Field { .. } | .Index { .. } => if !interior(x.ty) && w.shared_parts(x.ty, mut Set.new()) is .Some((shared, _)) && !shared && w.site_root(b, e) is .Some(path) && !c.sites.contains(path) { return .Some(path) },
+        _ => {},
+    }
+    .None
 }
 
 /// The static that `e` refers to, when it is one of these.
@@ -38,22 +87,14 @@ priv fn World.site_named(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<st
 /// The name a static has as a field and as a variant.
 priv fn site_name(path: str) -> str { "site_${path.replace("::", "_").replace("{", "").replace("}", "").replace("#", "_")}" }
 
-/// The static among `args` that the layer has yet to lend to this call.
-pub fn World.site_arg(w: World, b: bloodclaat.thir.Body, c: Cx, args: Vec<u64>) -> Option<str> {
-    for a in args {
-        if w.site_named(b, a) is .Some(path) && !c.sites.contains(path) { return .Some(path) }
-    }
-    .None
-}
-
-/// The call `e` with the static at `path` lent to it: the call goes into a closure, and its answer
-/// comes out through a local.
-pub fn World.lend_site(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, to: str, targs: Vec<bloodclaat.thir.Ty>, fun: u64, args: Vec<u64>, typed: bool) -> Out {
+/// `e` with the static at `path` lent to it: it goes into a closure, and its answer comes out
+/// through a local.
+pub fn World.lend_site(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, typed: bool) -> Out {
     let service = "${w.krate.name}.$SITES"
     c.need(service)
     let held = c.fresh("site")
     c.sites.insert(path.clone(), held.clone())
-    let o = w.call(b, mut c, e, to, targs, fun, args, typed)
+    let o = w.expr(b, mut c, e, typed)
     let _ = c.sites.remove(path)
     // Spelled as the root module, where the layer is, has to write it.
     let i = w.const_at.lookup(path) ?? return c.problem("static $path")
@@ -67,21 +108,27 @@ pub fn World.lend_site(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
     for r in root.effect.calls.items_view() { c.effect.calls.insert(r.clone()) }
     let name = site_name(path)
     c.uses.insert("site+ $name|$spelled|$value")
+    // A lock in the value takes its slot as the layer starts.
+    if w.shared_parts(ty, mut Set.new()) is .Some((_, locks)) && locks { c.uses.insert("site-locks") }
     let lend = "$service.with_$name"
     let answer: view bloodclaat.thir.Ty = b.exprs[e].ty
     if answer.is_unit() || answer.kind == .Never { return Out { pre: "", s: "$lend({ $held =>\n${o.pre}${o.s}\n})", p: ATOM } }
     let out = c.fresh("lent")
     let of = w.ty(mut c, answer)
-    let pre = "let $out: Option<$of> = .None\n$lend({ $held =>\n${o.pre}$out = .Some(${o.s})\n})\n"
+    // What is read out of the lent value is copied: it stays the static's.
+    let got = if !w.copies(answer) && b.exprs[strip(b, e)].kind is .Field | .Index { "${o.bare(ATOM)}.clone()" } else { o.s.clone() }
+    let pre = "let $out: Option<$of> = .None\n$lend({ $held =>\n${o.pre}$out = .Some($got)\n})\n"
     Out { pre, s: "($out ?? ${c.rt(w, "panic")}<$of>(\"a static that was not lent\"))", p: ATOM }
 }
 
 /// The `Sites` service and the layer behind it, empty when the program calls on no such static.
 pub fn World.site_service(w: World, uses: Set<str>) -> str {
+    let krate: view str = w.krate.name
     let held: Vec<str> = []
     for u in uses.items_view() { if u.starts_with("site+ ") { held.push(u[6..].clone()) } }
     if held.len() == 0 { return "" }
     std.slice.sort_by(mut held) { a, b => a.cmp(b) }
+    let needs = if uses.contains("site-locks") { " needs { ${krate}.$CELLS }" } else { "" }
     let decls = ""
     let fields = ""
     let ops = ""
@@ -91,7 +138,8 @@ pub fn World.site_service(w: World, uses: Set<str>) -> str {
         fields.push("let ${parts[0]}: ${parts[1]} = ${parts[2]};\n")
         ops.push("fn with_${parts[0]}(f: |${parts[1]}| -> ()) { f(${parts[0]}) }\n")
     }
-    "\n/// The statics with atomics, each lent to whoever calls on it.\npub shareable service $SITES {\n$decls}\n\npub layer $SITES.Store: $SITES {\n$fields$ops}\n"
+    let shared = if needs == "" { "shareable " } else { "" }
+    "\n/// The statics with atomics, each lent to whoever calls on it.\npub ${shared}service $SITES {\n$decls}\n\npub layer $SITES.Store: $SITES$needs {\n$fields$ops}\n"
 }
 
 /// The variant of `dyn path` for `of`, a reference to such a static. Marks it as needed.

@@ -95,7 +95,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | a `&'static` list in a field of a struct | a `Vec` of its own |
 | statics that name each other in a circle | functions that make them; a field that leads round holds the function, and reading it makes the value |
 | a `&'static` in a struct to a `repr(C)` struct of pointers, as `wl_interface` | the number of the C table; reading it gives the raw pointer |
-| a `static` of a struct with atomics, as counters and `tracing`'s callsites are | a field of the `Sites` layer; see Statics with atomics |
+| a `static` of a struct with atomics, as counters and `tracing`'s callsites are, or a `static` that holds atomics or locks in arrays, tuples or structs | a field of the `Sites` layer; see Statics with atomics |
 | `static mut` and atomic statics of integers and `bool`, arrays of them and arrays of arrays (held row after row, each index checked against its own length), `thread_local!` `Cell`s of them | C storage in `statics.c`, reached through one `extern service Statics`, so their users declare `needs`; initial values are worked out in the translator; values cross, references do not |
 | a static C reads by address (pointers, integers, arrays, `repr(C)` structs) that is mutable or points in a cycle | C data in `statics.c`; Rust code gets its address and nothing else |
 | `OnceLock`, `OnceCell`, in a value or a `static` | a slot of the slab that starts empty; `get_or_init` claims the empty slot and runs the initialiser outside the lock, and the others wait; `LazyLock` statics claim theirs the same way. A panic ends the program, so none is left half made |
@@ -130,8 +130,13 @@ place it came from, other fields of the same value aside, and no `&mut` leaves i
 Such a static is one value that never moves, is never copied and is never freed. It is a field of the generated
 `Sites` layer, its atomics inline as `std.sync.Atomic`, which changes through a read borrow. A layer may not
 lend its state as a return value, so a call that takes the static runs in a closure the layer lends it to
-(`Sites.with_NAME({ s => .. })`), and the answer comes out through a local. Any other use of the static is a
-gap. What refers to it as `dyn` needs only to tell it from the others: the enum has a variant without a value
+(`Sites.with_NAME({ s => .. })`), and the answer comes out through a local. The same is done for a call that takes a
+part of the static (`wait(&STATS.waits)`), and for a read of a plain field of it, which is copied out. Any
+other use of the static is a gap. A lock inside takes its slot from the `Cells` service as the layer starts, so
+the function that makes the starting value and the layer both need `Cells`; `Cells` is not shareable, and
+neither is `Sites` then. A static that holds a `Cell` or a `RefCell` is not one of these.
+
+What refers to such a static as `dyn` needs only to tell it from the others: the enum has a variant without a value
 for each such static, and no variant that holds the struct, since a copy of its atomics would be another
 object. So a `dyn` method of one answers only what nothing changes (a `&'static` it holds), read from a value
 made as the static starts; others are gaps. A `const` may not hold an atomic, so the static is written as the
