@@ -39,7 +39,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | function item, `fn(..)` pointer | `fn(A) -> B` value, or a closure literal around the call where Blood needs one |
 | `dyn Trait` | enum `DynTrait` of every implementer, with `impl Trait` (and each supertrait) handing calls on; see Traits |
 | stored capturing closure | enum of all closures in the program, with a dispatch function |
-| `Drop` | explicit `T.dispose` calls at every scope exit, `return`, `?`, `break` and reassignment; a value that moves on only some paths is copied out there and guarded by a flag; what cannot be placed exactly is a gap |
+| `Drop` | explicit `T.dispose` calls at every scope exit, `return`, `?`, `break` and reassignment; a value that moves on only some paths is copied out there and guarded by a flag; what cannot be placed exactly is a gap . A `Drop` that only takes its own value apart (no references, cells, statics, raw pointers or calls that could be seen) is not run |
 | atomics, `Cell<T: Copy>` | `std.sync.Atomic`, `std.cell.Cell`: both change through a read borrow, so `&self` stays as it is |
 | `?` | `match` with an early `return`; Rust errors stay ordinary `Result` values |
 | `Option` and `Result` methods | `match`, closure bodies spliced in; a closure that returns early stays a function |
