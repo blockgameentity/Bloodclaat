@@ -120,6 +120,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | `o.as_mut().unwrap()`, `match o { Some(ref mut x) => x, None => return }` | `let .Some(x) = o else ..` and `defer { o = .Some(x) }` |
 | `o.get_or_insert_with(f).insert(..)`, `*o.get_or_insert(v) += 1`, `o.as_mut().unwrap().push(..)` | the empty `Option` is filled, its value moved out for that one expression and put back |
 | `entry(k).or_default()`, `or_insert*` and `get_mut(k)` of a `BTreeMap`, used at once, held in a local, or opened by `if let`, `match` or `let else` | Blood lends no value of its ordered map to change: it is removed, changed, and inserted again as the borrow ends, where nothing else in that stretch can see the map |
+| `retain` of a map | a `HashMap`'s values are changed where they lie and the rejected keys removed after; a `BTreeMap`'s are taken out in order and put back |
 | `x.as_mut()` opened by `if let`, `match`, `let else` or `?` | the same as matching `&mut x` |
 | `ref mut` into an enum variant | the arm binds copies and stores the variant back through `defer` |
 | `*(if c { &mut a } else { &mut b }) = v` | the assignment goes into each branch |
