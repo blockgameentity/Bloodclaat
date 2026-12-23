@@ -18,6 +18,21 @@ pub enum Sign {
     Plus,
 }
 
+// No `repr`: rustc still proves the one byte when it takes the transmute.
+#[derive(Clone, Copy)]
+pub enum Reg {
+    Ax,
+    Cx,
+    Dx,
+}
+
+#[derive(Clone, Copy)]
+pub enum Temp {
+    Cold = -5,
+    Mild,
+    Hot = 5,
+}
+
 fn name(s: Sign) -> &'static str {
     match s {
         Sign::Minus => "minus",
@@ -40,6 +55,10 @@ pub fn run() -> String {
         out.push_str(&format!("{}\n", op(n) as u32));
     }
     out.push_str(&format!("{} {}\n", name(sign(u32::MAX)), name(sign(1))));
+    let dx: Reg = unsafe { transmute(2u8) };
+    let mild: Temp = unsafe { transmute(-4i8) };
+    let cold: Temp = unsafe { transmute(251u8) };
+    out.push_str(&format!("{} {} {}\n", dx as u32, mild as i32, cold as i32));
     let back: i32 = unsafe { transmute(Sign::Minus) };
     let wide: u64 = unsafe { transmute(-2i64) };
     let narrow: i8 = unsafe { transmute(200u8) };
