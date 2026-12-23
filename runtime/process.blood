@@ -1,0 +1,274 @@
+/// `std::process::Command` and what it answers (`process.c`).
+namespace bloodclaat.rt
+
+pub shareable extern service Procs {
+    fn spawn(program: [u8], args: [u8], edits: [u8], dir: [u8], modes: i32, flags: i32, group: i32, mut fds: [i32]) -> i32 = "bc_spawn";
+    fn wait(pid: i32, no_hang: bool, mut status: [i32]) -> i32 = "bc_wait";
+    fn kill(pid: i32, signal: i32) -> i32 = "bc_kill";
+    fn ready(first: i32, second: i32) -> i32 = "bc_ready";
+}
+
+@derive(Copy, Eq)
+pub enum Stdio { Inherit, Null, Piped }
+
+pub fn stdio_inherit() -> Stdio { .Inherit }
+pub fn stdio_null() -> Stdio { .Null }
+pub fn stdio_piped() -> Stdio { .Piped }
+
+/// The arguments and the changes to the environment are each NUL-ended strings, one after another.
+pub struct Command {
+    program: str,
+    args: Vec<u8>,
+    edits: Vec<u8>,
+    dir: Option<str>,
+    cleared: bool,
+    nul: bool,
+    group: i32,
+    input: Option<Stdio>,
+    output: Option<Stdio>,
+    errors: Option<Stdio>,
+}
+
+pub fn command_new(program: str) -> Command {
+    Command { program: program.clone(), args: [], edits: [], dir: .None, cleared: false, nul: program.contains("\u{0}"), group: -1i32, input: .None, output: .None, errors: .None }
+}
+
+fn ended(mut into: Vec<u8>, mut nul: bool, text: str) {
+    if text.contains("\u{0}") { nul = true }
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() { into.push(bytes[i]) }
+    into.push(0u8)
+}
+
+pub fn command_arg(mut c: Command, a: str) { ended(mut c.args, mut c.nul, a) }
+pub fn command_args(mut c: Command, all: [str]) { for i in 0..all.len() { ended(mut c.args, mut c.nul, all[i]) } }
+pub fn command_env(mut c: Command, name: str, value: str) { ended(mut c.edits, mut c.nul, "$name=$value") }
+pub fn command_env_remove(mut c: Command, name: str) { ended(mut c.edits, mut c.nul, name) }
+pub fn command_env_clear(mut c: Command) {
+    c.cleared = true
+    c.edits.clear()
+}
+pub fn command_current_dir(mut c: Command, dir: str) {
+    if dir.contains("\u{0}") { c.nul = true }
+    c.dir = .Some(dir.clone())
+}
+pub fn command_process_group(mut c: Command, group: i32) { c.group = group }
+pub fn command_stdin(mut c: Command, to: Stdio) { c.input = .Some(to) }
+pub fn command_stdout(mut c: Command, to: Stdio) { c.output = .Some(to) }
+pub fn command_stderr(mut c: Command, to: Stdio) { c.errors = .Some(to) }
+
+pub struct ChildStdin { pub fd: i32 }
+pub struct ChildStdout { pub fd: i32 }
+pub struct ChildStderr { pub fd: i32 }
+
+pub fn childstdin_close(move s: ChildStdin) needs { std.os.Libc } { close_fd(s.fd) }
+pub fn childstdout_close(move s: ChildStdout) needs { std.os.Libc } { close_fd(s.fd) }
+pub fn childstderr_close(move s: ChildStderr) needs { std.os.Libc } { close_fd(s.fd) }
+
+pub fn childstdin_write(mut s: ChildStdin, bytes: [u8]) -> Result<u64, IoError> needs { std.os.Libc } {
+    let through = Stream { fd: s.fd }
+    stream_write(mut through, bytes)
+}
+pub fn childstdin_write_all(mut s: ChildStdin, bytes: [u8]) -> Result<(), IoError> needs { std.os.Libc } { write_fd(s.fd, bytes) }
+pub fn childstdin_write_fmt(mut s: ChildStdin, text: str) -> Result<(), IoError> needs { std.os.Libc } { write_fd(s.fd, std.bytes.of_str(text)) }
+pub fn childstdin_flush(mut s: ChildStdin) -> Result<(), IoError> { .Ok(()) }
+
+pub fn childstdout_read(mut s: ChildStdout, mut into: [u8]) -> Result<u64, IoError> needs { std.os.Libc } { read_fd(s.fd, mut into) }
+pub fn childstdout_read_to_end(mut s: ChildStdout, mut into: Vec<u8>) -> Result<u64, IoError> needs { std.os.Libc } { drain_fd(s.fd, mut into) }
+pub fn childstdout_read_to_string(mut s: ChildStdout, mut into: str) -> Result<u64, IoError> needs { std.os.Libc } {
+    let through = Stream { fd: s.fd }
+    stream_read_to_string(mut through, mut into)
+}
+pub fn childstderr_read(mut s: ChildStderr, mut into: [u8]) -> Result<u64, IoError> needs { std.os.Libc } { read_fd(s.fd, mut into) }
+pub fn childstderr_read_to_end(mut s: ChildStderr, mut into: Vec<u8>) -> Result<u64, IoError> needs { std.os.Libc } { drain_fd(s.fd, mut into) }
+pub fn childstderr_read_to_string(mut s: ChildStderr, mut into: str) -> Result<u64, IoError> needs { std.os.Libc } {
+    let through = Stream { fd: s.fd }
+    stream_read_to_string(mut through, mut into)
+}
+
+/// The status `wait` gives.
+@derive(Copy, Eq)
+pub struct ExitStatus { pub raw: i32 }
+
+pub fn exitstatus_success(s: ExitStatus) -> bool { s.raw == 0 }
+pub fn exitstatus_code(s: ExitStatus) -> Option<i32> { if s.raw & 127 == 0 { .Some(s.raw >> 8 & 255) } else { .None } }
+pub fn exitstatus_signal(s: ExitStatus) -> Option<i32> { if s.raw & 127 != 0 && s.raw & 127 != 127 { .Some(s.raw & 127) } else { .None } }
+pub fn exitstatus_into_raw(s: ExitStatus) -> i32 { s.raw }
+
+fn signal_name(n: i32) -> str {
+    let names = ["", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"]
+    if n > 0 && n < 32 { " (${names[n.to_u64()]})" } else { "" }
+}
+
+fn status_text(s: ExitStatus) -> str {
+    match exitstatus_code(s) {
+        .Some(code) => "exit status: $code",
+        .None => {
+            let n = s.raw & 127
+            let core = if s.raw & 128 != 0 { " (core dumped)" } else { "" }
+            "signal: $n${signal_name(n)}$core"
+        }
+    }
+}
+
+impl Display for ExitStatus {
+    fn fmt_display(this: ExitStatus, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { f.write_str(status_text(this)) }
+}
+
+impl Debug for ExitStatus {
+    fn fmt_debug(this: ExitStatus, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str("ExitStatus(unix_wait_status(${this.raw}, \"${status_text(this)}\"))")
+    }
+}
+
+pub struct Child {
+    pub pid: i32,
+    pub stdin: Option<ChildStdin>,
+    pub stdout: Option<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
+    ended: Option<ExitStatus>,
+}
+
+pub struct Output { pub status: ExitStatus, pub stdout: Vec<u8>, pub stderr: Vec<u8> }
+
+fn mode(s: Stdio) -> i32 { match s { .Inherit => 0i32, .Null => 1i32, .Piped => 2i32 } }
+
+fn launch(c: Command, input: Stdio, output: Stdio, errors: Stdio) -> Result<Child, IoError> needs { bloodclaat.rt.Procs } {
+    if c.nul { return .Err(std_error(.InvalidInput, "nul byte found in provided data")) }
+    let fds: Vec<i32> = [-1i32, -1i32, -1i32]
+    let flags: i32 = (if c.cleared { 1i32 } else { 0i32 }) | (if c.dir.is_some() { 2i32 } else { 0i32 })
+    let dir = match c.dir {
+        .Some(d) => d.clone(),
+        .None => "",
+    }
+    let modes = mode(c.input ?? input) | mode(c.output ?? output) << 2 | mode(c.errors ?? errors) << 4
+    let pid = bloodclaat.rt.Procs.spawn(std.bytes.of_str(c.program), c.args.view_of(), c.edits.view_of(), std.bytes.of_str(dir), modes, flags, c.group, mut fds.items.slice_mut(0, 3))
+    if pid < 0 { return .Err(io_error_from_raw_os_error(-pid)) }
+    let stdin: Option<ChildStdin> = if fds[0] >= 0 { .Some(ChildStdin { fd: fds[0] }) } else { .None }
+    let stdout: Option<ChildStdout> = if fds[1] >= 0 { .Some(ChildStdout { fd: fds[1] }) } else { .None }
+    let stderr: Option<ChildStderr> = if fds[2] >= 0 { .Some(ChildStderr { fd: fds[2] }) } else { .None }
+    .Ok(Child { pid, stdin, stdout, stderr, ended: .None })
+}
+
+pub fn command_spawn(mut c: Command) -> Result<Child, IoError> needs { bloodclaat.rt.Procs } { launch(c, .Inherit, .Inherit, .Inherit) }
+
+pub fn command_status(mut c: Command) -> Result<ExitStatus, IoError> needs { bloodclaat.rt.Procs, std.os.Libc } {
+    match launch(c, .Inherit, .Inherit, .Inherit) {
+        .Ok(child) => {
+            let status = child_wait(mut child)
+            child_close(move child)
+            status
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn command_output(mut c: Command) -> Result<Output, IoError> needs { bloodclaat.rt.Procs, std.os.Libc } {
+    match launch(c, .Null, .Piped, .Piped) {
+        .Ok(child) => child_wait_with_output(move child),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn child_id(c: Child) -> u32 { c.pid.to_u32() }
+
+fn end_input(mut c: Child) needs { std.os.Libc } {
+    let held = std.mem.take(mut c.stdin)
+    match move held {
+        .Some(s) => childstdin_close(move s),
+        .None => {}
+    }
+}
+
+fn reap(mut c: Child, no_hang: bool) -> Result<Option<ExitStatus>, IoError> needs { bloodclaat.rt.Procs } {
+    if c.ended is .Some(s) { return .Ok(.Some(s)) }
+    let status: Vec<i32> = [0i32]
+    let got = bloodclaat.rt.Procs.wait(c.pid, no_hang, mut status.items.slice_mut(0, 1))
+    if got < 0 { return .Err(io_error_from_raw_os_error(-got)) }
+    if got == 0 { return .Ok(.None) }
+    let s = ExitStatus { raw: status[0] }
+    c.ended = .Some(s)
+    .Ok(.Some(s))
+}
+
+/// Closes the child's input first, as Rust does, so that one reading it can end.
+pub fn child_wait(mut c: Child) -> Result<ExitStatus, IoError> needs { bloodclaat.rt.Procs, std.os.Libc } {
+    end_input(mut c)
+    match reap(mut c, false) {
+        .Ok(got) => match got {
+            .Some(s) => .Ok(s),
+            .None => panic<Result<ExitStatus, IoError>>("a wait that waits answered nothing"),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn child_try_wait(mut c: Child) -> Result<Option<ExitStatus>, IoError> needs { bloodclaat.rt.Procs } { reap(mut c, true) }
+
+pub fn child_kill(mut c: Child) -> Result<(), IoError> needs { bloodclaat.rt.Procs } {
+    if c.ended.is_some() { return .Ok(()) }
+    let got = bloodclaat.rt.Procs.kill(c.pid, 9i32)
+    if got < 0 { .Err(io_error_from_raw_os_error(-got)) } else { .Ok(()) }
+}
+
+/// Reads both pipes as either has something, so a child that fills one is not left waiting.
+pub fn child_wait_with_output(move c: Child) -> Result<Output, IoError> needs { bloodclaat.rt.Procs, std.os.Libc } {
+    end_input(mut c)
+    let out: Vec<u8> = []
+    let err: Vec<u8> = []
+    let first: i32 = match c.stdout { .Some(s) => s.fd, .None => -1i32 }
+    let second: i32 = match c.stderr { .Some(s) => s.fd, .None => -1i32 }
+    let buffer: [u8; 4096] = [0; 4096]
+    while first >= 0 || second >= 0 {
+        let ready = bloodclaat.rt.Procs.ready(first, second)
+        if ready < 0 {
+            child_close(move c)
+            return .Err(io_error_from_raw_os_error(-ready))
+        }
+        if ready & 1 != 0 {
+            match read_fd(first, mut buffer) {
+                .Ok(n) => {
+                    if n == 0 { first = -1i32 }
+                    for i in 0..n { out.push(buffer[i]) }
+                }
+                .Err(e) => {
+                    child_close(move c)
+                    return .Err(e)
+                }
+            }
+        }
+        if ready & 2 != 0 {
+            match read_fd(second, mut buffer) {
+                .Ok(n) => {
+                    if n == 0 { second = -1i32 }
+                    for i in 0..n { err.push(buffer[i]) }
+                }
+                .Err(e) => {
+                    child_close(move c)
+                    return .Err(e)
+                }
+            }
+        }
+    }
+    let status = child_wait(mut c)
+    child_close(move c)
+    match status {
+        .Ok(status) => .Ok(Output { status, stdout: out, stderr: err }),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Dropping a `Child` closes our ends of its pipes and leaves the process.
+pub fn child_close(move c: Child) needs { std.os.Libc } {
+    end_input(mut c)
+    let out = std.mem.take(mut c.stdout)
+    let err = std.mem.take(mut c.stderr)
+    match move out {
+        .Some(s) => childstdout_close(move s),
+        .None => {}
+    }
+    match move err {
+        .Some(s) => childstderr_close(move s),
+        .None => {}
+    }
+}

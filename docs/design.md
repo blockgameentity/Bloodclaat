@@ -366,6 +366,13 @@ on a channel of no capacity it succeeds only while a receiver is blocked waiting
 `crossbeam_channel` is a mapped crate over the same channels, with error types of its own since its errors say other things than
 `std`'s. Its `select!`, `after`, `tick`, `never` and timed sends are gaps.
 
+## Processes
+
+`std::process::Command` is a runtime struct that `posix_spawn` starts (`runtime/process.c`), looking a bare name up on the `PATH` the
+child gets and ignoring `SIGPIPE` here as a Rust program does, so a child that stops reading is an error and not the end of this one.
+`output` reads both pipes as either has something. `Child` and its pipes close their descriptors where Rust drops them. `envs`,
+`arg0`, `pre_exec`, `uid`, `Stdio::from` and reading a `Command` back are gaps.
+
 ## Threads
 
 The translator works in stages, and each hands the next something that no longer changes:

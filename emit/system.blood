@@ -39,6 +39,14 @@ pub fn system_type(name: str) -> str {
         "std::RecvTimeoutError" => "RecvTimeoutError",
         "std::TrySendError" => "TrySendError",
         "std::ThreadId" => "ThreadId",
+        "std::Command" => "Command",
+        "std::Stdio" => "Stdio",
+        "std::Child" => "Child",
+        "std::ChildStdin" => "ChildStdin",
+        "std::ChildStdout" => "ChildStdout",
+        "std::ChildStderr" => "ChildStderr",
+        "std::ExitStatus" => "ExitStatus",
+        "std::Output" => "Output",
         "std::SeekFrom" => "SeekFrom",
         "std::IoError" => "IoError",
         "std::ErrorKind" => "ErrorKind",
@@ -48,7 +56,7 @@ pub fn system_type(name: str) -> str {
     }
 }
 
-pub fn system_copies(name: str) -> bool { system_type(name) is "OpenOptions" | "Duration" | "Instant" | "SystemTime" | "SystemTimeError" | "ErrorKind" | "Stream" | "Metadata" | "FileType" | "Thread" | "ThreadId" | "Join" | "TryRecvError" | "RecvTimeoutError" | "BeamTryRecvError" | "BeamRecvTimeoutError" }
+pub fn system_copies(name: str) -> bool { system_type(name) is "OpenOptions" | "Duration" | "Instant" | "SystemTime" | "SystemTimeError" | "ErrorKind" | "Stream" | "Metadata" | "FileType" | "Thread" | "ThreadId" | "Join" | "TryRecvError" | "RecvTimeoutError" | "BeamTryRecvError" | "BeamRecvTimeoutError" | "Stdio" | "ExitStatus" }
 
 /// What a helper for `t` starts its name with.
 priv fn prefix(t: bloodclaat.thir.Ty) -> str {
@@ -92,7 +100,17 @@ priv fn World.helper(w: World, b: bloodclaat.thir.Body, path: str, e: u64, args:
 }
 
 /// Whether a value of the standard type `name` closes something when it ends.
-pub fn system_closes(name: str) -> bool { system_type(name) is "OwnedFd" | "File" | "Sender" | "Receiver" }
+pub fn system_closes(name: str) -> bool { system_type(name) is "OwnedFd" | "File" | "Sender" | "Receiver" | "Child" | "ChildStdin" | "ChildStdout" | "ChildStderr" }
+
+/// The name of field `index` of a standard type the runtime has a struct for, or an empty string.
+pub fn system_field(name: str, index: u64) -> str {
+    match system_type(name) {
+        // The first field of `Child` is private.
+        "Child" => if index == 1 { "stdin" } else if index == 2 { "stdout" } else if index == 3 { "stderr" } else { "" },
+        "Output" => if index == 0 { "status" } else if index == 1 { "stdout" } else if index == 2 { "stderr" } else { "" },
+        _ => "",
+    }
+}
 
 /// A call into the parts of `std` the runtime stands in for, if `path` is one.
 pub fn World.call_system(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>, typed: bool) -> Option<Out> {
@@ -110,28 +128,51 @@ pub fn World.call_system(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, p
     let helper = w.helper(b, path, e, args)
     if helper.len() == 0 { return .None }
     let parts: Vec<str> = []
-    for a in args {
+    let before = ""
+    for i in 0..args.len() {
+        let a = args[i]
         let by_ref = b.exprs[a].ty.kind == .RefMut
-        let o = if b.exprs[a].ty.is_std("Arguments") { w.format(b, mut c, a).s.clone() } else { w.expr(b, mut c, a, !is_open(b, a) || typed).flat() }
+        let o = if b.exprs[a].ty.is_std("Arguments") { w.format(b, mut c, a).s.clone() } else {
+            let made = w.expr(b, mut c, a, !is_open(b, a) || typed)
+            // A built value that is lent has to have a name. It comes first, so nothing is reordered.
+            if i == 0 && by_ref && made.pre.len() > 0 {
+                before = made.pre.clone()
+                made.s.clone()
+            } else { made.flat() }
+        }
         parts.push(if by_ref { "mut $o" } else { o })
     }
     let turbofish = if b.exprs[e].ty.kind == .Never && !typed { "<()>" } else { "" }
-    if helper.starts_with("openoptions_") && !(helper is "openoptions_new" | "openoptions_open") { return .Some(w.set_option(b, mut c, helper, args)) }
-    .Some(atom("${c.rt(w, helper)}$turbofish(${std.text.join(parts, ", ")})"))
+    if is_setter(helper) { return .Some(w.set_option(b, mut c, helper, args, c.discards == e)) }
+    .Some(Out { pre: before, s: "${c.rt(w, helper)}$turbofish(${std.text.join(parts, ", ")})", p: ATOM })
 }
 
-/// A setter of `OpenOptions` answers the options it was given, so a chain is one statement for each
+/// Whether `helper` sets something on a builder and answers the builder.
+priv fn is_setter(helper: str) -> bool {
+    if helper.starts_with("openoptions_") { return !(helper is "openoptions_new" | "openoptions_open") }
+    helper is "command_arg" | "command_args" | "command_env" | "command_env_remove" | "command_env_clear" | "command_current_dir" | "command_process_group" | "command_stdin" | "command_stdout" | "command_stderr"
+}
+
+/// A setter of a builder answers the builder it was given, so a chain is one statement for each
 /// setter on the same place.
-priv fn World.set_option(w: World, b: bloodclaat.thir.Body, mut c: Cx, helper: str, args: Vec<u64>) -> Out {
+priv fn World.set_option(w: World, b: bloodclaat.thir.Body, mut c: Cx, helper: str, args: Vec<u64>, unused: bool) -> Out {
     let on = w.expr(b, mut c, args[0], false)
     let pre = on.pre.clone()
     let place = on.s.clone()
     if place.contains("(") {
-        place = c.fresh("options")
+        place = c.fresh(if helper.starts_with("command_") { "command" } else { "options" })
         pre.push("let $place = ${on.s}\n")
     }
-    let value = w.expr(b, mut c, args[1], true)
-    pre.push("${value.pre}${c.rt(w, helper)}(mut $place, ${value.s})\n")
+    let values: Vec<str> = []
+    for i in 1..args.len() {
+        let value = w.expr(b, mut c, args[i], true)
+        pre.push(value.pre.clone())
+        values.push(value.flat())
+    }
+    let rest = if values.len() > 0 { ", ${std.text.join(values, ", ")}" } else { "" }
+    pre.push("${c.rt(w, helper)}(mut $place$rest)\n")
+    // Named alone, a builder that is no `Copy` would be moved.
+    if unused { place = "" }
     Out { pre, s: place, p: ATOM }
 }
 
