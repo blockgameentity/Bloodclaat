@@ -76,5 +76,14 @@ pub fn run() -> String {
     let h = gate.fetch_or(true, Ordering::SeqCst);
     let i = gate.swap(false, Ordering::SeqCst);
     out.push_str(&format!("{} {} {}\n", g, h, i));
+    let waited = AtomicUsize::new(0);
+    while waited.load(Ordering::Acquire) < 3 {
+        waited.fetch_add(1, Ordering::AcqRel);
+        #[allow(deprecated)]
+        std::sync::atomic::spin_loop_hint();
+        std::hint::spin_loop();
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+    out.push_str(&format!("{}\n", std::hint::black_box(waited.into_inner())));
     out
 }

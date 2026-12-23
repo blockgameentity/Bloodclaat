@@ -52,8 +52,9 @@ document() (
 
 # translate WORK UNIT...: translate the units, the first one asked for, into WORK/out. The
 # report goes to WORK/report and the translator's messages to WORK/errors. A unit that
-# crashes the translator is tried again without its bodies, and named in WORK/crashed.
-# Answers the translator's exit code.
+# crashes the translator is tried again without its bodies, and named in WORK/crashed;
+# what it said is in WORK/errors.1, .2 and so on.
+# Answers the translator's exit code. TRANSLATE_TIME bounds each try, in seconds (300).
 translate() {
   local work=$1 u name root rc tries=0 last; shift
   mkdir -p "$work/dumps"; : > "$work/list"; : > "$work/crashed"
@@ -65,11 +66,11 @@ translate() {
   done
   while :; do
     rm -rf "$work/out"; rc=0
-    (ulimit -v 12000000; timeout 900 "$OUT/bloodclaat" "$work/list" "$RT" "$work/out") >"$work/report" 2>"$work/errors" || rc=$?
+    (ulimit -v 12000000; timeout "${TRANSLATE_TIME:-300}" "$OUT/bloodclaat" "$work/list" "$RT" "$work/out") >"$work/report" 2>"$work/errors" || rc=$?
     case $rc in 0|3) break;; esac
     last=$(sed -n 's/^bloodclaat: translating //p' "$work/errors" | tail -1)
     [ -n "$last" ] && [ $((tries += 1)) -le 5 ] && ! grep -qxF "$last" "$work/crashed" || break
-    echo "$last" >> "$work/crashed"; : > "$work/dumps/$last.thir"
+    cp "$work/errors" "$work/errors.$tries"; echo "$last" >> "$work/crashed"; : > "$work/dumps/$last.thir"
   done
   rm -rf "$work/dumps"
   return $rc
