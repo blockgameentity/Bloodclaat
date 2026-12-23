@@ -152,9 +152,13 @@ impl<L, R> Either<L, R> {
     }
 }
 
+use std::io::Result as Done;
+
 /// A trait whose signature names `io::Result`, and a set with a hasher of its own.
 pub trait Sink {
     fn accept(&mut self, n: u32) -> std::io::Result<u32>;
+    /// The same alias by another name.
+    fn peek(&self) -> Done<u32>;
 }
 
 pub struct Total(u32);
@@ -162,6 +166,9 @@ pub struct Total(u32);
 impl Sink for Total {
     fn accept(&mut self, n: u32) -> std::io::Result<u32> {
         self.0 += n;
+        Ok(self.0)
+    }
+    fn peek(&self) -> Done<u32> {
         Ok(self.0)
     }
 }
@@ -215,7 +222,8 @@ pub fn run() -> String {
     let mut total = Total(1);
     let a = total.accept(2).unwrap_or(0);
     let b = total.accept(3).unwrap_or(0);
-    out.push_str(&format!("{a} {b} {}\n", distinct(&[4, 4, 5])));
+    let c = total.peek().unwrap_or(0);
+    out.push_str(&format!("{a} {b} {c} {}\n", distinct(&[4, 4, 5])));
     let w = Words::default();
     let held = Held { words: b"ab" };
     out.push_str(&format!("{w:?} {} {held:?}\n", w == Words::default()));
