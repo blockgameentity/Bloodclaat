@@ -143,6 +143,7 @@ A copy that is stored back is allowed only where nothing in the rest of the bloc
 place it came from, other fields of the same value aside, and no `&mut` leaves it. A lock guard is
 released before the block's `defer`s run, so what is reached through one is put back by lines before
 each release instead.
+A `&mut` local that is only ever read through is a shared borrow by another name, and is translated as one.
 
 ## A struct that holds a `&mut`
 
