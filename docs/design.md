@@ -45,7 +45,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | function that only returns a closure | a function that takes the closure's parameters after its own; the arguments are held where the closure goes |
 | `F: Fn`, `impl Fn`, `&dyn Fn` parameter | parameter of type `(A) -> B`, which can be called and passed on but not stored |
 | rayon (`rayon`, `rayon_core` are mapped crates) | a parallel chain is its iterator chain, with the items made by `std.tasks` over ranges of positions (`runtime/par.blood`) and then consumed in order: the first error is the one by position, and `try_for_each` and `collect` into a `Result` run every item. `install` and the pool's thread count are kept per thread (`memory.c`). Of `current_thread_index` only `is_some` and `is_none` translate: an index no two running tasks share is not kept. `for_each` over `par_iter_mut` alone (or numbered) cuts the list with `par_for_chunks_mut`; any other chain over `par_iter_mut` runs one item after another. Thread names and start handlers are not applied: Blood's workers are shared |
-| a mutable part of a list: `&mut s[a..b]`, `split_at_mut`, `chunks_mut`, `get_mut(a..b)` | passed to a call as `mut s[a..b]`, which Blood lends; one a local holds is that range of the list at every use (`emit/parts.blood`), since Blood keeps no view in a local. Storing one, or answering with one, is a gap |
+| a mutable part of a list: `&mut s[a..b]`, `split_at_mut`, `chunks_mut`, `get_mut(a..b)` | passed to a call as `mut s[a..b]`, which Blood lends; one a local holds is that range of the list at every use (`emit/parts.blood`), which keeps each use a write to the list itself |
 | function item, `fn(..)` pointer | `fn(A) -> B` value, or a closure literal around the call where Blood needs one |
 | a function that answers `impl Iterator`, its body `let`s and a pipeline | written out at each call that walks it, so its closures run when Rust runs them; the function itself is not written, and another use of its answer is a gap |
 | `dyn Trait` | enum `DynTrait` of every implementer, with `impl Trait` (and each supertrait) handing calls on; see Traits |
@@ -127,6 +127,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 
 | Rust | Blood |
 |---|---|
+| a `&mut [T]` a function answers with, or a struct keeps | Blood's `[T]`, a view, which writes reach the owner through. One kept in a struct is lent to it (`rt.lent(mut v[1..])`), and a call's is named before it is written through. Blood cannot point such a view further along and keep writing, so assigning one is a gap |
 | `let x = &mut a.b[i]`, `v.get_mut(i).unwrap()`, `v.get_unchecked_mut(i)` | `x` is another spelling of the element; the index is worked out once |
 | `part[i] = v`, `part` being `&mut list[lo..hi]` or a chunk of it | `list[lo + i] = v`, after the check Rust makes against the part |
 | `o.as_mut().unwrap()`, `match o { Some(ref mut x) => x, None => return }` | `let .Some(x) = o else ..` and `defer { o = .Some(x) }` |
@@ -163,9 +164,9 @@ a `&mut` field may be made in two places only:
 The value goes back through `defer` as the block ends. Where the block uses the owner again, after
 its last use of the struct and with no `return` or `break` between, it goes back before that statement
 instead. A struct made anywhere else, moved, or held while its owner is used is a gap, as is pointing
-the field at something else. A field whose pointee is text, a slice or a trait object has no value to
-hold, a struct C reads holds addresses, and one whose pointee is a type parameter is mostly an adapter
-passed by value, which nothing could hand back: writing through those remains a gap.
+the field at something else. A `&mut [T]` field is a view and hands nothing back. A field whose pointee is text or a trait object has
+no value to hold, a struct C reads holds addresses, and one whose pointee is a type parameter is mostly an
+adapter passed by value, which nothing could hand back: writing through those remains a gap.
 
 ## Statics with atomics
 

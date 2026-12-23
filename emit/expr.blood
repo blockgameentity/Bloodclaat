@@ -39,16 +39,16 @@ priv fn World.held_field(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
     let i = w.local_type(b.exprs[of].ty)
     if i == bloodclaat.thir.NONE { return false }
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
-    !w.owned_field(i, index) && variant < d.variants.len() && index < d.variants[variant].fields.len() && d.variants[variant].fields[index].ty.kind == .RefMut
+    !w.owned_field(i, index) && variant < d.variants.len() && index < d.variants[variant].fields.len() && d.variants[variant].fields[index].ty.kind == .RefMut && !is_slice_mut(d.variants[variant].fields[index].ty)
 }
 
 /// Whether `e` is what a function of the program answers with as a `&mut`. The function answers with a
 /// copy of what Rust's points at, so a write through it would not reach the owner either.
 priv fn World.from_call(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
     let at = strip(b, e)
-    if b.exprs[at].ty.kind != .RefMut { return false }
+    if b.exprs[at].ty.kind != .RefMut || is_slice_mut(b.exprs[at].ty) { return false }
     let .Call { path, .. } = b.exprs[at].kind else { return false }
-    !(path.starts_with("std::") || path.starts_with("core::") || path.starts_with("alloc::") || path.starts_with("bc::"))
+    is_own(path)
 }
 
 /// Whether writing to `e` writes through a `&mut` that a struct or variant holds, or that a call of the
@@ -176,7 +176,9 @@ pub fn World.expr(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: b
             if unique && w.through_member(b, of) { return c.problem("mutable reference into a union's struct") }
             let behind = b.exprs[place_of(b, of)].kind
             if unique && (behind is .Deref { of: at } && b.exprs[at].ty.kind == .Ptr && !is_static(b, at) || w.part_behind_pointer(b, of)) { return c.problem("mutable borrow through a raw pointer") }
-            w.expr(b, mut c, of, typed)
+            let line = if unique { w.name_view(b, mut c, of) } else { "" }
+            let made = w.expr(b, mut c, of, typed)
+            Out { pre: "$line${made.pre}", s: made.s.clone(), p: made.p }
         }
         .Coerce { of, how } => {
             if how == "Unsize" { return w.unsize(b, mut c, of, x.ty, typed) }
@@ -208,7 +210,11 @@ pub fn World.expr(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: b
             atom(if typed { "$v" } else { "${v}u32" })
         }
         .Scalar { hex } => w.scalar(mut c, hex, x, typed),
-        .Call { path, targs, fun, args } => if w.strays(b, c, e) { c.problem("a struct that holds a `&mut` kept where it is not handed back") } else { w.call(b, mut c, e, path, targs, fun, args, typed) },
+        .Call { path, targs, fun, args } => if w.strays(b, c, e) {
+            c.problem("a struct that holds a `&mut` kept where it is not handed back")
+        } else {
+            if c.saved.remove(e) is .Some(name) { atom(name) } else { w.call(b, mut c, e, path, targs, fun, args, typed) }
+        },
         .Adt { path, variant, fields, base } => if w.strays(b, c, e) { c.problem("a struct that holds a `&mut` kept where it is not handed back") } else { w.construct(b, mut c, path, variant, fields, base, typed) },
         .Field { of, variant, index } => if b.exprs[e].ty.is_std("SharedAtomic") { c.problem("a shared atomic borrowed or moved") } else if reached(b, e) { w.read_behind(b, mut c, e) } else { w.field(b, mut c, of, variant, index) },
         .Binary { op, lhs, rhs } => w.binary(b, mut c, op, lhs, rhs, typed),
@@ -253,9 +259,11 @@ pub fn World.expr(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: b
             if reached(b, lhs) { return w.assign_behind(b, mut c, lhs, "", rhs) }
             if w.part_behind_pointer(b, lhs) { return c.problem("write to a part of what a raw pointer points at") }
             if w.writes_held(b, lhs) || w.repoints(b, lhs) { return c.problem("write through a `&mut` held in a struct or answered by a call") }
+            if is_slice_mut(b.exprs[lhs].ty) { return c.problem("a `&mut [T]` pointed elsewhere, which Blood cannot write through") }
+            let line = w.name_view(b, mut c, lhs)
             let l = w.expr(b, mut c, lhs, true)
             let v = w.value(b, mut c, rhs, true)
-            let pre = l.pre.clone()
+            let pre = "$line${l.pre}"
             let target = w.narrowed(mut c, l.s.clone(), mut pre)
             if computed(target) { return c.problem("assignment through a returned reference") }
             let r = w.ahead(mut c, b, lhs, rhs, false, move v)
@@ -456,9 +464,10 @@ pub fn World.op_assign(w: World, b: bloodclaat.thir.Body, mut c: Cx, op: str, lh
     if reached(b, lhs) { return w.assign_behind(b, mut c, lhs, sign, rhs) }
     if w.part_behind_pointer(b, lhs) { return c.problem("write to a part of what a raw pointer points at") }
     if w.writes_held(b, lhs) || w.repoints(b, lhs) { return c.problem("write through a `&mut` held in a struct or answered by a call") }
+    let line = w.name_view(b, mut c, lhs)
     let l = w.expr(b, mut c, lhs, true)
     let r = if plain is "Shl" | "Shr" { w.shift_count(b, mut c, ty, rhs) } else { w.expr(b, mut c, rhs, is_open(b, rhs)) }
-    let pre = l.pre.clone()
+    let pre = "$line${l.pre}"
     let target = w.narrowed(mut c, l.s.clone(), mut pre)
     if computed(target) { return c.problem("assignment through a returned reference") }
     let kept = w.ahead(mut c, b, lhs, rhs, true, move r)
@@ -573,6 +582,10 @@ pub fn World.construct(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, 
             // A list comes as a slice or as such a field: the whole of either, copied.
             let from = o.under(ATOM)
             s = if v.fields[f.field].ty.peel().kind == .Slice { "$from[0..$from.len()].to_vec()" } else { "$from.clone()" }
+        }
+        // A `&mut [T]` kept here is written through, so the view is lent, not only read.
+        if f.field < v.fields.len() && is_slice_mut(v.fields[f.field].ty) && !s.ends_with(")") && !s.ends_with("}") && !s.starts_with("[") {
+            s = "${c.rt(w, "lent")}(mut $s)"
         }
         if !named {
             parts.push(s)
@@ -690,5 +703,32 @@ priv fn binds_within(b: bloodclaat.thir.Body, e: u64) -> bool {
         .Is { pat, .. } => binds_names(pat),
         .Block { id } => b.blocks[id].tail != bloodclaat.thir.NONE && binds_within(b, b.blocks[id].tail),
         _ => false,
+    }
+}
+
+/// A `&mut [T]` is Blood's `[T]`, a view that writes reach the owner through, wherever it is kept.
+pub fn is_slice_mut(t: bloodclaat.thir.Ty) -> bool { t.kind == .RefMut && t.args.len() == 1 && t.args[0].kind == .Slice }
+
+/// Whether `path` names a function of the program, not of the standard library or the runtime.
+pub fn is_own(path: str) -> bool {
+    !(path.starts_with("std::") || path.starts_with("core::") || path.starts_with("alloc::") || path.starts_with("bc::"))
+}
+
+/// Blood writes through a returned view only once it has a name: the line that gives one to the
+/// call that the place `e` is reached through, if it is reached through one. The call is then that
+/// name, at `c.saved`, until the statement is written.
+pub fn World.name_view(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> str {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Field { of, .. } | .Index { of, .. } | .Borrow { of, .. } | .Deref { of } => w.name_view(b, mut c, of),
+        .Call { path, targs, fun, args } => {
+            if !is_slice_mut(b.exprs[at].ty) || !is_own(path) || c.saved.contains(at) { return "" }
+            let made = w.call(b, mut c, at, path, targs, fun, args, true)
+            let name = c.fresh("part")
+            let line = "${made.pre}let $name = ${made.s}\n"
+            c.saved.insert(at, name)
+            line
+        }
+        _ => "",
     }
 }
