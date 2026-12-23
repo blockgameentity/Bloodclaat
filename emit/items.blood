@@ -8,6 +8,8 @@ struct Piece {
     public: bool
     /// Starts with `HOLE` where the visibility goes.
     text: str
+    /// Functions that go before the item.
+    lifted: str
 }
 
 pub struct Output {
@@ -191,18 +193,17 @@ pub fn World.param(w: World, mut c: Cx, p: bloodclaat.thir.Param, mut first: str
     "$mode$arg: $spelled"
 }
 
-priv fn doc_lines(docs: str) -> str {
+fn doc_lines(docs: str) -> str {
     if docs.len() == 0 { return "" }
     let out = ""
     for line in std.text.split_views(docs, "\n") { out.push(if line.trim().len() == 0 { "///\n" } else { "/// $line\n" }) }
     out
 }
 
-priv fn World.fn_piece(w: World, f: bloodclaat.krate.FnDef, path: str, mut out: Output, mut uses: Set<str>) -> Piece {
+fn World.fn_piece(w: World, f: bloodclaat.krate.FnDef, path: str, move b: bloodclaat.thir.Body, mut out: Output, mut uses: Set<str>) -> Piece {
     let name = w.fn_name(f)
     let c = Cx.new(f.module, name)
-    let piece = Piece { line: f.at.line, id: f.at.id, name: name.clone(), public: f.public, text: "" }
-    let b = w.body(path)
+    let piece = Piece { line: f.at.line, id: f.at.id, name: name.clone(), public: f.public, text: "" , lifted: "" }
     // Every use of such a method has been rewritten to the field.
     if f.of_trait is "std::Deref" | "std::DerefMut" && w.fn_at.lookup(path) is .Some(n) && w.projection(n).is_some() {
         out.total += 1
@@ -210,28 +211,35 @@ priv fn World.fn_piece(w: World, f: bloodclaat.krate.FnDef, path: str, mut out: 
         return piece
     }
     out.total += 1
-    let generics = w.fn_generics(mut c, f, b.params)
+    let in_trait = w.trait_at(f.of_trait).is_some()
+    if in_trait && f.generics.len() > f.outer { let _ = c.problem("generic method in a trait") }
+    let generics = if in_trait { "" } else { w.fn_generics(mut c, f, b.params) }
     if generics.len() > 0 && f.of_trait is "std::Default" { let _ = c.problem("generic Default") }
     let how = w.fmt_how(f)
-    if f.of_trait.len() > 0 && how.len() == 0 && !(f.of_trait is "std::From" | "std::Default" | "std::Drop") && !is_op_trait(f.of_trait) && !(f.of_trait == "std::Iterator" && f.name == "next") { let _ = c.problem("implementation of ${f.of_trait}") }
+    if f.of_trait.len() > 0 && how.len() == 0 && !in_trait && !(f.of_trait is "std::From" | "std::Default" | "std::Drop") && !is_op_trait(f.of_trait) && !(f.of_trait == "std::Iterator" && f.name == "next") { let _ = c.problem("implementation of ${f.of_trait}") }
     let first = ""
     let params: Vec<str> = []
+    let lenders: Vec<str> = []
     for i in 0..b.params.len() {
         let p: view bloodclaat.thir.Param = b.params[i]
-        if i < f.params.len() && f.params[i].kind == .Callable && p.pat.kind is .Bind { name, id, .. } {
+        let one = if i < f.params.len() && f.params[i].kind == .Callable && p.pat.kind is .Bind { name, id, .. } {
             let own = c.declare(id, name.clone(), f.params[i])
             c.callables.insert(id)
-            params.push("$own: ${w.ty(mut c, f.params[i])}")
+            "$own: ${w.ty(mut c, f.params[i])}"
         } else {
-            params.push(w.param(mut c, p, mut first))
+            w.param(mut c, p, mut first)
         }
+        if !one.starts_with("mut ") { lenders.push(one[if one.starts_with("move ") { 5u64 } else { 0u64 }..one.find(":") ?? one.len()].clone()) }
+        params.push(if in_trait { forced(one, w.declared_mode(mut c, f.of_trait, f.name, i)) } else { one })
     }
     let e = b.exprs.len() - 1
     let ret = w.return_ty(mut c, b, e, f)
-    let head = "fn ${if f.of_trait == "std::Default" { "default" } else if how.len() > 0 { w.method_name(f) } else { name }}${if how.len() > 0 { "" } else { generics.clone() }}(${std.text.join(params, ", ")})$ret${slot("${f.module}::$name")}"
+    let head = "fn ${if f.of_trait == "std::Default" { "default" } else if how.len() > 0 { w.method_name(f) } else if in_trait { ident(f.name) } else { name }}${if how.len() > 0 { "" } else { generics.clone() }}(${std.text.join(params, ", ")})$ret${slot("${f.module}::$name")}"
     let signed = c.problems.len() == 0
     let body = "$first${w.tail(b, mut c, e, true)}"
     if c.conds.len() > 0 || c.binds.len() > 0 { let _ = c.problem("pattern in this position") }
+    // A trait declares what its methods' results borrow; any other function says so itself.
+    if c.lent && !in_trait && is_generic(f.output) && lenders.len() > 0 { head = head.replace(ret, "$ret from { ${std.text.join(lenders, ", ")} }") }
     for u in c.uses.items_view() { uses.insert(u.clone()) }
     let docs = doc_lines(f.docs)
     let wrap = if c.wraps { "@overflow(wrap)\n" } else { "" }
@@ -247,6 +255,11 @@ priv fn World.fn_piece(w: World, f: bloodclaat.krate.FnDef, path: str, mut out: 
     out.effects.insert("${f.module}::$name", c.effect.clone())
     let lifted = ""
     for t in c.lifted_text { lifted.push("$t\n") }
+    if in_trait {
+        piece.lifted = lifted
+        piece.text = if signed { "$docs$wrap$head {\n$body}\n" } else { "// Not translated: $name\n" }
+        return piece
+    }
     if !signed { piece.text = "// Not translated: $name\n" } else if f.of_trait == "std::Default" {
         let owner = last_name(f.owner)
         piece.text = "$lifted${docs}impl std.Default for $owner {\n$head {\n$body}\n}\n"
@@ -273,7 +286,7 @@ priv fn World.return_ty(w: World, mut c: Cx, b: bloodclaat.thir.Body, e: u64, f:
 priv fn World.const_piece(w: World, k: bloodclaat.krate.ConstDef, path: str, mut out: Output, mut uses: Set<str>) -> Piece {
     let name = const_name(k)
     let c = Cx.new(k.module, name)
-    let piece = Piece { line: k.at.line, id: k.at.id, name: name.clone(), public: k.public, text: "" }
+    let piece = Piece { line: k.at.line, id: k.at.id, name: name.clone(), public: k.public, text: "" , lifted: "" }
     let b = w.body(path)
     let e = b.exprs.len() - 1
     let v = w.value(b, mut c, e, true)
@@ -293,7 +306,7 @@ priv fn World.const_piece(w: World, k: bloodclaat.krate.ConstDef, path: str, mut
 priv fn World.type_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) -> Piece {
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     let c = Cx.new(d.module, d.name)
-    let piece = Piece { line: d.at.line, id: d.at.id, name: d.name.clone(), public: d.public, text: "" }
+    let piece = Piece { line: d.at.line, id: d.at.id, name: d.name.clone(), public: d.public, text: "" , lifted: "" }
     out.total += 1
     let params: Vec<str> = []
     for g in d.generics {
@@ -358,6 +371,7 @@ pub fn World.emit_crate(w: World, from: u64, to: u64, root: str, mut out: Output
         if w.consts_in.get_view(path) is .Some(all) {
             for j in 0..all.len() {
                 let i = all[j]
+                if w.foreign_const(w.krate.consts[i]) { continue }
                 if w.held_apart(i, mut out) { continue }
                 if w.const_body.lookup(i) is .Some(body) { list.push(w.const_piece(w.krate.consts[i], body, mut out, mut uses)) } else { missing(mut out, w.krate.consts[i].name, w.krate.consts[i].at) }
             }
@@ -365,9 +379,12 @@ pub fn World.emit_crate(w: World, from: u64, to: u64, root: str, mut out: Output
         if w.fns_in.get_view(path) is .Some(all) {
             for j in 0..all.len() {
                 let i = all[j]
-                if w.fn_body.lookup(i) is .Some(body) { list.push(w.fn_piece(w.krate.fns[i], body, mut out, mut uses)) } else { missing(mut out, w.krate.fns[i].name, w.krate.fns[i].at) }
+                if w.trait_at(w.krate.fns[i].of_trait).is_some() { continue }
+                if w.fn_body.lookup(i) is .Some(body) { list.push(w.fn_piece(w.krate.fns[i], body, w.body(body), mut out, mut uses)) } else { missing(mut out, w.krate.fns[i].name, w.krate.fns[i].at) }
             }
         }
+        for i in 0..w.krate.traits.len() { if w.krate.traits[i].module == path { list.push(w.trait_piece(i, mut out, mut uses)) } }
+        for i in 0..w.krate.trait_impls.len() { if w.krate.trait_impls[i].module == path { list.push(w.impl_piece(i, mut out, mut uses)) } }
         for u in uses.items_view() { out.uses.insert(u.clone()) }
         list.sort_by { a, b => a.line.cmp(b.line).then(a.id.cmp(b.id)) }
         out.pieces.push((m, move list))
@@ -385,7 +402,7 @@ pub fn World.finish(w: World, mut out: Output, runtime: str) {
     let name: view str = w.krate.name
     let needs = close(out.effects)
     for f in w.krate.fns {
-        if f.of_trait == "std::Default" && needs.lookup("${f.module}::${w.fn_name(f)}") is .Some(set) && set.len() > 0 {
+        if (f.of_trait == "std::Default" || w.trait_at(f.of_trait).is_some()) && needs.lookup("${f.module}::${w.fn_name(f)}") is .Some(set) && set.len() > 0 {
             out.problems.push(Problem { what: "effects in a trait method, which Blood keeps pure", file: f.at.file.clone(), line: f.at.line, item: w.fn_name(f) })
         }
     }
@@ -395,7 +412,7 @@ pub fn World.finish(w: World, mut out: Output, runtime: str) {
         for p in out.pieces[n].1 {
             if p.text.len() == 0 { continue }
             let vis = if p.public || out.uses.contains("${m.path}::${p.name}") { "pub " } else { "priv " }
-            text.push("\n${bloodclaat.layout.swap(p.text, HOLE, vis)}")
+            text.push("\n${p.lifted}${bloodclaat.layout.swap(p.text, HOLE, vis)}")
         }
         if m.path == name { text.push(w.native_service(out.uses)) }
         text.push(w.discriminant_functions(m.path, out.uses))
@@ -437,7 +454,10 @@ priv fn World.held_apart(w: World, i: u64, mut out: Output) -> bool {
     true
 }
 
-priv fn missing(mut out: Output, name: str, at: bloodclaat.krate.Where) {
+/// Whether `k` belongs to a trait impl on a type of another crate, which has no name here.
+priv fn World.foreign_const(w: World, k: bloodclaat.krate.ConstDef) -> bool { k.owner.len() > 0 && w.type_def(k.owner) == bloodclaat.thir.NONE }
+
+fn missing(mut out: Output, name: str, at: bloodclaat.krate.Where) {
     out.total += 1
     out.problems.push(Problem { what: "no body in the dump", file: at.file.clone(), line: at.line, item: name.clone() })
 }

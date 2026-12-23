@@ -12,6 +12,8 @@ pub struct Krate {
     pub type_at: Map<str, u64>
     /// Impl blocks already read.
     pub impls: Set<str>
+    pub traits: Vec<Trait>
+    pub trait_impls: Vec<Impl>
 }
 
 pub struct Module {
@@ -104,6 +106,8 @@ pub struct FnDef {
     pub unread_generics: bool
     pub has_self: bool
     pub params: Vec<bloodclaat.thir.Ty>
+    /// Each parameter's name, `_` for a pattern.
+    pub param_names: Vec<str>
     pub output: bloodclaat.thir.Ty
     pub at: Where
 }
@@ -129,7 +133,7 @@ struct Index {
     aliases: Map<str, Alias>
 }
 
-pub fn Krate.new(name: str) -> Krate { Krate { name: name.clone(), modules: [], types: [], fns: [], consts: [], type_at: Map.new(), impls: Set.new() } }
+pub fn Krate.new(name: str) -> Krate { Krate { name: name.clone(), modules: [], types: [], fns: [], consts: [], type_at: Map.new(), impls: Set.new(), traits: [], trait_impls: [] } }
 
 /// Adds the items of the crate with key `key`. Its dependencies have to be in already.
 pub fn Krate.add(mut k: Krate, key: str, json: str, mut names: bloodclaat.names.Names) fails { std.json.Bad } {
@@ -140,11 +144,14 @@ pub fn Krate.add(mut k: Krate, key: str, json: str, mut names: bloodclaat.names.
     let types = k.types.len()
     let fns = k.fns.len()
     let consts = k.consts.len()
+    let traits = k.traits.len()
+    let impls = k.trait_impls.len()
     walk_module(list, num(root, "root"), key, mut k, x, mut names)
     for i in types..k.types.len() {
         k.type_at.insert(k.types[i].path.clone(), i)
         names.types.insert(k.types[i].path.clone())
     }
+    for i in traits..k.traits.len() { names.types.insert(k.traits[i].path.clone()) }
     // Every type of this crate is known now, so the paths in its signatures can be followed.
     for i in types..k.types.len() {
         for v in 0..k.types[i].variants.len() {
@@ -157,6 +164,9 @@ pub fn Krate.add(mut k: Krate, key: str, json: str, mut names: bloodclaat.names.
         names.fix(key, mut k.fns[i].output)
     }
     for i in consts..k.consts.len() { names.fix(key, mut k.consts[i].ty) }
+    for i in types..k.types.len() { fix_bounds(names, key, mut k.types[i].generics) }
+    for i in fns..k.fns.len() { fix_bounds(names, key, mut k.fns[i].generics) }
+    fix_traits(mut k, key, names, traits, impls)
 }
 
 /// The source files the items in modules `from..to` come from.
@@ -319,6 +329,10 @@ priv fn walk(list: std.json.Value, id: str, module: str, mut k: Krate, x: Index,
         k.fns.push(read_fn(it, f, module, "", "", [], [], x))
         return
     }
+    if inner.get_view("trait") is .Some(t) {
+        read_trait(list, items, it, t, module, mut k, x)
+        return
+    }
     if inner.get_view("constant") is .Some(c) {
         k.consts.push(ConstDef { module: module.clone(), owner: "", name: name.clone(), docs: text(it, "docs"), public: is_public(it), ty: ty_under(c, "type", x), at: where_of(it) })
     }
@@ -440,6 +454,7 @@ priv fn read_impl(list: std.json.Value, items: Map<str, u64>, it: std.json.Value
         derives.push(of_trait)
         return
     }
+    if of_trait.len() > 0 { read_trait_impl(list, items, imp, of_trait, trait_args, module, at, mut k, x) }
     let .Some(kids) = imp.get_view("items") else { return }
     for i in 0..kids.len() {
         let .Some(n) = items.lookup(num_at(kids, i)) else { continue }
@@ -456,13 +471,17 @@ priv fn read_impl(list: std.json.Value, items: Map<str, u64>, it: std.json.Value
 priv fn read_fn(it: std.json.Value, f: std.json.Value, module: str, owner: str, of_trait: str, move trait_args: Vec<bloodclaat.thir.Ty>, move generics: Vec<Generic>, x: Index) -> FnDef {
     let params: Vec<bloodclaat.thir.Ty> = []
     let has_self = false
+    let param_names: Vec<str> = []
     let output = bloodclaat.thir.Ty { kind: .Tuple }
     if f.get_view("sig") is .Some(sig) {
         if sig.get_view("inputs") is .Some(ins) {
             for i in 0..ins.len() {
                 let .Some(pair) = ins.at_view(i) else { continue }
                 if i == 0 && text_at(pair, 0) == "self" { has_self = true }
-                if pair.at_view(1) is .Some(t) { params.push(ty_of(t, x)) }
+                if pair.at_view(1) is .Some(t) {
+                    params.push(ty_of(t, x))
+                    param_names.push(text_at(pair, 0))
+                }
             }
         }
         if sig.get_view("output") is .Some(o) && !o.is_null() { output = ty_of(o, x) }
@@ -479,7 +498,7 @@ priv fn read_fn(it: std.json.Value, f: std.json.Value, module: str, owner: str, 
     }
     FnDef {
         module: module.clone(), owner: owner.clone(), of_trait: of_trait.clone(), trait_args, name: text(it, "name"), docs: text(it, "docs"),
-        public: is_public(it) || of_trait.len() > 0, generics, outer, unread_generics: false, has_self, params, output, at: where_of(it),
+        public: is_public(it) || of_trait.len() > 0, generics, outer, unread_generics: false, has_self, params, param_names, output, at: where_of(it),
     }
 }
 
@@ -541,6 +560,10 @@ pub fn ty_of(v: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
     if v.get_view("generic") is .Some(g) {
         let .Some(name) = g.as_str() else { return bloodclaat.thir.Ty { kind: .Other } }
         return bloodclaat.thir.Ty { kind: .Param, name }
+    }
+    if v.get_view("qualified_path") is .Some(q) {
+        let on = ty_under(q, "self_type", x)
+        if on.kind == .Param { return bloodclaat.thir.Ty { kind: .Param, name: "${on.name}::${text(q, "name")}" } }
     }
     if v.get_view("function_pointer") is .Some(f) { return fn_pointer(f, x) }
     if v.get_view("dyn_trait") is .Some(d) {

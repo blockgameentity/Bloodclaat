@@ -1,0 +1,307 @@
+/// Traits: their declarations, their impl blocks, and calls of their methods.
+///
+/// An associated type is a further parameter of its trait, and an associated constant a function
+/// without parameters. Methods are always called through the trait, `Trait.method(x)`: a dot call
+/// is ambiguous as soon as two traits, or a trait and the type, share a name.
+namespace bloodclaat.emit
+
+/// The place of the trait at `path` in `krate.traits`.
+pub fn World.trait_at(w: World, path: str) -> Option<u64> {
+    for i in 0..w.krate.traits.len() { if w.krate.traits[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// The trait and the name of the item that `path` is, when it is one of a trait of this crate.
+pub fn World.trait_item(w: World, path: str) -> Option<(u64, str)> {
+    let cut = path.rfind("::") ?? return .None
+    let i = w.trait_at(path[..cut].clone()) ?? return .None
+    .Some((i, path[cut + 2..].clone()))
+}
+
+/// The declaration of trait `i`.
+fn World.trait_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) -> Piece {
+    let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+    let c = Cx.new(t.module, t.name)
+    let piece = Piece { line: t.at.line, id: t.at.id, name: t.name.clone(), public: true, text: "", lifted: "" }
+    let params: Vec<str> = []
+    for g in t.generics {
+        if g.is_const { let _ = c.problem("const generic") }
+        params.push(ident(g.name))
+    }
+    // Blood takes no bound on a trait's parameter.
+    for name in t.types { params.push(name.clone()) }
+    let generics = if params.len() == 0 { "" } else { "<${std.text.join(params, ", ")}>" }
+    let split = w.has_companion(t)
+    let text = "${doc_lines(t.docs)}${HOLE}trait ${t.name}$generics {\n"
+    let companion = ""
+    for k in t.consts {
+        out.total += 1
+        let before = c.problems.len()
+        let line = "${doc_lines(k.docs)}fn ${k.name}() -> ${w.ty(mut c, k.ty)} from {}\n"
+        if split { companion.push(line) } else { text.push(line) }
+        if c.problems.len() == before { out.done += 1 }
+    }
+    for m in t.methods {
+        out.total += 1
+        let before = c.problems.len()
+        if m.generics.len() > 0 {
+            let _ = c.problem("generic method in a trait")
+            text.push("// Not translated: ${m.name}\n")
+            continue
+        }
+        let line = "${doc_lines(m.docs)}${w.signature(mut c, m)}\n"
+        if split && is_static_fn(t, m) { companion.push(line) } else { text.push(line) }
+        if c.problems.len() == before { out.done += 1 }
+    }
+    text.push("}\n")
+    if split { text.push("\npub trait ${t.name}Static {\n$companion}\n") }
+    for u in c.uses.items_view() { uses.insert(u.clone()) }
+    for p in c.problems { out.problems.push(p.clone()) }
+    piece.text = text
+    piece
+}
+
+priv fn World.const_value(w: World, b: bloodclaat.thir.Body, mut c: Cx) -> str {
+    let v = w.value(b, mut c, b.exprs.len() - 1, true)
+    v.flat()
+}
+
+/// Whether nothing a call of `m` passes or gets back says which implementation it means, on a
+/// trait with parameters: Blood finds no such function, so it goes in a trait without any.
+priv fn is_static_fn(t: bloodclaat.krate.Trait, m: bloodclaat.krate.FnDef) -> bool {
+    if m.has_self || t.generics.len() + t.types.len() == 0 { return false }
+    for p in m.params { if mentions(p, "Self") || depends(t, p) { return false } }
+    !depends(t, m.output)
+}
+
+priv fn depends(t: bloodclaat.krate.Trait, ty: bloodclaat.thir.Ty) -> bool {
+    for g in t.generics { if mentions(ty, g.name) { return true } }
+    for name in t.types { if mentions(ty, "Self::$name") { return true } }
+    false
+}
+
+/// Whether trait `t` comes with a `..Static` one.
+pub fn World.has_companion(w: World, t: bloodclaat.krate.Trait) -> bool {
+    let _ = w
+    if t.generics.len() + t.types.len() == 0 { return false }
+    for m in t.methods { if is_static_fn(t, m) { return true } }
+    t.consts.len() > 0
+}
+
+/// The mode a trait method takes a parameter of type `ty` in, and the type it is spelled with.
+/// A type that each implementer chooses may not copy, so by value it is moved.
+priv fn World.trait_param(w: World, mut c: Cx, ty: bloodclaat.thir.Ty) -> (str, str) {
+    if ty.kind == .RefMut { return ("mut ", w.ty(mut c, ty.args[0])) }
+    if ty.kind == .Ref { return ("", w.ty(mut c, ty.args[0])) }
+    (if !is_generic(ty) && w.rust_copy(ty) { "" } else { "move " }, w.ty(mut c, ty))
+}
+
+/// The `from` row of a trait method: a result of a type each implementer chooses may borrow from
+/// any parameter, and any other one is owned.
+priv fn World.from_row(w: World, m: bloodclaat.krate.FnDef, names: Vec<str>) -> str {
+    if m.output.is_unit() || w.copies(m.output) { return "" }
+    if (is_generic(m.output) || m.output.kind == .Ref) && names.len() > 0 { return " from { ${std.text.join(names, ", ")} }" }
+    " from {}"
+}
+
+priv fn World.signature(w: World, mut c: Cx, m: bloodclaat.krate.FnDef) -> str {
+    let params: Vec<str> = []
+    let names: Vec<str> = []
+    for i in 0..m.params.len() {
+        let written: view str = m.param_names[i]
+        let name = if written == "self" { "this" } else if written == "_" || written.contains(" ") || written.contains("(") { "unused_$i" } else { ident(written.to_owned()) }
+        let (mode, ty) = w.trait_param(mut c, m.params[i])
+        params.push("$mode$name: $ty")
+        if !w.copies(m.params[i].peel()) { names.push(name) }
+    }
+    let ret = if m.output.is_unit() { "" } else { " -> ${w.ty(mut c, m.output)}" }
+    "fn ${ident(m.name)}(${std.text.join(params, ", ")})$ret${w.from_row(m, names)}"
+}
+
+/// `param` with the mode its trait declares.
+pub fn forced(param: str, mode: str) -> str {
+    if mode == "move " && !param.starts_with("move ") && !param.starts_with("mut ") { "move $param" } else { param.clone() }
+}
+
+/// The mode trait `of_trait` declares for parameter `i` of method `name`.
+pub fn World.declared_mode(w: World, mut c: Cx, of_trait: str, name: str, i: u64) -> str {
+    let t = w.trait_at(of_trait) ?? return ""
+    for m in w.krate.traits[t].methods {
+        if m.name == name && i < m.params.len() { return w.trait_param(mut c, m.params[i]).0 }
+    }
+    ""
+}
+
+priv fn inside_block(at: bloodclaat.krate.Where, block: bloodclaat.krate.Where) -> bool {
+    at.file == block.file && at.line >= block.line && at.end <= block.end
+}
+
+/// Impl block `i` of a trait of this crate, around the methods it writes.
+fn World.impl_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) -> Piece {
+    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[i]
+    let piece = Piece { line: block.at.line, id: block.at.id, name: "", public: false, text: "", lifted: "" }
+    let n = w.trait_at(block.of_trait) ?? return piece
+    let t: view bloodclaat.krate.Trait = w.krate.traits[n]
+    let c = Cx.new(block.module, "impl ${t.name}")
+    c.loc.file = block.at.file.clone()
+    c.loc.line = block.at.line
+    if block.self_ty.kind == .Param { let _ = c.problem("blanket implementation of ${t.name}") }
+    if block.self_ty.kind == .Ref || block.self_ty.kind == .RefMut { let _ = c.problem("implementation of ${t.name} for a reference") }
+    let hidden: Vec<bloodclaat.thir.Param> = []
+    let (generics, _) = w.generic_list(mut c, block.generics, hidden)
+    let args: Vec<str> = []
+    if block.trait_args.len() == t.generics.len() {
+        for a in block.trait_args { args.push(w.ty(mut c, a)) }
+    } else {
+        let _ = c.problem("implementation of ${t.name} with default type arguments")
+    }
+    for name in t.types {
+        if block.types.get_view(name) is .Some(ty) { args.push(w.ty(mut c, ty)) } else { let _ = c.problem("default associated type") }
+    }
+    let on = w.ty(mut c, block.self_ty)
+    let head = "${w.spell(mut c, t.module, t.name)}${if args.len() == 0 { "" } else { "<${std.text.join(args, ", ")}>" }} for $on"
+    for j in 0..i {
+        let other: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if other.of_trait != block.of_trait { continue }
+        let quiet = Cx.new(block.module, "")
+        if w.ty(mut quiet, other.self_ty) == on {
+            let _ = c.problem("second implementation of ${t.name} for $on")
+            break
+        }
+    }
+    for u in c.uses.items_view() { uses.insert(u.clone()) }
+    if c.problems.len() > 0 {
+        for p in c.problems { out.problems.push(p.clone()) }
+        out.total += 1
+        piece.text = "// Not translated: impl $head\n"
+        return piece
+    }
+    let split = w.has_companion(t)
+    let text = ""
+    let companion = ""
+    let written: Set<str> = Set.new()
+    // What a default body's `Self` and the trait's own names stand for here.
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    with.insert("Self", block.self_ty.clone())
+    for g in 0..t.generics.len() { with.insert(t.generics[g].name.clone(), block.trait_args[g].clone()) }
+    for name in t.types { if block.types.get_view(name) is .Some(ty) { with.insert("Self::$name", ty.to_owned()) } }
+    let copied: Vec<str> = []
+    for g in block.generics { for bound in g.bounds { if bound.name == "std::Copy" { copied.push(g.name.clone()) } } }
+    for k in w.consts_in.lookup(block.module) ?? [] {
+        let d: view bloodclaat.krate.ConstDef = w.krate.consts[k]
+        if d.owner.len() == 0 || !inside_block(d.at, block.at) { continue }
+        let .Some(path) = w.const_body.lookup(k) else { continue }
+        written.insert(d.name.clone())
+        let value = w.associated(block, d.name, d.ty, w.body(path), mut out, mut uses)
+        if split { companion.push(value) } else { text.push(value) }
+    }
+    for d in t.consts {
+        let path = "${t.path}::${d.name}"
+        if written.contains(d.name) || !w.dump.has(path) { continue }
+        let b = w.body(path)
+        retype(mut b, with, copied)
+        let ty = if d.ty.kind == .Param && with.lookup(d.ty.name) is .Some(other) { other } else { d.ty.clone() }
+        let value = w.associated(block, d.name, ty, b, mut out, mut uses)
+        if split { companion.push(value) } else { text.push(value) }
+    }
+    for k in w.fns_in.lookup(block.module) ?? [] {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[k]
+        if f.of_trait != block.of_trait || !inside_block(f.at, block.at) { continue }
+        written.insert(f.name.clone())
+        let .Some(path) = w.fn_body.lookup(k) else {
+            missing(mut out, f.name, f.at)
+            continue
+        }
+        let method = w.fn_piece(f, path, w.body(path), mut out, mut uses)
+        piece.lifted.push(method.lifted)
+        if split && w.is_static_method(t, f.name) { companion.push(method.text) } else { text.push(method.text) }
+    }
+    // Default bodies are written out for each implementation: Blood gives one in a trait no way
+    // to call another trait, a supertrait included, on `Self`.
+    for m in t.methods {
+        let path = "${t.path}::${m.name}"
+        if written.contains(m.name) || !t.defaults.contains(m.name) || m.generics.len() > 0 { continue }
+        if !w.dump.has(path) {
+            out.total += 1
+            out.problems.push(Problem { what: "default method of another crate's trait", file: block.at.file.clone(), line: block.at.line, item: m.name.clone() })
+            continue
+        }
+        let b = w.body(path)
+        retype(mut b, with, copied)
+        let f = bloodclaat.krate.FnDef {
+            module: block.module.clone(), owner: on.clone(), of_trait: t.path.clone(), trait_args: block.trait_args.clone(),
+            name: m.name.clone(), docs: m.docs.clone(), public: true, generics: block.generics.clone(), outer: block.generics.len(),
+            unread_generics: false, has_self: m.has_self, params: m.params.clone(), param_names: m.param_names.clone(),
+            output: m.output.clone(), at: m.at.clone(),
+        }
+        let method = w.fn_piece(f, path, b, mut out, mut uses)
+        piece.lifted.push(method.lifted)
+        if split && is_static_fn(t, m) { companion.push(method.text) } else { text.push(method.text) }
+    }
+    piece.text = "impl$generics $head {\n$text}\n"
+    if split { piece.text.push("\nimpl$generics ${w.spell(mut c, t.module, "${t.name}Static")} for $on {\n$companion}\n") }
+    for u in c.uses.items_view() { uses.insert(u.clone()) }
+    piece
+}
+
+/// An associated constant as the function its impl block answers it with.
+priv fn World.associated(w: World, block: bloodclaat.krate.Impl, name: str, ty: bloodclaat.thir.Ty, b: bloodclaat.thir.Body, mut out: Output, mut uses: Set<str>) -> str {
+    let c = Cx.new(block.module, name)
+    let spelled = w.ty(mut c, ty)
+    let value = w.const_value(b, mut c)
+    for u in c.uses.items_view() { uses.insert(u.clone()) }
+    for p in c.problems { out.problems.push(p.clone()) }
+    "fn $name() -> $spelled {\n$value\n}\n"
+}
+
+priv fn World.is_static_method(w: World, t: bloodclaat.krate.Trait, name: str) -> bool {
+    let _ = w
+    for m in t.methods { if m.name == name { return is_static_fn(t, m) } }
+    false
+}
+
+/// A call of method `name` of trait `i`.
+pub fn World.call_trait(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64, name: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Out {
+    let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+    for m in t.methods {
+        if m.name != name { continue }
+        if m.generics.len() > 0 { return c.problem("generic method in a trait") }
+        if m.params.len() != args.len() || targs.len() == 0 { return c.problem("call to ${t.name}::$name") }
+        let parts: Vec<str> = []
+        let settled = false
+        for n in 0..args.len() {
+            if mentions(m.params[n], "Self") { settled = true }
+            parts.push(w.trait_arg(b, mut c, m.params[n], args[n]))
+        }
+        let list = std.text.join(parts, ", ")
+        let method = "${w.spell(mut c, t.module, t.name)}.${ident(name)}"
+        if w.has_companion(t) && is_static_fn(t, m) { return atom("${w.spell(mut c, t.module, "${t.name}Static")}.${ident(name)}<${w.ty(mut c, targs[0])}>($list)") }
+        // Blood takes the result of a generic type to borrow the arguments (see `from_row`).
+        if is_generic(m.output) && !w.copies(m.output) && args.len() > 0 { c.lent = true }
+        if settled { return atom("$method($list)") }
+        if t.generics.len() + t.types.len() == 0 { return atom("$method<${w.ty(mut c, targs[0])}>($list)") }
+        if targs[0].kind == .Param { return c.problem("function of a parameterised trait on a type parameter") }
+        return atom("${w.ty(mut c, targs[0])}.${ident(name)}($list)")
+    }
+    c.problem("call to ${t.name}::$name")
+}
+
+priv fn World.trait_arg(w: World, b: bloodclaat.thir.Body, mut c: Cx, param: bloodclaat.thir.Ty, e: u64) -> str {
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if param.kind == .Ref || param.kind == .RefMut || !is_generic(param) { return w.arg(b, mut c, e) }
+    // The trait moves it, and Rust may go on using a value it copies.
+    if w.rust_copy(ty) {
+        let v = w.expr(b, mut c, e, false)
+        return if is_place(b, e) { "${v.under(ATOM)}.clone()" } else { v.flat() }
+    }
+    let v = w.value(b, mut c, e, false)
+    if b.exprs[strip(b, e)].kind is .Var { .. } { "move ${v.s}" } else { v.flat() }
+}
+
+/// `T::NAME` for an associated constant of a trait of this crate.
+pub fn World.trait_const(w: World, mut c: Cx, i: u64, name: str, targs: Vec<bloodclaat.thir.Ty>) -> Out {
+    let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+    if targs.len() == 0 { return c.problem("constant ${t.name}::$name") }
+    let home = w.spell(mut c, t.module, if w.has_companion(t) { "${t.name}Static" } else { t.name.clone() })
+    atom("$home.$name<${w.ty(mut c, targs[0])}>()")
+}

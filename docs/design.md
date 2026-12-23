@@ -25,7 +25,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `&T`, `&mut T` parameter | plain parameter, `mut` parameter |
 | local `&mut` alias | another spelling of the place it borrows (`Cx.alias`) |
 | generic functions, types and `impl` blocks | the same; see Generics below |
-| associated type | extra type parameter of the trait |
+| trait, `impl Trait for`, associated type and constant | trait, `impl`, extra trait parameter, function; see Generics below |
 | `Box<T>` | `T`; `Box<[T]>` is `Vec<T>` |
 | `Deref` and `DerefMut` that borrow a field | the field, at every use |
 | closure passed to a call | inline `{ x => .. }`; one bound to a local or returning early becomes a function taking its captures |
@@ -63,6 +63,26 @@ Other standard bounds are left off, and a call of one of their methods is report
 `where` clauses are merged into the parameter list, `impl Trait` arguments become named parameters,
 type aliases are expanded, `PhantomData` is `()`, and a call spells its type arguments only when no
 parameter's type settles them. Const generics are not translated.
+
+### Traits
+
+- Methods are called through the trait, `Shape.area(x)`; a dot call is ambiguous when names are shared.
+- An associated type is a further parameter of the trait (`trait Shape<Unit>`), and a function
+  bounded by the trait declares one too (`<S: Shape<S_Unit>, S_Unit>`). Its calls spell it, because
+  Blood does not work it out from `S`. Blood takes no bound on a trait's parameter.
+- An associated constant is a function without parameters, `Shape.SIDES<S>()`.
+- A trait with parameters cannot hold a function that neither takes nor returns `Self` or them:
+  those, and its constants, are in a second trait, `ShapeStatic`, bounded and implemented with it.
+- Supertraits are listed beside the trait in each bound.
+- A default method is written out in every `impl` that does not override it, with `Self` made
+  concrete: Blood lets a trait's own body call no other trait on `Self`.
+- A trait method whose result has a type an implementer chooses declares `from { params }`, and so
+  does a function that returns such a result.
+- A value of an implementer's type passed by value is `move`d, or cloned where Rust copies it.
+
+Reported, not translated: generic methods in a trait, blanket impls, impls for references, two
+impls of one generic trait for one type (also `usize` beside `u64`), and trait methods with effects.
+Blood itself refuses a generic `impl` whose method stores a type parameter into `Self`.
 
 ## Crates
 
