@@ -1,0 +1,76 @@
+# Shared by tools/closure and tools/coverage: the units of a dump directory and what each needs.
+# A unit is one NAME-HASH there, one build of one crate. Source this with DUMPS, TARGET, OUT
+# and RT exported and $OUT/bloodclaat built.
+
+# externs UNIT: "name=unit" for every dependency that was dumped. Procedural macros run at
+# compile time and std is mapped by table, so neither has a dump.
+externs() {
+  awk 'p == "--extern" && /=/ { print } { p = $0 }' "$DUMPS/$1.args" | while IFS== read -r name path; do
+    u=${path##*/}; u=${u#lib}; u=${u%.*}
+    [ ! -f "$DUMPS/$u.thir.zst" ] || echo "${name##*:}=$u"
+  done
+}
+
+# closure UNIT...: those units, then everything they depend on, each once.
+closure() {
+  local -A seen=(); local queue=("$@") i d
+  for d in "$@"; do seen[$d]=1; done
+  for ((i = 0; i < ${#queue[@]}; i++)); do
+    echo "${queue[i]}"
+    for d in $(externs "${queue[i]}"); do
+      d=${d#*=}; [ -n "${seen[$d]:-}" ] || { seen[$d]=1; queue+=("$d"); }
+    done
+  done
+}
+
+# document UNIT: its rustdoc JSON in $OUT/json/UNIT, with `unit` there holding "name<tab>root".
+document() (
+  d=$OUT/json/$1; [ ! -f "$d/unit" ] || return 0
+  mkdir -p "$d"; mapfile -t a < "$DUMPS/$1.args"; cd "${a[0]}" || return 1
+  name=; hash=; args=()
+  for ((i = 1; i < ${#a[@]}; i++)); do
+    case "${a[i]}" in
+      --crate-name) name=${a[i+1]};;
+      --force-warn=*) continue;;
+      -l) i=$((i + 1)); continue;;
+      -C)
+        case "${a[i+1]}" in extra-filename=*) hash=${a[i+1]#*=-};; esac
+        case "${a[i+1]}" in link-arg*|extra-filename*|metadata*|debuginfo*|embed*|opt-level*|incremental*|linker*|split*|strip*|lto*) i=$((i + 1)); continue;; esac;;
+    esac
+    args+=("${a[i]}")
+  done
+  # The compile-time environment (OUT_DIR, a build script's variables) is in the
+  # unit's dep-info, in either of cargo's two layouts.
+  envs=()
+  dep=$(ls "$TARGET"/*/build/*/"$hash"/out/*.d "$TARGET"/*/deps/*-"$hash".d 2>/dev/null | head -1) || true
+  [ -z "$dep" ] || mapfile -t envs < <(sed -n 's/^# env-dep:\([^=]*=\)/\1/p' "$dep")
+  env CARGO_PKG_VERSION=0.0.0 CARGO_PKG_NAME="$name" CARGO_CRATE_NAME="$name" CARGO_MANIFEST_DIR="${a[0]}" "${envs[@]}" \
+    rustdoc "${args[@]}" -Zunstable-options --output-format json --document-private-items --document-hidden-items \
+    -o "$d" >"$d/rustdoc.log" 2>&1 || return 1
+  printf '%s\t%s\n' "$name" "${a[0]}" > "$d/unit"
+)
+
+# translate WORK UNIT...: translate the units, the first one asked for, into WORK/out. The
+# report goes to WORK/report and the translator's messages to WORK/errors. A unit that
+# crashes the translator is tried again without its bodies, and named in WORK/crashed.
+# Answers the translator's exit code.
+translate() {
+  local work=$1 u name root rc tries=0 last; shift
+  mkdir -p "$work/dumps"; : > "$work/list"; : > "$work/crashed"
+  for u in "$@"; do
+    [ -f "$OUT/json/$u/unit" ] || continue
+    IFS=$'\t' read -r name root < "$OUT/json/$u/unit"
+    zstd -dcqf "$DUMPS/$u.thir.zst" > "$work/dumps/$u.thir"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$u" "$name" "$work/dumps/$u.thir" "$OUT/json/$u/$name.json" "$root" "$(externs "$u" | tr '\n' ' ')" >> "$work/list"
+  done
+  while :; do
+    rm -rf "$work/out"; rc=0
+    (ulimit -v 12000000; timeout 900 "$OUT/bloodclaat" "$work/list" "$RT" "$work/out") >"$work/report" 2>"$work/errors" || rc=$?
+    case $rc in 0|3) break;; esac
+    last=$(sed -n 's/^bloodclaat: translating //p' "$work/errors" | tail -1)
+    [ -n "$last" ] && [ $((tries += 1)) -le 5 ] && ! grep -qxF "$last" "$work/crashed" || break
+    echo "$last" >> "$work/crashed"; : > "$work/dumps/$last.thir"
+  done
+  rm -rf "$work/dumps"
+  return $rc
+}

@@ -1,3 +1,18 @@
+#[macro_use]
+mod macros;
+
+/// Named like the standard library's crate.
+pub mod alloc {
+    #[derive(Clone, Copy)]
+    pub struct Global {
+        pub used: i32,
+    }
+
+    pub fn take(g: Global) -> i32 {
+        g.used + 1
+    }
+}
+
 mod inner {
     pub mod point {
         /// Reached from outside as `shapes::Point` and `shapes::parts::Point`.
@@ -13,6 +28,9 @@ mod inner {
             pub fn new(x: i32, y: i32) -> Point {
                 Point { x, y }
             }
+
+            doubled!(twice_x, x);
+            doubled!(twice_y, y);
 
             pub fn sum(&self) -> i32 {
                 self.x + self.y

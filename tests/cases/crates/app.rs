@@ -7,6 +7,15 @@ pub mod shapes {
     }
 }
 
+fn spent() -> i32 {
+    let g = geom::reserve(5);
+    old_alloc(g)
+}
+
+fn old_alloc(g: geom::Global) -> i32 {
+    g.used * 100
+}
+
 fn corner(v: Vertex) -> i32 {
     v.x - v.y
 }
@@ -20,5 +29,8 @@ pub fn run() -> String {
     let p = old::Point { x: 6 };
     out.push_str(&format!("{} {} {}\n", p.scaled(), old::name(), old::SIDES));
     out.push_str(&format!("{}\n", shapes::name()));
+    out.push_str(&format!("{}\n", spent()));
+    let v = Vertex::new(3, 4);
+    out.push_str(&format!("{} {}\n", v.twice_x(), v.twice_y()));
     out
 }

@@ -18,7 +18,8 @@ Anything unsupported is listed with its file and line, and that function's body 
 
 Needs Blood, clang and lld (`nix develop` gives the last two), and a nightly Rust toolchain on `PATH`.
 
-    tools/translate MANIFEST_DIR OUT_DIR      # one crate -> one Blood package
+    tools/translate MANIFEST_DIR OUT_DIR      # a crate and its dependencies -> one Blood package
+    tools/closure DUMPS TARGET OUT PATTERN    # the same from dumps tools/rustc-dump already made
     tests/isa_ref/compare PATH_TO_CRATE       # run victory-isa-ref in Rust and Blood, compare
     blood test                                # the translator's own tests
     tests/run [PATTERN]                       # small Rust cases, run in both languages and compared

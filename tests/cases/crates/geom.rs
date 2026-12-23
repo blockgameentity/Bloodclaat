@@ -1,5 +1,11 @@
 pub use shapes::parts::Point as Vertex;
 use shapes::{Kind, Pair};
+pub use shapes::alloc::Global;
+
+pub fn reserve(n: i32) -> Global {
+    let g = Global { used: n };
+    Global { used: shapes::alloc::take(g) }
+}
 
 /// A module named like the dependency.
 pub mod shapes_local {
