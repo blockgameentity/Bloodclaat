@@ -94,7 +94,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `x as *mut S` of a reference, passed to C, where `S` is a public `repr(C)` or `transparent` struct that copies and C can lay out | `S` itself, `mut` where the reference is unique, so C is given its address; such structs are written `@repr(C)`, without their `PhantomData` fields |
 | `IoSlice` | the bytes it borrows, as a `Vec<u8>` of its own |
 | `fn` declared in a function | an item of the module, its C signature read off its body |
-| struct declared in a body or `const _`, as `bitflags!` writes | a tuple struct of the module: fields read off what builds and reads it, methods off their bodies, their trait off the `impl` line |
+| struct declared in a body (a function's or a method's) or `const _`, as `bitflags!` writes | a tuple struct of the module: fields read off what builds and reads it, methods off their bodies, their trait off the `impl` line |
 | `fmt::Arguments` as a value | `rt.Arguments`, holding the text made where `format_args!` is: the formatting impls are pure, so when they run cannot be told |
 | `std::ffi::c_int` and kin | the x86-64 Linux integer |
 | a union of integers, floats and thin pointers | a struct of its bits; reading and writing a field takes its bytes of them |
