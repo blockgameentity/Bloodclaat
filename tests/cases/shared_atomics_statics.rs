@@ -53,4 +53,26 @@ fn main() {
     let (name, next) = window(0);
     println!("{name} {next}");
     println!("{} {}", line.next.load(Relaxed), pool.made.load(Relaxed));
+    println!("{:?}", raise());
+}
+
+/// A type that a `const fn` makes is shared all the same.
+struct Flag(AtomicU64);
+
+impl Flag {
+    const fn new() -> Flag {
+        Flag(AtomicU64::new(1))
+    }
+}
+
+struct Holder {
+    name: String,
+    flag: Flag,
+}
+
+fn raise() -> (String, u64) {
+    let h = Arc::new(Holder { name: "h".to_string(), flag: Flag::new() });
+    let other = h.clone();
+    other.flag.0.fetch_add(4, Relaxed);
+    (h.name.clone(), h.flag.0.load(Relaxed))
 }
