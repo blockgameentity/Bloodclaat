@@ -63,12 +63,8 @@ pub fn World.stmt(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: bloodclaat.th
 }
 
 pub fn World.bind_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, init: u64, otherwise: u64) -> str {
-    if otherwise != bloodclaat.thir.NONE {
-        let v = w.expr(b, mut c, init, false)
-        let other = w.block(b, mut c, otherwise, false)
-        return "${v.pre}let ${w.pat(mut c, pat)} = ${v.s} else {\n$other}\n"
-    }
-    if pat.kind is .Bind { name, id, .. } {
+    if otherwise != bloodclaat.thir.NONE { return w.let_else(b, mut c, pat, init, otherwise) }
+    if pat.kind is .Bind { name, id, sub, .. } && sub.len() == 0 {
         if init == bloodclaat.thir.NONE {
             let zero = w.default_of(mut c, pat.ty).s
             let ty = w.ty(mut c, pat.ty)
@@ -95,9 +91,43 @@ pub fn World.bind_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
     }
     if init == bloodclaat.thir.NONE { return c.problem("pattern without a value").s }
     let open = is_open(b, init)
+    if by_place(pat) {
+        let pre = ""
+        let place = if is_place(b, init) {
+            w.frozen(b, mut c, place_of(b, init), mut pre)
+        } else {
+            let v = w.value(b, mut c, init, open)
+            let name = c.fresh("whole")
+            pre = "${v.pre}let $name${if open { ": ${w.ty(mut c, pat.ty)}" } else { "" }} = ${v.s}\n"
+            name
+        }
+        let (_, lets) = w.take_apart(mut c, place, pat)
+        return "$pre$lets"
+    }
     let v = w.value(b, mut c, init, open)
     let ty = if open { ": ${w.ty(mut c, pat.ty)}" } else { "" }
-    "${v.pre}let ${w.pat(mut c, pat)}$ty = ${v.s}\n"
+    let head = w.pat(mut c, pat)
+    // Conditions of a pattern that cannot fail are always true.
+    let _ = std.mem.take(mut c.conds)
+    "${v.pre}let $head$ty = ${v.s}\n${c.settle(std.mem.take(mut c.binds))}"
+}
+
+priv fn World.let_else(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, init: u64, otherwise: u64) -> str {
+    let v = w.expr(b, mut c, init, false)
+    let other = w.block(b, mut c, otherwise, false)
+    if by_place(pat) {
+        if !is_place(b, init) { return c.problem("let-else on a value").s }
+        w.require(mut c, v.under(ATOM), pat)
+        let conds = std.mem.take(mut c.conds)
+        let binds = std.mem.take(mut c.binds)
+        return "${v.pre}if !(${all_of(conds).s}) {\n$other}\n${c.settle(binds)}"
+    }
+    let head = w.pat(mut c, pat)
+    let conds = std.mem.take(mut c.conds)
+    let binds = std.mem.take(mut c.binds)
+    let out = "${v.pre}let $head = ${v.s} else {\n$other}\n"
+    if conds.len() > 0 { out.push("if !(${all_of(conds).s}) {\n$other}\n") }
+    "$out${c.settle(binds)}"
 }
 
 /// The place `e` with any changing index saved first, so the alias keeps meaning the same place.
@@ -131,14 +161,17 @@ pub fn World.control(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed
     match x.kind {
         .If { cond, yes, no } => {
             let t = w.expr(b, mut c, cond, false)
-            let s = "if ${head(t.flat())} ${w.braces(b, mut c, yes, typed)}"
+            let lets = c.settle(std.mem.take(mut c.binds))
+            let then = w.braces(b, mut c, yes, typed)
+            if lets.len() > 0 { then = "{\n$lets${w.tail(b, mut c, yes, typed)}}" }
+            let s = "if ${head(t.flat())} $then"
             if no != bloodclaat.thir.NONE {
                 let at = only(b, no)
                 if b.exprs[at].kind is .If { .. } { s.push(" else ${w.control(b, mut c, at, typed).s}") } else { s.push(" else ${w.braces(b, mut c, no, typed)}") }
             }
             bind(s, 0)
         }
-        .Match { on, arms, for_loop } => if for_loop { w.for_loop(b, mut c, on, arms) } else if is_try(b, on) { w.question(b, mut c, e, on, arms) } else { w.match_on(b, mut c, on, arms, typed, x.ty) },
+        .Match { on, arms, for_loop } => if for_loop { w.for_loop(b, mut c, on, arms) } else if is_try(b, on) { w.question(b, mut c, e, on, arms) } else { w.match_on(b, mut c, on, arms, typed) },
         .Block { id } => {
             let blk: view bloodclaat.thir.Block = b.blocks[id]
             if blk.labelled { return w.labelled_block(b, mut c, id, x.ty) }
@@ -183,7 +216,7 @@ priv fn just_breaks(b: bloodclaat.thir.Body, e: u64) -> bool {
 
 priv fn is_bool(b: bloodclaat.thir.Body, e: u64, want: bool) -> bool { b.exprs[strip(b, e)].kind is .Bool { yes } && yes == want }
 
-pub fn World.match_on(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, arms: Vec<u64>, typed: bool, ty: bloodclaat.thir.Ty) -> Out {
+pub fn World.match_on(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, arms: Vec<u64>, typed: bool) -> Out {
     let s = w.expr(b, mut c, on, false)
     // `matches!`
     if arms.len() == 2 {
@@ -196,35 +229,56 @@ pub fn World.match_on(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, arm
         }
     }
     let pre = s.pre.clone()
-    let ranged = false
-    for a in arms { if has_range(b.arms[a].pat) { ranged = true } }
-    if ranged && !is_place(b, on) {
+    let placed = false
+    for a in arms { if by_place(b.arms[a].pat) { placed = true } }
+    if placed && !is_place(b, on) {
         let key = c.fresh("key")
         pre.push("let $key = ${s.s}\n")
         s = atom(key)
     }
     let consumed = !w.copies(b.exprs[on].ty) && is_place(b, on) && b.exprs[on].ty.kind != .Ref && b.exprs[on].ty.kind != .RefMut && moves_out(w, b, arms)
     let out = "match ${if consumed { "move " } else { "" }}${head(s.under(1))} {\n"
-    let total = false
+    let conditional = false
     // A match on an uninhabited type, which the placeholder variant never reaches.
     if arms.len() == 0 { out.push("_ => ${c.rt(w, "panic")}(\"unreachable\"),\n") }
-    for i in arms {
-        let a: view bloodclaat.thir.Arm = b.arms[i]
+    for n in 0..arms.len() {
+        let a: view bloodclaat.thir.Arm = b.arms[arms[n]]
         c.loc = a.loc.clone()
-        out.push(w.comments(mut c, a.loc))
-        let head = if has_range(a.pat) { "_ if ${w.test(mut c, s, a.pat).s}" } else { w.pat(mut c, a.pat) }
-        if a.guard != bloodclaat.thir.NONE {
-            let g = w.expr(b, mut c, a.guard, false)
-            head = if has_range(a.pat) { "$head && ${g.under(8)}" } else { "$head if ${g.flat()}" }
-        } else if a.pat.kind is .Wild | .Bind { .. } {
-            total = true
+        let note = w.comments(mut c, a.loc)
+        // Alternatives that test different things each get an arm.
+        let pats: Vec<bloodclaat.thir.Pat> = []
+        match a.pat.kind {
+            .Or { pats: each } if !native(a.pat) && binds_names(a.pat) => for p in each { pats.push(p.clone()) },
+            _ => pats.push(a.pat.clone()),
         }
-        out.push("$head => ${w.arm_body(b, mut c, a.body, typed)},\n")
+        for i in 0..pats.len() {
+            let last = n + 1 == arms.len() && i + 1 == pats.len() && a.guard == bloodclaat.thir.NONE
+            let arm = if by_place(pats[i]) {
+                w.require(mut c, s.under(ATOM), pats[i])
+                "_"
+            } else {
+                w.pat(mut c, pats[i])
+            }
+            let conds = std.mem.take(mut c.conds)
+            let binds = std.mem.take(mut c.binds)
+            c.preview(binds)
+            // Whatever reaches the last arm matches it, or Rust would not have accepted the `match`.
+            if last {
+                if conditional && !binds_names(pats[i]) { arm = "_" }
+                conds = []
+            }
+            if conds.len() > 0 { conditional = true }
+            if a.guard != bloodclaat.thir.NONE {
+                let g = w.expr(b, mut c, a.guard, false)
+                conds.push(if conds.len() == 0 { g.flat() } else { g.under(8) })
+            }
+            if conds.len() > 0 { arm = "$arm if ${std.text.join(conds, " && ")}" }
+            let lets = c.settle(binds)
+            let body = if lets.len() == 0 { w.arm_body(b, mut c, a.body, typed) } else { "{\n$lets${w.tail(b, mut c, a.body, typed)}}" }
+            out.push("$note$arm => $body,\n")
+            note = ""
+        }
     }
-    let scalar = b.exprs[on].ty.peel()
-    if ranged && !total { out.push("_ => ${c.rt(w, "panic")}(\"unreachable\"),\n") }
-    let _ = scalar
-    let _ = ty
     out.push("}")
     Out { pre, s: out, p: 0 }
 }

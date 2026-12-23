@@ -1,0 +1,138 @@
+/// Patterns Blood cannot write: ranges, slices, `name @ pattern` and `ref mut`.
+///
+/// What a pattern tests goes into `Cx.conds`, and the names it takes from a place into `Cx.binds`.
+/// Whoever writes the pattern takes both; anything left over at the end of a function is reported.
+namespace bloodclaat.emit
+
+/// A local that reads part of a matched place.
+pub struct Binding {
+    pub id: u64
+    pub name: str
+    pub ty: bloodclaat.thir.Ty
+    pub place: str
+    /// Whether it stays another spelling of the place, or takes a copy.
+    pub alias: bool
+}
+
+/// Whether Blood can write `p` as a pattern of its own.
+pub fn native(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Range { .. } | .Slice { .. } => false,
+        .Bind { by_ref, mutable, sub, .. } => sub.len() == 0 && !(by_ref && mutable),
+        .Variant { subs, .. } | .Leaf { subs, .. } => all_native(subs),
+        .Or { pats } => all_native(pats),
+        .Deref { sub } => native(sub[0]),
+        _ => true,
+    }
+}
+
+priv fn all_native(pats: Vec<bloodclaat.thir.Pat>) -> bool {
+    for p in pats { if !native(p) { return false } }
+    true
+}
+
+pub fn binds_names(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Bind { .. } => true,
+        .Variant { subs, .. } | .Leaf { subs, .. } => any_binds(subs),
+        .Or { pats } => any_binds(pats),
+        .Deref { sub } => binds_names(sub[0]),
+        .Slice { prefix, rest, suffix } => any_binds(prefix) || any_binds(rest) || any_binds(suffix),
+        _ => false,
+    }
+}
+
+priv fn any_binds(pats: Vec<bloodclaat.thir.Pat>) -> bool {
+    for p in pats { if binds_names(p) { return true } }
+    false
+}
+
+/// Whether `p` has to be taken apart against the place it matches, not written as a Blood pattern.
+pub fn by_place(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Range { .. } | .Slice { .. } => true,
+        .Or { pats } => !native(p) && !any_binds(pats),
+        .Bind { by_ref, mutable, sub, .. } => by_ref && mutable || sub.len() > 0 && by_place(sub[0]),
+        .Leaf { subs, .. } => {
+            for q in subs { if by_place(q) { return true } }
+            false
+        }
+        .Deref { sub } => by_place(sub[0]),
+        _ => false,
+    }
+}
+
+/// Matches `p` against the place spelled `place`.
+pub fn World.require(w: World, mut c: Cx, place: str, p: bloodclaat.thir.Pat) {
+    match p.kind {
+        .Wild => {}
+        .Deref { sub } => w.require(mut c, place, sub[0]),
+        .Bind { name, id, by_ref, sub, .. } => {
+            c.binds.push(Binding { id, name: name.clone(), ty: p.ty.clone(), place: place.clone(), alias: by_ref || !w.copies(p.ty) })
+            if sub.len() > 0 { w.require(mut c, place, sub[0]) }
+        }
+        .Leaf { subs, fields } => for i in 0..subs.len() {
+            let part = w.part(mut c, place, p.ty, fields[i])
+            w.require(mut c, part, subs[i])
+        },
+        .Slice { prefix, rest, suffix } => w.require_slice(mut c, place, p.ty, prefix, rest, suffix),
+        _ => {
+            if binds_names(p) {
+                let _ = c.problem("binding inside an enum inside a place")
+                return
+            }
+            let t = w.test(mut c, atom(place), p)
+            c.conds.push(t.under(8))
+        }
+    }
+}
+
+/// The place of field `i` of the struct or tuple at `place`.
+priv fn World.part(w: World, mut c: Cx, place: str, ty: bloodclaat.thir.Ty, i: u64) -> str {
+    let t = ty.peel()
+    if t.kind == .Tuple { return "$place.$i" }
+    let d = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if d == bloodclaat.thir.NONE || i >= w.krate.types[d].variants[0].fields.len() { return c.problem("pattern on ${t.name}").s }
+    "$place.${field_name(w.krate.types[d].variants[0], i)}"
+}
+
+priv fn World.require_slice(w: World, mut c: Cx, place: str, ty: bloodclaat.thir.Ty, prefix: Vec<bloodclaat.thir.Pat>, rest: Vec<bloodclaat.thir.Pat>, suffix: Vec<bloodclaat.thir.Pat>) {
+    let t = ty.peel()
+    let fixed: Option<u64> = if t.kind == .Array { number(t.name) } else { .None }
+    let least = prefix.len() + suffix.len()
+    if fixed is .None {
+        if rest.len() == 0 { c.conds.push("$place.len() == $least") } else if least > 0 { c.conds.push("$place.len() >= $least") }
+    }
+    for i in 0..prefix.len() { w.require(mut c, "$place[$i]", prefix[i]) }
+    for i in 0..suffix.len() {
+        let back = suffix.len() - i
+        let at = if fixed is .Some(n) { "${n - back}" } else { "$place.len() - $back" }
+        w.require(mut c, "$place[$at]", suffix[i])
+    }
+    if rest.len() > 0 && !(rest[0].kind is .Wild) {
+        let to = if suffix.len() == 0 { "" } else if fixed is .Some(n) { "${n - suffix.len()}" } else { "$place.len() - ${suffix.len()}" }
+        w.require(mut c, "$place[${prefix.len()}..$to]", rest[0])
+    }
+}
+
+/// Makes the taken names mean their places, for a condition written before they are declared.
+pub fn Cx.preview(mut c: Cx, binds: Vec<Binding>) {
+    for b in binds { c.alias(b.id, b.name, b.place, b.ty) }
+}
+
+/// Declares what a pattern took, answering the lines that do.
+pub fn Cx.settle(mut c: Cx, binds: Vec<Binding>) -> str {
+    let out = ""
+    for b in binds {
+        if b.alias { c.alias(b.id, b.name, b.place, b.ty) } else { out.push("let ${c.declare(b.id, b.name, b.ty)} = ${b.place}\n") }
+    }
+    out
+}
+
+/// `let p = place` for a pattern Blood cannot write.
+pub fn World.take_apart(w: World, mut c: Cx, place: str, p: bloodclaat.thir.Pat) -> (Vec<str>, str) {
+    w.require(mut c, place, p)
+    let conds = std.mem.take(mut c.conds)
+    let binds = std.mem.take(mut c.binds)
+    (conds, c.settle(binds))
+}
