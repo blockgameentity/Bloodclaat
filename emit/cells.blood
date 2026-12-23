@@ -94,6 +94,10 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
             "std::sync::poison::condvar::notify_one" | "parking_lot::condvar::notify_one" => if is_handle(on) { call(mut b, e, "cv_one", args.clone()) },
             "std::sync::poison::condvar::notify_all" | "parking_lot::condvar::notify_all" => if is_handle(on) { call(mut b, e, "cv_all", args.clone()) },
             "parking_lot::condvar::wait" => if is_handle(on) && args.len() == 2 { call(mut b, e, "cv_wait_lent", args.clone()) },
+            "parking_lot::condvar::wait_for" => if is_handle(on) && args.len() == 3 { call(mut b, e, "cv_wait_for", args.clone()) },
+            "parking_lot::condvar::wait_until" => if is_handle(on) && args.len() == 3 { call(mut b, e, "cv_wait_until", args.clone()) },
+            "parking_lot::condvar::timed_out" | "std::sync::timed_out" => b.exprs[e].kind = .Wrap { of: args[0] },
+
 
             "std::sync::once_lock::get" | "core::cell::once::get" => if is_handle(on) { call(mut b, e, "once_get", args.clone()) },
             "std::sync::once_lock::set" | "core::cell::once::set" => if is_handle(on) { call(mut b, e, "once_set", args.clone()) },
@@ -136,10 +140,11 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
                 let .Call { path: inner, args: held, .. } = b.exprs[strip(b, args[0])].kind.clone() else { continue }
                 let locked = short(inner)
                 // Waiting hands the guard back as a lock does.
-                if locked == "std::sync::poison::condvar::wait" && held.len() == 2 && is_handle(b.exprs[place_of(b, held[0])].ty.peel()) {
-                    call(mut b, e, "cv_wait", held.clone())
+                if locked is "std::sync::poison::condvar::wait" | "std::sync::poison::condvar::wait_timeout" && is_handle(b.exprs[place_of(b, held[0])].ty.peel()) {
+                    call(mut b, e, if held.len() == 3 { "cv_wait_timeout" } else { "cv_wait" }, held.clone())
                     continue
                 }
+
 
                 if !(locked is "std::sync::poison::mutex::lock" | "std::sync::poison::rwlock::read" | "std::sync::poison::rwlock::write") || held.len() != 1 || !is_handle(b.exprs[place_of(b, held[0])].ty.peel()) { continue }
                 let at = add_node(mut b, e, .Borrow { unique: false, of: place_of(b, held[0]) }, b.exprs[held[0]].ty.clone())
@@ -306,7 +311,8 @@ pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op
     let ty = b.exprs[e].ty.clone()
     if op == "vacant" { return atom("${w.cell_op(mut c, ty.args[0], "put")}(.None)") }
     if op == "cv_new" { return atom("${w.cell_op(mut c, ty.args[0], "put")}(${c.rt(w, "Waiters")}.none())") }
-    if op is "cv_wait" | "cv_wait_lent" { return w.wait(b, mut c, args, op == "cv_wait_lent") }
+    if op.starts_with("cv_wait") { return w.wait(b, mut c, args, op) }
+
     if op is "cv_one" | "cv_all" {
         let waiters = b.exprs[place_of(b, args[0])].ty.peel().args[0].clone()
         let cv = w.expr(b, mut c, args[0], true).flat()
@@ -359,9 +365,13 @@ pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op
     Out { pre, s: text, p: if op == "same" { 10 } else { ATOM } }
 }
 
-/// `Condvar::wait`: draws a ticket while the lock is held, lets the lock go, waits to be woken and
-/// takes the lock again. `lent` is `parking_lot`'s, which is lent the guard and answers nothing.
-priv fn World.wait(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>, lent: bool) -> Out {
+/// `Condvar::wait` and its timed kin: draws a ticket while the lock is held, lets the lock go, waits
+/// to be woken and takes the lock again. All but std's `wait` and `wait_timeout` are `parking_lot`'s,
+/// which are lent the guard; the timed ones answer whether the time ran out.
+priv fn World.wait(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>, op: str) -> Out {
+    let lent = !(op is "cv_wait" | "cv_wait_timeout")
+    let timed = op != "cv_wait" && op != "cv_wait_lent"
+
     let waiters = b.exprs[place_of(b, args[0])].ty.peel().args[0].clone()
     let guard = b.exprs[place_of(b, args[1])].ty.peel().to_owned()
     if !guard.is_std("GuardMut") { return c.problem("waiting on a guard of this shape") }
@@ -378,9 +388,29 @@ priv fn World.wait(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>,
     let again = c.fresh("again")
     let got = c.fresh("got")
     let take = "let $again: ${w.ty(mut c, guard)} = loop {\nif $lock(${c.rt(w, "Handle")} { at: $at }) is .Some($got) { break $got }\n$pause()\n}\n"
-    let text = "{\nlet $ticket = $enroll($cv)\nlet $at = $held.at\n$back(move $held)\nwhile $waiting($cv, $ticket) { $pause() }\n$take"
-    atom(if lent { "$text$held = $again\n}" } else { "$text$again\n}" })
+    let text = "{\nlet $ticket = $enroll($cv)\n"
+    let until = ""
+    let expired = c.fresh("expired")
+    if timed {
+        let limit = w.value(b, mut c, args[2], true).flat()
+        let deadline = c.fresh("deadline")
+        let now = c.rt(w, "instant_now")
+        text.push(if op == "cv_wait_until" { "let $deadline = $limit\n" } else { "let $deadline = ${c.rt(w, "instant_add")}($now(), $limit)\n" })
+        until = " && $now() < $deadline"
+    }
+    text.push("let $at = $held.at\n$back(move $held)\nwhile $waiting($cv, $ticket)$until { $pause() }\n")
+    if timed { text.push("let $expired = ${w.cell_op(mut c, waiters, "cv_cancel")}($cv, $ticket)\n") }
+    text.push(take)
+    if lent { text.push("$held = $again\n") }
+    text.push(match (lent, timed) {
+        (false, false) => "$again\n}",
+        (false, true) => "($again, $expired)\n}",
+        (true, false) => "}",
+        (true, true) => "$expired\n}",
+    })
+    atom(text)
 }
+
 
 /// Lines that end the handle or guard of type `t` held at `place`.
 pub fn World.dispose_cell(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> str {
@@ -447,6 +477,8 @@ priv fn slab_ops(rt: str, t: str) -> Vec<(str, str, str, str, str)> {
         ("cv_enroll", "h: $handle", "u64", "slab.enroll(h.at)", ""),
         ("cv_waiting", "h: $handle, ticket: u64", "bool", "slab.waiting(h.at, ticket)", ""),
         ("cv_wake", "h: $handle, most: u64", "u64", "slab.wake(h.at, most)", ""),
+        ("cv_cancel", "h: $handle, ticket: u64", "bool", "slab.cancel(h.at, ticket)", ""),
+
         ("try_lock", "h: $handle", "Option<$lease>", "match slab.take(h.at) {\n.Some(value) => .Some($lease { at: h.at, value }),\n.None => .None,\n}", ""),
         ("try_lock_read", "h: $handle", "Option<$lease>", "match slab.read(h.at) {\n.Some(value) => .Some($lease { at: h.at, value }),\n.None => .None,\n}", ""),
         ("back", "move g: $lease", "()", "let back = std.mem.replace(mut given, .None) ?? $rt.panic<$lease>(\"put back twice\")\nslab.slots[back.at].value = .Some(back.value)", "let given: Option<$lease> = .Some(g)\n"),
