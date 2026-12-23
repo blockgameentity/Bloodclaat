@@ -1,0 +1,96 @@
+/// Atomics and `Cell`: Rust's shared mutable state, which Blood's `std` has under the same rules.
+namespace bloodclaat.emit
+
+/// The type inside the atomic `t`, or nothing when `t` is not one Blood has.
+pub fn atomic_of(t: bloodclaat.thir.Ty) -> str {
+    let inner = if t.is_std("Atomic") && t.args.len() == 1 && t.args[0].kind == .Prim { t.args[0].name.clone() } else {
+        match t.name {
+            "std::AtomicBool" => "bool",
+            "std::AtomicU8" => "u8",
+            "std::AtomicU16" => "u16",
+            "std::AtomicU32" => "u32",
+            "std::AtomicU64" => "u64",
+            "std::AtomicUsize" => "usize",
+            "std::AtomicI8" => "i8",
+            "std::AtomicI16" => "i16",
+            "std::AtomicI32" => "i32",
+            "std::AtomicI64" => "i64",
+            "std::AtomicIsize" => "isize",
+            _ => "",
+        }
+    }
+    match inner {
+        "usize" => "u64",
+        "isize" => "i64",
+        "u128" | "i128" => "",
+        _ => inner.clone(),
+    }
+}
+
+/// Whether `t` can change through a shared reference, or holds something that can.
+pub fn interior(t: bloodclaat.thir.Ty) -> bool {
+    if atomic_of(t).len() > 0 || t.is_std("Cell") { return true }
+    for a in t.args { if t.kind != .Ref && interior(a) { return true } }
+    false
+}
+
+/// `core::sync::atomic`, whose orderings Blood names the same.
+pub fn World.call_atomic(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, name: str, args: Vec<u64>) -> Out {
+    if name == "fence" { return atom("std.sync.fence(${w.expr(b, mut c, args[0], true).flat()})") }
+    if name == "new" {
+        if atomic_of(b.exprs[e].ty).len() == 0 { return c.problem("atomic of ${b.exprs[e].ty.name}") }
+        return atom("std.sync.Atomic.new(${w.value(b, mut c, args[0], false).flat()})")
+    }
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    let inner = atomic_of(on)
+    if inner.len() == 0 { return c.problem("atomic $name on ${on.name}") }
+    if name == "into_inner" { return atom("std.sync.Atomic.into_inner(move ${w.expr(b, mut c, args[0], true).flat()})") }
+    let r = w.expr(b, mut c, args[0], false).under(ATOM)
+    if name == "fetch_update" || name == "try_update" {
+        let ok = w.expr(b, mut c, args[1], true).flat()
+        let fail_order = w.expr(b, mut c, args[2], true).flat()
+        let f = w.inline_closure(b, mut c, args[3])
+        return atom("${c.rt(w, "try_update")}($r.load($fail_order), $f, { old, new => $r.compare_exchange(old, new, $ok, $fail_order) })")
+    }
+    let parts: Vec<str> = []
+    for a in args[1..] { parts.push(w.expr(b, mut c, a, true).flat()) }
+    match name {
+        "load" | "store" | "swap" | "fetch_add" | "fetch_sub" | "fetch_and" | "fetch_or" => atom("$r.$name(${std.text.join(parts, ", ")})"),
+        "compare_exchange" | "compare_exchange_weak" => atom("${c.rt(w, "exchanged")}($r.compare_exchange(${std.text.join(parts, ", ")}))"),
+        "fetch_xor" | "fetch_nand" | "fetch_max" | "fetch_min" => {
+            // The operand is evaluated once, however often the update retries.
+            let v = parts[0].clone()
+            let pre = ""
+            if !(b.exprs[strip(b, args[1])].kind is .Var { .. } | .Int { .. } | .Bool { .. }) {
+                let own = c.fresh("operand")
+                pre = "let $own = $v\n"
+                v = own
+            }
+            let flag = inner == "bool"
+            let new = match name {
+                "fetch_xor" => if flag { "old != $v" } else { "old ^ $v" },
+                "fetch_nand" => if flag { "!(old && $v)" } else { "~(old & $v)" },
+                "fetch_max" => "std.num.max(old, $v)",
+                _ => "std.num.min(old, $v)",
+            }
+            Out { pre, s: "${c.rt(w, "update")}($r.load(.Relaxed), { old => $new }, { old, new => $r.compare_exchange(old, new, ${parts[1]}, .Relaxed) })", p: ATOM }
+        }
+        _ => c.problem("call to atomic $name"),
+    }
+}
+
+/// `std::cell::Cell`. `RefCell` and `OnceCell` share the module and are not this.
+pub fn World.call_cell(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, name: str, args: Vec<u64>) -> Out {
+    let made = if name == "new" { b.exprs[e].ty.clone() } else { b.exprs[args[0]].ty.peel().to_owned() }
+    if !made.is_std("Cell") || made.args.len() != 1 { return c.problem("call to ${made.name}::$name") }
+    if !w.copies(made.args[0]) { return c.problem("Cell of a type Blood does not copy") }
+    if name == "new" { return atom("std.cell.Cell.new(${w.value(b, mut c, args[0], false).flat()})") }
+    if name == "into_inner" { return atom("std.cell.Cell.into_inner(move ${w.expr(b, mut c, args[0], true).flat()})") }
+    let r = w.expr(b, mut c, args[0], false).under(ATOM)
+    match name {
+        "get" => atom("$r.get()"),
+        "set" | "replace" => atom("$r.$name(${w.value(b, mut c, args[1], true).flat()})"),
+        "take" => atom("$r.replace(${w.default_of(mut c, made.args[0]).s})"),
+        _ => c.problem("call to Cell::$name"),
+    }
+}

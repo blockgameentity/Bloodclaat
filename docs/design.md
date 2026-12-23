@@ -30,6 +30,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `Deref` and `DerefMut` that borrow a field | the field, at every use |
 | `dyn Trait`, stored closure | enum of all implementers or closures in the program, with a dispatch function |
 | `Drop` | explicit calls at every scope exit |
+| atomics, `Cell<T: Copy>` | `std.sync.Atomic`, `std.cell.Cell`: both change through a read borrow, so `&self` stays as it is |
 | `?` | `match` with an early `return`; Rust errors stay ordinary `Result` values |
 | `panic!` | `rt.panic`, which stops the program |
 | I/O and other effects | `needs` on each function, computed over the call graph (`emit/effects.blood`); runtime helpers declare their own; trait methods must stay pure |
