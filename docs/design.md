@@ -324,6 +324,11 @@ this is a gap.
 the `else` starts by dropping it (before 2024 an `if let` keeps it to the end). A `for` over items with
 drop work that names none of them (`for _ in`) binds each, so it ends with its turn of the loop.
 
+**A value bound after its `let`.** Blood has no local without a value. A `let x;` with drop work that one
+`match` later binds, in its only arm that goes on (`parenthesized!` of `syn`), becomes the `let`: the `match`
+answers `x` beside what it answered (`emit/late.blood`). Any other late binding with drop work is a gap. A field
+with drop work moves out of its value where no other part of the value has drop work.
+
 ### Traits
 
 - Methods are called through the trait, `Shape.area(x)`; a dot call is ambiguous when names are shared.
