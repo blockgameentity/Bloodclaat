@@ -78,6 +78,41 @@ fn stored(out: &mut String) {
     out.push_str(&format!("flat {total}\n"));
 }
 
+/// Iterators stepped by hand.
+fn stepping(out: &mut String) {
+    let v = vec![3u64, 1, 4, 1, 5, 9, 2, 6];
+    let mut args = v.clone().into_iter();
+    let first = opt(args.next());
+    let second = opt(args.next());
+    out.push_str(&format!("{first} {second} {}\n", args.len()));
+    for x in &mut args {
+        if x == 9 {
+            break;
+        }
+    }
+    out.push_str(&format!("{}\n", opt(args.next())));
+    let rest: Vec<u64> = args.collect();
+    line(out, "rest", &rest);
+
+    let mut p = v.iter().copied().peekable();
+    while let Some(&x) = p.peek() {
+        if x > 4 {
+            break;
+        }
+        p.next();
+        out.push_str(&format!("low {x}\n"));
+    }
+    let taken: Vec<u64> = p.by_ref().take(2).collect();
+    line(out, "taken", &taken);
+    out.push_str(&format!("{}\n", opt(p.next())));
+
+    let mut chars = "né!".chars();
+    let head = chars.next().map(|c| c as u64);
+    let tail: String = chars.collect();
+    out.push_str(&format!("{} {tail}\n", opt(head)));
+    out.push_str(&format!("{}\n", opt(v.iter().skip(2).filter(|&&x| x > 4).copied().next())));
+}
+
 pub fn run() -> String {
     let mut out = String::new();
     let v: Vec<u64> = vec![3, 1, 4, 1, 5, 9, 2, 6];
@@ -221,5 +256,6 @@ pub fn run() -> String {
     let back: String = text.chars().filter(|&c| c != 'l').collect();
     out.push_str(&back);
     stored(&mut out);
+    stepping(&mut out);
     out
 }

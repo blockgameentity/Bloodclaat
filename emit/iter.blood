@@ -156,7 +156,7 @@ pub fn World.own_next(w: World, t: bloodclaat.thir.Ty) -> bool {
 pub fn World.pipe(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Pipe {
     let at = strip(b, e)
     let x = b.exprs[at].clone()
-    if x.kind is .Borrow { of, .. } && (b.exprs[strip(b, of)].kind is .Call { .. } | .Block { .. } || chain_of(b, c, of) != bloodclaat.thir.NONE) { return w.pipe(b, mut c, of) }
+    if x.kind is .Borrow { of, .. } && (b.exprs[place_of(b, of)].kind is .Call { .. } | .Block { .. } || chain_of(b, c, of) != bloodclaat.thir.NONE) { return w.pipe(b, mut c, place_of(b, of)) }
     let stored = chain_of(b, c, at)
     if stored != bloodclaat.thir.NONE {
         if c.chains.lookup(stored) is .Some(p) { return p.clone() }
@@ -509,7 +509,8 @@ priv fn World.stage(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: Stage, mut 
             let limit = hoist(mut c, mut pre, "limit", "u64", n.s)
             let taken = w.counter(mut c, mut pre, "taken")
             // Checked before the next item is pulled, so nothing upstream runs for one too many.
-            l.head.push("if $taken == $limit { break }\n")
+            let check = "if $taken == $limit { break }\n"
+            if l.head.starts_with("loop {\n") { l.head = "loop {\n$check${l.head[7..]}" } else { l.head.push(check) }
             l.body.push("$taken += 1\n")
         }
         "skip" | "step_by" => {
@@ -910,7 +911,7 @@ priv fn chain_of(b: bloodclaat.thir.Body, c: Cx, e: u64) -> u64 {
 
 priv fn is_iterator(t: bloodclaat.thir.Ty) -> bool {
     if t.kind != .Adt || !t.name.starts_with("std::") { return false }
-    t.name[5..] is "Iter" | "IterMut" | "IntoIter" | "Map" | "Filter" | "FilterMap" | "Enumerate" | "Zip" | "Chain" | "Rev" | "Skip" | "Take" | "StepBy" | "TakeWhile" | "SkipWhile" | "MapWhile" | "Inspect" | "FlatMap" | "Flatten" | "Copied" | "Cloned" | "Chunks" | "ChunksExact" | "ChunksMut" | "ChunksExactMut" | "Windows" | "Keys" | "Values" | "ValuesMut" | "Chars" | "Bytes"
+    t.name[5..] is "Iter" | "IterMut" | "IntoIter" | "Map" | "Filter" | "FilterMap" | "Enumerate" | "Zip" | "Chain" | "Rev" | "Skip" | "Take" | "StepBy" | "TakeWhile" | "SkipWhile" | "MapWhile" | "Inspect" | "FlatMap" | "Flatten" | "Copied" | "Cloned" | "Chunks" | "ChunksExact" | "ChunksMut" | "ChunksExactMut" | "Windows" | "Keys" | "Values" | "ValuesMut" | "Chars" | "Bytes" | "Peekable" | "Fuse"
 }
 
 priv fn is_remainder(path: str) -> bool {
@@ -918,9 +919,10 @@ priv fn is_remainder(path: str) -> bool {
 }
 
 /// Keeps `let it = chain` as a chain, to be written where it is consumed. Rust consumes an iterator
-/// once; a local that is stepped or consumed again needs a real iterator value and is not kept.
-pub fn World.defer(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, init: u64) -> Option<str> {
-    if !is_iterator(b.exprs[init].ty) || !consumed_once(b, id) { return .None }
+/// once; a local that is stepped with `next` gets a cursor instead.
+pub fn World.defer(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, init: u64) -> Option<str> {
+    if !is_iterator(b.exprs[init].ty) { return .None }
+    if b.exprs[init].ty.name is "std::Peekable" | "std::Fuse" || !consumed_once(b, id) { return w.stored_cursor(b, mut c, id, name, init) }
     c.storing = true
     let p = w.pipe(b, mut c, init)
     c.storing = false
@@ -976,6 +978,65 @@ priv fn loops_over(b: bloodclaat.thir.Body, e: u64, used: u64) -> bool {
     let at = strip(b, on)
     if b.exprs[at].kind is .Call { args, .. } && args.len() == 1 { at = strip(b, args[0]) }
     b.exprs[at].kind is .Borrow { of, .. } && place_of(b, of) == used
+}
+
+/// The `Option` that `next` or `peek` on the local answers somewhere in `b`.
+priv fn stepped(b: bloodclaat.thir.Body, id: u64) -> u64 {
+    for i in 0..b.exprs.len() {
+        if b.exprs[i].kind is .Call { path, args, .. } && args.len() == 1 && last_name(short(path)) is "next" | "peek" {
+            let at = strip(b, args[0])
+            let of = if b.exprs[at].kind is .Borrow { of, .. } { of } else { at }
+            if b.exprs[place_of(b, of)].kind is .Var { id: v } && v == id { return i }
+        }
+    }
+    bloodclaat.thir.NONE
+}
+
+/// Whether a value of `t` could write through to what it was made from.
+priv fn lends_mutably(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind == .RefMut || t.name.ends_with("Mut") { return true }
+    for a in t.args { if lends_mutably(a) { return true } }
+    false
+}
+
+/// A stepped iterator as a list and a position. Its items are all made at the `let`, so only a chain
+/// that runs none of the program's code on the way can be one.
+priv fn World.stored_cursor(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, init: u64) -> Option<str> {
+    let step = stepped(b, id)
+    let ty: view bloodclaat.thir.Ty = b.exprs[init].ty
+    if step == bloodclaat.thir.NONE || lends_mutably(ty) { return .None }
+    let at = strip(b, init)
+    if b.exprs[at].kind is .Call { path, args, .. } && last_name(short(path)) is "peekable" | "fuse" { at = args[0] }
+    let p = w.pipe(b, mut c, at)
+    if p.bad { return .Some("") }
+    for s in p.stages { if s.kind != "cloned" { return .Some(c.problem("a stepped iterator that runs closures").s) } }
+    let m = p.mark.clone()
+    let (pre, l) = w.open_loop(b, mut c, move p)
+    let items = c.fresh("items")
+    let of: view bloodclaat.thir.Ty = b.exprs[step].ty.args[0]
+    let element = w.ty(mut c, of.peel())
+    let body = "$items.push(${w.kept(l.item, of.peel())})\n"
+    let filled = close_pipe(mut c, l, body, m)
+    let it = c.declare(id, name, ty)
+    let cursor = mark(mut c)
+    c.chains.insert(id, Pipe { pre: "", mark: cursor.clone(), over: "", item: Item { s: cursor }, len: "", at: Item { s: "" }, pull: "$it.next()" })
+    .Some("${pre}let $items: Vec<$element> = []\n${filled}let $it = ${c.rt(w, "cursor")}(move $items)\n")
+}
+
+/// `next`, `peek` and `len` of a stored cursor, and `next` of a chain nothing else holds.
+pub fn World.step(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>, ty: bloodclaat.thir.Ty) -> Option<Out> {
+    let at = strip(b, args[0])
+    let of = if b.exprs[at].kind is .Borrow { of, .. } { of } else { at }
+    let stored = chain_of(b, c, of)
+    if stored != bloodclaat.thir.NONE {
+        if c.chains.lookup(stored) is .Some(p) && p.pull.len() > 0 {
+            let it = p.pull[..p.pull.len() - 7].clone()
+            return .Some(atom("$it.$name()"))
+        }
+    }
+    let temporary = b.exprs[strip(b, of)].kind is .Call { .. } | .Block { .. }
+    if name == "next" && temporary && !w.own_next(b.exprs[of].ty) { return .Some(w.consume(b, mut c, name, args, ty)) }
+    .None
 }
 
 /// `chunks.remainder()`: the elements past the last whole piece.
