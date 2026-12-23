@@ -32,6 +32,18 @@ impl From<&u32> for Meters {
     }
 }
 
+impl From<&str> for Meters {
+    fn from(s: &str) -> Meters {
+        Meters(u32::from(s.starts_with("a")))
+    }
+}
+
+impl From<String> for Meters {
+    fn from(s: String) -> Meters {
+        Meters(u32::from(s.starts_with("a")) + 7)
+    }
+}
+
 pub enum Wrapped {
     Low(Low),
     Text(String),
@@ -187,7 +199,7 @@ fn sure(x: u32) -> u32 {
     if x > 101 {
         unimplemented!("x is {x}");
     }
-    r.unwrap() + some.expect("there") + r2.expect("small") + u32::from(Meters::from(&x).0 + Meters::from(x).0 > 0)
+    r.unwrap() + some.expect("there") + r2.expect("small") + Meters::from("ab").0 + Meters::from(String::from("ab")).0 + u32::from(Meters::from(&x).0 + Meters::from(x).0 > 0)
 }
 
 pub fn run() -> String {
