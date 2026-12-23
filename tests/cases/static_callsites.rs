@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 
 trait Value {
     fn record(&self) -> String;
@@ -112,9 +112,19 @@ fn missing<const SLOT: usize>() -> u64 {
     SITE.interest() as u64 * 100 + SLOT as u64 * BASE
 }
 
+/// A flag for each copy, in an array of arrays.
+fn once<const KIND: usize, const SLOT: usize>() -> bool {
+    static REPORTED: [[AtomicBool; 3]; 2] = [const { [const { AtomicBool::new(false) }; 3] }; 2];
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    println!("hits {}", HITS.fetch_add(1, Ordering::Relaxed));
+    !REPORTED[KIND][SLOT].swap(true, Ordering::Relaxed)
+}
+
 fn main() {
     warn("gone", 1);
     warn("still gone", 2);
     warn("last", 4);
     println!("{} {} {}", missing::<1>(), missing::<2>(), missing::<1>());
+    println!("{} {} {} {}", once::<0, 2>(), once::<1, 0>(), once::<0, 2>(), once::<1, 0>());
+    println!("{}", once::<1, 2>());
 }

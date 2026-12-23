@@ -8,8 +8,10 @@ pub struct Native {
     /// Its place in `krate.consts`.
     pub at: u64
     pub elem: str
-    /// The array's length, or zero for a scalar.
+    /// The array's length, or zero for a scalar. An array of arrays is held as one, row after row.
     pub count: u64
+    /// How long each row of an array of arrays is, or zero.
+    pub row: u64
     pub atomic: bool
     pub thread: bool
     /// Each element's starting bits.
@@ -53,6 +55,12 @@ pub fn Program.find_natives(mut p: Program, o: Open, here: Set<str>) {
             count = std.num.parse_u64(whole.name) ?? continue
             elem = whole.args[0].clone()
         }
+        let row: u64 = 0
+        if count > 0 && elem.kind == .Array && elem.args.len() == 1 {
+            row = std.num.parse_u64(elem.name) ?? continue
+            count *= row
+            elem = elem.args[0].clone()
+        }
         if thread && !(elem.is_std("Cell") && elem.args.len() == 1 && (is_scalar(elem.args[0]) || atomic_of(elem.args[0]).len() > 0)) {
             p.find_local(o, i, path, body)
             continue
@@ -65,7 +73,7 @@ pub fn Program.find_natives(mut p: Program, o: Open, here: Set<str>) {
         }
         let init: Vec<u64> = []
         if !p.world(o).evaluate(body, e, mut init, 0) || init.len() != std.num.max(count, 1) { continue }
-        p.natives.insert(path, Native { at: i, elem: spelled, count, atomic: atomic.len() > 0, thread, init })
+        p.natives.insert(path, Native { at: i, elem: spelled, count, row, atomic: atomic.len() > 0, thread, init })
     }
 }
 
@@ -129,8 +137,8 @@ pub fn World.evaluate(w: World, b: bloodclaat.thir.Body, e: u64, mut out: Vec<u6
         .Repeat { value, count } => {
             let n = (try std.num.parse_u64(count)).ok() ?? return false
             let one: Vec<u64> = []
-            if n > 65536 || !w.evaluate(b, value, mut one, depth + 1) || one.len() != 1 { return false }
-            for _ in 0..n { out.push(one[0]) }
+            if n > 65536 || !w.evaluate(b, value, mut one, depth + 1) || one.len() == 0 || n * one.len() > 65536 { return false }
+            for _ in 0..n { for v in one { out.push(v) } }
             true
         }
         .Unary { not, arg } => {
@@ -210,6 +218,8 @@ pub struct Slot {
     pub native: Native
     /// The index expression, or `NONE`.
     pub index: u64
+    /// The index within a row, in an array of arrays.
+    pub within: u64
 }
 
 /// The C storage `e` names, if it does.
@@ -217,9 +227,15 @@ pub fn World.slot_of(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> Option
     let at = place_of(b, e)
     if at >= b.exprs.len() { return .None }
     let index = bloodclaat.thir.NONE
+    let within = bloodclaat.thir.NONE
     if b.exprs[at].kind is .Index { of, at: i } {
         index = i
         at = place_of(b, of)
+        if b.exprs[at].kind is .Index { of: rows, at: row } {
+            within = index
+            index = row
+            at = place_of(b, rows)
+        }
     }
     let path = match b.exprs[at].kind {
         .Deref { of } => match b.exprs[strip(b, of)].kind {
@@ -230,14 +246,22 @@ pub fn World.slot_of(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> Option
         _ => return .None,
     }
     let native = w.natives.lookup(path) ?? return .None
-    if (native.count > 0) != (index != bloodclaat.thir.NONE) { return .None }
-    .Some(Slot { path, native, index })
+    if (native.count > 0) != (index != bloodclaat.thir.NONE) || (native.row > 0) != (within != bloodclaat.thir.NONE) { return .None }
+    .Some(Slot { path, native, index, within })
 }
 
 /// The index of `s` as an argument, evaluated once whatever is done with it.
 pub fn World.slot_index(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: Slot) -> Out {
     if s.index == bloodclaat.thir.NONE { return atom("") }
     let v = w.expr(b, mut c, s.index, true)
+    if s.within != bloodclaat.thir.NONE {
+        // Each index has its own bound, which the flat one alone would not keep.
+        let inner = w.expr(b, mut c, s.within, true)
+        let row = c.fresh("row")
+        let own = c.fresh("index")
+        let flat = "${c.rt(w, "flat_index")}($row, ${s.native.count / s.native.row}, ${inner.s}, ${s.native.row})"
+        return Out { pre: "${v.pre}let $row = ${v.s}\n${inner.pre}let $own = $flat\n", s: own, p: ATOM }
+    }
     if b.exprs[strip(b, s.index)].kind is .Var { .. } | .Int { .. } { return v }
     let own = c.fresh("index")
     Out { pre: "${v.pre}let $own = ${v.s}\n", s: own, p: ATOM }
@@ -391,7 +415,7 @@ pub fn World.call_local(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str,
     let .Const { path, .. } = b.exprs[at].kind.clone() else { return c.problem("thread-local passed as a value") }
     if w.locals.lookup(path) is .Some(l) { return w.call_slot_local(b, mut c, path, l, name, args, ty) }
     let .Some(native) = w.natives.lookup(path) else { return c.problem("thread-local $path") }
-    if name != "with" { return w.static_cell(b, mut c, Slot { path: path.clone(), native, index: bloodclaat.thir.NONE }, name, args) }
+    if name != "with" { return w.static_cell(b, mut c, Slot { path: path.clone(), native, index: bloodclaat.thir.NONE, within: bloodclaat.thir.NONE }, name, args) }
     let closure = closure_at(b, args[1])
     if closure.len() == 0 { return c.problem("function passed as a value") }
     let body = w.body(closure)
