@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Translate a dumped build once, as one package, and type-check it.
+#
+#     tools/whole DUMP_DIR TARGET_DIR OUT_DIR [NAME_PATTERN]
+#
+# Takes the crates matching NAME_PATTERN (default: all) and everything they need. Each crate
+# is translated once, where tools/coverage translates a crate again for each one that uses it.
+# OUT_DIR/summary has a line per crate: items translated, items in all, its reported gaps, and
+# the `blood check` errors in its own files. The compiler stops at the first stage that fails,
+# so those are a lower bound. A crate is named as the translator names it.
+set -euo pipefail
+[ $# -ge 3 ] || { sed -n '2,11s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+here=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$3"; DUMPS=$(cd "$1" && pwd) TARGET=$(cd "$2" && pwd) OUT=$(cd "$3" && pwd) RT=$here/runtime/rt.blood
+export DUMPS TARGET OUT RT
+. "$here/tools/dumps.sh"; export -f document
+(cd "$here" && blood build -o "$OUT/bloodclaat" >"$OUT/build.log" 2>&1) || { cat "$OUT/build.log" >&2; exit 1; }
+mapfile -t asked < <(ls "$DUMPS"/*.args | xargs -n1 basename -s .args | grep -E "${4:-.}")
+mapfile -t units < <(closure "${asked[@]}")
+printf '%s\n' "${units[@]}" | nice xargs -P "${JOBS:-6}" -I{} bash -c 'document {} || echo "no rustdoc JSON: {}" >&2'
+
+work=$OUT/whole; rc=0; translate "$work" "${units[@]}" || rc=$?
+[[ $rc == [03] ]] || { echo "translator failed ($rc)" >&2; tail -3 "$work/errors" >&2; exit 1; }
+[ ! -s "$work/crashed" ] || sed 's/^/crashed the translator, taken without its bodies: /' "$work/crashed" >&2
+checked=0; (cd "$work/out" && timeout "${CHECK_TIME:-600}" blood check --all-errors --format=compact) >"$work/check" 2>&1 || checked=$?
+[ $checked != 124 ] || echo "blood check timed out" >&2
+
+awk '
+  FNR == NR { if (match($0, / at [A-Za-z0-9_\/.]+\.blood:[0-9]+:[0-9]+$/)) { at = substr($0, RSTART + 4); who = ""; if (split(at, p, "/") > 1 && p[1] == "extern-crates") { who = p[2]; sub(/\.blood.*/, "", who) }; bad[who]++; all++ } next }
+  /^[^ ].*: [0-9]+ of [0-9]+ items translated$/ { crate = $1; sub(/:$/, "", crate); if (!n) bad[crate] = bad[""]; done[crate] = $2; total[crate] = $4; order[++n] = crate; next }
+  /^  / { gaps[crate]++ }
+  END {
+    for (i = 1; i <= n; i++) {
+      c = order[i]; printf "%s\t%d\t%d\t%d\t%d\n", c, done[c], total[c], gaps[c], bad[c]
+      d += done[c]; t += total[c]; whole += done[c] == total[c]; clean += !bad[c]; both += done[c] == total[c] && !bad[c]
+    }
+    printf "%d of %d items (%.1f%%); of %d crates %d have no gap, %d no `blood check` error, %d neither; %d errors\n", d, t, t ? 100 * d / t : 0, n, whole, clean, both, all > "/dev/stderr"
+  }' "$work/check" "$work/report" > "$OUT/summary"
+echo "blood check: exit $checked" >&2
