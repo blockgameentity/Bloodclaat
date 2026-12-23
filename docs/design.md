@@ -325,7 +325,8 @@ pointer to a parameter's value that is read as one of the program's structs need
 
 Where the type given has its head but not its arguments (`Wrap<O>`, in a generic impl or its default
 methods), the head says which implementations the calls reach, and the copy is generic over the
-arguments, with the bounds the caller has on them.
+arguments, with the bounds the caller has on them. An associated type the caller's head has a
+parameter for (`A::Store` as `A_Store`) is such an argument.
 
 Reported: a call that gives such a parameter a closure, or a bare parameter from a generic impl, which
 is not yet copied.
