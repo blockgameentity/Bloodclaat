@@ -32,6 +32,9 @@ struct Outer {
 }
 
 impl Outer {
+    fn count(&mut self) -> &mut usize {
+        self.table().items_mut()
+    }
     fn table(&mut self) -> &mut parts::Table {
         &mut self.table
     }
@@ -48,5 +51,6 @@ fn main() {
     *n *= 10;
     let r = o.table().row(2);
     *r += 1;
+    *o.count() += 3;
     println!("{}", o.table.show());
 }
