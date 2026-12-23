@@ -1,0 +1,102 @@
+/// One struct read as another that its first fields are laid out as, as Vulkan's structs are read
+/// as `BaseOutStructure` to link them.
+///
+/// `let base = &mut *<*mut _>::cast::<Base>(&mut self);` names `self` again, so each `base.next`
+/// is `self.next`: the fields are read and written where they are, and no pointer is made.
+namespace bloodclaat.emit
+
+/// Rewrites each such local of `b` into the value it names. One used in another way than
+/// through its fields, or as a pointer, is left as it was.
+pub fn World.lower_prefix(w: World, mut b: bloodclaat.thir.Body) {
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+        let .Bind { id, by_ref, sub, .. } = pat.kind else { continue }
+        if by_ref || sub.len() > 0 || otherwise != bloodclaat.thir.NONE || init == bloodclaat.thir.NONE { continue }
+        let .Some((place, pointer)) = w.read_as(b, init) else { continue }
+        // Every use of the local must go through it: `base.next`, or `base` made a pointer.
+        let through: Vec<u64> = []
+        let covered: Set<u64> = Set.new()
+        for d in 0..b.exprs.len() {
+            let .Deref { of } = b.exprs[d].kind else { continue }
+            let at = strip(b, of)
+            if b.exprs[at].kind is .Var { id: named } && named == id {
+                through.push(d)
+                let _ = covered.insert(at)
+            }
+        }
+        let loose = false
+        for e in 0..b.exprs.len() {
+            if b.exprs[e].kind is .Var { id: named } && named == id && !covered.contains(e) { loose = true }
+        }
+        if loose { continue }
+        let kind = b.exprs[place].kind.clone()
+        let ty = b.exprs[place].ty.clone()
+        for d in through {
+            b.exprs[d].kind = kind.clone()
+            b.exprs[d].ty = ty.clone()
+        }
+        // The pointer that was cast is made nowhere now.
+        b.exprs[pointer].kind = .Wrap { of: place }
+        for k in 0..b.blocks.len() {
+            let kept: Vec<u64> = []
+            for one in b.blocks[k].stmts { if one != s { kept.push(one) } }
+            b.blocks[k].stmts = kept
+        }
+    }
+}
+
+/// The place that `e`, a reference to a struct cast to one its first fields match, is a
+/// reference to: `self`, or what a `&mut` local refers to; and the pointer that is cast.
+priv fn World.read_as(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
+    let at = referred_to(b, e)
+    let .Call { path, args, .. } = b.exprs[at].kind else { return .None }
+    if args.len() != 1 || !(short(path) is "core::ptr::mut_ptr::cast" | "core::ptr::const_ptr::cast") { return .None }
+    let to: view bloodclaat.thir.Ty = b.exprs[at].ty
+    if to.kind != .Ptr { return .None }
+    let pointer = strip(b, args[0])
+    let .RawBorrow { of } = b.exprs[pointer].kind else { return .None }
+    let place = referred_to(b, of)
+    let named = match b.exprs[place].kind {
+        .Var { .. } => true,
+        .Deref { of: from } => b.exprs[strip(b, from)].kind is .Var { .. },
+        _ => false,
+    }
+    if !named || !w.starts_as(b.exprs[place].ty, to.args[0]) { return .None }
+    .Some((place, pointer))
+}
+
+/// `e` under the reborrows, blocks and dereferences that name the same place again.
+priv fn referred_to(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Block { id } => if b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { referred_to(b, b.blocks[id].tail) } else { at },
+        .Borrow { of, .. } => referred_to(b, of),
+        .Deref { of } => if b.exprs[strip(b, of)].kind is .Var { .. } { at } else { referred_to(b, of) },
+        _ => at,
+    }
+}
+
+/// Whether struct `whole` begins with the fields of struct `head`, each laid out the same.
+priv fn World.starts_as(w: World, whole: bloodclaat.thir.Ty, head: bloodclaat.thir.Ty) -> bool {
+    if whole.kind != .Adt || head.kind != .Adt { return false }
+    let i = w.type_def(whole.name)
+    let j = w.type_def(head.name)
+    if i == bloodclaat.thir.NONE || j == bloodclaat.thir.NONE { return false }
+    let a: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let h: view bloodclaat.krate.TypeDef = w.krate.types[j]
+    if a.is_enum || h.is_enum || a.repr.kind != "c" || h.repr.kind != "c" { return false }
+    for n in 0..h.variants[0].fields.len() {
+        let want: view bloodclaat.thir.Ty = h.variants[0].fields[n].ty
+        if want.is_std("PhantomData") { return n > 0 }
+        if n >= a.variants[0].fields.len() { return false }
+        let have: view bloodclaat.thir.Ty = a.variants[0].fields[n].ty
+        let same = match want.kind {
+            .Ptr => have.kind == .Ptr && !w.unsized(have.args[0]) && !w.unsized(want.args[0]),
+            .Prim => have.kind == .Prim && have.name == want.name,
+            .Adt => have.kind == .Adt && have.name == want.name && want.args.len() == 0,
+            _ => false,
+        }
+        if !same { return false }
+    }
+    true
+}
