@@ -1,4 +1,8 @@
+#define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
+#include <stdio.h>
+#include <unistd.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -76,3 +80,44 @@ uint64_t bc_atomic_compare(uint64_t at, uint64_t size, uint64_t want, uint64_t v
     BY_SIZE(COMPARE)
 }
 int32_t bc_errno(void) { return errno; }
+
+/* Rust's `ThreadId`: the main thread is 1, the others are counted as they ask. */
+uint64_t bc_thread_id(void) {
+    static _Atomic uint64_t next = 2;
+    static _Thread_local uint64_t own;
+    if (!own) own = gettid() == getpid() ? 1 : next++;
+    return own;
+}
+
+/* Rust's `available_parallelism`: the processors this thread may run on, no more than the
+ * version 2 control group's quota over it and its parents. */
+uint64_t bc_parallelism(void) {
+    cpu_set_t set;
+    uint64_t n = sched_getaffinity(0, sizeof set, &set) ? (uint64_t)sysconf(_SC_NPROCESSORS_ONLN) : (uint64_t)CPU_COUNT(&set);
+    char group[4096] = "", line[4096];
+    FILE *f = fopen("/proc/self/cgroup", "r");
+    if (!f) return n;
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, "0::", 3)) {
+            line[strcspn(line, "\n")] = 0;
+            strcpy(group, line + 3);
+        }
+    fclose(f);
+    while (group[0] == '/') {
+        char path[8192], quota[32];
+        unsigned long long period;
+        snprintf(path, sizeof path, "/sys/fs/cgroup%s/cpu.max", group[1] ? group : "");
+        if ((f = fopen(path, "r"))) {
+            if (fscanf(f, "%31s %llu", quota, &period) == 2 && strcmp(quota, "max") && period) {
+                uint64_t most = strtoull(quota, NULL, 10) / period;
+                if (!most) most = 1;
+                if (most < n) n = most;
+            }
+            fclose(f);
+        }
+        if (!group[1]) break;
+        char *cut = strrchr(group, '/');
+        cut[cut == group] = 0;
+    }
+    return n;
+}
