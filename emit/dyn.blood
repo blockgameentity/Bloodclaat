@@ -79,10 +79,104 @@ fn World.with_supers(w: World, path: str, mut all: Vec<u64>) {
     for s in w.krate.traits[i].supers { w.with_supers(s.name, mut all) }
 }
 
+/// The variant that holds what a value would write, for the types a blanket implementation covers.
+const RENDERED: str = "Rendered"
+
+/// Whether `m` takes `&self` and the formatter it writes to, as `Display::fmt` does.
+priv fn writes(m: bloodclaat.krate.FnDef) -> bool {
+    m.has_self && m.generics.len() == 0 && m.params.len() == 2 && m.params[0].kind == .Ref && m.params[1].kind == .RefMut && m.params[1].args[0].name == "std::Formatter"
+}
+
+/// Whether all a trait does is write, so that what a value of it writes stands for the value.
+priv fn only_writes(t: bloodclaat.krate.Trait) -> bool {
+    t.supers.len() == 0 && t.generics.len() == 0 && t.types.len() == 0 && t.consts.len() == 0 && t.methods.len() == 1 && writes(t.methods[0])
+}
+
+/// The blanket implementation behind `dyn path`, when all the trait does is write and the
+/// implementation hands that to a method of the trait it is over: that trait and method.
+pub fn World.renderer(w: World, path: str) -> Option<(u64, str)> {
+    let n = w.trait_at(path) ?? return .None
+    if !only_writes(w.krate.traits[n]) { return .None }
+    for j in w.blocks_of(path) {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if block.self_ty.kind != .Param { continue }
+        for k in w.fns_in.lookup(block.module) ?? [] {
+            let f: view bloodclaat.krate.FnDef = w.krate.fns[k]
+            if !(f.of_trait == path && f.block == block.at.id) { continue }
+            let body = w.fn_body.lookup(k) ?? continue
+            if !w.has_body(body) { continue }
+            let b = w.body(body)
+            let e = place_of(b, b.exprs.len() - 1)
+            while b.exprs[e].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { e = place_of(b, b.blocks[id].tail) }
+            let .Call { path: to, args, .. } = b.exprs[e].kind.clone() else { continue }
+            if args.len() != 2 { continue }
+            let cut = to.rfind("::") ?? continue
+            let over = w.trait_at(to[..cut]) ?? continue
+            let called: str = to[cut + 2..].clone()
+            for m in w.krate.traits[over].methods { if m.name == called && writes(m) { return .Some((over, called)) } }
+        }
+    }
+    .None
+}
+
+/// Notes each `impl Display for dyn Trait` of the open crate whose one call is the trait's method.
+/// The JSON lists no impl of a `dyn`, so it is found by its body.
+pub fn Program.note_shown_dyns(mut p: Program, o: Open) {
+    for path in o.dump.order {
+        if !(path.ends_with("::fmt") && path.contains("{impl#")) { continue }
+        let span = o.dump.bodies.lookup(path) ?? continue
+        if !o.dump.text[span.from..span.to].contains("dyn ") { continue }
+        if p.world(o).shown_dyn(path) is .Some(of) { let _ = p.shown_dyns.insert(of) }
+    }
+}
+
+priv fn World.shown_dyn(w: World, path: str) -> Option<str> {
+    let b = w.read_body(path)
+    if b.params.len() != 2 { return .None }
+    let on: view bloodclaat.thir.Ty = b.params[0].ty.peel()
+    if on.kind != .Dyn { return .None }
+    let n = w.trait_at(on.name) ?? return .None
+    let t: view bloodclaat.krate.Trait = w.krate.traits[n]
+    if !only_writes(t) { return .None }
+    let e = place_of(b, b.exprs.len() - 1)
+    while b.exprs[e].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { e = place_of(b, b.blocks[id].tail) }
+    let .Call { path: to, .. } = b.exprs[e].kind.clone() else { return .None }
+    if to != "${on.name}::${t.methods[0].name}" { return .None }
+    .Some(on.name.clone())
+}
+
+/// Writes the `dyn` value `value` into `f`, where its `Display` is its trait's method.
+pub fn World.write_dyn(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str, how: str, f: str) -> Option<str> {
+    if !(t.kind == .Dyn && how == "display" && w.shown_dyns.contains(t.name)) { return .None }
+    let n = w.trait_at(t.name) ?? return .None
+    let of: view bloodclaat.krate.Trait = w.krate.traits[n]
+    .Some("${w.spell(mut c, of.module, of.name)}.${ident(of.methods[0].name)}($value, mut $f)")
+}
+
+/// Whether a block of `path` is written for the type at `of` itself.
+pub fn World.implements(w: World, path: str, of: str) -> bool {
+    for n in w.blocks_of(path) {
+        let on: view bloodclaat.thir.Ty = w.krate.trait_impls[n].self_ty
+        if on.kind == .Adt && on.name == of { return true }
+    }
+    false
+}
+
+/// Whether `bodies` of `f` are what [`World.renderer`] reads, in this crate or a later one.
+pub fn World.renders_for_all(w: World, f: bloodclaat.krate.FnDef) -> bool {
+    let n = w.trait_at(f.of_trait) ?? return false
+    if !only_writes(w.krate.traits[n]) { return false }
+    for j in w.blocks_of(f.of_trait) {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if block.at.id == f.block && block.module == f.module { return block.self_ty.kind == .Param }
+    }
+    false
+}
+
 /// Why `dyn path` cannot be an enum, or nothing.
 priv fn World.dyn_refusal(w: World, path: str) -> str {
     if w.trait_at(path).is_none() { return "a trait of another crate" }
-    if w.implementers(path).len() == 0 && w.std_implementers(path).len() == 0 { return "no type is known to implement it" }
+    if w.implementers(path).len() == 0 && w.std_implementers(path).len() == 0 && w.renderer(path).is_none() { return "no type is known to implement it" }
     let traits: Vec<u64> = []
     w.with_supers(path, mut traits)
     for i in traits {
@@ -120,6 +214,17 @@ pub fn World.unsize(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, to: b
     if is_boxed_fn(to) { return if to.kind == .Dyn { w.boxed(b, mut c, of, target.args.clone(), target.name.contains("ops::FnOnce<")) } else { c.problem("borrowed `dyn Fn` kept as a value") } }
     // The enum holds the value, so what changes through it has to be its only copy.
     if from.kind == .RefMut { return c.problem("a `&mut` of a value as `&mut dyn`") }
+    // What is only written keeps nothing of the value.
+    if from.peel().kind == .Adt && w.type_def(from.peel().name) != bloodclaat.thir.NONE && !w.implements(target.name, from.peel().name) && w.renderer(target.name) is .Some((over, method)) {
+        let t: view bloodclaat.krate.Trait = w.krate.traits[over]
+        let spelled = w.dyn_type(mut c, target)
+        c.uses.insert("dyn ${target.name} $RENDERED")
+        let held = w.value(b, mut c, of, true)
+        let f = c.fresh("shown")
+        let done = c.fresh("done")
+        let lines = "let $f = ${c.rt(w, "Formatter")}.new(${c.rt(w, "Spec")} {})\nlet $done = ${w.spell(mut c, t.module, t.name)}.${ident(method)}(${held.s}, mut $f)\n"
+        return Out { pre: held.pre.clone(), s: "{\n$lines$spelled.$RENDERED(${c.rt(w, "rendered")}(move $f, $done))\n}", p: ATOM }
+    }
     if from.kind == .Ref && w.shares(from.peel(), mut Set.new()) { return c.problem("a shared cell as `&dyn`") }
     let i = if from.peel().kind == .Adt { w.type_def(from.peel().name) } else { bloodclaat.thir.NONE }
     let own = i != bloodclaat.thir.NONE && w.implementers(target.name).contains(i)
@@ -187,6 +292,8 @@ priv fn World.dyn_decl(w: World, path: str, moved: Set<str>, mut out: Output) ->
         held.push(variant.clone())
         variants.push("$variant(${w.ty(mut c, ty)}),\n")
     }
+    let rendered = w.renderer(path).is_some() && (out.uses.contains("dyn $path $RENDERED") || variants.len() == 0)
+    if rendered { variants.push("$RENDERED(str),\n") }
     let text = "\n/// Every `dyn ${last_name(path)}`.\npub enum $name {\n$variants}\n"
     let traits: Vec<u64> = []
     w.with_supers(path, mut traits)
@@ -197,7 +304,7 @@ priv fn World.dyn_decl(w: World, path: str, moved: Set<str>, mut out: Output) ->
         for m in t.methods {
             if m.generics.len() > 0 { continue }
             if !moved.contains("${t.path}::${m.name}") {
-                methods.push(w.dispatch(mut c, t, m, name, held, []))
+                methods.push(w.dispatch(mut c, t, m, name, held, [], rendered))
                 continue
             }
             let calls: Vec<str> = []
@@ -209,7 +316,7 @@ priv fn World.dyn_decl(w: World, path: str, moved: Set<str>, mut out: Output) ->
                     calls.push("")
                 }
             }
-            plain.push("\npub ${w.dispatch(mut c, t, m, name, held, calls)}")
+            plain.push("\npub ${w.dispatch(mut c, t, m, name, held, calls, false)}")
         }
         text.push("\nimpl ${w.spell(mut c, t.module, t.name)} for $name {\n$methods}\n$plain")
     }
@@ -220,7 +327,7 @@ priv fn World.dyn_decl(w: World, path: str, moved: Set<str>, mut out: Output) ->
 }
 
 /// Method `m` of trait `t` for the enum `name`.
-priv fn World.dispatch(w: World, mut c: Cx, t: bloodclaat.krate.Trait, m: bloodclaat.krate.FnDef, name: str, held: Vec<str>, calls: Vec<str>) -> str {
+priv fn World.dispatch(w: World, mut c: Cx, t: bloodclaat.krate.Trait, m: bloodclaat.krate.FnDef, name: str, held: Vec<str>, calls: Vec<str>, rendered: bool) -> str {
     let mode = w.trait_param(mut c, m.params[0]).0
     let params: Vec<str> = ["${mode}this: $name"]
     let args: Vec<str> = [if mode == "mut " { "mut inner" } else if mode == "move " { "move v" } else { "v" }]
@@ -246,6 +353,7 @@ priv fn World.dispatch(w: World, mut c: Cx, t: bloodclaat.krate.Trait, m: bloodc
             ".$variant(v) => {\nlet inner = v\nlet result = $answer\nthis = .$variant(move inner)\nresult\n},\n"
         })
     }
+    if rendered { arms.push(".$RENDERED(v) => a1.write_str(v),\n") }
     let head = if calls.len() == 0 { ident(m.name) } else { "$name.${ident(m.name)}" }
     let clause = if calls.len() == 0 { "" } else { slot("${dyn_name(t.path).0}::$head") }
     "fn $head(${std.text.join(params, ", ")})$ret$clause {\nmatch ${if mode == "" { "" } else { "move " }}this {\n$arms}\n}\n"
@@ -258,6 +366,7 @@ priv fn World.dyn_glue(w: World, path: str, mut out: Output) -> str {
     let c = Cx.new(module, name)
     let arms = ""
     let idle = w.std_implementers(path).len() > 0 && (w.implementers(path).len() == 0 || out.uses.items_view().any() { u => u.starts_with("dyn $path Std_") })
+    if out.uses.contains("dyn $path $RENDERED") { idle = true }
     for i in w.implementers(path) {
         let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
         let ty = bloodclaat.thir.Ty { kind: .Adt, name: d.path.clone() }

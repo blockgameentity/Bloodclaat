@@ -200,6 +200,12 @@ variant when something is turned into the `dyn` from it; `usize` and `u64` are o
 `impl for &T` that hands every method on is dropped. Generic implementers and other non-struct, non-enum ones are left out of the
 enum, and seeing one as `dyn` is reported.
 
+A trait whose one method writes into a `Formatter`, implemented over every implementer of another
+trait (serde's `Expected` over `Visitor`), is not an `impl` in Blood. A call on a covered type goes to
+the other trait's method, and seeing such a value as `dyn` keeps what it writes, rendered then, in a
+`Rendered(str)` variant: nothing else can be asked of it. An `impl Display for dyn Trait` that only
+calls that method is found by its body.
+
 ### Std traits written by hand
 
 `PartialEq` of a type with itself, `Ord` and `Hash` are Blood's `std.Eq`, `std.Ord` and `std.Hash`, so
