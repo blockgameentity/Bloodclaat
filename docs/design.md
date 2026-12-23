@@ -139,6 +139,8 @@ Type parameters stay type parameters. Each is bound by `std.Clone`, which every 
 body can copy out of a borrow wherever Rust moved or copied. `Copy`, `Eq`, `Ord`, `Hash`, `Debug`
 and `Default` bounds become the `std` ones; a `Copy` bound also decides between a copy and a move.
 Other standard bounds are left off, and a call of one of their methods is reported at the call.
+A parameter bounded only to be walked (`IntoIterator<Item = X>`, `Iterator`) is a `Vec<X>` or a cursor,
+and one bounded by `Into<Option<X>>` of a `Copy` `X` is an `Option<X>`; each caller makes one of what it has.
 `where` clauses are merged into the parameter list, those of a method on its `impl`'s parameters
 and on associated types included, `impl Trait` arguments become named parameters,
 type aliases are expanded, `PhantomData` is `()`, and a call spells its type arguments only when no
@@ -236,7 +238,8 @@ dependencies. A path that matches nothing stays as written and becomes a gap.
 
 The JSON names an impl block by an id and the dump by its place in the source, `{impl#4}`. `emit/join.blood` pairs whole blocks: a block's
 bodies belong to the item block whose names, signatures, `Self` type, lines and literal constants all agree. Where two blocks fit equally
-well, the items stay gaps, except for `fmt` blocks on one type, which both sides number in source order.
+well, the items stay gaps, except for `fmt` blocks on one type, which both sides number in source order,
+and methods whose candidate bodies are all empty, which are all alike.
 
 ## Threads
 
