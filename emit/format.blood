@@ -199,7 +199,7 @@ priv fn World.read_args(w: World, b: bloodclaat.thir.Body, mut c: Cx, list: Vec<
     let effects = false
     for v in values { if !is_still(b, v) { effects = true } }
     let lifted = false
-    for i in 0..values.len() { if needs_lines(b.exprs[values[i]].ty, hows[i]) { lifted = true } }
+    for i in 0..values.len() { if needs_lines(b.exprs[values[i]].ty, hows[i]) || hows[i] != "count" && w.fmt_reaches(b.exprs[values[i]].ty, mut Set.new()) { lifted = true } }
     for i in 0..values.len() {
         let at = values[i]
         let ty = b.exprs[at].ty.clone()
@@ -275,12 +275,16 @@ pub fn World.write_value(w: World, mut c: Cx, ty: bloodclaat.thir.Ty, value: str
     if w.debug_std(mut c, t, value, how, f) is .Some(written) { return written }
     if is_payload(t) && how == "debug" { return "$f.pad(\"Any { .. }\")" }
     if w.write_dyn(mut c, t, value, how, f) is .Some(written) { return written }
+    // What reaches a shared atomic or a counted `Arc` takes effects to format, so its impl may leave
+    // the trait: it is called as a method of the type, never through a bound.
+    let reaches = w.fmt_reaches(t, mut Set.new())
+    if reaches && w.write_shared(mut c, t, value, how, f) is .Some(written) { return written }
     if t.is_prim("char") {
         if how is "display" | "debug" { return "${c.rt(w, "char_$how")}(mut $f, $value)" }
         return c.problem("$how of a char").s
     }
     if how == "debug" && w.derived_by_parts(t) { return w.debug_parts(mut c, t, value, f) }
-    if has_trait(t) {
+    if has_trait(t) && !(reaches && (t.kind == .Tuple || t.is_std("Vec") || t.is_std("Option") || t.is_std("Result"))) {
         if t.kind == .Adt && w.type_def(t.name) != bloodclaat.thir.NONE && !w.formats(w.type_def(t.name), how) { return c.problem("$how of ${t.name}").s }
         if t.kind == .Adt && w.type_def(t.name) == bloodclaat.thir.NONE && rayon_type(t.name).len() == 0 && !(t.name is "std::Vec" | "std::Option" | "std::Result" | "std::String" | "std::FmtError" | "std::IoError" | "std::ErrorKind" | "std::VarError" | "std::Instant" | "std::SystemTimeError" | "std::OwnedFd" | "std::Duration" | "std::ThreadId" | "std::SendError" | "std::RecvError" | "std::TryRecvError" | "std::RecvTimeoutError" | "std::TrySendError" | "std::ExitStatus" | "std::Arguments" | "std::Bound") && !(t.name.starts_with("crossbeam_channel::") && system_type(t.name).ends_with("Error")) && text_error(t.name).len() == 0 && !(t.name is "std::__m128i" | "std::__m256i") { return c.problem("format of ${t.name}").s }
         // A `&T` may be a view, which the bound on `T` does not cover: it is formatted as a copy.
@@ -295,7 +299,7 @@ pub fn World.write_value(w: World, mut c: Cx, ty: bloodclaat.thir.Ty, value: str
         // Blood (v0.0.19) takes a view of an array for a `[T]` it is given to as it is, and reads its
         // first element for the length. A part of the whole is one.
         let value = if t.kind == .Array { "$value[0..]" } else { value.clone() }
-        if has_trait(elem) { return "${c.rt(w, "debug_slice")}(mut $f, $value)" }
+        if has_trait(elem) && !reaches { return "${c.rt(w, "debug_slice")}(mut $f, $value)" }
         let x = c.fresh("x")
         let each = w.write_value(mut c, elem, x, how, f)
         return "${c.rt(w, "debug_slice_by")}(mut $f, $value) { $head$x: ${w.formatted_ty(mut c, elem)}) -> $result => $each }"
@@ -383,7 +387,7 @@ priv fn World.placeholder(w: World, mut c: Cx, p: bloodclaat.emit.Part, t: Templ
     let whole = ty.is_int() && ty.bits() <= 64 || ty.is_prim("bool")
     if bare && (a.how == "display" && (text || whole) || a.how == "debug" && whole) { return "$${${a.value}}" }
     let spec = w.spec(mut c, p, t)
-    if has_trait(ty) {
+    if has_trait(ty) && !w.fmt_reaches(ty, mut Set.new()) {
         // Checks the type has the impl asked for.
         let _ = w.write_value(mut c, a.ty, a.value, a.how, "f")
         return "$${${c.rt(w, a.how)}(${a.value}, $spec)}"
@@ -468,4 +472,45 @@ priv fn World.debug_parts(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str
         values.push(if w.omitted(i, n) { "()" } else { "$value.${field_name(d.variants[0], n)}" })
     }
     "{\n${w.derived_variant(mut c, d.name, v, values, f)}}"
+}
+
+/// Whether formatting a `t` may read a shared atomic's cell or a counted `Arc`'s slot.
+pub fn World.fmt_reaches(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> bool {
+    if t.is_std("SharedAtomic") || is_counted(t) { return true }
+    for a in t.args { if w.fmt_reaches(a, mut seen) { return true } }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !seen.insert(i) { return false }
+    for v in w.krate.types[i].variants { for f in v.fields { if w.fmt_reaches(f.ty, mut seen) { return true } } }
+    false
+}
+
+/// Writes a value that [`World.fmt_reaches`], where it takes more than the usual way.
+priv fn World.write_shared(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str, how: str, f: str) -> Option<str> {
+    if t.is_std("SharedAtomic") {
+        if how != "debug" { return .None }
+        let inner = t.args[0].clone()
+        c.need("${w.krate.name}.rt.Mem")
+        let loaded = "${c.rt(w, "Mem")}.atomic_load($value.addr, ${atom_size(inner.name)})"
+        let held = if inner.is_prim("bool") { "($loaded != 0)" } else { w.cast(mut c, atom(loaded), bloodclaat.thir.Ty.prim("u64"), inner).flat() }
+        let own = c.fresh("loaded")
+        return .Some("{\nlet $own: ${inner.name} = $held\n$own.fmt_debug(mut $f)\n}")
+    }
+    if is_counted(t) {
+        let held = t.args[0].clone()
+        let read = w.cell_op(mut c, held, "read")
+        let unread = w.cell_op(mut c, held, "unread")
+        let lease = c.fresh("held")
+        let done = c.fresh("done")
+        let written = w.write_value(mut c, held, "$lease.value", how, f)
+        return .Some("{\nlet $lease = $read($value)\nlet $done = $written\n$unread(move $lease)\n$done\n}")
+    }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !w.formats(i, how) { return .None }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if how == "debug" && d.derives.contains("std::Debug") { c.called(d.module, "${d.name}.fmt_debug") }
+    for n in w.trait_fns.lookup(d.path) ?? [] {
+        let by_hand: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        if w.fmt_how(by_hand) == how { c.called(by_hand.module, w.fn_name(by_hand)) }
+    }
+    .Some("$value.fmt_$how(mut $f)")
 }

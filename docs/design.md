@@ -206,6 +206,12 @@ C-laid one; atomics in a `Vec` or an array, and `Cell`s, are as before. A struct
 fields needs no slot behind an `Arc`: each holder has its own copy. Four threads doing ten million `fetch_add` each
 on one `Arc` took 0.45 to 0.61 s, against 0.41 to 0.55 s in Rust.
 
+A `fmt` or `Default` impl that needs effects, as one that reads or makes such a cell does, leaves its trait like a
+method of the program's traits: it is a plain `T.fmt_debug` or `T.default`, derived `Debug` included, and calls that
+know the type reach it. Formatting what holds a shared atomic or a counted `Arc` therefore calls methods of the
+type and no helper with a `Debug` bound, and reads the slot or the cell as it goes. A generic type keeps the gap,
+and a call through `T: Debug` or `dyn Debug` of a moved impl is refused by `blood check`.
+
 ## Shared cells
 
 A slab's part of the `Cells` service has only the operations the program calls on it, each of them the slab's lock
