@@ -102,7 +102,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `static` `Mutex`, `RwLock`, `OnceLock` | its slot, made on the first use; `Globals` holds the number, so the static is the lock itself wherever it is named |
 | `LazyLock` statics | a `Globals` service holding each value; reads are copies, so the value may hold nothing that changes through a shared reference or has `Drop`. A lazy one is made by a generated `NAME_force` |
 | `static` `Once` | how far it has got, held by `Globals`; `call_once` runs its closure the first time, and re-entering it panics where Rust hangs |
-| every other `thread_local!` | a slot of the slab per thread; C keeps in `_Thread_local` storage which one is this thread's. A `RefCell` or `Cell` lends its slot, so a borrow Rust refuses panics. A thread that makes its value lets go of the slots of ended threads; a value with `Drop`, or with a cell inside its cell, is a gap. A borrow copies the value out: about 50 ns for a small one on a loaded machine |
+| every other `thread_local!` | a slot of the slab per thread; C keeps in `_Thread_local` storage which one is this thread's. A `RefCell` or `Cell` lends its slot, so a borrow Rust refuses panics. A thread that makes its value lets go of the slots of ended threads; a value with `Drop`, or with a cell inside its cell, is a gap. A borrow copies the value out: about 50 ns for a small one on a loaded machine. A `with` closure that returns early stays a function |
 | C and assembly files | every `.c` and `.S` file in the output is built by `package.blood`; C symbols start with `bc_` |
 
 Where this table turns out wrong, change it together with the code.
