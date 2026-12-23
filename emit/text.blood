@@ -1,0 +1,263 @@
+/// `str` and `String` methods, mapped by table onto `runtime/str.blood`.
+namespace bloodclaat.emit
+
+/// What a method searches for: a piece of text, or a test each character takes.
+enum Needle { Text(str), Test(str) }
+
+/// The runtime's error type for Rust's, where it has one.
+pub fn text_error(name: str) -> str {
+    match name {
+        "std::ParseIntError" => "ParseIntError",
+        "std::ParseFloatError" => "ParseFloatError",
+        "std::ParseBoolError" => "ParseBoolError",
+        "std::ParseCharError" => "ParseCharError",
+        "std::Utf8Error" => "Utf8Error",
+        "std::FromUtf8Error" => "FromUtf8Error",
+        _ => "",
+    }
+}
+
+fn is_text(t: bloodclaat.thir.Ty) -> bool {
+    let p = t.peel()
+    p.kind == .Str || p.is_std("String") || p.is_std("Cow") && p.args.len() > 0 && p.args[p.args.len() - 1].peel().kind == .Str
+}
+
+/// A method on text, or nothing when `home` and `name` are not in the table.
+pub fn World.call_text(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, home: str, name: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>, typed: bool) -> Option<Out> {
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if args.len() == 0 {
+        if home == "alloc::string" && name == "new" { return .Some(atom("\"\"")) }
+        return .None
+    }
+    if home == "alloc::string" && name == "with_capacity" {
+        // The capacity is not kept, but what computes it still runs.
+        let n = w.expr(b, mut c, args[0], true).flat()
+        return .Some(atom("{\nlet _: u64 = $n\n\"\"\n}"))
+    }
+    if home == "core::str::error" && name is "valid_up_to" | "error_len" {
+        return .Some(atom("${c.rt(w, "utf8_error_$name")}(${w.expr(b, mut c, args[0], false).flat()})"))
+    }
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+    if home == "alloc::borrow" && name == "into_owned" || home == "alloc::borrow::Cow" && name == "into_owned" { return .Some(w.copy_of(b, mut c, args[0])) }
+    if home is "core::ops::arith::Add" | "core::ops::arith::AddAssign" && on.peel().is_std("String") && args.len() == 2 {
+        let l = w.expr(b, mut c, args[0], true)
+        let r = w.expr(b, mut c, args[1], true)
+        if name == "add_assign" { return .Some(Out { pre: "${l.pre}${r.pre}", s: "${l.bare(ATOM)}.push(${r.s})", p: ATOM }) }
+        let joined = c.fresh("joined")
+        return .Some(Out { pre: "${l.pre}${r.pre}let $joined = ${l.s}.clone()\n$joined.push(${r.s})\n", s: joined, p: ATOM })
+    }
+    if home == "alloc::borrow::ToOwned" || home == "core::convert::From" && is_text(on) && ty.is_std("String") {
+        if is_text(on) { return .Some(w.copy_of(b, mut c, args[0])) }
+        return .None
+    }
+    if name == "from_str_radix" && home.starts_with("core::num") && ty.args.len() > 0 {
+        let s = w.expr(b, mut c, args[0], true).flat()
+        let radix = w.expr(b, mut c, args[1], true).flat()
+        return .Some(w.parsed(mut c, ty.args[0], s, radix))
+    }
+    if home == "core::str::converts" || home == "alloc::string::String" || home == "alloc::string" {
+        let bytes = w.utf8_source(b, mut c, name, args)
+        if bytes is .Some(o) { return .Some(o) }
+    }
+    if home == "core::str::traits::FromStr" && name == "from_str" && ty.args.len() > 0 {
+        let s = w.expr(b, mut c, args[0], true).flat()
+        return .Some(w.parsed(mut c, ty.args[0], s, "10"))
+    }
+    if !(home is "core::str" | "alloc::str" | "alloc::string") || !is_text(on) { return .None }
+    if home == "alloc::string" { return w.string_method(b, mut c, name, args) }
+    w.str_method(b, mut c, ty, name, targs, args)
+}
+
+/// An owned copy of the text at `e`.
+priv fn World.copy_of(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Out {
+    let r = w.expr(b, mut c, e, true)
+    if !is_place(b, strip(b, e)) { return r }
+    Out { pre: r.pre.clone(), s: "${r.bare(ATOM)}.clone()", p: ATOM }
+}
+
+/// `String::from_utf8`, `str::from_utf8` and their relatives.
+priv fn World.utf8_source(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Option<Out> {
+    let helper = match name {
+        "from_utf8" => if b.exprs[args[0]].ty.peel().is_std("Vec") { "string_from_utf8" } else { "from_utf8" },
+        "from_utf8_lossy" | "from_utf8_unchecked" => "from_utf8_lossy",
+        _ => return .None,
+    }
+    let v = if helper == "string_from_utf8" { w.arg(b, mut c, args[0]) } else { w.expr(b, mut c, args[0], true).flat() }
+    .Some(atom("${c.rt(w, helper)}($v)"))
+}
+
+/// `s.parse::<T>()`.
+priv fn World.parsed(w: World, mut c: Cx, t: bloodclaat.thir.Ty, s: str, radix: str) -> Out {
+    if t.is_std("String") { return atom(".Ok($s.clone())") }
+    let kind = match t.name {
+        "usize" => "u64",
+        "isize" => "i64",
+        "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => t.name.clone(),
+        "bool" => return atom("${c.rt(w, "parse_bool")}($s)"),
+        "char" => return atom("${c.rt(w, "parse_char")}($s)"),
+        "f64" => return atom("${c.rt(w, "parse_float")}($s)"),
+        _ => return c.problem("parse of ${t.name}"),
+    }
+    atom("${c.rt(w, "parse_$kind")}($s, $radix)")
+}
+
+/// What `e` searches for, if it is a kind of pattern the table takes.
+priv fn World.needle(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Needle {
+    let t: view bloodclaat.thir.Ty = b.exprs[e].ty.peel()
+    if is_text(t) { return .Text(w.expr(b, mut c, e, true).flat()) }
+    if t.is_prim("char") { return .Text("${c.rt(w, "char_str")}(${w.expr(b, mut c, e, true).flat()})") }
+    .Test(w.char_test(b, mut c, e))
+}
+
+/// The pattern at `e` as a closure over one character.
+priv fn World.char_test(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> str {
+    let t: view bloodclaat.thir.Ty = b.exprs[e].ty.peel()
+    if closure_at(b, e).len() > 0 { return w.inline_closure(b, mut c, e) }
+    let one = c.fresh("ch")
+    if t.is_prim("char") {
+        let x = w.expr(b, mut c, e, true).flat()
+        return "{ $one => $one == $x }"
+    }
+    if t.kind == .Array || t.kind == .Slice {
+        let set = w.expr(b, mut c, place_of(b, e), false).flat()
+        return "{ $one => ${c.rt(w, "contains")}($set, $one) }"
+    }
+    if t.kind == .FnDef {
+        let path = short(t.name)
+        if path.starts_with("core::char::") {
+            let name = last_name(path)
+            if char_class(name) { return "{ $one => ${c.rt(w, name)}($one) }" }
+            if name.starts_with("is_ascii") || name == "is_control" { return "{ $one => ${w.number_rt(mut c, name, "u32")}($one) }" }
+        } else {
+            return "{ $one => ${w.apply_step(b, mut c, e, one)} }"
+        }
+    }
+    c.problem("string pattern of this kind").s
+}
+
+/// The classes of `char` the runtime answers from Unicode's tables.
+pub fn char_class(name: str) -> bool {
+    name is "is_alphabetic" | "is_numeric" | "is_alphanumeric" | "is_uppercase" | "is_lowercase" | "is_whitespace"
+}
+
+/// The call that lists where `needle` matches in `s`, searched from the left or the right.
+priv fn World.spans(w: World, mut c: Cx, s: str, needle: Needle, from_right: bool) -> str {
+    match needle {
+        .Text(p) => "${c.rt(w, if from_right { "rspans_str" } else { "spans_str" })}($s, $p)",
+        .Test(f) => "${c.rt(w, "spans_if")}($s, $f)",
+    }
+}
+
+/// The list behind an iterator that `str` hands out, with the lines that come first.
+pub fn World.text_pieces(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Option<(str, str)> {
+    if !is_text(b.exprs[args[0]].ty) { return .None }
+    if !(name is "split" | "split_terminator" | "split_inclusive" | "rsplit" | "splitn" | "rsplitn" | "matches" | "match_indices" | "split_whitespace" | "split_ascii_whitespace" | "lines" | "char_indices") { return .None }
+    let r = w.expr(b, mut c, args[0], false)
+    let s = r.bare(ATOM)
+    let list = if name is "split_whitespace" | "split_ascii_whitespace" | "char_indices" {
+        "${c.rt(w, name)}($s)"
+    } else if name == "lines" {
+        "${c.rt(w, "str_lines")}($s)"
+    } else if name is "splitn" | "rsplitn" {
+        // Rust takes the count before the pattern.
+        let n = w.expr(b, mut c, args[1], true).flat()
+        let needle = w.needle(b, mut c, args[2])
+        "${c.rt(w, "${name}_at_spans")}($s, $n, ${w.spans(mut c, s, needle, name == "rsplitn")})"
+    } else {
+        let needle = w.needle(b, mut c, args[1])
+        "${c.rt(w, "${name}_at_spans")}($s, ${w.spans(mut c, s, needle, name == "rsplit")})"
+    }
+    .Some((r.pre.clone(), list))
+}
+
+priv fn World.str_method(w: World, b: bloodclaat.thir.Body, mut c: Cx, ty: bloodclaat.thir.Ty, name: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Option<Out> {
+    let _ = targs
+    // An iterator used where no chain takes it apart is its list.
+    if name is "split_once" | "rsplit_once" {
+        let s = w.expr(b, mut c, args[0], false).under(ATOM)
+        let needle = w.needle(b, mut c, args[1])
+        return .Some(atom("${c.rt(w, "${name}_at_spans")}($s, ${w.spans(mut c, s, needle, name == "rsplit_once")})"))
+    }
+    let s = w.expr(b, mut c, args[0], false).under(ATOM)
+    if args.len() == 1 {
+        match name {
+            "len" | "is_empty" => return .Some(atom("$s.$name()")),
+            "as_bytes" | "into_bytes" => return .Some(atom("std.bytes.of_str($s)")),
+            "as_str" | "into_boxed_str" | "as_mut_str" => return .Some(atom(s)),
+            "trim" | "trim_start" | "trim_end" | "trim_ascii" | "trim_ascii_start" | "trim_ascii_end" => return .Some(atom("${c.rt(w, name)}($s)")),
+            "to_lowercase" | "to_uppercase" | "to_ascii_lowercase" | "to_ascii_uppercase" => return .Some(atom("${c.rt(w, "str_$name")}($s)")),
+            "is_ascii" => return .Some(atom("${c.rt(w, "str_is_ascii")}($s)")),
+            "make_ascii_lowercase" | "make_ascii_uppercase" => return .Some(bind("$s = ${c.rt(w, "str_to_${name[5..]}")}($s)", 0)),
+            "parse" => {
+                if ty.args.len() == 0 { return .Some(c.problem("parse to an unknown type")) }
+                return .Some(w.parsed(mut c, ty.args[0], s, "10"))
+            }
+            _ => return .None,
+        }
+    }
+    let second: view bloodclaat.thir.Ty = b.exprs[args[1]].ty.peel()
+    match name {
+        "repeat" => return .Some(atom("${c.rt(w, "str_repeat")}($s, ${w.expr(b, mut c, args[1], true).flat()})")),
+        "split_at" => return .Some(atom("${c.rt(w, "str_split_at")}($s, ${w.expr(b, mut c, args[1], true).flat()})")),
+        "is_char_boundary" => return .Some(atom("$s.is_char_boundary(${w.expr(b, mut c, args[1], true).flat()})")),
+        "eq_ignore_ascii_case" => return .Some(atom("${c.rt(w, name)}($s, ${w.expr(b, mut c, args[1], true).flat()})")),
+        "replace" | "replacen" => {
+            let needle = w.needle(b, mut c, args[1])
+            let .Text(p) = needle else { return .Some(c.problem("replacing what a test matches")) }
+            let to = w.expr(b, mut c, args[2], true).flat()
+            if name == "replace" { return .Some(atom("${c.rt(w, "str_replace")}($s, $p, $to)")) }
+            return .Some(atom("${c.rt(w, "replacen")}($s, $p, $to, ${w.expr(b, mut c, args[3], true).flat()})"))
+        }
+        "find" | "rfind" | "contains" | "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix" | "trim_matches" | "trim_start_matches" | "trim_end_matches" => {}
+        _ => return .None,
+    }
+    let needle = if name == "trim_matches" || second.is_prim("char") && name is "trim_start_matches" | "trim_end_matches" {
+        Needle.Test(w.char_test(b, mut c, args[1]))
+    } else {
+        w.needle(b, mut c, args[1])
+    }
+    .Some(atom(match needle {
+        .Text(p) => match name {
+            "contains" | "starts_with" | "ends_with" => "$s.$name($p)",
+            _ => "${c.rt(w, "${name}_str")}($s, $p)",
+        },
+        .Test(f) => match name {
+            "contains" => "${c.rt(w, "find_if")}($s, $f).is_some()",
+            "trim_matches" => "${c.rt(w, "trim_if")}($s, $f)",
+            "trim_start_matches" => "${c.rt(w, "trim_start_if")}($s, $f)",
+            "trim_end_matches" => "${c.rt(w, "trim_end_if")}($s, $f)",
+            _ => "${c.rt(w, "${name}_if")}($s, $f)",
+        },
+    }))
+}
+
+priv fn World.string_method(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Option<Out> {
+    if !(name is "len" | "is_empty" | "push_str" | "push" | "clear" | "as_str" | "as_mut_str" | "into_boxed_str" | "as_bytes" | "into_bytes" | "pop" | "insert" | "insert_str" | "remove" | "truncate" | "split_off" | "reserve" | "shrink_to_fit") { return .None }
+    let first = w.expr(b, mut c, args[0], false)
+    let s = first.under(ATOM)
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(w.expr(b, mut c, args[i], true).flat()) }
+    .Some(match name {
+        "len" | "is_empty" => atom("$s.$name()"),
+        "push_str" => atom("$s.push(${rest[0]})"),
+        "push" => atom("std.text.push_scalar(mut $s, ${rest[0]})"),
+        "clear" => bind("$s = \"\"", 0),
+        "as_str" | "as_mut_str" | "into_boxed_str" => first,
+        "as_bytes" | "into_bytes" => atom("std.bytes.of_str($s)"),
+        "pop" | "shrink_to_fit" => if name == "pop" { atom("${c.rt(w, "string_pop")}(mut $s)") } else { atom("()") },
+        // The capacity is not kept, but what computes it still runs.
+        "reserve" => atom("{ let _ = ${rest[0]} }"),
+        "insert" => atom("${c.rt(w, "string_insert")}(mut $s, ${rest[0]}, ${rest[1]})"),
+        "insert_str" => atom("${c.rt(w, "string_insert_str")}(mut $s, ${rest[0]}, ${rest[1]})"),
+        "remove" => atom("${c.rt(w, "string_remove")}(mut $s, ${rest[0]})"),
+        "truncate" => atom("${c.rt(w, "string_truncate")}(mut $s, ${rest[0]})"),
+        _ => atom("${c.rt(w, "string_split_off")}(mut $s, ${rest[0]})"),
+    })
+}
+
+/// The type behind a `Cow`, held by value.
+pub fn World.owned_ty(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> str {
+    if t.kind == .Str { return "str" }
+    if t.kind == .Slice { return "Vec<${w.ty(mut c, t.args[0])}>" }
+    w.ty(mut c, t)
+}

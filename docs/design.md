@@ -22,6 +22,8 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | module, struct, enum, `impl` method | namespace, struct, enum, `Type.method` |
 | `usize`, `isize`, `char` | `u64`, `i64`, `u32` |
 | `String`, `&str` | `str` |
+| `str` and `String` methods | `runtime/str.blood`; an iterator such as `split` is the list of its pieces, made at once; parse and UTF-8 errors print as Rust's |
+| `Cow<T>` | `T`; matching on `Borrowed` or `Owned` is a gap |
 | `&T`, `&mut T` parameter | plain parameter, `mut` parameter |
 | local `&mut` alias | another spelling of the place it borrows (`Cx.alias`) |
 | generic functions, types and `impl` blocks | the same; see Generics below |
