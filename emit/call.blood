@@ -126,6 +126,11 @@ pub fn World.default_of(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> Out {
     if t.is_prim("bool") { return atom("false") }
     if t.is_std("String") || t.kind == .Str || t.peel().kind == .Str { return atom("\"\"") }
     if t.is_std("Vec") { return atom("[]") }
+    if shape(t).len() > 0 && t.kind == .Adt && t.args.len() > 0 {
+        let of = w.ty(mut c, t)
+        let head = of[..of.find("<") ?? of.len()].clone()
+        return atom("$head.new${of[head.len()..]}()")
+    }
     if t.is_std("Option") { return atom(".None") }
     if atomic_of(t).len() > 0 { return atom("std.sync.Atomic.new(${if atomic_of(t) == "bool" { "false" } else { "0${atomic_of(t)}" }})") }
     if t.is_std("Cell") && t.args.len() == 1 { return atom("std.cell.Cell.new(${w.default_of(mut c, t.args[0]).s})") }
@@ -188,6 +193,11 @@ pub fn World.call_std(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path
     match home {
         "core::convert::TryFrom" | "core::convert::TryInto" => return w.try_from(b, mut c, e, args[0]),
         "core::cmp::Ord" => return w.call_ord(b, mut c, name, args, typed),
+        "core::cmp" => if name == "then" {
+            let l = w.expr(b, mut c, args[0], false)
+            let r = w.expr(b, mut c, args[1], true)
+            return Out { pre: "${l.pre}${r.pre}", s: "${l.under(ATOM)}.then(${r.flat()})", p: ATOM }
+        },
         "core::char" | "core::char::methods" => return w.call_char(b, mut c, name, bloodclaat.thir.Ty.prim("char"), ty, args),
         "core::convert::From" | "core::convert::Into" => return w.convert(b, mut c, e, args[0]),
         "core::clone::Clone" => {
@@ -249,7 +259,12 @@ pub fn World.call_std(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path
     if home == "core::mem" && name is "replace" | "swap" | "take" | "zeroed" { return w.call_value(b, mut c, name, ty, args) }
     if home == "core::mem" && name is "size_of" | "align_of" && targs.len() == 1 { return w.call_mem(mut c, name, targs[0], typed) }
     if home is "core::ptr" | "core::ptr::const_ptr" | "core::ptr::mut_ptr" | "core::ptr::non_null" { return w.call_ptr(b, mut c, home, name, targs, args, typed) }
-    if home == "core::iter::traits::iterator::Iterator" { return w.consume(b, mut c, name, args, ty) }
+    if home is "core::iter::traits::iterator::Iterator" | "core::iter::traits::double_ended::DoubleEndedIterator" | "core::iter::traits::exact_size::ExactSizeIterator" {
+        if !(name is "next" | "next_back") && !w.is_adapter(name) { return w.consume(b, mut c, name, args, ty) }
+    }
+    if home == "core::iter::traits::collect::Extend" && name == "extend" && shape(b.exprs[args[0]].ty).len() > 0 { return w.extend(b, mut c, args[0], args[1]) }
+    if w.collection(b, mut c, e, home, name, args, typed) is .Some(o) { return o }
+    if w.range_method(b, mut c, home, name, args) is .Some(o) { return o }
     if args.len() == 0 {
         if home == "alloc::vec" && ty.args.len() == 0 { return c.problem("$name of an aliased list type") }
         if home == "alloc::vec" && name == "new" { return atom(if typed { "[]" } else { "Vec.new<${w.ty(mut c, ty.args[0])}>()" }) }
@@ -266,26 +281,6 @@ pub fn World.call_std(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path
             if name == "then_some" { return atom("${c.rt(w, "then_some")}(${r.flat()}, ${w.value(b, mut c, args[1], !is_open(b, args[1])).flat()})") }
         }
         "core::option" | "core::result" => return w.call_enum(b, mut c, e, name, args, typed),
-        "core::slice" => {
-            let elem = if on.args.len() > 0 { on.args[0].clone() } else { bloodclaat.thir.Ty { kind: .Other } }
-            let r = w.expr(b, mut c, args[0], false)
-            if name == "len" { return atom("${r.under(ATOM)}.len()") }
-            if name == "is_empty" { return bind("${r.under(ATOM)}.len() == 0", 10) }
-            if name == "get" && w.copies(elem) && b.exprs[args[1]].ty.is_int() { return atom("${c.rt(w, "get")}(${r.flat()}, ${w.expr(b, mut c, args[1], true).flat()})") }
-            if name == "contains" { return atom("${c.rt(w, "contains")}(${r.flat()}, ${w.expr(b, mut c, args[1], true).flat()})") }
-        }
-        "alloc::vec" => {
-            if name is "with_capacity" | "from_elem" && ty.args.len() == 0 { return c.problem("$name of an aliased list type") }
-            if name == "from_elem" {
-                let v = w.value(b, mut c, args[0], true).flat()
-                return atom("Vec.filled<${w.ty(mut c, ty.args[0])}>(${w.expr(b, mut c, args[1], true).flat()}, $v)")
-            }
-            if name == "with_capacity" { return atom("Vec.with_capacity<${w.ty(mut c, ty.args[0])}>(${w.expr(b, mut c, args[0], true).flat()})") }
-            let r = w.expr(b, mut c, args[0], false)
-            if name is "len" | "is_empty" | "clear" { return atom("${r.under(ATOM)}.$name()") }
-            if name == "push" { return atom("${r.under(ATOM)}.push(${w.value(b, mut c, args[1], true).flat()})") }
-            if name == "pop" { return atom("(try ${r.under(ATOM)}.pop()).ok()") }
-        }
         "alloc::string" => {
             let r = w.expr(b, mut c, args[0], false)
             if name is "len" | "is_empty" { return atom("${r.under(ATOM)}.$name()") }
@@ -305,8 +300,16 @@ pub fn World.call_std(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path
 }
 
 pub fn World.index_by(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, at: u64) -> Out {
+    let on: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
     let r = w.expr(b, mut c, of, false)
     let i = strip(b, at)
+    if shape(on) is "map" | "tree" { return atom("${c.rt(w, if on.is_std("BTreeMap") { "tree_index" } else { "map_index" })}(${r.flat()}, ${w.expr(b, mut c, at, true).flat()})") }
+    let range: view bloodclaat.thir.Ty = b.exprs[at].ty.peel()
+    if (range.is_std("Range") || range.is_std("RangeInclusive")) && !(b.exprs[i].kind is .Adt { .. }) {
+        let v = w.expr(b, mut c, at, false).under(ATOM)
+        return atom("${r.under(ATOM)}[$v.start..${if range.is_std("Range") { "$v.end" } else { "$v.end + 1" }}]")
+    }
+    if b.exprs[i].kind is .Call { .. } && w.bounds(b, mut c, i, "") is .Some((lo, hi)) { return atom("${r.under(ATOM)}[$lo..$hi]") }
     if b.exprs[at].ty.is_int() { return atom("${r.under(ATOM)}[${w.expr(b, mut c, at, true).flat()}]") }
     let .Adt { path, fields, .. } = b.exprs[i].kind else { return c.problem("index by ${b.exprs[at].ty.name}") }
     let parts: Vec<str> = []
@@ -316,6 +319,7 @@ pub fn World.index_by(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, at:
         "std::RangeFrom" => atom("${r.under(ATOM)}[${parts[0]}..]"),
         "std::RangeTo" => atom("${r.under(ATOM)}[..${parts[0]}]"),
         "std::RangeFull" => atom("${r.under(ATOM)}[..]"),
+        "std::RangeToInclusive" => atom("${r.under(ATOM)}[..${parts[0]} + 1]"),
         _ => c.problem("index by $path"),
     }
 }

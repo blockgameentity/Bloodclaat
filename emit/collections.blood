@@ -1,0 +1,415 @@
+/// Methods of `Vec`, slices, arrays, maps and sets, mapped by table.
+namespace bloodclaat.emit
+
+/// What kind of collection a type is once references are peeled: `list`, `map`, `tree`, `set`, `treeset` or none.
+pub fn shape(t: bloodclaat.thir.Ty) -> str {
+    let p = t.peel()
+    if p.kind == .Array || p.kind == .Slice || p.is_std("Vec") { return "list" }
+    if p.is_std("HashMap") { return "map" }
+    if p.is_std("BTreeMap") { return "tree" }
+    if p.is_std("HashSet") { return "set" }
+    if p.is_std("BTreeSet") { return "treeset" }
+    ""
+}
+
+/// A collection method, or nothing when `path` is not one the table knows.
+pub fn World.collection(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, home: str, name: str, args: Vec<u64>, typed: bool) -> Option<Out> {
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if args.len() == 0 || name is "new" | "with_capacity" { return w.make_collection(b, mut c, ty, name, args, typed) }
+    if name == "from_elem" || name == "from_elem_global" {
+        if ty.args.len() == 0 { return .Some(c.problem("$name of an aliased list type")) }
+        let v = w.value(b, mut c, args[0], true).flat()
+        return .Some(atom("Vec.filled<${w.ty(mut c, ty.args[0])}>(${w.expr(b, mut c, args[1], true).flat()}, $v)"))
+    }
+    if !home.starts_with("core::slice") && !home.starts_with("alloc::") && !home.starts_with("std::collections") && home != "core::array" { return .None }
+    if name is "or_insert" | "or_insert_with" | "or_default" && is_entry(b, e) { return w.entry_value(b, mut c, name, args) }
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    match shape(on) {
+        "list" => w.list_method(b, mut c, e, name, args),
+        "map" | "tree" => w.map_method(b, mut c, e, name, args),
+        "set" | "treeset" => w.set_method(b, mut c, e, name, args),
+        _ => .None,
+    }
+}
+
+priv fn World.make_collection(w: World, b: bloodclaat.thir.Body, mut c: Cx, ty: bloodclaat.thir.Ty, name: str, args: Vec<u64>, typed: bool) -> Option<Out> {
+    let kind = shape(ty)
+    if !(name is "new" | "with_capacity") || kind.len() == 0 { return .None }
+    if ty.args.len() == 0 { return .Some(c.problem("$name of an aliased collection type")) }
+    let parts: Vec<str> = []
+    for a in ty.args[..if kind is "map" | "tree" { 2u64 } else { 1u64 }] { parts.push(w.ty(mut c, a)) }
+    let of = std.text.join(parts, ", ")
+    let head = match kind {
+        "list" => "Vec",
+        "map" => "Map",
+        "set" => "Set",
+        "tree" => "std.BTreeMap",
+        _ => "std.BTreeSet",
+    }
+    if name == "new" { return .Some(atom(if kind == "list" && typed { "[]" } else { "$head.new<$of>()" })) }
+    if args.len() != 1 { return .None }
+    let n = w.expr(b, mut c, args[0], true).flat()
+    // The ordered containers have no capacity to reserve.
+    if kind is "tree" | "treeset" { return .Some(atom("$head.new<$of>()")) }
+    .Some(atom("$head.with_capacity<$of>($n)"))
+}
+
+/// The bounds of a range argument as `(from, to)`, where `len` is the length of what it indexes.
+pub fn World.bounds(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, len: str) -> Option<(str, str)> {
+    let at = place_of(b, e)
+    match b.exprs[at].kind {
+        .Adt { path, fields, .. } => {
+            let parts: Vec<str> = []
+            for f in fields { parts.push(w.expr(b, mut c, f.value, true).under(16)) }
+            match path {
+                "std::Range" => .Some((parts[0].clone(), parts[1].clone())),
+                "std::RangeFrom" => .Some((parts[0].clone(), len.clone())),
+                "std::RangeTo" => .Some(("0", parts[0].clone())),
+                "std::RangeToInclusive" => .Some(("0", "${parts[0]} + 1")),
+                "std::RangeFull" => .Some(("0", len.clone())),
+                _ => .None,
+            }
+        }
+        .Call { path, args, .. } => {
+            let name = short(path)
+            if !(name.ends_with("::RangeInclusive::new") || name.ends_with("ops::range::new")) { return .None }
+            let lo = w.expr(b, mut c, args[0], true).under(16)
+            let hi = w.expr(b, mut c, args[1], true).under(16)
+            .Some((lo, "$hi + 1"))
+        }
+        _ => .None,
+    }
+}
+
+/// `value` of argument `i`, typed by the signature it is passed to.
+priv fn World.given(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>, i: u64) -> str { w.value(b, mut c, args[i], true).flat() }
+
+/// Argument `i` as it stands: for parameters that only read.
+priv fn World.seen(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>, i: u64) -> str { w.expr(b, mut c, args[i], true).flat() }
+
+priv fn World.list_method(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, name: str, args: Vec<u64>) -> Option<Out> {
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    if on.args.len() == 0 { return .Some(c.problem("$name of an aliased list type")) }
+    let elem: view bloodclaat.thir.Ty = on.args[0]
+    let out: view bloodclaat.thir.Ty = b.exprs[e].ty
+    let copies = w.copies(elem)
+    let recv = w.expr(b, mut c, args[0], false)
+    let r = recv.under(ATOM)
+    let rt = c.rt(w, "")
+    let ordered = "${rt}binary_search"
+    let done: Out = match name {
+        "len" => atom("$r.len()"),
+        "is_empty" => bind("$r.len() == 0", 10),
+        "clear" => atom("$r.clear()"),
+        "push" => atom("$r.push(${w.given(b, mut c, args, 1)})"),
+        "pop" => atom("$r.try_pop()"),
+        "insert" => atom("${rt}insert(mut $r, ${w.seen(b, mut c, args, 1)}, ${w.given(b, mut c, args, 2)})"),
+        "remove" | "swap_remove" => atom("${rt}$name(mut $r, ${w.seen(b, mut c, args, 1)})"),
+        "truncate" => atom("$r.truncate(${w.seen(b, mut c, args, 1)})"),
+        "reserve" | "reserve_exact" => atom("std.Vec.reserve(mut $r, ${w.seen(b, mut c, args, 1)})"),
+        "shrink_to_fit" => atom("()"),
+        "resize" => atom("${rt}resize(mut $r, ${w.seen(b, mut c, args, 1)}, ${w.given(b, mut c, args, 2)})"),
+        "split_off" => atom("${rt}split_off(mut $r, ${w.seen(b, mut c, args, 1)})"),
+        "append" => atom("${rt}append(mut $r, mut ${w.expr(b, mut c, args[1], false).s})"),
+        "extend_from_slice" | "extend_from_within" => {
+            if name == "extend_from_slice" { atom("${rt}extend_cloned(mut $r, ${w.seen(b, mut c, args, 1)})") } else {
+                let .Some((lo, hi)) = w.bounds(b, mut c, args[1], "$r.len()") else { return .None }
+                atom("${rt}extend_within(mut $r, $lo, $hi)")
+            }
+        }
+        "dedup" => atom("$r.dedup()"),
+        "retain" => atom("${rt}retain(mut $r) ${w.inline_closure(b, mut c, args[1])}"),
+        "as_slice" | "as_mut_slice" | "into_boxed_slice" => recv.clone(),
+        "into_vec" => recv.clone(),
+        "to_vec" | "to_owned" => atom(if b.exprs[place_of(b, args[0])].ty.peel().is_std("Vec") { "$r.clone()" } else { "$r.to_vec()" }),
+        "first" | "last" | "get" | "first_mut" | "last_mut" | "get_mut" => {
+            if name.ends_with("_mut") { return .None }
+            let get = if copies { "get" } else { "get_view" }
+            let at = match name {
+                "first" => "0",
+                "last" => return .Some(atom("${rt}${if copies { "last" } else { "last_view" }}($r)")),
+                _ => {
+                    if !b.exprs[args[1]].ty.is_int() {
+                        let .Some((lo, hi)) = w.bounds(b, mut c, args[1], "$r.len()") else { return .None }
+                        return .Some(atom("${rt}get_range($r, $lo, $hi)"))
+                    }
+                    w.seen(b, mut c, args, 1)
+                }
+            }
+            atom("${rt}$get($r, $at)")
+        }
+        "contains" => atom("${rt}contains($r, ${w.seen(b, mut c, args, 1)})"),
+        "starts_with" | "ends_with" => atom("${rt}$name($r, ${w.seen(b, mut c, args, 1)})"),
+        "reverse" => atom("${rt}reverse(mut $r)"),
+        "swap" => atom("std.slice.swap(mut $r, ${w.seen(b, mut c, args, 1)}, ${w.seen(b, mut c, args, 2)})"),
+        "fill" => atom("std.slice.fill(mut $r, ${w.given(b, mut c, args, 1)})"),
+        "copy_from_slice" | "clone_from_slice" => atom("${rt}${if copies { "copy_from_slice" } else { "clone_from_slice" }}(mut $r, ${w.seen(b, mut c, args, 1)})"),
+        "copy_within" => {
+            let .Some((lo, hi)) = w.bounds(b, mut c, args[1], "$r.len()") else { return .None }
+            atom("${rt}copy_within(mut $r, $lo, $hi, ${w.seen(b, mut c, args, 2)})")
+        }
+        "rotate_left" | "rotate_right" => atom("${rt}$name(mut $r, ${w.seen(b, mut c, args, 1)})"),
+        "sort" | "sort_unstable" => atom("std.slice.sort(mut $r)"),
+        "sort_by" | "sort_unstable_by" => atom("std.slice.sort_by(mut $r) ${w.inline_closure(b, mut c, args[1])}"),
+        "sort_by_key" | "sort_unstable_by_key" => {
+            let .Some(order) = w.by_key(b, mut c, args[1]) else { return .None }
+            atom("std.slice.sort_by(mut $r) $order")
+        }
+        "dedup_by_key" => {
+            let .Some(same) = w.same_key(b, mut c, args[1]) else { return .None }
+            atom("${rt}dedup_by(mut $r) $same")
+        }
+        "binary_search" => atom("$ordered($r, ${w.seen(b, mut c, args, 1)})"),
+        "binary_search_by" => atom("${ordered}_by($r) ${w.inline_closure(b, mut c, args[1])}"),
+        "partition_point" => atom("std.slice.partition_point($r) ${w.inline_closure(b, mut c, args[1])}"),
+        "split_at" => {
+            let at = w.expr(b, mut c, args[1], true)
+            let n = at.flat()
+            let pre = recv.pre.clone()
+            if !is_place(b, args[1]) && !(b.exprs[strip(b, args[1])].kind is .Int { .. }) {
+                n = c.fresh("mid")
+                pre.push("let $n: u64 = ${at.flat()}\n")
+            }
+            return .Some(Out { pre, s: "($r[..$n], $r[$n..])", p: ATOM })
+        }
+        "concat" | "join" => {
+            let sep: Option<u64> = if name == "join" { .Some(args[1]) } else { .None }
+            // A list written in place is appended part by part, without building it first.
+            if b.exprs[place_of(b, args[0])].kind is .Array { items } && out.is_std("Vec") && (sep is .None || items.len() > 0) {
+                return .Some(w.append_all(b, mut c, out, items, sep))
+            }
+            w.concat(b, mut c, out, elem, r, sep)
+        }
+        _ => return .None,
+    }
+    .Some(Out { pre: "${recv.pre}${done.pre}", s: done.s.clone(), p: done.p })
+}
+
+/// `[a, b].concat()` and `.join(sep)` of lists.
+priv fn World.append_all(w: World, b: bloodclaat.thir.Body, mut c: Cx, out: bloodclaat.thir.Ty, items: Vec<u64>, sep: Option<u64>) -> Out {
+    let name = c.fresh("joined")
+    let pre = "let $name: ${w.ty(mut c, out)} = []\n"
+    for i in 0..items.len() {
+        if i > 0 && sep is .Some(s) {
+            let between = w.expr(b, mut c, s, false)
+            let one = shape(b.exprs[s].ty) != "list"
+            pre.push(between.pre)
+            pre.push(if one { "$name.push(${w.value(b, mut c, s, true).flat()})\n" } else { "${c.rt(w, "extend_cloned")}(mut $name, ${between.s})\n" })
+        }
+        let part = w.expr(b, mut c, items[i], false)
+        pre.push("${part.pre}${c.rt(w, "extend_cloned")}(mut $name, ${part.s})\n")
+    }
+    Out { pre, s: name, p: ATOM }
+}
+
+/// `concat` and `join` of strings or of lists.
+priv fn World.concat(w: World, b: bloodclaat.thir.Body, mut c: Cx, out: bloodclaat.thir.Ty, elem: bloodclaat.thir.Ty, r: str, sep: Option<u64>) -> Out {
+    let text = out.is_std("String")
+    let between = if sep is .Some(s) { w.expr(b, mut c, s, true).flat() } else { "\"\"" }
+    if text { return atom("std.text.join($r, $between)") }
+    if shape(elem) != "list" || !out.is_std("Vec") { return c.problem("concat into ${out.name}") }
+    if sep is .Some(s) {
+        if shape(b.exprs[s].ty) != "list" { return atom("${c.rt(w, "join_item")}($r, $between)") }
+        return atom("${c.rt(w, "join")}($r, $between)")
+    }
+    atom("${c.rt(w, "concat")}($r)")
+}
+
+/// A key closure as the comparison of two elements' keys.
+priv fn World.by_key(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: u64) -> Option<str> {
+    let .Some((x, y, left, right)) = w.twice(b, mut c, f) else { return .None }
+    .Some("{ $x, $y => $left.cmp($right) }")
+}
+
+priv fn World.same_key(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: u64) -> Option<str> {
+    let .Some((x, y, left, right)) = w.twice(b, mut c, f) else { return .None }
+    .Some("{ $x, $y => $left == $right }")
+}
+
+/// A one-parameter closure spliced twice, over two names: both names and both values.
+priv fn World.twice(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: u64) -> Option<(str, str, str, str)> {
+    let path = closure_at(b, f)
+    if path.len() == 0 { return .None }
+    let body = w.body(path)
+    let params = closure_params(body)
+    if params.len() != 1 || returns(body) { return .None }
+    let names: Vec<str> = [c.fresh("left"), c.fresh("right")]
+    let values: Vec<str> = []
+    for name in names {
+        let pre = w.bind_item(mut c, params[0].pat, Item { s: name.clone() })
+        let v = w.value(body, mut c, body.exprs.len() - 1, false)
+        let all = "$pre${v.pre}"
+        values.push(if all.len() == 0 { v.under(ATOM) } else { "{\n$all${v.s}\n}" })
+    }
+    .Some((names[0].clone(), names[1].clone(), values[0].clone(), values[1].clone()))
+}
+
+priv fn World.map_method(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, name: str, args: Vec<u64>) -> Option<Out> {
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    if on.args.len() < 2 { return .Some(c.problem("$name of an aliased map type")) }
+    let tree = on.is_std("BTreeMap")
+    let copies = w.copies(on.args[1])
+    let recv = w.expr(b, mut c, args[0], false)
+    let r = recv.under(ATOM)
+    let found = if !copies { "get_view" } else if tree { "get_cloned" } else { "lookup" }
+    let done: Out = match name {
+        "len" | "clear" => atom("$r.$name()"),
+        "is_empty" => bind("$r.len() == 0", 10),
+        "contains_key" => atom("$r.contains(${w.seen(b, mut c, args, 1)})"),
+        "get" => atom("$r.$found(${w.seen(b, mut c, args, 1)})"),
+        "insert" => {
+            let k = w.given(b, mut c, args, 1)
+            let v = w.given(b, mut c, args, 2)
+            atom(if c.discards == e { "$r.insert($k, $v)" } else { "$r.replace($k, $v)" })
+        }
+        "remove" => {
+            let k = w.seen(b, mut c, args, 1)
+            atom(if c.discards == e { "let _ = $r.remove($k)" } else { "$r.remove($k)" })
+        }
+        "index" | "index_mut" => atom("${c.rt(w, if tree { "tree_index" } else { "map_index" })}($r, ${w.seen(b, mut c, args, 1)})"),
+        "reserve" => if tree { return .None } else { atom("$r.reserve(${w.seen(b, mut c, args, 1)})") },
+        _ => return .None,
+    }
+    .Some(Out { pre: "${recv.pre}${done.pre}", s: done.s.clone(), p: done.p })
+}
+
+priv fn World.set_method(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, name: str, args: Vec<u64>) -> Option<Out> {
+    let recv = w.expr(b, mut c, args[0], false)
+    let r = recv.under(ATOM)
+    let done: Out = match name {
+        "len" | "clear" => atom("$r.$name()"),
+        "is_empty" => bind("$r.len() == 0", 10),
+        "contains" => atom("$r.contains(${w.seen(b, mut c, args, 1)})"),
+        "insert" | "remove" => {
+            let x = if name == "insert" { w.given(b, mut c, args, 1) } else { w.seen(b, mut c, args, 1) }
+            atom(if c.discards == e { "let _ = $r.$name($x)" } else { "$r.$name($x)" })
+        }
+        _ => return .None,
+    }
+    .Some(Out { pre: "${recv.pre}${done.pre}", s: done.s.clone(), p: done.p })
+}
+
+/// Where a `get_mut` call points: what to run first, when there is an element, lines that
+/// reach it once there is, and the place itself.
+pub struct Slot {
+    pre: str
+    cond: str
+    inside: str
+    place: str
+}
+
+/// The element `get_mut`, `first_mut` or `last_mut` at `e` answers, as a place to alias.
+pub fn World.slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Option<Slot> {
+    let at = strip(b, e)
+    let .Call { path, args, .. } = b.exprs[at].kind else { return .None }
+    let name = last_name(short(path))
+    if !(name is "get_mut" | "first_mut" | "last_mut") || args.len() == 0 || w.fn_at.lookup(path) is .Some(_) { return .None }
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    let kind = shape(on)
+    if !(kind is "list" | "map") { return .None }
+    let recv = w.expr(b, mut c, args[0], false)
+    let r = recv.under(ATOM)
+    let pre = recv.pre.clone()
+    if kind == "map" {
+        if on.args.len() < 2 { return .None }
+        let key = w.seen(b, mut c, args, 1)
+        let found = c.fresh("slot")
+        let index = c.fresh("at")
+        let values = c.fresh("values")
+        pre.push("let $found = $r.index_of_opt($key)\n")
+        let inside = "let $values: [${w.ty(mut c, on.args[1])}] = $r.values_view_mut()\n"
+        return .Some(Slot { pre, cond: "$found is .Some($index)", inside, place: "$values[$index]" })
+    }
+    if name == "first_mut" { return .Some(Slot { pre, cond: "$r.len() > 0", inside: "", place: "$r[0]" }) }
+    if name == "last_mut" { return .Some(Slot { pre, cond: "$r.len() > 0", inside: "", place: "$r[$r.len() - 1]" }) }
+    if !b.exprs[args[1]].ty.is_int() { return .None }
+    let i = w.seen(b, mut c, args, 1)
+    let n = i.clone()
+    if !(b.exprs[place_of(b, args[1])].kind is .Int { .. }) {
+        n = c.fresh("at")
+        pre.push("let $n: u64 = $i\n")
+    }
+    .Some(Slot { pre, cond: "$n < $r.len()", inside: "", place: "$r[$n]" })
+}
+
+/// Makes the name `Some(x)` binds another spelling of the slot.
+priv fn World.bind_slot(w: World, mut c: Cx, pat: bloodclaat.thir.Pat, slot: Slot) -> str {
+    let p: view bloodclaat.thir.Pat = pat
+    let .Variant { subs, .. } = p.kind else { return c.problem("pattern over a mutable element").s }
+    if subs.len() != 1 { return c.problem("pattern over a mutable element").s }
+    let sub = subs[0].clone()
+    match sub.kind {
+        .Wild => {}
+        .Bind { name, id, .. } => c.alias(id, name, slot.place, sub.ty),
+        _ => return c.problem("pattern over a mutable element").s,
+    }
+    slot.inside.clone()
+}
+
+/// `if let Some(x) = v.get_mut(i)` and the two-armed `match` that says the same.
+pub fn World.if_slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, move slot: Slot, pat: bloodclaat.thir.Pat, yes: u64, no: u64, typed: bool) -> Out {
+    let lines = w.bind_slot(mut c, pat, slot)
+    let s = "if ${slot.cond} {\n$lines${w.tail(b, mut c, yes, typed)}}"
+    if no != bloodclaat.thir.NONE {
+        let other = w.braces(b, mut c, no, typed)
+        if other != "{}" { s.push(" else $other") }
+    }
+    Out { pre: slot.pre.clone(), s, p: 0 }
+}
+
+/// `let Some(x) = v.get_mut(i) else { .. }`.
+pub fn World.let_slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, move slot: Slot, pat: bloodclaat.thir.Pat, otherwise: u64) -> str {
+    let other = w.block(b, mut c, otherwise, false)
+    let lines = w.bind_slot(mut c, pat, slot)
+    "${slot.pre}if !(${slot.cond}) {\n$other}\n$lines"
+}
+
+/// Whether a pattern is `Some(..)`.
+pub fn is_some_pat(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Variant { path, index, .. } => path == "std::Option" && index == 1,
+        _ => false,
+    }
+}
+
+/// Whether `e` is `map.entry(k).or_insert(..)` or one of its siblings.
+pub fn is_entry(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = strip(b, e)
+    let .Call { path, args, .. } = b.exprs[at].kind else { return false }
+    if !(last_name(short(path)) is "or_insert" | "or_insert_with" | "or_default") || args.len() == 0 { return false }
+    let first = strip(b, args[0])
+    let .Call { path: inner, .. } = b.exprs[first].kind else { return false }
+    short(inner).ends_with("::entry")
+}
+
+/// The value an entry call answers, as a place in the map's values.
+priv fn World.entry_value(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Option<Out> {
+    let first = strip(b, args[0])
+    let .Call { args: entry, .. } = b.exprs[first].kind else { return .None }
+    let on: view bloodclaat.thir.Ty = b.exprs[entry[0]].ty.peel()
+    if on.is_std("BTreeMap") { return .Some(c.problem("entry of a BTreeMap")) }
+    if !on.is_std("HashMap") || on.args.len() < 2 { return .None }
+    let recv = w.expr(b, mut c, entry[0], false)
+    let r = recv.under(ATOM)
+    let pre = recv.pre.clone()
+    let key = w.value(b, mut c, entry[1], true)
+    pre.push(key.pre)
+    let at = c.fresh("slot")
+    let values = c.fresh("values")
+    let of = w.ty(mut c, on.args[1])
+    if name == "or_insert_with" {
+        // The value is only made when the key is new.
+        let path = closure_at(b, args[1])
+        if path.len() == 0 { return .Some(c.problem("or_insert_with a function value")) }
+        let body = w.body(path)
+        if returns(body) { return .Some(c.problem("return inside a closure")) }
+        let made = w.value(body, mut c, body.exprs.len() - 1, true)
+        let k = c.fresh("key")
+        pre.push("let $k = ${key.s}\nlet $at = if $r.index_of_opt($k) is .Some(found) { found } else {\n${made.pre}$r.ensure($k, ${made.s})\n}\n")
+    } else {
+        let v = if name == "or_insert" { w.value(b, mut c, args[1], true) } else { w.default_of(mut c, on.args[1]) }
+        pre.push("${v.pre}let $at = $r.ensure(${key.s}, ${v.s})\n")
+    }
+    pre.push("let $values: [$of] = $r.values_view_mut()\n")
+    .Some(Out { pre, s: "$values[$at]", p: ATOM })
+}
