@@ -121,9 +121,27 @@ priv fn params_in(t: bloodclaat.thir.Ty, f: bloodclaat.krate.FnDef, mut into: Ve
 /// Whether only copies of function `i` are written.
 pub fn World.is_copied(w: World, i: u64) -> bool { w.needs.contains(i) || w.is_const_fn(w.krate.fns[i]) }
 
+/// Whether a call that gives function `i` these types needs a copy of it because of drops: the
+/// generic function ends a value of a parameter, and what ends one depends on the type.
+pub fn World.ends_for(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> bool {
+    !w.keeps.contains(i) && targs.any { t => w.needs_drop(t) }
+}
+
+/// Whether that copy can be written: every type it is for has to be one the call can name.
+pub fn World.can_end_for(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if f.foreign || targs.len() != f.generics.len() || !w.fn_body.contains(i) { return false }
+    for k in 0..targs.len() {
+        if f.generics[k].is_const { return false }
+        if w.needs_drop(targs[k]) && !closed(targs[k]) { return false }
+    }
+    true
+}
+
 /// The copy of function `i` that `targs` names, asked for, and those of `targs` it still takes.
 pub fn World.asked_copy(w: World, mut c: Cx, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> Result<(bloodclaat.krate.FnDef, Vec<bloodclaat.thir.Ty>), str> {
-    if !w.needs.contains(i) {
+    let ends = !w.is_const_fn(w.krate.fns[i]) && w.ends_for(i, targs)
+    if !w.needs.contains(i) && !ends {
         return match w.const_copy(mut c, i, targs) {
             .Some(copy) => .Ok(copy),
             .None => .Err("const generic value that is not known"),
@@ -132,14 +150,18 @@ pub fn World.asked_copy(w: World, mut c: Cx, i: u64, targs: Vec<bloodclaat.thir.
     let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
     if targs.len() != f.generics.len() { return .Err("generic function that is copied per type, called without its types") }
     let needs: Vec<str> = w.needs.lookup(i) ?? []
+    let params: Vec<str> = []
     let types: Vec<bloodclaat.thir.Ty> = []
     let kept: Vec<bloodclaat.thir.Ty> = []
     // The caller's own parameters that the types name, which the copy takes.
     let open: Vec<bloodclaat.krate.Generic> = []
     let passed: Vec<bloodclaat.thir.Ty> = []
+    // What each parameter is given, or nothing for one the copy keeps.
+    let marks: Vec<bloodclaat.thir.Ty> = []
     for k in 0..targs.len() {
-        if !needs.contains(f.generics[k].name) {
+        if !needs.contains(f.generics[k].name) && !(ends && w.needs_drop(targs[k])) {
             kept.push(targs[k].clone())
+            marks.push(bloodclaat.thir.Ty { kind: .Other })
             continue
         }
         if targs[k].kind is .Closure | .Callable { return .Err("generic function that is copied per type, given a closure") }
@@ -149,19 +171,23 @@ pub fn World.asked_copy(w: World, mut c: Cx, i: u64, targs: Vec<bloodclaat.thir.
         if !closed(ty) && (ty.peel().kind == .Param || !open_params(c.declared, mut ty, mut open, mut passed, 0)) {
             return .Err("generic function that is copied per type, given a type without a name")
         }
+        params.push(f.generics[k].name.clone())
+        marks.push(ty.clone())
         types.push(ty)
     }
     for g in open {
         for k in 0..f.generics.len() {
-            if f.generics[k].name == g.name && !needs.contains(g.name) { return .Err("generic function that is copied per type, given a type without a name") }
+            if f.generics[k].name == g.name && !params.contains(g.name) { return .Err("generic function that is copied per type, given a type without a name") }
         }
     }
-    let (copy, _) = w.type_copy(i, types, open) ?? return .Err("generic function that is copied per type")
+    // The same copy whichever reason asks for it.
+    let usual = params.len() == needs.len()
+    let (copy, _) = w.type_copy(i, params, types, open, !usual) ?? return .Err("generic function that is copied per type")
     let text = ""
-    for t in types { encode(t, mut text) }
+    for t in if usual { types } else { marks } { encode(t, mut text) }
     text.push("|")
     for g in open { encode(bloodclaat.thir.Ty { kind: .Param, name: g.name.clone(), args: g.bounds.clone() }, mut text) }
-    c.uses.insert("#G $i $text")
+    c.uses.insert("#${if usual { "G" } else { "A" }} $i $text")
     for t in passed { kept.push(t.clone()) }
     .Ok((copy, kept))
 }
@@ -208,10 +234,10 @@ pub fn closed(t: bloodclaat.thir.Ty) -> bool {
     true
 }
 
-/// Function `i` with `types` in place of the parameters it needs, and what stands for what.
-pub fn World.type_copy(w: World, i: u64, types: Vec<bloodclaat.thir.Ty>, open: Vec<bloodclaat.krate.Generic>) -> Option<(bloodclaat.krate.FnDef, Map<str, bloodclaat.thir.Ty>)> {
+/// Function `i` with `types` in place of its parameters `needs`, and what stands for what. `marked`
+/// says in the name which they are, where they are not the ones the function needs anyway.
+pub fn World.type_copy(w: World, i: u64, needs: Vec<str>, types: Vec<bloodclaat.thir.Ty>, open: Vec<bloodclaat.krate.Generic>, marked: bool) -> Option<(bloodclaat.krate.FnDef, Map<str, bloodclaat.thir.Ty>)> {
     let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
-    let needs: Vec<str> = w.needs.lookup(i) ?? return .None
     if needs.len() != types.len() { return .None }
     let with: Map<str, bloodclaat.thir.Ty> = Map.new()
     let tags: Vec<str> = []
@@ -251,6 +277,7 @@ pub fn World.type_copy(w: World, i: u64, types: Vec<bloodclaat.thir.Ty>, open: V
     let dot = full.find(".") ?? full.len()
     let own: str = if dot == full.len() { full.clone() } else { full[dot + 1..].clone() }
     if own.starts_with("r#") { own = own[2..].clone() }
+    if marked { for k in 0..f.generics.len() { if needs.contains(f.generics[k].name) { tags.push("at$k") } } }
     copy.name = tagged(own, tags)
     if dot == full.len() { copy.owner = "" }
     copy.of_trait = ""

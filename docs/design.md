@@ -244,6 +244,16 @@ arguments, with the bounds the caller has on them.
 Reported: a call that gives such a parameter a closure, or a bare parameter from a generic impl, which
 is not yet copied.
 
+**Drops in generic code.** What ends a value depends on its type, and Blood has nothing that would say
+so for a parameter. So a generic function is left generic only if it is a *keeper*: it hands on every
+value of a parameter's type it comes to own, or never owns one (`emit/silent.blood`); what it drops of
+other types is the same whatever the argument. A call that gives any other generic function a type with
+drop work goes to a copy for the types with drop work, where the drops are placed as in any function;
+the calls in the copy ask for further copies the same way. Callers that give no such type keep the
+generic function. A call that cannot name such a type, as from generic code or with a closure among
+the parameters to be copied, is a reported gap. A drop function handed in as an argument would need the
+same knowledge at every caller and change every signature on the way, so it is not used.
+
 A value of a generic type that is dropped from outside has a drop function for its arguments, written
 where they are known (`Guard.dispose_u64`): what its fields hold depends on them. Inside generic code
 this is a gap.
