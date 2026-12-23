@@ -152,6 +152,30 @@ impl<L, R> Either<L, R> {
     }
 }
 
+/// A trait whose signature names `io::Result`, and a set with a hasher of its own.
+pub trait Sink {
+    fn accept(&mut self, n: u32) -> std::io::Result<u32>;
+}
+
+pub struct Total(u32);
+
+impl Sink for Total {
+    fn accept(&mut self, n: u32) -> std::io::Result<u32> {
+        self.0 += n;
+        Ok(self.0)
+    }
+}
+
+type Fixed = std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
+
+fn distinct(v: &[u32]) -> usize {
+    let mut seen: std::collections::HashSet<u32, Fixed> = Default::default();
+    for x in v {
+        seen.insert(*x);
+    }
+    seen.len()
+}
+
 pub fn run() -> String {
     let p = Pair { a: 3u32, b: 9 };
     let q = p.swapped();
@@ -176,5 +200,9 @@ pub fn run() -> String {
     out.push_str(&format!("{} {} {}\n", user.n, pick(&[10i64, -20], 1), t.rows[1].a));
     let _ = user.of;
     out.push_str(&format!("{} {} {}\n", Boxed(Seven).show(), e.describe_left(), f.describe_left()));
+    let mut total = Total(1);
+    let a = total.accept(2).unwrap_or(0);
+    let b = total.accept(3).unwrap_or(0);
+    out.push_str(&format!("{a} {b} {}\n", distinct(&[4, 4, 5])));
     out
 }
