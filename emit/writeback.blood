@@ -139,6 +139,8 @@ pub fn root_name(b: bloodclaat.thir.Body, c: Cx, e: u64) -> str {
     match b.exprs[place_of(b, e)].kind {
         .Var { id } => first_word(c.names.lookup(id) ?? ""),
         .Field { of, .. } | .Index { of, .. } => root_name(b, c, of),
+        // What a lock guard holds is reached through the guard.
+        .Call { path: "bc::held", args, .. } => root_name(b, c, args[0]),
         .Call { path, args, .. } => if args.len() == 2 && short(path).starts_with("core::ops::index::") { root_name(b, c, args[0]) } else { "" },
         _ => "",
     }
@@ -238,7 +240,8 @@ priv fn World.held_value(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, 
     let taken = w.take_from_tree(b, mut c, t) ?? return .None
     let own = c.declare(id, name, ty)
     let value = if own.starts_with("mut ") { own[4..].clone() } else { own.clone() }
-    .Some("${taken.pre}let $own = ${taken.value}\ndefer { ${taken.map}.insert(${taken.key}, $value) }\n")
+    let back = w.hand_back(b, mut c, t.map, "${taken.map}.insert(${taken.key}, $value)")
+    .Some("${taken.pre}let $own = ${taken.value}\n$back")
 }
 
 /// Whether the arm body `e` never comes back.
@@ -266,7 +269,8 @@ priv fn World.held_payload(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64
     let found = c.fresh("found")
     let own = c.declare(id, name, ty)
     let copy = if w.copies(ty.peel()) { found.clone() } else { "$found.clone()" }
-    .Some("let .Some($found) = $place else $otherwise\nlet $own = $copy\ndefer { $place = .Some($own) }\n")
+    let back = w.hand_back(b, mut c, on, "$place = .Some($own)")
+    .Some("let .Some($found) = $place else $otherwise\nlet $own = $copy\n$back")
 }
 
 /// A local that holds the `&mut` an `if` or `match` chooses. Which branch it took is kept, the
@@ -281,7 +285,7 @@ priv fn World.held_choice(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64,
     let ofs: Vec<u64> = []
     for leaf in leaves {
         let .Borrow { unique, of } = b.exprs[only(b, leaf)].kind else { return .None }
-        if !unique || !is_place(b, of) || !steady(b, c, of) || escapes(w, b, c, of, after) { return .None }
+        if !unique || !is_place(b, of) || !steady(b, c, of) || escapes(w, b, c, of, after) || guard_behind(b, of) is .Some(_) { return .None }
         let place = place_of(b, of)
         if w.slot_of(b, c, place) is .Some(_) || w.part_behind_pointer(b, place) || w.through_pointer(b, place) is .Some(_) { return .None }
         ofs.push(place)
@@ -350,4 +354,27 @@ priv fn steady(b: bloodclaat.thir.Body, c: Cx, e: u64) -> bool {
         .Call { args, .. } => args.len() == 2 && b.exprs[strip(b, args[1])].kind is .Int { .. } && steady(b, c, args[0]),
         _ => false,
     }
+}
+
+/// The guard local through which the place `e` is reached, when this body is what releases it.
+priv fn guard_behind(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    match b.exprs[place_of(b, e)].kind {
+        .Field { of, .. } | .Index { of, .. } => guard_behind(b, of),
+        .Call { path: "bc::held", args, .. } => {
+            let .Var { id } = b.exprs[place_of(b, args[0])].kind else { return .None }
+            for x in b.exprs { if x.kind is .Dispose { of, .. } && b.exprs[strip(b, of)].kind is .Var { id: gone } && gone == id { return .Some(id) } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// What makes `store`, which puts a value back into the place `of`, run as the block is left: a
+/// `defer`, or, where a guard leads to the place, lines before each release of the guard, which
+/// comes before any `defer` of the block.
+pub fn World.hand_back(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, store: str) -> str {
+    let .Some(guard) = guard_behind(b, of) else { return "defer { $store }\n" }
+    let before: str = c.backs.lookup(guard) ?? ""
+    c.backs.insert(guard, "$before$store\n")
+    ""
 }
