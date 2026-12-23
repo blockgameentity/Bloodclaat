@@ -12,6 +12,8 @@ pub struct Global {
     pub maker: u64
     /// A `RefCell`, which counts its borrows.
     pub borrowed: bool
+    /// A `Once`: only how far it has got is kept.
+    pub once: bool = false
 }
 
 const GLOBALS: str = "Globals"
@@ -26,7 +28,10 @@ pub fn Program.find_global(mut p: Program, o: Open, i: u64, path: str, body: blo
     let from = ""
     let maker = bloodclaat.thir.NONE
     let borrowed = false
-    if (whole.is_std("OnceLock") || whole.is_std("OnceCell")) && whole.args.len() == 1 {
+    let once = whole.is_std("Once")
+    if once {
+        value = bloodclaat.thir.Ty { kind: .Tuple }
+    } else if (whole.is_std("OnceLock") || whole.is_std("OnceCell")) && whole.args.len() == 1 {
         value = whole.args[0].clone()
     } else if (whole.is_std("LazyLock") || whole.is_std("LazyCell")) && whole.args.len() > 0 {
         value = whole.args[0].clone()
@@ -48,7 +53,7 @@ pub fn Program.find_global(mut p: Program, o: Open, i: u64, path: str, body: blo
     }
     let w = p.world(o)
     if value.kind == .Ptr || w.changes(value, 0) || w.needs_drop(value) { return }
-    p.globals.insert(path.clone(), Global { value, body: from, maker, borrowed })
+    p.globals.insert(path.clone(), Global { value, body: from, maker, borrowed, once })
 }
 
 /// The global `e` names: the static itself, or the parameter of a thread-local's `with`.
@@ -90,6 +95,7 @@ pub fn World.call_global(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str
     if g.body.len() > 0 {
         return .Some(if name is "force" | "deref" { w.force(mut c, path) } else { c.problem("call to $name on a lazy static") })
     }
+    if g.once { return .Some(w.call_once(b, mut c, path, name, args)) }
     .Some(match name {
         "get" => atom("${w.global_op(mut c, path, "get")}()"),
         "set" => {
@@ -102,6 +108,16 @@ pub fn World.call_global(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str
         }
         _ => c.problem("call to $name on a static cell"),
     })
+}
+
+/// `Once::call_once` and `is_completed`. Calling it again from inside, which Rust hangs on, panics.
+priv fn World.call_once(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, name: str, args: Vec<u64>) -> Out {
+    if name == "is_completed" { return atom("${w.global_op(mut c, path, "done")}()") }
+    if name != "call_once" { return c.problem("call to Once::$name") }
+    let f = w.apply(b, mut c, args[1], [], false)
+    let begin = w.global_op(mut c, path, "begin")
+    let end = w.global_op(mut c, path, "end")
+    atom("match $begin() {\n0u8 => {\n${f.body}\n$end()\n},\n1u8 => ${c.rt(w, "panic")}<()>(\"Once entered while it runs\"),\n_ => {},\n}")
 }
 
 /// The function that makes a lazy global on first use, or a comment saying it is missing.
@@ -145,6 +161,19 @@ pub fn World.global_service(w: World, mut c: Cx, uses: Set<str>) -> str {
         let .Some(g) = w.globals.lookup(path) else { continue }
         let t = w.ty(mut c, g.value)
         let held = "held_${w.short_name(path)}"
+        if g.once {
+            fields.push("let $held: std.sync.Shared<std.sync.Mutex<u8>> = std.sync.Shared.new_mutex<u8>(0u8);\n")
+            let begin = w.operation(path, "begin")
+            decls.push("fn $begin() -> u8\n")
+            ops.push("fn $begin() -> u8 {\n${lock("u8", held, "u8", "let was = slot\nif was == 0u8 { slot = 1u8 }\nwas")}}\n")
+            let end = w.operation(path, "end")
+            decls.push("fn $end()\n")
+            ops.push("fn $end() {\n${lock("u8", held, "()", "slot = 2u8")}}\n")
+            let done = w.operation(path, "done")
+            decls.push("fn $done() -> bool\n")
+            ops.push("fn $done() -> bool {\n${lock("u8", held, "bool", "slot == 2u8")}}\n")
+            continue
+        }
         fields.push("let $held: std.sync.Shared<std.sync.Mutex<Option<$t>>> = std.sync.Shared.new_mutex<Option<$t>>(.None);\n")
         let get = w.operation(path, "get")
         decls.push("fn $get() -> Option<$t>\n")
