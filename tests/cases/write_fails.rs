@@ -1,5 +1,21 @@
 use std::fmt::{self, Write};
 
+/// A trait of the program with a method of the same name.
+trait Ansi {
+    fn write_str(&mut self, s: &str) -> u32;
+}
+
+impl Ansi for Limited {
+    fn write_str(&mut self, s: &str) -> u32 {
+        s.len() as u32
+    }
+}
+
+fn plain<W: Write>(out: &mut W) -> fmt::Result {
+    out.write_str("p")?;
+    write!(out, "q")
+}
+
 struct Limited {
     text: String,
     room: usize,
@@ -32,5 +48,8 @@ pub fn run() -> String {
     let b = fits(&mut out, 1234567);
     let c = pass_on(&mut out, 2).is_ok();
     let d = write!(out, "end{}", 5).is_err();
-    format!("{a} {b} {c} {d} {}", out.text)
+    let e = Ansi::write_str(&mut out, "four");
+    let mut wide = Limited { text: String::new(), room: 9 };
+    let f = plain(&mut wide).is_ok();
+    format!("{a} {b} {c} {d} {e} {f} {} {}", out.text, wide.text)
 }
