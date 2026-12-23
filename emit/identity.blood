@@ -222,3 +222,55 @@ pub fn World.dyn_address(w: World, mut c: Cx, path: str, name: str, uses: Set<st
     let other = "_ => ${c.rt(w, "panic")}<$ptr>(\"the address of a value that is no static\"),\n"
     "\npub fn $name.address_of(this: $name) -> $ptr ${slot("${dyn_name(path).0}::$name.address_of")} {\nmatch this {\n$arms$other}\n}\n"
 }
+
+/// The struct a thread-local holds with cells in it, as `tracing`'s dispatch state, which is lent out
+/// and held on to. Its cells become cells of their own, which every copy of it reaches, so a copy does
+/// where Rust has a reference. One that is cloned would share them with its clone, and is left as it is.
+pub fn Program.share_thread_cells(mut p: Program) {
+    let changed: Vec<(u64, u64, bloodclaat.thir.Ty)> = []
+    for k in p.krate.consts {
+        if !k.ty.is_std("LocalKey") || k.ty.args.len() != 1 || k.ty.args[0].kind != .Adt { continue }
+        let .Some(i) = p.krate.type_at.lookup(k.ty.args[0].name) else { continue }
+        let d: view bloodclaat.krate.TypeDef = p.krate.types[i]
+        if d.is_enum || d.repr.kind != "rust" || d.generics.len() > 0 || d.derives.contains("std::Clone") { continue }
+        for f in 0..d.variants[0].fields.len() {
+            let ty: view bloodclaat.thir.Ty = d.variants[0].fields[f].ty
+            if ty.args.len() != 1 { continue }
+            if ty.is_std("RefCell") { changed.push((i, f, bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [ty.args[0].clone()] })) }
+            if ty.is_std("Cell") && ty.args[0].kind == .Prim {
+                let inner = atomic_of(bloodclaat.thir.Ty { kind: .Adt, name: "std::Atomic", args: [ty.args[0].clone()] })
+                if inner.len() > 0 { changed.push((i, f, bloodclaat.thir.Ty { kind: .Adt, name: "std::SharedAtomic", args: [bloodclaat.thir.Ty.prim(inner)] })) }
+            }
+        }
+    }
+    for (i, f, ty) in changed {
+        p.krate.types[i].variants[0].fields[f].ty = ty.clone()
+        let _ = p.by_value.insert(p.krate.types[i].path.clone())
+    }
+}
+
+/// A method of a `Cell` that is a cell of its own.
+pub fn World.call_shared_cell(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Out {
+    let at = place_of(b, args[0])
+    let op = match name {
+        "get" => "load",
+        "set" => "store",
+        "replace" => "swap",
+        _ => "",
+    }
+    let .Field { of, variant, index } = b.exprs[at].kind else { return c.problem("call to Cell::$name") }
+    if op == "" { return c.problem("call to Cell::$name") }
+    let cell = w.field(b, mut c, of, variant, index)
+    let o = w.atomic_behind(b, mut c, op, b.exprs[at].ty.args[0].name, cell.under(ATOM), args)
+    Out { pre: "${cell.pre}${o.pre}", s: o.s.clone(), p: o.p }
+}
+
+/// `RefCell::new(x)` put into a field that holds a cell of its own.
+pub fn World.new_shared_cell(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, of: bloodclaat.thir.Ty) -> Option<Out> {
+    let at = strip(b, e)
+    let .Call { path, args, .. } = b.exprs[at].kind else { return .None }
+    if args.len() != 1 || short(path) != "core::cell::new" || !b.exprs[at].ty.is_std("RefCell") { return .None }
+    let v = w.value(b, mut c, args[0], true)
+    let put = w.cell_op(mut c, of, "put")
+    .Some(Out { pre: v.pre.clone(), s: "$put(${v.s})", p: ATOM })
+}
