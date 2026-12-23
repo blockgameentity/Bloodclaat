@@ -14,12 +14,14 @@ pub struct Crossing {
     pub optional: bool
     /// The `repr(transparent)` structs around the value, outermost first: C sees only what they hold.
     pub around: Vec<u64>
+    /// The enum without fields that crosses as its discriminant, or `NONE`.
+    pub counted: u64
 }
 
 pub fn crossing(t: bloodclaat.thir.Ty) -> Option<Crossing> {
-    if t.kind == .FnPtr && t.name.len() > 0 { return .Some(Crossing { blood: "u64", c: "uint64_t", pointer: false, optional: false, around: [] }) }
-    if t.kind == .Ptr && t.args.len() == 1 && !(t.args[0].kind is .Slice | .Str | .Dyn) { return .Some(Crossing { blood: "u64", c: "uint64_t", pointer: true, optional: false, around: [] }) }
-    if t.is_unit() || t.kind == .Never { return .Some(Crossing { blood: "", c: "void", pointer: false, optional: false, around: [] }) }
+    if t.kind == .FnPtr && t.name.len() > 0 { return .Some(Crossing { blood: "u64", c: "uint64_t", pointer: false, optional: false, around: [], counted: bloodclaat.thir.NONE }) }
+    if t.kind == .Ptr && t.args.len() == 1 && !(t.args[0].kind is .Slice | .Str | .Dyn) { return .Some(Crossing { blood: "u64", c: "uint64_t", pointer: true, optional: false, around: [], counted: bloodclaat.thir.NONE }) }
+    if t.is_unit() || t.kind == .Never { return .Some(Crossing { blood: "", c: "void", pointer: false, optional: false, around: [], counted: bloodclaat.thir.NONE }) }
     if t.kind != .Prim { return .None }
     let (blood, c) = match t.name {
         "bool" => ("bool", "bool"),
@@ -35,15 +37,16 @@ pub fn crossing(t: bloodclaat.thir.Ty) -> Option<Crossing> {
         "f64" => ("f64", "double"),
         _ => return .None,
     }
-    .Some(Crossing { blood: blood.clone(), c: c.clone(), pointer: false, optional: false, around: [] })
+    .Some(Crossing { blood: blood.clone(), c: c.clone(), pointer: false, optional: false, around: [], counted: bloodclaat.thir.NONE })
 }
 
 /// How `t` crosses: as `crossing` says, or as what a transparent struct or an `Option` of a
 /// function pointer holds.
 pub fn World.boundary(w: World, t: bloodclaat.thir.Ty) -> Option<Crossing> {
     if crossing(t) is .Some(x) { return .Some(x) }
+    if w.counted(t) is .Some(x) { return .Some(x) }
     if t.is_std("Option") && t.args.len() == 1 && t.args[0].kind == .FnPtr && t.args[0].name.len() > 0 {
-        return .Some(Crossing { blood: "u64", c: "uint64_t", pointer: false, optional: true, around: [] })
+        return .Some(Crossing { blood: "u64", c: "uint64_t", pointer: false, optional: true, around: [], counted: bloodclaat.thir.NONE })
     }
     let around: Vec<u64> = []
     let inner = t.clone()
@@ -53,7 +56,7 @@ pub fn World.boundary(w: World, t: bloodclaat.thir.Ty) -> Option<Crossing> {
         around.push(i)
         inner = w.krate.types[i].variants[0].fields[0].ty.clone()
         if crossing(inner) is .Some(x) && x.blood.len() > 0 {
-            return .Some(Crossing { blood: x.blood.clone(), c: x.c.clone(), pointer: x.pointer, optional: false, around: around.clone() })
+            return .Some(Crossing { blood: x.blood.clone(), c: x.c.clone(), pointer: x.pointer, optional: false, around: around.clone(), counted: bloodclaat.thir.NONE })
         }
     }
     .None
@@ -116,7 +119,7 @@ struct Signature {
 }
 
 priv fn World.c_signature(w: World, mut c: Cx, types: Vec<bloodclaat.thir.Ty>, ret: bloodclaat.thir.Ty) -> Option<Signature> {
-    let out = Signature { params: [], decl: [], names: [], ret: Crossing { blood: "", c: "void", pointer: false, optional: false, around: [] } }
+    let out = Signature { params: [], decl: [], names: [], ret: Crossing { blood: "", c: "void", pointer: false, optional: false, around: [], counted: bloodclaat.thir.NONE } }
     for i in 0..types.len() {
         let .Some(x) = w.boundary(types[i]) else {
             let _ = c.problem("${describe(types[i])} passed to C")
@@ -189,6 +192,7 @@ pub fn World.call_foreign(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64, 
 
 /// What C answered, as Blood holds it.
 priv fn World.answered(w: World, mut c: Cx, ret: Crossing, call: str) -> Out {
+    if ret.counted != bloodclaat.thir.NONE { return w.counted_variant(mut c, ret, call) }
     if ret.pointer { let _ = c.rt(w, "Ptr") }
     let names: Vec<str> = []
     for i in ret.around {
@@ -202,7 +206,12 @@ priv fn World.passed(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64
     let parts: Vec<str> = []
     for a in args {
         let v = w.expr(b, mut c, a, true)
-        parts.push(if w.boundary(b.exprs[a].ty) is .Some(x) && (x.pointer || x.optional || x.around.len() > 0) { w.lowered(x, v.under(ATOM)) } else { v.flat() })
+        let x = w.boundary(b.exprs[a].ty)
+        if x is .Some(e) && e.counted != bloodclaat.thir.NONE {
+            parts.push(w.number_of(mut c, e, v.under(ATOM)))
+            continue
+        }
+        parts.push(if x is .Some(y) && (y.pointer || y.optional || y.around.len() > 0) { w.lowered(y, v.under(ATOM)) } else { v.flat() })
     }
     std.text.join(parts, ", ")
 }
@@ -349,8 +358,9 @@ pub fn World.export_of(w: World, i: u64) -> str { w.export_symbol(w.krate.fns[i]
 
 priv fn World.export_symbol(w: World, f: bloodclaat.krate.FnDef, key: str) -> str {
     if abi_attribute(f.abi) == "?" || f.generics.len() > 0 || f.variadic || f.owner.len() > 0 { return "" }
-    for p in f.params { if w.boundary(p) is .None { return "" } }
-    if w.boundary(f.output) is .None { return "" }
+    // C calling in with an enum is not made yet.
+    for p in f.params { if w.boundary(p) is .Some(x) && x.counted == bloodclaat.thir.NONE { } else { return "" } }
+    if w.boundary(f.output) is .Some(r) && r.counted == bloodclaat.thir.NONE { } else { return "" }
     w.c_symbol(f, key)
 }
 
