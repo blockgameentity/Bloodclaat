@@ -110,6 +110,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 |---|---|
 | `let x = &mut a.b[i]`, `v.get_mut(i).unwrap()`, `v.get_unchecked_mut(i)` | `x` is another spelling of the element; the index is worked out once |
 | `o.as_mut().unwrap()`, `match o { Some(ref mut x) => x, None => return }` | `let .Some(x) = o else ..` and `defer { o = .Some(x) }` |
+| `o.get_or_insert_with(f).insert(..)`, `*o.get_or_insert(v) += 1`, `o.as_mut().unwrap().push(..)` | the empty `Option` is filled, its value moved out for that one expression and put back |
 | `ref mut` into an enum variant | the arm binds copies and stores the variant back through `defer` |
 | `*(if c { &mut a } else { &mut b }) = v` | the assignment goes into each branch |
 | `let x = if c { &mut a } else { &mut b }`, or a `match` of places | the number of the branch is kept; `x` is a copy of the value there, stored back through `defer` |

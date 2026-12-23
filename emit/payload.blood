@@ -1,0 +1,93 @@
+/// Writing into what an `Option` carries through the `&mut` that `get_or_insert_with`, its kin or
+/// `as_mut().unwrap()` hand out. The value is taken out for the one expression that changes it and
+/// put back, which nothing can tell apart: Rust lets nothing else see the `Option` meanwhile.
+namespace bloodclaat.emit
+
+/// The call inside `e` whose `&mut` is what `e` works on, reached only through values that go on
+/// borrowing it: `e` itself is the smallest expression after which the borrow is over.
+pub fn payload_call(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let x: view bloodclaat.thir.Expr = b.exprs[strip(b, e)]
+    if still_borrows(x.ty) { return .None }
+    match x.kind {
+        .Call { args, .. } => if args.len() > 0 { lent_from(b, args[0]) } else { .None },
+        .Deref { of } => lent_from(b, of),
+        .Assign { lhs, .. } | .OpAssign { lhs, .. } => lent_from(b, lhs),
+        _ => .None,
+    }
+}
+
+priv fn lent_from(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Call { path, args, .. } => {
+            if hands_out(b, at) { return .Some(at) }
+            if args.len() > 0 && still_borrows(b.exprs[at].ty) { lent_from(b, args[0]) } else { .None }
+        }
+        .Borrow { of, .. } | .Deref { of } | .Field { of, .. } | .Index { of, .. } => lent_from(b, of),
+        _ => .None,
+    }
+}
+
+/// Whether `at` is a call that answers a `&mut` to what an `Option` carries.
+pub fn hands_out(b: bloodclaat.thir.Body, at: u64) -> bool {
+    let .Call { path, args, .. } = b.exprs[at].kind else { return false }
+    let name = short(path)
+    if name is "core::option::get_or_insert_with" | "core::option::get_or_insert" | "core::option::get_or_insert_default" { return true }
+    name is "core::option::unwrap" | "core::option::expect" && b.exprs[strip(b, args[0])].kind is .Call { path: inner, .. } && short(inner) == "core::option::as_mut"
+}
+
+priv fn still_borrows(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind is .Ref | .RefMut || t.kind == .Adt && t.name.ends_with("Entry") { return true }
+    for a in t.args { if still_borrows(a) { return true } }
+    false
+}
+
+/// Makes sure the `Option` that the call `at` reaches into has a value: the lines that do, and its
+/// place.
+pub fn World.filled(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64) -> Option<(str, str)> {
+    let .Call { path, args, .. } = b.exprs[at].kind.clone() else { return .None }
+    let name = short(path)
+    let on = if name is "core::option::unwrap" | "core::option::expect" {
+        let .Call { args: inner, .. } = b.exprs[strip(b, args[0])].kind.clone() else { return .None }
+        inner[0]
+    } else {
+        args[0]
+    }
+    if !is_place(b, on) || w.slot_of(b, c, place_of(b, on)) is .Some(_) || w.part_behind_pointer(b, place_of(b, on)) { return .None }
+    let pre = ""
+    let place = w.frozen(b, mut c, place_of(b, on), mut pre)
+    let made = match name {
+        "core::option::get_or_insert_with" => w.apply(b, mut c, args[1], [], true).body,
+        "core::option::get_or_insert" => {
+            // The value is worked out whether it is needed or not.
+            let v = w.value(b, mut c, args[1], true)
+            let given = c.fresh("given")
+            pre.push("${v.pre}let $given = ${v.s}\n")
+            given
+        }
+        "core::option::get_or_insert_default" => "std.Default.default()",
+        _ => "",
+    }
+    if made.len() > 0 { pre.push("if $place.is_none() { $place = .Some($made) }\n") }
+    .Some((pre, place))
+}
+
+/// `e`, which works on what `payload_call` found at `at`: the value stands there as a local.
+pub fn World.through_payload(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, at: u64, typed: bool) -> Out {
+    let .Some((pre, place)) = w.filled(b, mut c, at) else { return c.problem("a `&mut` into an `Option` that is no place") }
+    let found = c.fresh("found")
+    let id = (1u64 << 42) + at
+    let own = c.declare(id, found, b.exprs[at].ty.peel().to_owned())
+    let value = if own.starts_with("mut ") { own[4..].clone() } else { own.clone() }
+    let reading = b.clone()
+    reading.exprs[at].kind = .Var { id }
+    let inner = w.expr(reading, mut c, e, typed)
+    let panic = c.rt(w, "panic")
+    atom("{\n${pre}let .Some($own) = std.mem.replace(mut $place, .None) else { return $panic(\"called `Option::unwrap()` on a `None` value\") }\ndefer { $place = .Some($value) }\n${inner.pre}${inner.s}\n}")
+}
+
+/// `o.get_or_insert_with(f);`, whose `&mut` goes unused.
+pub fn World.only_fill(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64) -> str {
+    let .Some((pre, _)) = w.filled(b, mut c, at) else { return c.problem("a `&mut` into an `Option` that is no place").s }
+    pre
+}
