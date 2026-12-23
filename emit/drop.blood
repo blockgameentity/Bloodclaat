@@ -193,6 +193,10 @@ pub fn World.inserted(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> O
         // A value that may or may not have moved by the end of its scope is copied out, and a flag remembers.
         .Moved { of, flag } => {
             let place = w.expr(b, mut c, of, true).s
+            if flag == bloodclaat.thir.NONE {
+                let held = c.fresh("copy")
+                return Out { pre: "let $held = $place.clone()\n", s: held, p: ATOM }
+            }
             atom("{\n${w.expr(b, mut c, flag, true).s} = false\n$place.clone()\n}")
         }
         .Replace { place, with } => {
@@ -231,7 +235,10 @@ struct Local {
     /// Bound by a match arm or `if let`.
     in_arm: bool
     /// Taken whole by a `match` or `if let`, which is itself the move: no flag can stand in for that.
-    taken: bool
+    /// The `match`es and `let` conditions that take it by name: what they ask and the body it goes to.
+    takings: Vec<(u64, u64)>
+    /// One of them has a guard over an enum of its own, where Blood lends what an arm binds.
+    guarded: bool
     moves: Vec<u64>
     drops: Vec<u64>
     revivals: Vec<u64>
@@ -348,7 +355,7 @@ pub fn Pass.close(mut p: Pass, b: bloodclaat.thir.Body, e: u64) { let _ = p.clos
 priv fn Pass.track(mut p: Pass, id: u64, name: str, ty: bloodclaat.thir.Ty, block: u64, stmt: u64, in_arm: bool) {
     let n = p.locals.len()
     p.at.insert(id, n)
-    p.locals.push(Local { id, name: name.clone(), ty: ty.clone(), block, stmt, in_arm, taken: false, moves: [], drops: [], revivals: [], flagged: false })
+    p.locals.push(Local { id, name: name.clone(), ty: ty.clone(), block, stmt, in_arm, takings: [], guarded: false, moves: [], drops: [], revivals: [], flagged: false })
     p.scopes[p.scopes.len() - 1].locals.push(n)
     let _ = p.flow.gone.remove(id)
 }
@@ -886,11 +893,15 @@ priv fn World.walk_if(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, cond: 
     let bound: Option<bloodclaat.thir.Pat> = .None
     // The local a `let` condition takes from: whatever does not match holds nothing to drop.
     let from: Option<u64> = .None
+    let asking = 0u64
     if b.exprs[asked].kind.clone() is .Is { value: on, pat } && w.takes_drop(pat) {
         // Only a temporary or a whole local, and only where the other shapes hold nothing to drop.
         let ty = b.exprs[on].ty.clone()
         let scrutinee = strip(b, on)
-        if b.exprs[scrutinee].kind is .Var { id } && !w.leaves(pat) { from = .Some(id) }
+        if b.exprs[scrutinee].kind is .Var { id } && !w.leaves(pat) {
+            from = .Some(id)
+            asking = scrutinee
+        }
         if from is .None && (lasting(b, on) || w.leaves(pat)) || !w.rest_bare(ty, pat) { p.give_up(asked, "a `let` condition taking a value with drop work") }
         w.walk(mut b, mut p, on, from is .None)
         bound = .Some(pat.clone())
@@ -900,7 +911,7 @@ priv fn World.walk_if(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, cond: 
     }
     if from is .Some(id) {
         p.flow.gone.insert(id, 1)
-        if p.at.lookup(id) is .Some(n) { p.locals[n].taken = true }
+        if p.at.lookup(id) is .Some(n) { p.locals[n].takings.push((asking, yes)) }
     }
     let before = p.flow.fork()
     p.scopes.push(Scope { locals: [], loop_of: bloodclaat.thir.NONE, exits: [] })
@@ -926,6 +937,7 @@ priv fn World.walk_match(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on:
     if is_try(b, on) { return w.walk_try(mut b, mut p, on, arms) }
     let scrutinee = strip(b, on)
     let place = lasting(b, on)
+    let guarded = !b.exprs[on].ty.is_std("Option") && (arms.any { i => b.arms[i].guard != bloodclaat.thir.NONE && w.takes_drop(b.arms[i].pat) })
     w.walk(mut b, mut p, on, for_loop || !place)
     let before = p.flow.fork()
     let out = Flow { gone: Map.new(), dead: true }
@@ -938,8 +950,10 @@ priv fn World.walk_match(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on:
         if takes && place {
             if b.exprs[scrutinee].kind is .Var { id } && !w.leaves(arm.pat) {
                 p.flow.gone.insert(id, 1)
-                // The `match` itself takes the value, so no flag can stand in for that.
-                if p.at.lookup(id) is .Some(n) { p.locals[n].taken = true }
+                if p.at.lookup(id) is .Some(n) {
+                    p.locals[n].takings.push((scrutinee, arm.body))
+                    if guarded { p.locals[n].guarded = true }
+                }
             } else {
                 p.give_up(on, "a pattern moving part of a value with drop work")
             }
@@ -1115,8 +1129,18 @@ priv fn World.start_flags(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, ro
     let params: Vec<u64> = []
     let bool = bloodclaat.thir.Ty.prim("bool")
     for n in 0..p.locals.len() {
+        // A pattern takes a copy where the local is dropped by another way.
+        if p.locals[n].flagged || p.locals[n].drops.len() > 0 {
+            if p.locals[n].guarded { return p.give_up(root, "a value with drop work that a guarded pattern takes on only some paths") }
+            for (asked, _) in p.locals[n].takings {
+                if b.exprs[asked].kind is .Moved { .. } { continue }
+                let copy = b.exprs[asked].clone()
+                b.exprs.push(move copy)
+                let of = b.exprs.len() - 1
+                b.exprs[asked].kind = .Moved { of, flag: bloodclaat.thir.NONE }
+            }
+        }
         if !p.locals[n].flagged { continue }
-        if p.locals[n].taken { return p.give_up(root, "a value with drop work that a pattern takes on only some paths") }
         let name = "${p.locals[n].name}_owned"
         let yes = push(mut b, .Bool { yes: true }, bool, root)
         let (let_at, flag) = binding(mut b, mut p, name, bool, yes)
@@ -1139,6 +1163,16 @@ priv fn World.start_flags(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, ro
             b.blocks[block].stmts = stmts
         }
         let read = push(mut b, .Var { id: flag }, bool, root)
+        // A pattern takes a copy, and the flag goes down only where it took: the other ways keep it.
+        for (asked, body) in p.locals[n].takings {
+            let no = push(mut b, .Bool { yes: false }, bool, root)
+            let down = push(mut b, .Assign { lhs: read, rhs: no }, unit(), root)
+            let first = statement(mut b, down)
+            let held = b.exprs[body].clone()
+            b.exprs.push(move held)
+            let inner = b.exprs.len() - 1
+            into_block(mut b, body, [first], inner)
+        }
         for e in p.locals[n].moves {
             let copy = b.exprs[e].clone()
             b.exprs.push(move copy)

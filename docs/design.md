@@ -330,6 +330,10 @@ drop work that names none of them (`for _ in`) binds each, so it ends with its t
 answers `x` beside what it answered (`emit/late.blood`). Any other late binding with drop work is a gap. A field
 with drop work moves out of its value where no other part of the value has drop work.
 
+**A local taken on only some paths.** A `match` or `if let` that takes a whole local by its pattern takes a
+copy where another way drops the local, and lowers the flag only in the arm that took it. With a guarded arm that
+takes, over an enum other than `Option`, that is a gap: Blood lends what such an arm binds.
+
 ### Traits
 
 - Methods are called through the trait, `Shape.area(x)`; a dot call is ambiguous when names are shared.
