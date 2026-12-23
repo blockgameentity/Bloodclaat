@@ -98,6 +98,36 @@ fn ends(out: &mut String) {
     out.push_str(&format!("{:?}\n", path.split('/').next_back()));
 }
 
+struct Span {
+    left: std::ops::Range<u64>,
+}
+
+impl Span {
+    fn take(&mut self) -> Option<u64> {
+        self.left.next()
+    }
+}
+
+/// Ranges stepped in place, hints and searches by key or from the back.
+fn hints(out: &mut String) {
+    let mut span = Span { left: 2..9 };
+    out.push_str(&format!("{:?} {:?} {:?}\n", span.take(), span.take(), span.left.next_back()));
+    for i in &mut span.left {
+        if i == 5 {
+            break;
+        }
+    }
+    out.push_str(&format!("{} {}\n", span.left.start, span.left.end));
+    let c = Countdown { at: 3 };
+    out.push_str(&format!("{:?}\n", c.size_hint()));
+    let it = numbers(3);
+    out.push_str(&format!("{:?}\n", it.size_hint()));
+    let v = vec![(1u64, 9u64), (4, 8), (7, 7), (4, 2)];
+    out.push_str(&format!("{:?} {:?}\n", v.iter().rposition(|p| p.0 == 4), v.iter().rposition(|p| p.0 == 5)));
+    let sorted = vec![(1u64, 9u64), (4, 8), (7, 7)];
+    out.push_str(&format!("{:?} {:?}\n", sorted.binary_search_by_key(&4, |p| p.0), sorted.binary_search_by_key(&5, |&(k, _)| k)));
+}
+
 pub fn run() -> String {
     let mut out = String::new();
     let mut c = Countdown { at: 4 };
@@ -137,5 +167,6 @@ pub fn run() -> String {
     let mut back = Countdown { at: 3 };
     out.push_str(&format!("{:?} {:?}\n", back.next_back(), back.next()));
     ends(&mut out);
+    hints(&mut out);
     out
 }
