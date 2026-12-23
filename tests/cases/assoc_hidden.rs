@@ -19,6 +19,16 @@ impl Sealed for u8 {
     }
 }
 
+trait Doubled: Sealed {
+    fn twice(self, buf: Self::Buffer) -> u32;
+}
+
+impl Doubled for u8 {
+    fn twice(self, buf: u32) -> u32 {
+        buf * 2 + u32::from(self)
+    }
+}
+
 fn once<T: Sealed<Buffer = u32>>(x: T) -> u32 {
     let buf = 100;
     x.put(buf)
@@ -26,5 +36,5 @@ fn once<T: Sealed<Buffer = u32>>(x: T) -> u32 {
 
 pub fn run() -> String {
     let b = Buffer { used: 1 };
-    format!("{} {}\n", once(7u8), b.used)
+    format!("{} {} {}\n", once(7u8), 7u8.twice(50), b.used)
 }
