@@ -209,7 +209,9 @@ rounds and names. A type parameter a function is copied for is gone from the cop
 on that type is direct and every drop known.
 
 So far that is a function or method that calls a generic trait method on one of its type parameters, or
-hands one to a function that does (`emit/type_copies.blood`); its other parameters stay. A call that
+hands one to a function that does (`emit/type_copies.blood`), and a function that passes a variable
+of a `Copy` parameter to a method that takes `self`, which Blood allows only of a `move` parameter. Its
+other parameters stay. A call that
 gives the parameters types asks for the copy. The name says the types, `parse_u8_str`: each kind
 of type says how many follow it, and a type name that two types go by is spelled in full. A generic
 trait method is copied as a plain function of its type. An item counts once, when all its copies
