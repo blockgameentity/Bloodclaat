@@ -76,6 +76,19 @@ fn apply_all<O: Clone + Fn(u32) -> u32>(op: O, v: u32, depth: u32) -> u32 {
     if depth == 0 { v } else { apply_all(op.clone(), op(v), depth - 1) }
 }
 
+fn any(n: u32, mut f: impl FnMut(u32) -> bool) -> bool {
+    let mut found = false;
+    for i in 0..n {
+        found = found || f(i);
+    }
+    found
+}
+
+fn past(n: u32, mut is_match: impl FnMut(u32) -> bool) -> bool {
+    let shifted = move |i: u32| is_match(i + 1);
+    any(n, shifted)
+}
+
 pub fn run() -> String {
     let mut out = String::new();
     let mut t = Table { keys: vec![5, 6, 7], log: Vec::new() };
@@ -94,5 +107,11 @@ pub fn run() -> String {
 
     let w: Vec<u32> = vec![Wrapper(4u32), Wrapper(8)].iter().map(Wrapper::get).collect();
     out.push_str(&format!("{:?} {}\n", w, apply_all(|x| x * 3, 2, 3)));
+    let mut seen = 0;
+    let hit = past(5, |i| {
+        seen += i;
+        i == 3
+    });
+    out.push_str(&format!("{hit} {seen}\n"));
     out
 }
