@@ -194,17 +194,17 @@ no view in a constant, and nothing changes what they lead to. Two statics that n
 and its metadata do, meet at the variant. A C callback cannot provide a layer yet, so one that reaches such a
 static fails `blood check`, as one that reaches `Globals` does.
 
-**Decision 7 (agreed, not built yet).** A struct type whose `&'static` is kept as a value, compared, cast or
-put in an `AtomicPtr`, as `tracing`'s `DefaultCallsite` is, is worked out once per type and held another way;
-every other static stays as above. The atomics of such a static lie in C storage in `statics.c` with their
-initial values, and the static's value is a small struct whose `rt.Atom` fields are the addresses of that
-storage: it can be written wherever the static is named, needs no order of initialisation, and every copy of
-it shares state. Its identity (`ptr::eq`, `as *const _`, a list through `AtomicPtr`) is a number per static,
-with one generated table from number to value per type for the way back.
+A struct with atomics of which a reference is kept (in a field for good, or answered by a function), as
+`tracing`'s `DefaultCallsite` is, is held another way. Its atomics are `rt.Atom` cells (see Atomic fields), which
+every copy of the struct reaches, so its static is a value made on first use in `Globals`, as a `LazyLock` is,
+and whoever holds the reference holds a copy. Any initialiser will do, since it runs. A `dyn` of one is still the
+variant without a value, which makes or reads that value, so its methods answer everything; those that have to
+leave their trait for it do. A `const` may not call that function, so a `static` or `const` that holds a plain
+reference to such a static is refused by `blood check`. A type with a `const` of its own, a `repr` or anything
+else that changes is not held this way.
 
-The other forms tried: a layer that returns a view of its field is refused (`view_escapes`), a generic service
-operation is not built yet (`not_built_yet`), and a `const` cannot hold the atomics. Cells in C storage named
-by number would work, but would put every callsite behind a table and an untyped address.
+**Still to build:** identity (`ptr::eq`, `as *const _`, a list through `AtomicPtr`) as a number per static,
+with a table per type for the way back.
 
 ## Atomic fields
 
