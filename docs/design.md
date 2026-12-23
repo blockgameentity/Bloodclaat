@@ -29,6 +29,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | generic functions, types and `impl` blocks | the same; see Generics below |
 | trait, `impl Trait for`, associated type and constant | trait, `impl`, extra trait parameter, function; see Generics below |
 | `Box<T>` | `T`; `Box<[T]>` is `Vec<T>` |
+| `Arc<T>`, `Rc<T>` | `T`, a copy per holder, when nothing in `T` changes through a shared reference, has a `Drop` or is a type parameter; otherwise a gap. `ptr_eq`, counts and `Weak` are gaps |
 | `Deref` and `DerefMut` that borrow a field | the field, at every use |
 | any other `Deref` | a method, called where Rust calls it; refused if what it lends can change through a borrow. Such a `DerefMut` is a gap |
 | closure passed to a call | inline `{ x => .. }`; one bound to a local or returning early becomes a function taking its captures |
