@@ -197,7 +197,7 @@ no view in a constant, and nothing changes what they lead to. Two statics that n
 and its metadata do, meet at the variant. A C callback cannot provide a layer yet, so one that reaches such a
 static fails `blood check`, as one that reaches `Globals` does.
 
-A struct with atomics of which a reference is kept (in a field for good, or answered by a function), as
+A struct with atomics of which a reference is kept (in a field for good, in an `AtomicPtr`, or answered by a function), as
 `tracing`'s `DefaultCallsite` is, is held another way. Its atomics are `rt.Atom` cells (see Atomic fields), which
 every copy of the struct reaches, so its static is a value made on first use in `Globals`, as a `LazyLock` is,
 and whoever holds the reference holds a copy. Any initialiser will do, since it runs. A `dyn` of one is still the
@@ -206,8 +206,10 @@ leave their trait for it do. A `const` may not call that function, so a `static`
 reference to such a static is refused by `blood check`. A type with a `const` of its own, a `repr` or anything
 else that changes is not held this way.
 
-**Still to build:** identity (`ptr::eq`, `as *const _`, a list through `AtomicPtr`) as a number per static,
-with a table per type for the way back.
+An `AtomicPtr` is an atomic of the address. The address of such a static is that of its first atomic's cell:
+`&raw` of it notes the value in a map in `Globals`, one per struct, and reading through a pointer to that struct
+looks it up there, so a value made at run time is found as a static is. A `*const dyn` of one is that address
+from the start, made by the enum's `address_of`, which panics for a variant that holds a plain value.
 
 ## Atomic fields
 

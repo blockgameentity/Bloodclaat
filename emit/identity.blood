@@ -17,6 +17,9 @@ pub fn Program.find_identities(mut p: Program) {
         for v in d.variants { for f in v.fields { if f.lasting { let _ = referred.insert(kept(f.ty)) } } }
     }
     for f in p.krate.fns { if f.output.kind == .Ref { let _ = referred.insert(kept(f.output)) } }
+    for d in p.krate.types {
+        for v in d.variants { for f in v.fields { if pointer_in(f.ty) is .Some(to) { let _ = referred.insert(to.name.clone()) } } }
+    }
     for k in p.krate.consts { if !k.is_static { let _ = referred.remove(k.ty.name.clone()) } }
     for i in 0..p.krate.types.len() {
         let d: view bloodclaat.krate.TypeDef = p.krate.types[i]
@@ -25,7 +28,7 @@ pub fn Program.find_identities(mut p: Program) {
         // What else changes in one is copied with it, so it may have nothing else that does.
         let other = false
         for f in d.variants[0].fields {
-            if atomic_of(f.ty).len() > 0 { atomics = true } else if f.ty.is_std("AtomicPtr") || interior(f.ty) { other = true }
+            if atomic_of(f.ty).len() > 0 { atomics = true } else if interior(f.ty) { other = true }
         }
         if atomics && !other { let _ = p.identities.insert(d.path.clone()) }
     }
@@ -60,4 +63,162 @@ pub fn live_statics(uses: Set<str>, path: str) -> Vec<LiveStatic> {
         out.push(LiveStatic { variant: parts[0].clone(), of: parts[1].clone(), maker: parts[2].clone() })
     }
     out
+}
+
+/// The type of the pointer in `t`, an `AtomicPtr`, which rustdoc names so and rustc as an `Atomic`.
+fn pointer_in(t: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
+    if t.args.len() != 1 { return .None }
+    if t.is_std("AtomicPtr") { return .Some(t.args[0].clone()) }
+    if t.is_std("Atomic") && t.args[0].kind == .Ptr && t.args[0].args.len() == 1 { return .Some(t.args[0].args[0].clone()) }
+    .None
+}
+
+/// Whether `t` is an `AtomicPtr`, or the cell that one in a struct became.
+pub fn atomic_pointer(t: bloodclaat.thir.Ty) -> bool { pointer_in(t).is_some() || t.is_std("SharedAtomic") && t.args.len() == 2 }
+
+/// A method of an `AtomicPtr`, which is an atomic of the address.
+pub fn World.call_atomic_pointer(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Out {
+    let at = place_of(b, args[0])
+    let pre = ""
+    let cell = ""
+    let own = ""
+    if b.exprs[at].ty.is_std("SharedAtomic") && b.exprs[at].kind is .Field { of, variant, index } {
+        let field = w.field(b, mut c, of, variant, index)
+        pre = field.pre.clone()
+        cell = "${field.under(ATOM)}.addr, 8u64"
+    } else if atomic_pointer(b.exprs[args[0]].ty.peel()) {
+        let value = w.expr(b, mut c, args[0], false)
+        pre = value.pre.clone()
+        own = value.under(ATOM).clone()
+    } else {
+        return c.problem("atomic $name on a pointer")
+    }
+    // The orders are dropped: every one is the strongest here. Each operand is worked out once.
+    let given: Vec<str> = []
+    for a in args[1..] {
+        if b.exprs[a].ty.name == "std::AtomicOrdering" { continue }
+        let v = w.expr(b, mut c, a, true)
+        let address = c.fresh("address")
+        pre.push("${v.pre}let $address = ${v.under(ATOM)}.addr\n")
+        given.push(address)
+    }
+    let mem = if cell.len() > 0 {
+        c.need("${w.krate.name}.rt.Mem")
+        c.rt(w, "Mem")
+    } else { "" }
+    let ptr = c.rt(w, "Ptr")
+    let s = match name {
+        "load" => "$ptr { addr: ${if cell.len() > 0 { "$mem.atomic_load($cell)" } else { "$own.load(.SeqCst)" }} }",
+        "store" => if cell.len() > 0 { "let _ = $mem.atomic_update($cell, 0, ${given[0]})" } else { "$own.store(${given[0]}, .SeqCst)" },
+        "swap" => "$ptr { addr: ${if cell.len() > 0 { "$mem.atomic_update($cell, 0, ${given[0]})" } else { "$own.swap(${given[0]}, .SeqCst)" }} }",
+        "compare_exchange" | "compare_exchange_weak" => {
+            let seen = if cell.len() > 0 { "${c.rt(w, "paired")}($mem.atomic_compare($cell, ${given[0]}, ${given[1]}), ${given[0]})" } else { "$own.compare_exchange(${given[0]}, ${given[1]}, .SeqCst, .SeqCst)" }
+            "${c.rt(w, "exchanged_pointer")}($seen)"
+        }
+        _ => return c.problem("atomic $name on a pointer"),
+    }
+    Out { pre, s, p: ATOM }
+}
+
+/// The struct whose statics have an address that `t` is.
+priv fn World.identity_struct(w: World, t: bloodclaat.thir.Ty) -> Option<u64> {
+    if t.kind != .Adt || !w.identity_value(t) { return .None }
+    .Some(w.type_def(t.name))
+}
+
+/// The name of the functions of `Globals` for struct `i`: `note_` and `at_` it.
+priv fn World.number_name(w: World, i: u64) -> str { w.krate.types[i].path.replace("::", "_").replace("{", "").replace("}", "").replace("#", "_") }
+
+/// Whether some static whose address can be taken is seen as `dyn` the trait at `path`.
+pub fn World.has_identities(w: World, path: str) -> bool {
+    w.implementers(path).any({ i => w.identities.contains(w.krate.types[i].path) })
+}
+
+/// The address of `value`, a `t` with cells of its own, which is noted so that it can be found again.
+pub fn World.note_identity(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str) -> str {
+    let i = w.identity_struct(t) ?? return c.problem("address of ${t.name}").s.clone()
+    let service = "${w.krate.name}.$GLOBALS"
+    c.need(service)
+    c.uses.insert("identity+ ${w.krate.types[i].path}")
+    "${c.rt(w, "Ptr")} { addr: $service.note_${w.number_name(i)}($value) }"
+}
+
+/// `&raw` of a static with an address, or of one seen as `dyn`.
+pub fn World.identity_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Option<Out> {
+    let ty: view bloodclaat.thir.Ty = b.exprs[of].ty
+    if ty.kind == .Dyn && w.has_identities(ty.name) {
+        let held = w.expr(b, mut c, of, false)
+        let (module, name) = dyn_name(ty.name)
+        c.uses.insert("dyn address ${ty.name}")
+        c.called(module, "$name.address_of")
+        return .Some(Out { pre: held.pre.clone(), s: "${w.spell(mut c, module, "$name.address_of")}(${held.s})", p: ATOM })
+    }
+    if w.identity_struct(ty) is .None { return .None }
+    let held = w.expr(b, mut c, of, false)
+    .Some(Out { pre: held.pre.clone(), s: w.note_identity(mut c, ty.to_owned(), "${held.under(ATOM)}.clone()"), p: ATOM })
+}
+
+/// The `t` at address `at`, if `t` is such a struct.
+pub fn World.identity_at(w: World, mut c: Cx, t: bloodclaat.thir.Ty, at: str) -> Option<str> {
+    let i = w.identity_struct(t) ?? return .None
+    let service = "${w.krate.name}.$GLOBALS"
+    c.need(service)
+    c.uses.insert("identity+ ${w.krate.types[i].path}")
+    let ty = w.ty(mut c, t)
+    .Some("($service.at_${w.number_name(i)}($at.addr) ?? ${c.rt(w, "panic")}<$ty>(\"no static of this type is at the address\"))")
+}
+
+/// The structs of which the program takes addresses, in a settled order.
+pub fn World.noted(w: World, uses: Set<str>) -> Vec<u64> {
+    let found: Vec<str> = []
+    for u in uses.items_view() { if u.starts_with("identity+ ") { found.push(u[10..].clone()) } }
+    found.sort()
+    let out: Vec<u64> = []
+    for path in found {
+        let i = w.type_def(path)
+        if i != bloodclaat.thir.NONE { out.push(i) }
+    }
+    out
+}
+
+/// What `Globals` declares, holds and does to find such a struct again by its address.
+pub fn World.identity_tables(w: World, mut c: Cx, uses: Set<str>) -> (str, str, str) {
+    let decls = ""
+    let fields = ""
+    let ops = ""
+    for i in w.noted(uses) {
+        let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+        let t = w.ty(mut c, bloodclaat.thir.Ty { kind: .Adt, name: d.path.clone() })
+        let name = w.number_name(i)
+        let own = ""
+        for k in 0..d.variants[0].fields.len() {
+            if own.len() == 0 && d.variants[0].fields[k].ty.is_std("SharedAtomic") { own = field_name(d.variants[0], k) }
+        }
+        let map = "Map<u64, $t>"
+        let held = "noted_$name"
+        fields.push("let $held: std.sync.Shared<std.sync.Mutex<$map>> = std.sync.Shared.new_mutex<$map>(Map.new());\n")
+        decls.push("fn note_$name(move v: $t) -> u64\nfn at_$name(addr: u64) -> Option<$t>\n")
+        ops.push("fn note_$name(move v: $t) -> u64 {\nstd.sync.Shared.with_mutex<$map, u64>($held, |mut slot: $map| -> u64 {\nlet addr = v.$own.addr\nslot.insert(addr, v.clone())\naddr\n})\n}\n")
+        ops.push("fn at_$name(addr: u64) -> Option<$t> {\nstd.sync.Shared.with_mutex<$map, Option<$t>>($held, |mut slot: $map| -> Option<$t> {\nslot.lookup(addr)\n})\n}\n")
+    }
+    (decls, fields, ops)
+}
+
+/// The function of the enum `name` of the trait at `path` that answers the address of the static it names.
+pub fn World.dyn_address(w: World, mut c: Cx, path: str, name: str, uses: Set<str>) -> str {
+    let arms = ""
+    let live = live_statics(uses, path)
+    for s in live {
+        let ty = bloodclaat.thir.Ty { kind: .Adt, name: s.of.clone() }
+        let cut = s.maker.rfind("::") ?? continue
+        let module = s.maker[..cut].clone()
+        let maker = s.maker[cut + 2..].clone()
+        c.called(module, maker)
+        let made = "${w.spell(mut c, module, maker)}()"
+        let noted = w.note_identity(mut c, ty, made)
+        arms.push(".${s.variant} => $noted,\n")
+    }
+    let ptr = c.rt(w, "Ptr")
+    let other = "_ => ${c.rt(w, "panic")}<$ptr>(\"the address of a value that is no static\"),\n"
+    "\npub fn $name.address_of(this: $name) -> $ptr ${slot("${dyn_name(path).0}::$name.address_of")} {\nmatch this {\n$arms$other}\n}\n"
 }
