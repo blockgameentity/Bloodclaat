@@ -27,6 +27,7 @@ pub fn run() -> String {
     out += &format!("{} | {} | {}\n", Label::described(&small, 1), Tag::described(&small, 2), Named::described(&small, 3));
     out += &format!("{} | {}\n", size.described(4), Named::described(&12u32, 5));
     out += &format!("{} {}\n", small.scaled(2u32), size.scaled(2u32));
+    out += &format!("{} {}\n", base::Words::all(&a, 1), base::Words::all(&c, 2));
     a.shout();
     b.shout();
     c.shout();

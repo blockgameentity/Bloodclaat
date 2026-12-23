@@ -53,6 +53,16 @@ impl Label for Holder<u32> {
     }
 }
 
+/// Methods named by keywords of Blood, in names that get more joined to them.
+pub trait Words {
+    fn all<T: std::fmt::Display>(&self, of: T) -> String {
+        format!("all {of}")
+    }
+}
+
+impl Words for Holder<[u8; 0]> {}
+impl Words for Holder<u32> {}
+
 pub struct One;
 
 impl Label for One {
