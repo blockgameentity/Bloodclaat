@@ -42,7 +42,8 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | binary crate, `fn main` | `rust_main`, run by a generated `main` that provides every service and answers Rust's exit status |
 | `u128`, `i128` | struct of two halves in `runtime/` |
 | raw pointer, `NonNull` | `rt.Ptr`, the address alone; arithmetic takes Rust's element size |
-| `*p`, `read`, `write` | numbers, `bool` and pointers only, so a write is never made to a copy; `needs { std.Unsafe }` |
+| `*p`, `read`, `write` | numbers, `bool`, pointers and `repr(transparent)` wrappers of them only, so a write is never made to a copy; `needs { std.Unsafe }` |
+| `mem::replace`, `swap`, `take`, `zeroed` | `std.mem`, and a value spelled out with every field zero |
 | `std::alloc` | C `malloc` through `rt.Mem` (`memory.c`), which the program's entry point provides |
 | `as_ptr` on a slice or `Vec` | not translated: Blood frees a list at its last use, so the pointer could outlive it |
 | `size_of`, `align_of` | the number Rust gives, only where `repr` or the language fixes it |

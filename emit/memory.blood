@@ -236,15 +236,85 @@ pub fn World.through_pointer(w: World, b: bloodclaat.thir.Body, place: u64) -> O
 /// this way would be lost.
 pub fn World.load(w: World, b: bloodclaat.thir.Body, mut c: Cx, pointer: u64) -> Out {
     let of: view bloodclaat.thir.Ty = b.exprs[pointer].ty.args[0]
-    if !scalar_in_memory(of) { return c.problem("read through a raw pointer to ${of.name}") }
     let p = w.expr(b, mut c, pointer, false)
-    Out { pre: p.pre.clone(), s: "${c.rt(w, "read")}<${w.ty(mut c, of)}>(${p.s})", p: ATOM }
+    let .Some(read) = w.read_value(mut c, of, p.s) else { return c.problem("read through a raw pointer to ${of.name}") }
+    Out { pre: p.pre.clone(), s: read, p: ATOM }
+}
+
+/// Reads an `of` at `at`: a scalar, or a `repr(transparent)` wrapper of one, rebuilt around it.
+priv fn World.read_value(w: World, mut c: Cx, of: bloodclaat.thir.Ty, at: str) -> Option<str> {
+    if scalar_in_memory(of) { return .Some("${c.rt(w, "read")}<${w.ty(mut c, of)}>($at)") }
+    let (i, field) = w.wrapper(of) ?? return .None
+    let v: view bloodclaat.krate.Variant = w.krate.types[i].variants[0]
+    let inner = w.read_value(mut c, v.fields[field].ty, at) ?? return .None
+    let name = c.spell(w.krate.types[i].module, w.krate.types[i].name)
+    .Some("$name { ${field_name(v, field)}: $inner }")
+}
+
+/// The scalar type in memory for `of`, and how to get it out of the value `value`.
+priv fn World.write_value(w: World, of: bloodclaat.thir.Ty, value: str) -> Option<(bloodclaat.thir.Ty, str)> {
+    if scalar_in_memory(of) { return .Some((of.clone(), value.clone())) }
+    let (i, field) = w.wrapper(of) ?? return .None
+    let v: view bloodclaat.krate.Variant = w.krate.types[i].variants[0]
+    w.write_value(v.fields[field].ty, "$value.${field_name(v, field)}")
+}
+
+/// The local `repr(transparent)` struct with a single field that `t` names, and that field.
+priv fn World.wrapper(w: World, t: bloodclaat.thir.Ty) -> Option<(u64, u64)> {
+    if t.kind != .Adt { return .None }
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || w.krate.types[i].repr.kind != "transparent" { return .None }
+    if w.krate.types[i].variants[0].fields.len() == 1 { .Some((i, 0)) } else { .None }
+}
+
+/// Whether `place` is a part of what a raw pointer points at, so that writing it needs an address.
+pub fn World.part_behind_pointer(w: World, b: bloodclaat.thir.Body, place: u64) -> bool {
+    match b.exprs[place_of(b, place)].kind {
+        .Field { of, .. } | .Index { of, .. } => w.through_pointer(b, of) is .Some(_) || w.part_behind_pointer(b, of),
+        _ => false,
+    }
+}
+
+/// `mem::replace`, `swap`, `take` and `zeroed`.
+pub fn World.call_value(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, ty: bloodclaat.thir.Ty, args: Vec<u64>) -> Out {
+    if name == "zeroed" {
+        let .Some(zero) = w.zero(mut c, ty) else { return c.problem("zeroed ${ty.name}") }
+        return atom(zero)
+    }
+    let first = w.arg(b, mut c, args[0])
+    let second = if name == "take" { w.default_of(mut c, ty).s.clone() } else { w.arg(b, mut c, args[1]) }
+    atom("std.mem.${if name == "swap" { "swap" } else { "replace" }}($first, $second)")
+}
+
+/// The value of `t` whose bytes are all zero, when that is a value.
+priv fn World.zero(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> Option<str> {
+    if t.kind == .Prim {
+        if t.is_prim("bool") { return .Some("false") }
+        if t.is_float() { return .Some("0.0") }
+        return if scalar_in_memory(t) { .Some("0") } else { .None }
+    }
+    if t.kind == .Ptr { return if w.unsized(t.args[0]) { .None } else { .Some("${c.rt(w, "Ptr")}.null()") } }
+    if t.kind == .Array {
+        let item = w.zero(mut c, t.args[0]) ?? return .None
+        return .Some("[$item; ${t.name}]")
+    }
+    if t.is_std("Option") && t.args[0].kind is .Ref | .RefMut | .FnPtr { return .Some(".None") }
+    if t.is_std("Option") && t.args[0].is_std("NonNull") { return .Some(".None") }
+    if t.kind != .Adt { return .None }
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || w.krate.types[i].generics.len() > 0 { return .None }
+    let v: view bloodclaat.krate.Variant = w.krate.types[i].variants[0]
+    let parts: Vec<str> = []
+    for n in 0..v.fields.len() { parts.push("${field_name(v, n)}: ${w.zero(mut c, v.fields[n].ty) ?? return .None}") }
+    let name = c.spell(w.krate.types[i].module, w.krate.types[i].name)
+    .Some(if parts.len() == 0 { "$name {}" } else { "$name { ${std.text.join(parts, ", ")} }" })
 }
 
 /// `*pointer = rhs`, or `*pointer op= rhs`. Rust works out `rhs` before the place.
 pub fn World.assign_through(w: World, b: bloodclaat.thir.Body, mut c: Cx, pointer: u64, sign: str, rhs: u64) -> Out {
     let of: view bloodclaat.thir.Ty = b.exprs[pointer].ty.args[0]
-    if !scalar_in_memory(of) { return c.problem("write through a raw pointer to ${of.name}") }
+    if w.write_value(of, "") is .None { return c.problem("write through a raw pointer to ${of.name}") }
+    if sign.len() > 0 && !scalar_in_memory(of) { return c.problem("compound write through a raw pointer to ${of.name}") }
     let value = w.value(b, mut c, rhs, true)
     let pre = value.pre.clone()
     let by = value.s.clone()
@@ -256,7 +326,9 @@ pub fn World.assign_through(w: World, b: bloodclaat.thir.Body, mut c: Cx, pointe
     let p = w.expr(b, mut c, pointer, false)
     pre.push(p.pre)
     let at = p.s.clone()
-    let ty = w.ty(mut c, of)
+    let .Some((stored, part)) = w.write_value(of, by) else { return c.problem("write through a raw pointer to ${of.name}") }
+    by = part
+    let ty = w.ty(mut c, stored)
     if sign.len() > 0 {
         if !(b.exprs[strip(b, pointer)].kind is .Var { .. }) {
             let name = c.fresh("at")
@@ -282,10 +354,16 @@ priv fn World.access(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, of
         let (from, to) = if name.starts_with("copy_from") { (rest[0].clone(), r.clone()) } else { (r.clone(), rest[0].clone()) }
         return .Some(atom("${c.rt(w, "copy_bytes")}($from, $to, $count)"))
     }
+    if name == "read" {
+        let .Some(read) = w.read_value(mut c, of, r) else { return .Some(c.problem("read of ${of.name} through a raw pointer")) }
+        return .Some(atom(read))
+    }
+    if name == "write" {
+        let .Some((stored, part)) = w.write_value(of, rest[0]) else { return .Some(c.problem("write of ${of.name} through a raw pointer")) }
+        return .Some(atom("${c.rt(w, "write")}<${w.ty(mut c, stored)}>($r, $part)"))
+    }
     if !scalar_in_memory(of) { return .Some(c.problem("$name of ${of.name} through a raw pointer")) }
     let ty = w.ty(mut c, of)
-    if name == "read" { return .Some(atom("${c.rt(w, "read")}<$ty>($r)")) }
-    if name == "write" { return .Some(atom("${c.rt(w, "write")}<$ty>($r, ${rest[0]})")) }
     // The unaligned forms go byte by byte through a `u64`.
     if !of.is_int() { return .Some(c.problem("$name of ${of.name}")) }
     let size = of.bits() / 8
