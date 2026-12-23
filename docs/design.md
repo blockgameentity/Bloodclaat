@@ -241,6 +241,8 @@ this is a gap.
 - Supertraits are listed beside the trait in each bound.
 - A default method is written out in every `impl` that does not override it, with `Self` made
   concrete: Blood lets a trait's own body call no other trait on `Self`.
+  The trait's parameters and associated types are what the `impl` gives it, in the closures too. An
+  associated type the block's bounds fix (`F::Error` with `F: Parser<I, Error = E>`) is the fixed type.
 - A trait method declares `from { params }` only for a result holding a reference. A type an
   implementer chooses, returned by value, is owned: a body that reads it out of `self` clones it.
 - A value of an implementer's type passed by value is `move`d, or cloned where Rust copies it.
