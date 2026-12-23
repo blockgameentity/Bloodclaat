@@ -359,7 +359,11 @@ An end of an `mpsc` channel is a number, counted and ended where Rust clones and
 slot of the slab of its type, and a Blood `Channel` carries the slot's number, so it wakes whoever waits. The channel closes when one side
 has no end left, which gives Rust's errors; a dropped receiver ends the messages still queued. A rendezvous (`sync_channel(0)`) holds one
 message and its sender waits for it to be taken. `recv_timeout` looks and sleeps in turns, up to a millisecond apart. A receiver iterates
-by receiving until that answers nothing; leaving early a loop that took one by value is a gap, as is `try_send`.
+by receiving until that answers nothing; leaving early a loop that took one by value is a gap. `try_send` answers Rust's `TrySendError`;
+on a channel of no capacity it succeeds only while a receiver is blocked waiting.
+
+`crossbeam_channel` is a mapped crate over the same channels, with error types of its own since its errors say other things than
+`std`'s. Its `select!`, `after`, `tick`, `never` and timed sends are gaps.
 
 ## Threads
 

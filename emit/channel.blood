@@ -1,18 +1,22 @@
-/// `std::sync::mpsc`. An end of a channel is a number (`runtime/channel.blood`), ended where Rust
+/// `std::sync::mpsc` and `crossbeam_channel`. An end of a channel is a number (`runtime/channel.blood`), ended where Rust
 /// drops it, and a message waits in a slot of the slab of its type.
 namespace bloodclaat.emit
 
 /// Whether `name` is an end of a channel.
 pub fn is_end(name: str) -> bool { system_type(name) is "Sender" | "Receiver" }
 
-/// A call into `std::sync::mpsc`, if `path` is one.
+pub fn is_receiver(t: bloodclaat.thir.Ty) -> bool { t.kind == .Adt && system_type(t.name) == "Receiver" }
+
+/// A call into one of the two channel libraries, if `path` is one.
 pub fn World.call_channel(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
-    if !path.starts_with("std::sync::mpsc::") { return .None }
+    let beam = path.starts_with("crossbeam_channel::")
+    if !beam && !path.starts_with("std::sync::mpsc::") { return .None }
+    let errors = if beam { "Beam" } else { "" }
     let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
     match last_name(path) {
-        "channel" => .Some(atom("${c.rt(w, "channel_unbounded")}()")),
-        "sync_channel" => .Some(atom("${c.rt(w, "channel_bounded")}(${w.value(b, mut c, args[0], true).flat()})")),
-        "send" => {
+        "channel" | "unbounded" => .Some(atom("${c.rt(w, "channel_unbounded")}()")),
+        "sync_channel" | "bounded" => .Some(atom("${c.rt(w, "channel_bounded")}(${w.value(b, mut c, args[0], true).flat()})")),
+        "send" | "try_send" => {
             if args.len() != 2 || !ty.is_std("Result") { return .Some(c.problem("call to $path")) }
             let value: view bloodclaat.thir.Ty = b.exprs[args[1]].ty
             let end = w.value(b, mut c, args[0], false)
@@ -20,7 +24,13 @@ pub fn World.call_channel(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, 
             let put = w.cell_op(mut c, value, "put")
             let (slot, outcome) = (c.fresh("slot"), c.fresh("sent"))
             let back = w.message(mut c, value, slot)
-            let text = "{\nlet $slot = $put(${sent.s}).at\nlet $outcome: ${w.ty(mut c, ty)} = if ${c.rt(w, "channel_send")}(${end.s}, $slot) { .Ok(()) } else { .Err(${c.rt(w, "SendError")}<${w.ty(mut c, value)}> { value: $back }) }\n$outcome\n}"
+            let body = if last_name(path) == "send" {
+                "let $outcome: ${w.ty(mut c, ty)} = if ${c.rt(w, "channel_send")}(${end.s}, $slot) { .Ok(()) } else { .Err(${c.rt(w, "${errors}SendError")}<${w.ty(mut c, value)}> { value: $back }) }"
+            } else {
+                let (how, kept) = (c.fresh("how"), c.fresh("kept"))
+                "let $how = ${c.rt(w, "channel_try_send")}(${end.s}, $slot)\nlet $outcome: ${w.ty(mut c, ty)} = if $how == 0 { .Ok(()) } else {\nlet $kept = $back\nif $how == 1 { .Err(.Full($kept)) } else { .Err(.Disconnected($kept)) }\n}"
+            }
+            let text = "{\nlet $slot = $put(${sent.s}).at\n$body\n$outcome\n}"
             .Some(Out { pre: "${end.pre}${sent.pre}", s: text, p: ATOM })
         }
         "recv" | "try_recv" | "recv_timeout" => {
@@ -31,10 +41,16 @@ pub fn World.call_channel(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, 
             let (slot, why, answer) = (c.fresh("slot"), c.fresh("why"), c.fresh("received"))
             let got = w.message(mut c, value, slot)
             let receive = c.rt(w, "channel_${last_name(path)}")
-            let arms = if wait.len() == 0 && last_name(path) == "recv" { ".Some($slot) => .Ok($got),\n.None => .Err(${c.rt(w, "RecvError")} {}),\n" } else { ".Ok($slot) => .Ok($got),\n.Err($why) => .Err($why),\n" }
+            let arms = if wait.len() == 0 && last_name(path) == "recv" { ".Some($slot) => .Ok($got),\n.None => .Err(${c.rt(w, "${errors}RecvError")} {}),\n" } else { ".Ok($slot) => .Ok($got),\n.Err($why) => .Err(${if beam { "${c.rt(w, "beam_${last_name(path)}")}($why)" } else { why.clone() }}),\n" }
             .Some(Out { pre: end.pre.clone(), s: "{\nlet $answer: ${w.ty(mut c, ty)} = match $receive(${end.s}$wait) {\n$arms}\n$answer\n}", p: ATOM })
         }
-        _ => .None,
+        "len" | "is_empty" | "is_full" => {
+            if args.len() != 1 || !is_end(b.exprs[args[0]].ty.peel().name) { return .Some(c.problem("call to $path")) }
+            let end = w.value(b, mut c, args[0], false)
+            let of = std.text.lower(system_type(b.exprs[args[0]].ty.peel().name))
+            .Some(Out { pre: end.pre.clone(), s: "${c.rt(w, "${of}_${last_name(path)}")}(${end.s})", p: ATOM })
+        }
+        _ => .Some(c.problem("call to $path")),
     }
 }
 
