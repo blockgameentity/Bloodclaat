@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <stddef.h>
@@ -121,3 +122,7 @@ uint64_t bc_parallelism(void) {
     }
     return n;
 }
+
+void bc_yield(void) { sched_yield(); }
+/* Without Blood's crash report, which Rust does not write. */
+void bc_abort(void) { signal(SIGABRT, SIG_DFL); abort(); }
