@@ -3,7 +3,8 @@
 /// place in between, so anything that might is refused.
 namespace bloodclaat.emit
 
-/// Whether `p` takes fields of a variant by `ref mut`, and no field apart any further.
+/// Whether `p` takes fields of a variant by `ref mut`, and takes apart no field but a variant that
+/// does the same.
 pub fn borrows_payload(p: bloodclaat.thir.Pat) -> bool {
     match p.kind {
         .Deref { sub } => borrows_payload(sub[0]),
@@ -13,7 +14,7 @@ pub fn borrows_payload(p: bloodclaat.thir.Pat) -> bool {
                 match q.kind {
                     .Wild => {}
                     .Bind { by_ref, mutable, sub, .. } if sub.len() == 0 => if by_ref && mutable { lent = true },
-                    _ => return false,
+                    _ => if borrows_payload(q) { lent = true } else { return false },
                 }
             }
             lent
@@ -26,23 +27,40 @@ pub fn borrows_payload(p: bloodclaat.thir.Pat) -> bool {
 /// the arm sits in the source.
 pub fn World.write_back(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, p: bloodclaat.thir.Pat, arm: bloodclaat.thir.Loc) -> (str, str) {
     if p.kind is .Deref { sub } { return w.write_back(b, mut c, on, sub[0], arm) }
-    let .Variant { path, index, subs, fields } = p.kind else { return (c.problem("`ref mut` binding").s, "") }
+    if !(p.kind is .Variant { .. }) { return (c.problem("`ref mut` binding").s, "") }
     if !is_place(b, on) || escapes(w, b, c, on, arm) { return (c.problem("`ref mut` binding into an enum").s, "") }
     let pre = ""
     let place = w.frozen(b, mut c, place_of(b, on), mut pre)
     if pre.len() > 0 { return (c.problem("`ref mut` binding behind a changing index").s, "") }
+    let lines = ""
+    let .Some((found, stored)) = w.copied_payload(mut c, p, mut lines) else { return (c.problem("`ref mut` binding").s, "") }
+    let pattern = w.pat(mut c, found)
+    let back = w.pat(mut c, stored)
+    (pattern, "${lines}defer { $place = $back }\n")
+}
+
+/// The variant pattern `p` twice over: binding every field to a fresh name, and naming the owned
+/// copies that are stored back, which `lines` makes. A variant within it is taken apart alike.
+priv fn World.copied_payload(w: World, mut c: Cx, p: bloodclaat.thir.Pat, mut lines: str) -> Option<(bloodclaat.thir.Pat, bloodclaat.thir.Pat)> {
+    if p.kind is .Deref { sub } { return w.copied_payload(mut c, sub[0], mut lines) }
+    let .Variant { path, index, subs, fields } = p.kind else { return .None }
     let whole = variant_fields(w, path, index)
-    if whole == 0 { return (c.problem("`ref mut` binding").s, "") }
+    if whole == 0 { return .None }
     let found: Vec<bloodclaat.thir.Pat> = []
     let stored: Vec<bloodclaat.thir.Pat> = []
     let all: Vec<u64> = []
-    let lines = ""
     for k in 0..whole {
         all.push(k)
         let at = subs.len()
         for i in 0..subs.len() { if fields[i] == k { at = i } }
-        let part = c.fresh("found")
         let sub = if at < subs.len() { subs[at].clone() } else { unnamed() }
+        if borrows_payload(sub) {
+            let (inner, back) = w.copied_payload(mut c, sub, mut lines) ?? return .None
+            found.push(inner)
+            stored.push(back)
+            continue
+        }
+        let part = c.fresh("found")
         found.push(named(sub, part))
         // What is stored back is an owned copy of each field, bound by the pattern or not.
         if sub.kind is .Bind { name, id, .. } {
@@ -56,9 +74,10 @@ pub fn World.write_back(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, p
             stored.push(named(sub, own))
         }
     }
-    let pattern = w.variant_pat(mut c, path, index, found, all.clone())
-    let back = w.variant_pat(mut c, path, index, stored, all)
-    (pattern, "${lines}defer { $place = $back }\n")
+    let ty = p.ty.peel().to_owned()
+    let taken: bloodclaat.thir.PatKind = .Variant { path: path.clone(), index, subs: found, fields: all.clone() }
+    let given: bloodclaat.thir.PatKind = .Variant { path: path.clone(), index, subs: stored, fields: all }
+    .Some((bloodclaat.thir.Pat { kind: taken, ty: ty.clone(), loc: bloodclaat.thir.no_loc() }, bloodclaat.thir.Pat { kind: given, ty, loc: bloodclaat.thir.no_loc() }))
 }
 
 /// How many fields variant `index` of `path` has.
@@ -83,18 +102,32 @@ pub fn escapes(w: World, b: bloodclaat.thir.Body, c: Cx, on: u64, arm: bloodclaa
     let root = root_name(b, c, on)
     if root.len() == 0 { return true }
     let apart = elsewhere(b, on, arm)
+    let passed = packed(b)
     for i in 0..b.exprs.len() {
         let x: view bloodclaat.thir.Expr = b.exprs[i]
         if !within(x.loc, arm) { continue }
         let bad = match x.kind {
             .Var { id } => c.names.lookup(id) is .Some(n) && first_word(n) == root && !apart.contains(i),
             .Return { value } | .Break { value, .. } => value != bloodclaat.thir.NONE && lends(b.exprs[value].ty),
-            .Adt { .. } | .Tuple { .. } | .Block { .. } | .Match { .. } | .If { .. } => lends(x.ty),
+            .Tuple { .. } => lends(x.ty) && !passed.contains(i),
+            .Adt { .. } | .Block { .. } | .Match { .. } | .If { .. } => lends(x.ty),
             _ => false,
         }
         if bad { return true }
     }
     false
+}
+
+/// The argument tuples of calls of closures that answer nothing borrowed: what is in one is lent
+/// for the call only.
+priv fn packed(b: bloodclaat.thir.Body) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for x in b.exprs {
+        if x.kind is .Call { path, args, .. } && short(path) is "core::ops::function::Fn::call" | "core::ops::function::FnMut::call_mut" | "core::ops::function::FnOnce::call_once" && args.len() == 2 && !lends(x.ty) {
+            let _ = out.insert(strip(b, args[1]))
+        }
+    }
+    out
 }
 
 /// The mentions in `arm` that go on into a field the place `on` is not part of.
