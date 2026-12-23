@@ -1,0 +1,133 @@
+/// Which trait methods of the program may need effects, guessed before anything is translated.
+///
+/// Blood's traits are pure, so a method that needs effects leaves its trait (`effectful.blood`), and a
+/// call on a type parameter reaches it only from a copy for the type. Copies are chosen before the
+/// effects are known, so this reads every body first and errs to the safe side: a copy too many
+/// translates the same, and a method it misses stays the gap it was.
+namespace bloodclaat.emit
+
+/// Beside the signatures of a method (`cellful`): std paths the emitter gives a `needs` for: cells and slabs, raw memory, the system, the C library.
+/// What it misses `translate` names at the end, so that it can be added here.
+const EFFECTS: [str; 19] = [
+    "::cell::", "::rc::", "::sync::", "::fs::", "::io::", "::env::", "::time::", "::thread::", "::process::", "::net::",
+    "::os::", "::ptr::", "::alloc::alloc", "::intrinsics::", "::f32::", "::f64::", "{extern#", "::arch::", "::panic::",
+]
+
+/// What one body says by itself.
+pub struct Fact {
+    pub path: str
+    pub loud: bool
+    pub calls: Vec<str>
+}
+
+/// The facts of every body of one crate.
+pub fn facts(d: bloodclaat.thir.Dump) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    for path in d.order {
+        let span = d.bodies.lookup(path) ?? continue
+        let fact = Fact { path: path.clone(), loud: false, calls: [] }
+        let seen: Set<str> = Set.new()
+        let body: str = d.text[span.from..span.to].clone()
+        for line in std.text.split_views(body, "\n") {
+            let at = 0u64
+            while at < line.len() && line.byte(at) == ' ' { at += 1 }
+            let s: view str = line[at..]
+            if s.starts_with("DefId(") {
+                // The callee of a `FnDef`.
+                let called = bloodclaat.thir.def_path(s.to_owned())
+                if seen.insert(called.clone()) {
+                    if is_effect(called) { fact.loud = true }
+                    fact.calls.push(called)
+                }
+            } else if s.starts_with("kind: StaticRef") || s.starts_with("kind: InlineAsm") || s.starts_with("kind: RawBorrow") {
+                fact.loud = true
+            } else if s.starts_with("ty: *const ") || s.starts_with("ty: *mut ") {
+                fact.loud = true
+            }
+        }
+        out.push(fact)
+    }
+    out
+}
+
+priv fn is_effect(path: str) -> bool {
+    if path.contains("{extern#") { return true }
+    if !(path.starts_with("core::") || path.starts_with("alloc::") || path.starts_with("std::")) { return false }
+    EFFECTS.any { e => path.contains(e) }
+}
+
+/// The `Trait::method` of the program that may need effects: some implementation of it, or its
+/// default body, reaches one directly, through a call, or through such a method.
+pub fn World.loud_methods(w: World, move all: Vec<Fact>, fn_body: Map<u64, str>) -> Set<str> {
+    let at: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    let calls: Vec<Vec<str>> = []
+    let loud: Vec<bool> = []
+    for f in all { note(mut at, mut names, mut calls, mut loud, f.path, f.loud, f.calls) }
+    // What a closure does its function does.
+    for f in all {
+        let cut = f.path.rfind("::{closure") ?? continue
+        note(mut at, mut names, mut calls, mut loud, f.path[..cut].clone(), false, [f.path.clone()])
+    }
+    // A trait's method does what any of its implementations does.
+    let methods: Vec<str> = []
+    fn_body.for_each { n, path =>
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        if w.trait_at(f.of_trait).is_some() {
+            let method = "${f.of_trait}::${f.name}"
+            methods.push(method.clone())
+            note(mut at, mut names, mut calls, mut loud, method, w.cellful(f), [path.clone()])
+        }
+    }
+    let callers: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(names.len(), [])
+    for i in 0..names.len() {
+        for c in calls[i] {
+            // A call of a trait's method by whatever path reaches it.
+            let key: str = match w.trait_item(c) {
+                .Some((t, name)) => "${w.krate.traits[t].path}::$name",
+                .None => c.clone(),
+            }
+            if at.lookup(key) is .Some(j) { callers[j].push(i) }
+        }
+    }
+    let work: Vec<u64> = []
+    for i in 0..names.len() { if loud[i] { work.push(i) } }
+    while work.len() > 0 {
+        let i = work.pop() ?? break
+        for n in 0..callers[i].len() {
+            let j = callers[i][n]
+            if !loud[j] {
+                loud[j] = true
+                work.push(j)
+            }
+        }
+    }
+    let out: Set<str> = Set.new()
+    for m in methods { if at.lookup(m) is .Some(i) && loud[i] { let _ = out.insert(m.clone()) } }
+    out
+}
+
+/// Whether the signature of `f` names a type that the emitter needs services for, however little
+/// its body says: cloning or reading one counts on a handle.
+priv fn World.cellful(w: World, f: bloodclaat.krate.FnDef) -> bool {
+    let types = f.params.clone()
+    types.push(f.output.clone())
+    types.push(f.on.clone())
+    types.any { t =>
+        let on = t.peel().clone()
+        on.kind == .Ptr || w.holds_handle(on.clone(), mut Set.new()) || w.holds_interior(on, mut Set.new())
+    }
+}
+
+/// Adds what is known of the body or method `name`.
+priv fn note(mut at: Map<str, u64>, mut names: Vec<str>, mut calls: Vec<Vec<str>>, mut loud: Vec<bool>, name: str, is_loud: bool, more: Vec<str>) {
+    let i = at.lookup(name) ?? {
+        at.insert(name.clone(), names.len())
+        names.push(name.clone())
+        calls.push([])
+        loud.push(false)
+        names.len() - 1
+    }
+    if is_loud { loud[i] = true }
+    for c in more { calls[i].push(c.clone()) }
+}

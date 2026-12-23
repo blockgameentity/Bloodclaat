@@ -395,10 +395,16 @@ takes, over an enum other than `Option`, that is a gap: Blood lends what such an
 
 A method that needs effects is left out too, since Blood keeps traits pure (`emit/effectful.blood`): when
 any implementation needs a service, each type has the method as a plain `Type.method` with `needs`, a call
-on a known type goes there and a call on `dyn` to `DynTrait.method`. A call on a type parameter is a gap.
-Which methods move shows only with the whole call graph, so calls and methods are written both ways.
-Copying the caller for its types (as for `std::io` below) would answer that call, but which methods need effects is known only when
-every crate is translated, after the copies are chosen; translating a second time would take too much of the time a run is given.
+on a known type goes there and a call on `dyn` to `DynTrait.method`. Which methods move shows only with
+the whole call graph, so calls and methods are written both ways.
+
+A call on a type parameter reaches a moved method only from a copy of the caller for its types (as for
+`std::io` below), and copies are chosen before the effects are known. So they are estimated first
+(`emit/estimate.blood`): one pass over every body marks what reaches a std path or an expression the emitter
+answers with a `needs`, or a trait method that some implementation of is marked, to a fixed point. A generic
+caller of a marked method is copied for its types; where no implementation is marked nothing is copied. A copy
+too many translates the same. A method the estimate missed stays a gap, never a wrong answer, and
+`translate` names those, so that the table of paths can be mended.
 
 `Default` is a trait of Blood's too, and needs no second trait: one that needs effects, written by hand or derived for a struct
 that holds a lock, is the plain function `Type.default`, which a call spells the same way (`tests/cases/default_effects.rs`). A
