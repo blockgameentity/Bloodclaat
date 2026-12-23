@@ -3,11 +3,21 @@
 /// place in between, so anything that might is refused.
 namespace bloodclaat.emit
 
-/// Whether `p` takes the only field of a variant by `ref mut`.
+/// Whether `p` takes fields of a variant by `ref mut`, and no field apart any further.
 pub fn borrows_payload(p: bloodclaat.thir.Pat) -> bool {
     match p.kind {
         .Deref { sub } => borrows_payload(sub[0]),
-        .Variant { subs, .. } => subs.len() == 1 && subs[0].kind is .Bind { by_ref, mutable, sub, .. } && by_ref && mutable && sub.len() == 0,
+        .Variant { subs, .. } => {
+            let lent = false
+            for q in subs {
+                match q.kind {
+                    .Wild => {}
+                    .Bind { by_ref, mutable, sub, .. } if sub.len() == 0 => if by_ref && mutable { lent = true },
+                    _ => return false,
+                }
+            }
+            lent
+        }
         _ => false,
     }
 }
@@ -17,19 +27,50 @@ pub fn borrows_payload(p: bloodclaat.thir.Pat) -> bool {
 pub fn World.write_back(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, p: bloodclaat.thir.Pat, arm: bloodclaat.thir.Loc) -> (str, str) {
     if p.kind is .Deref { sub } { return w.write_back(b, mut c, on, sub[0], arm) }
     let .Variant { path, index, subs, fields } = p.kind else { return (c.problem("`ref mut` binding").s, "") }
-    let .Bind { name, id, .. } = subs[0].kind else { return (c.problem("`ref mut` binding").s, "") }
     if !is_place(b, on) || escapes(w, b, c, on, arm) { return (c.problem("`ref mut` binding into an enum").s, "") }
     let pre = ""
     let place = w.frozen(b, mut c, place_of(b, on), mut pre)
     if pre.len() > 0 { return (c.problem("`ref mut` binding behind a changing index").s, "") }
-    let ty: view bloodclaat.thir.Ty = subs[0].ty.peel()
-    let found = c.fresh("found")
-    let pattern = w.variant_pat(mut c, path, index, [named(subs[0], found)], fields.clone())
-    let own = c.declare(id, name, subs[0].ty)
-    let stored = w.variant_pat(mut c, path, index, [named(subs[0], own)], fields.clone())
-    let copy = if w.copies(ty) { found } else { "$found.clone()" }
-    (pattern, "let $own = $copy\ndefer { $place = $stored }\n")
+    let whole = variant_fields(w, path, index)
+    if whole == 0 { return (c.problem("`ref mut` binding").s, "") }
+    let found: Vec<bloodclaat.thir.Pat> = []
+    let stored: Vec<bloodclaat.thir.Pat> = []
+    let all: Vec<u64> = []
+    let lines = ""
+    for k in 0..whole {
+        all.push(k)
+        let at = subs.len()
+        for i in 0..subs.len() { if fields[i] == k { at = i } }
+        let part = c.fresh("found")
+        let sub = if at < subs.len() { subs[at].clone() } else { unnamed() }
+        found.push(named(sub, part))
+        // What is stored back is an owned copy of each field, bound by the pattern or not.
+        if sub.kind is .Bind { name, id, .. } {
+            let own = c.declare(id, name, sub.ty)
+            let ty: view bloodclaat.thir.Ty = sub.ty.peel()
+            lines.push("let $own = ${if w.copies(ty) { part.clone() } else { "$part.clone()" }}\n")
+            stored.push(named(sub, own))
+        } else {
+            let own = c.fresh("kept")
+            lines.push("let $own = $part.clone()\n")
+            stored.push(named(sub, own))
+        }
+    }
+    let pattern = w.variant_pat(mut c, path, index, found, all.clone())
+    let back = w.variant_pat(mut c, path, index, stored, all)
+    (pattern, "${lines}defer { $place = $back }\n")
 }
+
+/// How many fields variant `index` of `path` has.
+priv fn variant_fields(w: World, path: str, index: u64) -> u64 {
+    if path is "std::Option" | "std::Result" { return 1 }
+    let t = w.type_def(path)
+    if t == bloodclaat.thir.NONE || index >= w.krate.types[t].variants.len() { return 0 }
+    w.krate.types[t].variants[index].fields.len()
+}
+
+/// Stands for a field the pattern leaves out.
+priv fn unnamed() -> bloodclaat.thir.Pat { bloodclaat.thir.Pat { kind: .Wild, ty: bloodclaat.thir.Ty { kind: .Other }, loc: bloodclaat.thir.no_loc() } }
 
 /// `p` as a plain binding that is spelled `name`.
 priv fn named(p: bloodclaat.thir.Pat, name: str) -> bloodclaat.thir.Pat {
