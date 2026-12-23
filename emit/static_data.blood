@@ -1,0 +1,209 @@
+/// Immutable statics that hold lists, and statics that name each other in a circle. A list behind a
+/// `&'static` is held by value (`hold_by_value`). Where a reference leads back to the type that holds
+/// it, the field holds the function that makes the value, so that no value holds itself.
+namespace bloodclaat.emit
+
+/// The second name of a made static, by which circles go: Blood does not link a function that holds
+/// itself as a value, and does link two that hold each other.
+const AGAIN: str = "_again"
+
+/// The function behind the second name of static `name` of type `ty`.
+pub fn again(name: str, ty: str) -> str { "\npub fn $name$AGAIN() -> $ty { $name() }" }
+
+/// What a lasting reference in a field of type `t` leads to, through `Option`, a list and references.
+priv fn referred(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    if t.args.len() == 1 && (t.kind == .Ref || t.kind == .Slice || t.is_std("Option")) { referred(t.args[0]) } else { t.clone() }
+}
+
+/// Whether a value of `t` can hold, or refer to, one of the `goals`.
+priv fn Program.leads_to(p: Program, t: bloodclaat.thir.Ty, goals: Set<str>, mut seen: Set<u64>) -> bool {
+    for a in t.args { if p.leads_to(a, goals, mut seen) { return true } }
+    if t.kind != .Adt { return false }
+    if goals.contains(t.name) { return true }
+    let .Some(i) = p.krate.type_at.lookup(t.name) else { return false }
+    if !seen.insert(i) { return false }
+    for v in p.krate.types[i].variants { for f in v.fields { if p.leads_to(f.ty, goals, mut seen) { return true } } }
+    false
+}
+
+/// Finds the fields that have to hold a function: a lasting reference to a type that has statics and
+/// leads back to the struct.
+pub fn Program.tie_statics(mut p: Program) {
+    let with_statics: Set<str> = Set.new()
+    for k in p.krate.consts { if k.is_static && !k.mutable && k.ty.kind == .Adt { let _ = with_statics.insert(k.ty.name.clone()) } }
+    for i in 0..p.krate.types.len() {
+        let d: view bloodclaat.krate.TypeDef = p.krate.types[i]
+        if d.is_enum || !p.by_value.contains(d.path) { continue }
+        let owner: Set<str> = Set.new()
+        let _ = owner.insert(d.path.clone())
+        for n in 0..d.variants[0].fields.len() {
+            let f: view bloodclaat.krate.Field = d.variants[0].fields[n]
+            if !f.lasting { continue }
+            let to = referred(f.ty)
+            if to.kind != .Adt || !with_statics.contains(to.name) { continue }
+            let seen: Set<u64> = Set.new()
+            if p.leads_to(to, owner, mut seen) {
+                let _ = p.cut.insert("${d.path}.$n")
+                let _ = p.cycled.insert(to.name.clone())
+            }
+        }
+    }
+}
+
+/// Whether field `n` of struct `i` holds a function that makes what Rust refers to.
+pub fn World.cut_field(w: World, i: u64, n: u64) -> bool { w.cut.contains("${w.krate.types[i].path}.$n") }
+
+pub fn World.has_cut(w: World, i: u64) -> bool {
+    if w.krate.types[i].is_enum || w.krate.types[i].variants.len() == 0 { return false }
+    for n in 0..w.krate.types[i].variants[0].fields.len() { if w.cut_field(i, n) { return true } }
+    false
+}
+
+/// Whether nothing a `t` holds or refers to can change, however deep, and none of it is a pointer,
+/// which C may read by address.
+pub fn World.unchanging(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> bool {
+    // Such a pointer is to C data, which this value does not change.
+    if t.kind == .Ptr { return t.args.len() == 1 && w.c_read.contains(t.args[0].name) }
+    if atomic_of(t).len() > 0 { return false }
+    for name in ["Cell", "RefCell", "OnceCell", "LazyCell", "UnsafeCell", "Mutex", "RwLock", "Once", "OnceLock", "LazyLock", "Condvar", "Barrier"] {
+        if t.is_std(name) { return false }
+    }
+    for a in t.args { if !w.unchanging(a, mut seen) { return false } }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !seen.insert(i) { return true }
+    for v in w.krate.types[i].variants { for f in v.fields { if !w.unchanging(f.ty, mut seen) { return false } } }
+    true
+}
+
+priv fn World.reaches_circle(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> bool {
+    for a in t.args { if w.reaches_circle(a, mut seen) { return true } }
+    if t.kind != .Adt { return false }
+    if w.cycled.contains(t.name) { return true }
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE || !seen.insert(i) { return false }
+    for v in w.krate.types[i].variants { for f in v.fields { if w.reaches_circle(f.ty, mut seen) { return true } } }
+    false
+}
+
+/// Whether the static at `path` is written as the function that makes it: one of those a circle of
+/// statics goes through, or one that leads to them.
+pub fn World.made_static(w: World, path: str) -> bool {
+    let .Some(i) = w.const_at.lookup(path) else { return false }
+    let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+    if !k.is_static || k.mutable { return false }
+    let seen: Set<u64> = Set.new()
+    let through: Set<u64> = Set.new()
+    w.unchanging(k.ty, mut seen) && w.reaches_circle(k.ty, mut through)
+}
+
+/// The type of a cut field, declared as `t`.
+pub fn World.cut_type(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> str {
+    let maker = "fn() -> ${w.ty(mut c, referred(t))}"
+    if t.is_std("Option") { return "Option<$maker>" }
+    if t.peel().kind == .Slice { return "Vec<$maker>" }
+    maker
+}
+
+/// What Rust reads from a cut field declared as `t`, whose Blood value is `value`.
+pub fn World.made(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str) -> str {
+    if t.is_std("Option") { return "${c.rt(w, "made")}($value)" }
+    if t.peel().kind == .Slice { return "${c.rt(w, "made_all")}($value)" }
+    "($value)()"
+}
+
+/// The functions for a cut field's value, written as Rust writes the references: names of statics,
+/// in a list or an `Option`.
+pub fn World.makers_of(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Option<str> {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Borrow { of, .. } => w.makers_of(b, mut c, of),
+        .Deref { of } => w.makers_of(b, mut c, of),
+        .Coerce { of, .. } => w.makers_of(b, mut c, of),
+        .Static { path } => {
+            if !w.made_static(path) { return .None }
+            let .Some(i) = w.const_at.lookup(path) else { return .None }
+            let d: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+            c.called(d.module, w.const_name(d))
+            .Some(w.spell(mut c, d.module, "${w.const_name(d)}$AGAIN"))
+        }
+        .Array { items } => {
+            let parts: Vec<str> = []
+            for item in items {
+                let .Some(one) = w.makers_of(b, mut c, item) else { return .None }
+                parts.push(one)
+            }
+            .Some("[${std.text.join(parts, ", ")}]")
+        }
+        .Adt { path, variant, fields, .. } => {
+            if path != "std::Option" { return .None }
+            if variant == 0 { return .Some(".None") }
+            let .Some(one) = w.makers_of(b, mut c, fields[0].value) else { return .None }
+            .Some(".Some($one)")
+        }
+        _ => .None,
+    }
+}
+
+/// A reference for good to a `repr(C)` struct of pointers, as `&'static wl_interface`, is what C
+/// keeps: Rust only takes its address or reads it, so it is a raw pointer to the translation.
+pub fn Program.find_c_read(mut p: Program) {
+    for i in 0..p.krate.types.len() {
+        let d: view bloodclaat.krate.TypeDef = p.krate.types[i]
+        if d.is_enum { continue }
+        for f in d.variants[0].fields {
+            let to = referred(f.ty)
+            if !f.lasting || to.kind != .Adt { continue }
+            let .Some(j) = p.krate.type_at.lookup(to.name) else { continue }
+            let of: view bloodclaat.krate.TypeDef = p.krate.types[j]
+            if of.is_enum || of.repr.kind != "c" || of.generics.len() > 0 { continue }
+            for g in of.variants[0].fields { if g.ty.kind == .Ptr { let _ = p.c_read.insert(to.name.clone()) } }
+        }
+    }
+    if p.c_read.len() == 0 { return }
+    for i in 0..p.krate.types.len() {
+        for v in 0..p.krate.types[i].variants.len() {
+            for f in 0..p.krate.types[i].variants[v].fields.len() { as_pointers(mut p.krate.types[i].variants[v].fields[f].ty, p.c_read) }
+        }
+    }
+    for i in 0..p.krate.fns.len() {
+        for n in 0..p.krate.fns[i].params.len() { as_pointers(mut p.krate.fns[i].params[n], p.c_read) }
+        as_pointers(mut p.krate.fns[i].output, p.c_read)
+    }
+}
+
+/// Makes each reference in `t` to one of `c_read` a raw pointer.
+pub fn as_pointers(mut t: bloodclaat.thir.Ty, c_read: Set<str>) {
+    for i in 0..t.args.len() { as_pointers(mut t.args[i], c_read) }
+    if (t.kind == .Ref || t.kind == .RefMut) && t.args.len() == 1 && t.args[0].kind == .Adt && c_read.contains(t.args[0].name) {
+        t.kind = .Ptr
+        t.name = "const"
+    }
+}
+
+/// Whether field `n` of struct `i` holds the number of a C table, `Option` of one.
+pub fn World.numbered_field(w: World, i: u64, n: u64) -> bool {
+    let f: view bloodclaat.krate.Field = w.krate.types[i].variants[0].fields[n]
+    f.lasting && f.ty.is_std("Option") && f.ty.args.len() == 1 && f.ty.args[0].kind == .Ptr && f.ty.args[0].args.len() == 1 && w.c_read.contains(f.ty.args[0].args[0].name)
+}
+
+/// The number of the table `e` refers to, written as Rust writes it: `Some(&TABLE)` or `None`. A
+/// number, not the address: a value in a circle of statics may not call C.
+pub fn World.number_of_table(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<str> {
+    let at = strip(b, e)
+    let .Adt { path, variant, fields, .. } = b.exprs[at].kind else { return .None }
+    if path != "std::Option" { return .None }
+    if variant == 0 { return .Some(".None") }
+    let table = w.pointed_table(b, fields[0].value) ?? return .None
+    let .Some(t) = w.tables.lookup(table) else { return .None }
+    .Some(".Some(${t.at})")
+}
+
+/// The pointer to the table whose number, or none, is `value`.
+pub fn World.table_of_number(w: World, mut c: Cx, value: str) -> str {
+    let shim = w.shim_name("table_numbered")
+    // The function itself is written with the tables.
+    let code = "extern uint64_t ${shim}_in(uint64_t);\nuint64_t $shim(uint64_t n) { return ${shim}_in(n); }\n"
+    let call = w.shim(mut c, shim, ["n: u64"], "u64", code)
+    let at = c.fresh("table")
+    "{\nlet $at: Option<${c.rt(w, "Ptr")}> = match $value {\n.Some(n) => .Some(${c.rt(w, "Ptr")} { addr: $call(n) }),\n.None => .None,\n}\n$at\n}"
+}
