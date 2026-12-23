@@ -172,6 +172,10 @@ locks what it already holds waits for ever, as in Rust. A `RwLock` is read as `R
 written as a `Mutex` is taken, waiting likewise. A lock that one value owns is released, and its value dropped, only where
 the value has drop work; a derived `Default` of what holds one is a reported gap.
 
+A `Condvar` is a slot holding who waits, each by a ticket drawn while the lock is still held. `wait` lets
+the lock go, pauses until the ticket is woken and takes the lock again. Nothing else wakes a waiter, which
+std allows and `parking_lot` promises, and `notify_one` wakes the longest waiting.
+
 A `Weak` of a cell counts apart, and the slot is free once neither count holds it. A value that itself holds
 a `Cell` or an atomic is never copied out of its slot, since the copy would lose what is written to it: a
 `Mutex` of one works, its value taken and put back, and `RefCell::borrow` of one is a reported gap. So are
