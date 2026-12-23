@@ -1,0 +1,869 @@
+/// `Drop`. Blood runs nothing when a value dies, so this rewrites a typed body to say where each
+/// one does: at the end of its block, before `return`, `break` and `continue`, and on reassignment.
+/// What the rewrite cannot place exactly replaces the whole body with a gap.
+namespace bloodclaat.emit
+
+priv fn World.has_drop(w: World, i: u64) -> bool { w.droppers.contains(w.krate.types[i].path) }
+
+/// Whether the end of a value of `t` runs any `Drop` implementation.
+pub fn World.needs_drop(w: World, t: bloodclaat.thir.Ty) -> bool {
+    if w.droppers.len() == 0 { return false }
+    let seen: Set<str> = Set.new()
+    w.droppy(t, mut seen)
+}
+
+priv fn World.droppy(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    if !(t.kind is .Adt | .Array | .Tuple) { return false }
+    for a in t.args { if w.droppy(a, mut seen) { return true } }
+    if t.kind != .Adt { return false }
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE || !seen.insert(w.krate.types[i].path.clone()) { return false }
+    if w.has_drop(i) { return true }
+    for v in w.krate.types[i].variants { for f in v.fields { if w.droppy(f.ty, mut seen) { return true } } }
+    false
+}
+
+/// Lines that drop the value of type `t` held at `place`, taking it.
+pub fn World.dispose(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> str {
+    if t.kind == .Array || t.is_std("Vec") {
+        let item = c.fresh("item")
+        return "for $item in move $place {\n${w.dispose(mut c, t.args[0], item)}}\n"
+    }
+    if t.kind == .Tuple {
+        let names: Vec<str> = []
+        let rest = ""
+        for a in t.args {
+            let name = if w.needs_drop(a) { c.fresh("part") } else { "_" }
+            if name != "_" { rest.push(w.dispose(mut c, a, name)) }
+            names.push(name)
+        }
+        return "let (${std.text.join(names, ", ")}) = move $place\n$rest"
+    }
+    if t.is_std("Option") || t.is_std("Result") {
+        let heads: Vec<str> = if t.is_std("Option") { [".Some"] } else { [".Ok", ".Err"] }
+        let out = "match move $place {\n"
+        for i in 0..heads.len() {
+            if !w.needs_drop(t.args[i]) {
+                out.push("${heads[i]}(_) => {},\n")
+                continue
+            }
+            let held = c.fresh("held")
+            out.push("${heads[i]}($held) => {\n${w.dispose(mut c, t.args[i], held)}},\n")
+        }
+        if t.is_std("Option") { out.push(".None => {},\n") }
+        return "$out}\n"
+    }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE { return c.problem("dropping ${t.name}").s }
+    if w.krate.types[i].generics.len() > 0 { return c.problem("dropping a generic ").s }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let name = "${d.name}.dispose"
+    c.called(d.module, name)
+    "${w.spell(mut c, d.module, name)}(move $place)\n"
+}
+
+/// The function that drops a value of type `i`: its `Drop::drop`, then its fields in order.
+pub fn World.glue(w: World, i: u64, mut out: Output, mut uses: Set<str>) -> str {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let name = "${d.name}.dispose"
+    let c = Cx.new(d.module, name)
+    let body = "let value = move this\n"
+    if w.has_drop(i) {
+        c.called(d.module, "${d.name}.drop")
+        body.push("value.drop()\n")
+    }
+    if !d.is_enum {
+        let v: view bloodclaat.krate.Variant = d.variants[0]
+        for n in 0..v.fields.len() { if w.needs_drop(v.fields[n].ty) { body.push(w.dispose(mut c, v.fields[n].ty, "value.${field_name(v, n)}")) } }
+    } else {
+        let arms = ""
+        let idle = false
+        for v in d.variants {
+            let binds: Vec<str> = []
+            let lines = ""
+            for n in 0..v.fields.len() {
+                let droppy = w.needs_drop(v.fields[n].ty)
+                let held = if droppy { c.fresh("held") } else { "_" }
+                if droppy { lines.push(w.dispose(mut c, v.fields[n].ty, held)) }
+                if v.shape != .Named { binds.push(held) } else if droppy { binds.push("${ident(v.fields[n].name)}: $held") }
+            }
+            if lines.len() == 0 {
+                idle = true
+                continue
+            }
+            let head = if v.shape == .Named { "{ ${std.text.join(binds, ", ")}, .. }" } else { "(${std.text.join(binds, ", ")})" }
+            arms.push(".${v.name}${if v.shape == .Named { " " } else { "" }}$head => {\n$lines},\n")
+        }
+        if arms.len() > 0 { body.push("match move value {\n$arms${if idle { "_ => {},\n" } else { "" }}}\n") }
+    }
+    for u in c.uses.items_view() { uses.insert(u.clone()) }
+    for p in c.problems { out.problems.push(p.clone()) }
+    out.effects.insert("${d.module}::$name", c.effect.clone())
+    "\npub fn $name(move this: ${d.name})${slot("${d.module}::$name")} {\n$body}\n"
+}
+
+/// The nodes the rewrite adds, which the source had no spelling for.
+pub fn World.inserted(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Out {
+    match b.exprs[e].kind {
+        .Dispose { of, flag } => {
+            let place = w.expr(b, mut c, of, true).s
+            let lines = w.dispose(mut c, b.exprs[of].ty, place)
+            if flag == bloodclaat.thir.NONE { return bind(lines.trim(), 0) }
+            bind("if ${w.expr(b, mut c, flag, true).s} {\n$lines}", 0)
+        }
+        // A value that may or may not have moved by the end of its scope is copied out, and a flag remembers.
+        .Moved { of, flag } => {
+            let place = w.expr(b, mut c, of, true).s
+            atom("{\n${w.expr(b, mut c, flag, true).s} = false\n$place.clone()\n}")
+        }
+        .Replace { place, with } => {
+            let p = w.expr(b, mut c, place, true)
+            let v = w.value(b, mut c, with, true)
+            Out { pre: "${p.pre}${v.pre}", s: "std.mem.replace(mut ${p.s}, ${v.s})", p: ATOM }
+        }
+        _ => c.problem("control flow"),
+    }
+}
+
+/// `std::mem`.
+pub fn World.call_move(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Out {
+    // Nothing runs when these values end, or the rewrite would have replaced the call.
+    if name is "drop" | "forget" {
+        if is_place(b, args[0]) { return atom("()") }
+        let v = w.expr(b, mut c, args[0], false)
+        return Out { pre: v.pre.clone(), s: "let _ = ${v.s}", p: 0 }
+    }
+    let place = w.expr(b, mut c, args[0], true).flat()
+    if name == "swap" { return atom("std.mem.swap(mut $place, mut ${w.expr(b, mut c, args[1], true).flat()})") }
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    let with = if args.len() > 1 { w.value(b, mut c, args[1], true).flat() } else if on.is_std("Option") { ".None" } else { w.default_of(mut c, on).s }
+    atom("std.mem.replace(mut $place, $with)")
+}
+
+/// A local whose end the rewrite has to place.
+struct Local {
+    id: u64
+    name: str
+    ty: bloodclaat.thir.Ty
+    /// The block and statement that bound it, or `NONE` for a parameter.
+    block: u64
+    stmt: u64
+    /// Bound by a match arm, where there is nowhere to start a flag.
+    in_arm: bool
+    moves: Vec<u64>
+    drops: Vec<u64>
+    revivals: Vec<u64>
+    flagged: bool
+}
+
+/// What has happened to the locals on the way here: missing is owned, 1 moved, 2 moved on some paths.
+struct Flow {
+    gone: Map<u64, u64>
+    dead: bool
+}
+
+struct Scope {
+    locals: Vec<u64>
+    /// The label of the loop whose body this is.
+    loop_of: u64
+    exits: Vec<Flow>
+}
+
+struct Pass {
+    locals: Vec<Local>
+    at: Map<u64, u64>
+    scopes: Vec<Scope>
+    flow: Flow
+    /// Every name the body binds.
+    taken: Set<str>
+    next: u64
+    /// Why the body cannot be rewritten, and where.
+    gap: Option<(str, u64)>
+}
+
+priv fn Flow.fork(f: Flow) -> Flow { Flow { gone: f.gone.clone(), dead: f.dead } }
+
+priv fn Flow.state(f: Flow, id: u64) -> u64 { f.gone.lookup(id) ?? 0 }
+
+/// The state where two paths meet.
+priv fn join(a: Flow, b: Flow) -> Flow {
+    if a.dead { return b.fork() }
+    if b.dead { return a.fork() }
+    let out = Flow { gone: Map.new(), dead: false }
+    for f in [a.fork(), b.fork()] {
+        f.gone.for_each { id, _ => out.gone.insert(id, if a.state(id) == b.state(id) { a.state(id) } else { 2 }) }
+    }
+    out
+}
+
+/// Rewrites `b` so that every value with drop work ends where Rust ends it.
+pub fn World.insert_drops(w: World, mut b: bloodclaat.thir.Body) {
+    if b.is_const || b.exprs.len() == 0 || w.droppers.len() == 0 { return }
+    let root = b.exprs.len() - 1
+    let p = Pass { locals: [], at: Map.new(), scopes: [], flow: Flow { gone: Map.new(), dead: false }, taken: Set.new(), next: 1u64 << 40, gap: .None }
+    for s in b.stmts { if s.kind is .Let { pat, .. } { note_names(pat, mut p.taken) } }
+    for a in b.arms { note_names(a.pat, mut p.taken) }
+    for q in b.params { note_names(q.pat, mut p.taken) }
+    p.scopes.push(Scope { locals: [], loop_of: bloodclaat.thir.NONE, exits: [] })
+    for i in 0..b.params.len() {
+        let ty = b.params[i].ty.clone()
+        if !w.needs_drop(ty) { continue }
+        let pat = b.params[i].pat.clone()
+        if pat.kind is .Bind { name, id, by_ref, .. } && !by_ref {
+            p.track(id, name, ty, bloodclaat.thir.NONE, bloodclaat.thir.NONE, false)
+        } else {
+            p.give_up(root, "a parameter pattern over a value with drop work")
+        }
+    }
+    w.walk(mut b, mut p, root, true)
+    let drops = w.leave(mut b, mut p, 0)
+    w.after(mut b, mut p, root, drops)
+    w.start_flags(mut b, mut p, root)
+    if p.gap is .Some((what, at)) {
+        let x = b.exprs[root].clone()
+        x.kind = .Unknown { name: what.clone() }
+        x.loc = b.exprs[at].loc.clone()
+        b.exprs.push(move x)
+    } else if b.exprs.len() > root + 1 {
+        // A body's last expression is the whole of it.
+        let x = b.exprs[root].clone()
+        b.exprs.push(move x)
+    }
+}
+
+priv fn note_names(p: bloodclaat.thir.Pat, mut into: Set<str>) {
+    match p.kind {
+        .Bind { name, sub, .. } => {
+            into.insert(name.clone())
+            for s in sub { note_names(s, mut into) }
+        }
+        .Variant { subs, .. } | .Leaf { subs, .. } => for s in subs { note_names(s, mut into) },
+        .Or { pats } => for s in pats { note_names(s, mut into) },
+        .Deref { sub } => for s in sub { note_names(s, mut into) },
+        _ => {}
+    }
+}
+
+priv fn Pass.give_up(mut p: Pass, e: u64, what: str) { if p.gap is .None { p.gap = .Some((what.clone(), e)) } }
+
+priv fn Pass.track(mut p: Pass, id: u64, name: str, ty: bloodclaat.thir.Ty, block: u64, stmt: u64, in_arm: bool) {
+    let n = p.locals.len()
+    p.at.insert(id, n)
+    p.locals.push(Local { id, name: name.clone(), ty: ty.clone(), block, stmt, in_arm, moves: [], drops: [], revivals: [], flagged: false })
+    p.scopes[p.scopes.len() - 1].locals.push(n)
+    let _ = p.flow.gone.remove(id)
+}
+
+priv fn Pass.fresh(mut p: Pass) -> u64 {
+    p.next += 1
+    p.next
+}
+
+/// Adds a node of type `ty` and answers its number.
+priv fn push(mut b: bloodclaat.thir.Body, kind: bloodclaat.thir.Kind, ty: bloodclaat.thir.Ty, at: u64) -> u64 {
+    let loc = b.exprs[at].loc.clone()
+    loc.expanded = true
+    loc.line = 0
+    let scope = b.exprs[at].scope
+    b.exprs.push(bloodclaat.thir.Expr { kind: kind.clone(), ty: ty.clone(), scope, loc })
+    b.exprs.len() - 1
+}
+
+priv fn unit() -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Tuple } }
+
+priv fn statement(mut b: bloodclaat.thir.Body, expr: u64) -> u64 {
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr }, loc: bloodclaat.thir.no_loc() })
+    b.stmts.len() - 1
+}
+
+/// `let name = init`, answering the statement and the pattern's local.
+priv fn binding(mut b: bloodclaat.thir.Body, mut p: Pass, base: str, ty: bloodclaat.thir.Ty, init: u64) -> (u64, u64) {
+    let id = p.fresh()
+    let name = p.unused(base)
+    let pat = bloodclaat.thir.Pat { kind: .Bind { name: name.clone(), id, by_ref: false, mutable: true, sub: [] }, ty: ty.clone(), loc: bloodclaat.thir.no_loc() }
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat, init, otherwise: bloodclaat.thir.NONE }, loc: bloodclaat.thir.no_loc() })
+    (b.stmts.len() - 1, id)
+}
+
+/// Makes node `e` the block of `stmts` and `tail`.
+priv fn into_block(mut b: bloodclaat.thir.Body, e: u64, move stmts: Vec<u64>, tail: u64) {
+    b.blocks.push(bloodclaat.thir.Block { stmts, tail, scope: bloodclaat.thir.NONE, labelled: false, loc: bloodclaat.thir.no_loc() })
+    b.exprs[e].kind = .Block { id: b.blocks.len() - 1 }
+}
+
+/// Makes `e` run `drops` after itself, still answering what it answered.
+priv fn World.after(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, drops: Vec<u64>) {
+    let _ = w
+    if drops.len() == 0 { return }
+    let ty = b.exprs[e].ty.clone()
+    let old = b.exprs[e].clone()
+    b.exprs.push(move old)
+    let inner = b.exprs.len() - 1
+    let stmts: Vec<u64> = []
+    let tail = bloodclaat.thir.NONE
+    if ty.is_unit() || ty.kind == .Never {
+        stmts.push(statement(mut b, inner))
+    } else {
+        let (let_at, id) = binding(mut b, mut p, "result", ty, inner)
+        stmts.push(let_at)
+        tail = push(mut b, .Var { id }, ty, e)
+    }
+    for d in drops { stmts.push(d) }
+    into_block(mut b, e, move stmts, tail)
+}
+
+/// A statement dropping local `n`, recorded so that it can be given a flag.
+priv fn drop_of(mut b: bloodclaat.thir.Body, mut p: Pass, n: u64, at: u64) -> u64 {
+    let id = p.locals[n].id
+    let ty = p.locals[n].ty.clone()
+    let of = push(mut b, .Var { id }, ty, at)
+    let e = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), at)
+    p.locals[n].drops.push(e)
+    statement(mut b, e)
+}
+
+/// The drops owed by the scopes from `depth` in, innermost first and each in reverse.
+priv fn World.leave(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, depth: u64) -> Vec<u64> {
+    let _ = w
+    let out: Vec<u64> = []
+    if p.flow.dead { return out }
+    let at = b.exprs.len() - 1
+    let s = p.scopes.len()
+    while s > depth {
+        s -= 1
+        let i = p.scopes[s].locals.len()
+        while i > 0 {
+            i -= 1
+            let n = p.scopes[s].locals[i]
+            let state = p.flow.state(p.locals[n].id)
+            if state == 1 { continue }
+            if state == 2 { p.locals[n].flagged = true }
+            out.push(drop_of(mut b, mut p, n, at))
+        }
+    }
+    out
+}
+
+/// A temporary of `e` that Rust drops at the end of the statement, which nothing here places yet.
+priv fn World.no_temporary(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64) {
+    if !is_place(b, e) && w.needs_drop(b.exprs[e].ty) { p.give_up(e, "a temporary with drop work") }
+}
+
+/// Whether `p` binds, by value, something with drop work.
+priv fn World.takes_drop(w: World, p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Bind { by_ref, .. } => !by_ref && w.needs_drop(p.ty),
+        .Variant { subs, .. } | .Leaf { subs, .. } => {
+            for s in subs { if w.takes_drop(s) { return true } }
+            false
+        }
+        .Or { pats } => {
+            for s in pats { if w.takes_drop(s) { return true } }
+            false
+        }
+        .Deref { sub } => w.takes_drop(sub[0]),
+        _ => false,
+    }
+}
+
+/// Whether matching `p` leaves something with drop work behind in the value.
+priv fn World.leaves(w: World, p: bloodclaat.thir.Pat) -> bool {
+    if !w.needs_drop(p.ty) { return false }
+    match p.kind {
+        .Bind { by_ref, .. } => by_ref,
+        .Deref { sub } => w.leaves(sub[0]),
+        .Or { pats } => {
+            for s in pats { if w.leaves(s) { return true } }
+            false
+        }
+        .Wild => true,
+        .Variant { index, subs, fields, .. } => w.leaves_fields(p.ty, index, subs, fields),
+        .Leaf { subs, fields } => w.leaves_fields(p.ty, 0, subs, fields),
+        _ => false,
+    }
+}
+
+priv fn World.leaves_fields(w: World, ty: bloodclaat.thir.Ty, variant: u64, subs: Vec<bloodclaat.thir.Pat>, fields: Vec<u64>) -> bool {
+    let types: Vec<bloodclaat.thir.Ty> = []
+    let i = if ty.kind == .Adt { w.type_def(ty.name) } else { bloodclaat.thir.NONE }
+    if ty.kind == .Tuple {
+        for a in ty.args { types.push(a.clone()) }
+    } else if ty.is_std("Option") {
+        if variant == 1 { types.push(ty.args[0].clone()) }
+    } else if ty.is_std("Result") {
+        types.push(ty.args[variant].clone())
+    } else if i == bloodclaat.thir.NONE || w.has_drop(i) || variant >= w.krate.types[i].variants.len() {
+        return true
+    } else {
+        for f in w.krate.types[i].variants[variant].fields { types.push(f.ty.clone()) }
+    }
+    for n in 0..types.len() {
+        if !w.needs_drop(types[n]) { continue }
+        let bound = false
+        for k in 0..subs.len() { if fields[k] == n && !w.leaves(subs[k]) { bound = true } }
+        if !bound { return true }
+    }
+    false
+}
+
+/// Starts owning what `pat` binds. A binding that would hide a live local takes another name.
+priv fn World.declare_pat(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, mut pat: bloodclaat.thir.Pat, block: u64, stmt: u64, in_arm: bool) {
+    match pat.kind {
+        .Bind { name, id, by_ref, mutable, sub } => {
+            let own = name.clone()
+            if p.live_name(own) { own = p.unused(name) }
+            if !by_ref && w.needs_drop(pat.ty) {
+                if sub.len() > 0 { p.give_up(b.exprs.len() - 1, "`name @ pattern` over a value with drop work") }
+                p.track(id, own, pat.ty, block, stmt, in_arm)
+            }
+            pat.kind = .Bind { name: own, id, by_ref, mutable, sub: sub.clone() }
+        }
+        .Variant { path, index, subs, fields } => {
+            let parts = subs.clone()
+            for i in 0..parts.len() { w.declare_pat(mut b, mut p, mut parts[i], block, stmt, in_arm) }
+            pat.kind = .Variant { path: path.clone(), index, subs: parts, fields: fields.clone() }
+        }
+        .Leaf { subs, fields } => {
+            let parts = subs.clone()
+            for i in 0..parts.len() { w.declare_pat(mut b, mut p, mut parts[i], block, stmt, in_arm) }
+            pat.kind = .Leaf { subs: parts, fields: fields.clone() }
+        }
+        .Deref { sub } => {
+            let parts = sub.clone()
+            w.declare_pat(mut b, mut p, mut parts[0], block, stmt, in_arm)
+            pat.kind = .Deref { sub: parts }
+        }
+        .Or { .. } => if w.takes_drop(pat) { p.give_up(b.exprs.len() - 1, "an or-pattern binding a value with drop work") },
+        _ => {}
+    }
+}
+
+priv fn Pass.live_name(p: Pass, name: str) -> bool {
+    for s in p.scopes { for n in s.locals { if p.locals[n].name == name { return true } } }
+    false
+}
+
+priv fn Pass.unused(mut p: Pass, base: str) -> str {
+    let name = base.clone()
+    let i: u64 = 1
+    while p.taken.contains(name) {
+        i += 1
+        name = "${base}_$i"
+    }
+    p.taken.insert(name.clone())
+    name
+}
+
+/// Follows `e` in evaluation order. `value` says its result is used up, not just looked at.
+priv fn World.walk(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, value: bool) {
+    if e >= b.exprs.len() || p.gap.is_some() { return }
+    let kind = b.exprs[e].kind.clone()
+    match kind {
+        .Wrap { of } | .Coerce { of, .. } => w.walk(mut b, mut p, of, value),
+        .Var { id } => if value && p.at.lookup(id) is .Some(n) {
+            p.locals[n].moves.push(e)
+            p.flow.gone.insert(id, 1)
+        },
+        .Borrow { of, .. } => {
+            w.no_temporary(mut b, mut p, of)
+            w.walk(mut b, mut p, of, !is_place(b, of))
+        }
+        .Deref { of } => w.walk(mut b, mut p, of, false),
+        .Field { of, .. } => {
+            if value && w.needs_drop(b.exprs[e].ty) { p.give_up(e, "moving a field with drop work out of its value") }
+            w.no_temporary(mut b, mut p, of)
+            w.walk(mut b, mut p, of, false)
+        }
+        .Index { of, at } => {
+            w.no_temporary(mut b, mut p, of)
+            w.walk(mut b, mut p, of, false)
+            w.walk(mut b, mut p, at, true)
+        }
+        .Call { path, targs, args, .. } => if w.fn_at.lookup(path) is .Some(_) {
+            for t in targs { if w.needs_drop(t) { p.give_up(e, "generic code over a value with drop work") } }
+            for a in args { w.walk(mut b, mut p, a, true) }
+        } else {
+            w.walk_call(mut b, mut p, e, short(path), args)
+        },
+        .Assign { lhs, rhs } => w.walk_assign(mut b, mut p, e, lhs, rhs),
+        .OpAssign { lhs, rhs, .. } => {
+            w.walk(mut b, mut p, rhs, true)
+            w.walk(mut b, mut p, lhs, false)
+        }
+        .Binary { lhs, rhs, .. } => {
+            w.walk(mut b, mut p, lhs, true)
+            w.walk(mut b, mut p, rhs, true)
+        }
+        .Logic { lhs, rhs, .. } => {
+            w.walk(mut b, mut p, lhs, true)
+            let before = p.flow.fork()
+            w.walk(mut b, mut p, rhs, true)
+            p.flow = join(before, p.flow)
+        }
+        .Unary { arg, .. } => w.walk(mut b, mut p, arg, true),
+        .Cast { of } | .Repeat { value: of, .. } => w.walk(mut b, mut p, of, true),
+        .Is { value: on, pat } => {
+            if w.takes_drop(pat) { p.give_up(e, "a `let` condition taking a value with drop work") }
+            w.walk(mut b, mut p, on, false)
+        }
+        .Adt { fields, base, .. } => {
+            if base != bloodclaat.thir.NONE && w.needs_drop(b.exprs[e].ty) { p.give_up(e, "struct update of a value with drop work") }
+            for f in fields { w.walk(mut b, mut p, f.value, true) }
+            w.walk(mut b, mut p, base, true)
+        }
+        .Array { items } | .Tuple { items } => for i in items { w.walk(mut b, mut p, i, true) },
+        .If { cond, yes, no } => w.walk_if(mut b, mut p, cond, yes, no),
+        .Match { on, arms, for_loop } => w.walk_match(mut b, mut p, on, arms, for_loop),
+        .Block { id } => w.walk_block(mut b, mut p, e, id),
+        .Loop { body } => {
+            let label = b.exprs[e].scope
+            p.scopes.push(Scope { locals: [], loop_of: label, exits: [] })
+            w.walk(mut b, mut p, body, true)
+            let out = Flow { gone: Map.new(), dead: true }
+            for f in p.scopes[p.scopes.len() - 1].exits { out = join(out, f) }
+            let _ = p.scopes.pop() ?? Scope { locals: [], loop_of: 0, exits: [] }
+            p.flow = out
+        }
+        .Break { label, value: v } => w.walk_jump(mut b, mut p, e, label, v),
+        .Continue { label } => w.walk_jump(mut b, mut p, e, label, bloodclaat.thir.NONE),
+        .Return { value: v } => w.walk_return(mut b, mut p, e, v),
+        .Closure { path } => {
+            let inner = bloodclaat.thir.Body.read(w.dump, path)
+            for x in inner.exprs { if x.kind is .Var { id } && p.at.contains(id) { p.give_up(e, "a closure over a value with drop work") } }
+        }
+        _ => {}
+    }
+    if e < b.exprs.len() && b.exprs[e].ty.kind == .Never { p.flow.dead = true }
+}
+
+priv fn World.walk_call(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, name: str, args: Vec<u64>) {
+    if name is "core::mem::drop" | "core::mem::forget" && w.needs_drop(b.exprs[args[0]].ty) {
+        w.walk(mut b, mut p, args[0], true)
+        let ty = b.exprs[args[0]].ty.clone()
+        let (let_at, id) = binding(mut b, mut p, if name == "core::mem::drop" { "dropped" } else { "forgotten" }, ty, args[0])
+        let stmts: Vec<u64> = [let_at]
+        if name == "core::mem::drop" {
+            let of = push(mut b, .Var { id }, ty, e)
+            let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), e)
+            stmts.push(statement(mut b, gone))
+        }
+        into_block(mut b, e, move stmts, bloodclaat.thir.NONE)
+        return
+    }
+    let elements = args.len() > 0 && name.starts_with("alloc::vec::") && w.needs_drop(b.exprs[args[0]].ty.peel())
+    if !elements && !w.handed_on(b, name, args) { p.give_up(e, "a call that may drop a value with drop work") }
+    for a in args { w.walk(mut b, mut p, a, true) }
+    if !elements { return }
+    match last_name(name) {
+        "push" | "len" | "is_empty" | "pop" | "insert" | "remove" | "deref" | "deref_mut" => {}
+        "clear" => {
+            let ty = b.exprs[args[0]].ty.peel().to_owned()
+            let empty = push(mut b, .Array { items: [] }, ty, e)
+            let taken = push(mut b, .Replace { place: args[0], with: empty }, ty, e)
+            let (let_at, id) = binding(mut b, mut p, "cleared", ty, taken)
+            let of = push(mut b, .Var { id }, ty, e)
+            let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), e)
+            let s = statement(mut b, gone)
+            into_block(mut b, e, [let_at, s], bloodclaat.thir.NONE)
+        }
+        _ => p.give_up(e, "a `Vec` method that may drop elements"),
+    }
+}
+
+/// Whether every value with drop work that call `name` can reach stays owned by someone.
+priv fn World.handed_on(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<u64>) -> bool {
+    if name.starts_with("core::mem::") || name.starts_with("alloc::boxed::") || name.starts_with("alloc::intrinsics::") || name.starts_with("core::clone::") || name.starts_with("core::convert::") || name.starts_with("core::ops::try_trait::") { return true }
+    if name is "core::option::unwrap" | "core::option::expect" | "core::option::take" | "core::option::replace" | "core::option::is_some" | "core::option::is_none" | "core::option::as_ref" | "core::option::as_mut" | "core::result::unwrap" | "core::result::expect" { return true }
+    for a in args {
+        let ty: view bloodclaat.thir.Ty = b.exprs[a].ty
+        if ty.kind != .Ref && w.needs_drop(ty.peel()) { return false }
+    }
+    true
+}
+
+/// The new value is made, then the old one dropped, then the new one stored.
+priv fn World.walk_assign(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, lhs: u64, rhs: u64) {
+    w.walk(mut b, mut p, rhs, true)
+    w.walk(mut b, mut p, lhs, false)
+    let ty = b.exprs[lhs].ty.clone()
+    if !w.needs_drop(ty) || p.gap.is_some() { return }
+    let target = strip(b, lhs)
+    if b.exprs[target].kind is .Deref { of } && b.exprs[of].ty.kind == .Ptr { return p.give_up(e, "writing a value with drop work through a raw pointer") }
+    let local: u64 = bloodclaat.thir.NONE
+    let id: u64 = 0
+    if b.exprs[target].kind is .Var { id: v } && p.at.lookup(v) is .Some(n) {
+        local = n
+        id = v
+    }
+    let state = if local == bloodclaat.thir.NONE { 0 } else { p.flow.state(id) }
+    let stmts: Vec<u64> = []
+    if state == 1 {
+        let copy = b.exprs[e].clone()
+        b.exprs.push(move copy)
+        stmts.push(statement(mut b, b.exprs.len() - 1))
+    } else {
+        let taken = push(mut b, .Replace { place: lhs, with: rhs }, ty, e)
+        let (let_at, old) = binding(mut b, mut p, "old", ty, taken)
+        let of = push(mut b, .Var { id: old }, ty, e)
+        let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), e)
+        if state == 2 {
+            p.locals[local].flagged = true
+            p.locals[local].drops.push(gone)
+        }
+        stmts.push(let_at)
+        stmts.push(statement(mut b, gone))
+    }
+    if local != bloodclaat.thir.NONE {
+        let revive = push(mut b, .Tuple { items: [] }, unit(), e)
+        into_block(mut b, revive, [], bloodclaat.thir.NONE)
+        p.locals[local].revivals.push(revive)
+        stmts.push(statement(mut b, revive))
+        let _ = p.flow.gone.remove(id)
+    }
+    into_block(mut b, e, move stmts, bloodclaat.thir.NONE)
+}
+
+priv fn World.walk_if(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, cond: u64, yes: u64, no: u64) {
+    let asked = strip(b, cond)
+    let bound: Option<bloodclaat.thir.Pat> = .None
+    if b.exprs[asked].kind.clone() is .Is { value: on, pat } && w.takes_drop(pat) {
+        // Only a temporary whose other shapes hold nothing to drop.
+        let ty = b.exprs[on].ty.clone()
+        if is_place(b, on) || w.leaves(pat) || !ty.is_std("Option") { p.give_up(asked, "a `let` condition taking a value with drop work") }
+        w.walk(mut b, mut p, on, true)
+        bound = .Some(pat.clone())
+    } else {
+        w.walk(mut b, mut p, cond, true)
+    }
+    let before = p.flow.fork()
+    p.scopes.push(Scope { locals: [], loop_of: bloodclaat.thir.NONE, exits: [] })
+    if bound is .Some(pat) {
+        let own = pat.clone()
+        w.declare_pat(mut b, mut p, mut own, bloodclaat.thir.NONE, bloodclaat.thir.NONE, true)
+        let on = if b.exprs[asked].kind is .Is { value: v, .. } { v } else { asked }
+        b.exprs[asked].kind = .Is { value: on, pat: own }
+    }
+    w.walk(mut b, mut p, yes, true)
+    let drops = w.leave(mut b, mut p, p.scopes.len() - 1)
+    w.after(mut b, mut p, yes, drops)
+    let _ = p.scopes.pop() ?? Scope { locals: [], loop_of: 0, exits: [] }
+    let taken = p.flow.fork()
+    p.flow = before
+    w.walk(mut b, mut p, no, true)
+    p.flow = join(taken, p.flow)
+}
+
+priv fn World.walk_match(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on: u64, arms: Vec<u64>, for_loop: bool) {
+    if is_try(b, on) { return w.walk_try(mut b, mut p, on, arms) }
+    let scrutinee = strip(b, on)
+    let place = is_place(b, on)
+    w.walk(mut b, mut p, on, for_loop || !place)
+    let before = p.flow.fork()
+    let out = Flow { gone: Map.new(), dead: true }
+    for i in arms {
+        p.flow = before.fork()
+        let arm = b.arms[i].clone()
+        p.scopes.push(Scope { locals: [], loop_of: bloodclaat.thir.NONE, exits: [] })
+        let takes = w.takes_drop(arm.pat)
+        if takes && place {
+            if b.exprs[scrutinee].kind is .Var { id } && !w.leaves(arm.pat) {
+                p.flow.gone.insert(id, 1)
+                // The `match` itself takes the value, so no flag can stand in for that.
+                if p.at.lookup(id) is .Some(n) { p.locals[n].in_arm = true }
+            } else {
+                p.give_up(on, "a pattern moving part of a value with drop work")
+            }
+        }
+        // A temporary that no arm takes over lasts to the end of the `match`.
+        if !place && !for_loop && w.leaves(arm.pat) { p.give_up(on, "a temporary with drop work") }
+        let pat = arm.pat.clone()
+        w.declare_pat(mut b, mut p, mut pat, bloodclaat.thir.NONE, bloodclaat.thir.NONE, true)
+        b.arms[i].pat = pat
+        w.walk(mut b, mut p, arm.guard, true)
+        w.walk(mut b, mut p, arm.body, true)
+        let drops = w.leave(mut b, mut p, p.scopes.len() - 1)
+        w.after(mut b, mut p, arm.body, drops)
+        let _ = p.scopes.pop() ?? Scope { locals: [], loop_of: 0, exits: [] }
+        out = join(out, p.flow)
+    }
+    p.flow = out
+}
+
+/// `x?` hands `x` to the check, and only its early return leaves.
+priv fn World.walk_try(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on: u64, arms: Vec<u64>) {
+    let call = strip(b, on)
+    if b.exprs[call].kind.clone() is .Call { args, .. } { w.walk(mut b, mut p, args[0], true) }
+    let before = p.flow.fork()
+    let out = Flow { gone: Map.new(), dead: true }
+    for i in arms {
+        p.flow = before.fork()
+        let body = b.arms[i].body
+        w.walk(mut b, mut p, body, true)
+        out = join(out, p.flow)
+    }
+    p.flow = out
+}
+
+priv fn World.walk_jump(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, label: u64, value: u64) {
+    w.walk(mut b, mut p, value, true)
+    let depth = p.scopes.len()
+    while depth > 0 && p.scopes[depth - 1].loop_of != label { depth -= 1 }
+    if depth == 0 { return p.give_up(e, "leaving a labelled block around a value with drop work") }
+    let drops = w.leave(mut b, mut p, depth - 1)
+    if b.exprs[e].kind is .Break { .. } {
+        let here = p.flow.fork()
+        p.scopes[depth - 1].exits.push(here)
+    }
+    w.before_exit(mut b, mut p, e, value, drops)
+    p.flow.dead = true
+}
+
+priv fn World.walk_return(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, value: u64) {
+    w.walk(mut b, mut p, value, true)
+    let drops = w.leave(mut b, mut p, 0)
+    w.before_exit(mut b, mut p, e, value, drops)
+    p.flow.dead = true
+}
+
+/// Makes the jump `e` compute its value, then run `drops`, then leave.
+priv fn World.before_exit(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, value: u64, drops: Vec<u64>) {
+    let _ = w
+    if drops.len() == 0 { return }
+    let stmts: Vec<u64> = []
+    let jump = b.exprs[e].clone()
+    if value != bloodclaat.thir.NONE {
+        let ty = b.exprs[value].ty.clone()
+        let (let_at, id) = binding(mut b, mut p, "result", ty, value)
+        stmts.push(let_at)
+        let read = push(mut b, .Var { id }, ty, e)
+        jump.kind = match jump.kind {
+            .Break { label, .. } => .Break { label, value: read },
+            _ => .Return { value: read },
+        }
+    }
+    b.exprs.push(move jump)
+    let left = b.exprs.len() - 1
+    for d in drops { stmts.push(d) }
+    stmts.push(statement(mut b, left))
+    into_block(mut b, e, move stmts, bloodclaat.thir.NONE)
+}
+
+priv fn World.walk_block(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, id: u64) {
+    let blk = b.blocks[id].clone()
+    p.scopes.push(Scope { locals: [], loop_of: bloodclaat.thir.NONE, exits: [] })
+    let stmts: Vec<u64> = []
+    for s in blk.stmts {
+        stmts.push(s)
+        let stmt = b.stmts[s].clone()
+        match stmt.kind {
+            .Eval { expr } => {
+                let place = is_place(b, expr)
+                let ty = b.exprs[expr].ty.clone()
+                if b.exprs[strip(b, expr)].kind is .Var { .. } && w.needs_drop(ty) { p.give_up(expr, "a value with drop work as a statement") }
+                w.walk(mut b, mut p, expr, !place)
+                if !place && w.needs_drop(ty) && !p.flow.dead {
+                    let (let_at, held) = binding(mut b, mut p, "unused", ty, expr)
+                    let of = push(mut b, .Var { id: held }, ty, expr)
+                    let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), expr)
+                    stmts[stmts.len() - 1] = let_at
+                    stmts.push(statement(mut b, gone))
+                }
+            }
+            .Let { pat, init, otherwise } => {
+                let place = init != bloodclaat.thir.NONE && is_place(b, init)
+                if init == bloodclaat.thir.NONE {
+                    if w.needs_drop(pat.ty) { p.give_up(e, "a value with drop work bound after its `let`") }
+                } else if place && pat.kind is .Wild && w.needs_drop(b.exprs[init].ty) {
+                    // `let _ = x` leaves `x` where it is.
+                    stmts.truncate(stmts.len() - 1)
+                    continue
+                } else if !place && pat.kind is .Wild && w.needs_drop(b.exprs[init].ty) {
+                    let ty = b.exprs[init].ty.clone()
+                    w.walk(mut b, mut p, init, true)
+                    let (let_at, held) = binding(mut b, mut p, "unused", ty, init)
+                    let of = push(mut b, .Var { id: held }, ty, init)
+                    let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), init)
+                    stmts[stmts.len() - 1] = let_at
+                    stmts.push(statement(mut b, gone))
+                    continue
+                } else {
+                    let takes = w.takes_drop(pat)
+                    if takes && w.leaves(pat) && !(pat.kind is .Bind { .. }) { p.give_up(init, "a pattern moving part of a value with drop work") }
+                    if !takes && !place && w.leaves(pat) { p.give_up(init, "a temporary with drop work") }
+                    w.walk(mut b, mut p, init, takes || !place)
+                }
+                if otherwise != bloodclaat.thir.NONE {
+                    let before = p.flow.fork()
+                    let at = push(mut b, .Block { id: otherwise }, unit(), init)
+                    w.walk(mut b, mut p, at, true)
+                    p.flow = before
+                }
+                let own = pat.clone()
+                w.declare_pat(mut b, mut p, mut own, id, s, false)
+                b.stmts[s].kind = .Let { pat: own, init, otherwise }
+            }
+        }
+    }
+    let tail = blk.tail
+    w.walk(mut b, mut p, tail, true)
+    let drops = w.leave(mut b, mut p, p.scopes.len() - 1)
+    let _ = p.scopes.pop() ?? Scope { locals: [], loop_of: 0, exits: [] }
+    if drops.len() > 0 && tail != bloodclaat.thir.NONE {
+        let ty = b.exprs[tail].ty.clone()
+        if ty.is_unit() || ty.kind == .Never {
+            stmts.push(statement(mut b, tail))
+            tail = bloodclaat.thir.NONE
+        } else {
+            let (let_at, held) = binding(mut b, mut p, "result", ty, tail)
+            stmts.push(let_at)
+            tail = push(mut b, .Var { id: held }, ty, e)
+        }
+    }
+    for d in drops { stmts.push(d) }
+    b.blocks[id].stmts = stmts
+    b.blocks[id].tail = tail
+}
+
+/// Gives each flagged local its flag, and points its moves, drops and revivals at it.
+priv fn World.start_flags(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, root: u64) {
+    let params: Vec<u64> = []
+    let bool = bloodclaat.thir.Ty.prim("bool")
+    for n in 0..p.locals.len() {
+        if !p.locals[n].flagged { continue }
+        if p.locals[n].in_arm { return p.give_up(root, "a value with drop work that a pattern takes on only some paths") }
+        let name = "${p.locals[n].name}_owned"
+        let yes = push(mut b, .Bool { yes: true }, bool, root)
+        let (let_at, flag) = binding(mut b, mut p, name, bool, yes)
+        if p.locals[n].block == bloodclaat.thir.NONE {
+            params.push(let_at)
+        } else {
+            let block = p.locals[n].block
+            let stmts: Vec<u64> = []
+            for s in b.blocks[block].stmts {
+                stmts.push(s)
+                if s == p.locals[n].stmt { stmts.push(let_at) }
+            }
+            b.blocks[block].stmts = stmts
+        }
+        let read = push(mut b, .Var { id: flag }, bool, root)
+        for e in p.locals[n].moves {
+            let copy = b.exprs[e].clone()
+            b.exprs.push(move copy)
+            let of = b.exprs.len() - 1
+            b.exprs[e].kind = .Moved { of, flag: read }
+        }
+        for e in p.locals[n].drops {
+            let .Dispose { of, .. } = b.exprs[e].kind.clone() else { continue }
+            b.exprs[e].kind = .Dispose { of, flag: read }
+        }
+        for e in p.locals[n].revivals {
+            let again = push(mut b, .Bool { yes: true }, bool, root)
+            b.exprs[e].kind = .Assign { lhs: read, rhs: again }
+        }
+    }
+    if params.len() == 0 { return }
+    let copy = b.exprs[root].clone()
+    b.exprs.push(move copy)
+    let inner = b.exprs.len() - 1
+    into_block(mut b, root, move params, inner)
+}
