@@ -26,6 +26,7 @@ fn time() {
     println!("{} {}", b >= a, a.duration_since(b).as_secs());
     println!("{}", a.elapsed().as_secs());
     println!("{}", SystemTime::now() > SystemTime::UNIX_EPOCH);
+    println!("{} {} {}", d.as_millis(), d.as_micros() as u64, Duration::from_secs(u64::MAX).as_nanos());
 }
 
 fn paths() {
@@ -38,6 +39,15 @@ fn paths() {
         println!("{}", up.display());
     }
     println!("{} {}", p.is_absolute(), p.with_extension("zip").display());
+    println!("{} {}", p.starts_with("/tmp//a"), p.starts_with("/tmp/a/b"));
+    println!("{} {}", p.ends_with("a/b.tar.gz"), p.ends_with("gz"));
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(2) };
+    println!("{}", std::os::fd::AsRawFd::as_raw_fd(&fd));
+    println!("{}", std::process::id() > 0);
+    let mut buffer: Vec<u8> = Vec::new();
+    if writeln!(buffer, "n={}", 3).is_ok() && buffer.write_all(b"tail").is_ok() && buffer.flush().is_ok() {
+        println!("{}", buffer.len());
+    }
 }
 
 fn files(dir: &Path) {
