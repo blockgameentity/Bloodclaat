@@ -31,7 +31,8 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | closure passed to a call | inline `{ x => .. }`; one bound to a local or returning early becomes a function taking its captures |
 | `F: Fn`, `impl Fn`, `&dyn Fn` parameter | parameter of type `(A) -> B`, which can be called and passed on but not stored |
 | function item, `fn(..)` pointer | `fn(A) -> B` value, or a closure literal around the call where Blood needs one |
-| `dyn Trait`, stored capturing closure | enum of all implementers or closures in the program, with a dispatch function |
+| `dyn Trait` | enum `DynTrait` of every implementer, with `impl Trait` (and each supertrait) handing calls on; see Traits |
+| stored capturing closure | enum of all closures in the program, with a dispatch function |
 | `Drop` | explicit `T.dispose` calls at every scope exit, `return`, `?`, `break` and reassignment; a value that moves on only some paths is copied out there and guarded by a flag; what cannot be placed exactly is a gap |
 | atomics, `Cell<T: Copy>` | `std.sync.Atomic`, `std.cell.Cell`: both change through a read borrow, so `&self` stays as it is |
 | `?` | `match` with an early `return`; Rust errors stay ordinary `Result` values |
@@ -87,6 +88,14 @@ parameter's type settles them. Const generics are not translated.
 Reported, not translated: generic methods in a trait, blanket impls, impls for references, two
 impls of one generic trait for one type (also `usize` beside `u64`), and trait methods with effects.
 Blood itself refuses a generic `impl` whose method stores a type parameter into `Self`.
+
+`dyn Trait` is `DynTrait`, declared beside the trait with a variant for each implementing type, so calls
+and generic functions reach it as any other implementer. A `&mut self` method takes the value out of
+its variant and puts it back, and a borrowed result is cloned. The enum holds its value: a `&T` seen as
+`&dyn Trait` is a copy, refused if `T` can change through a shared borrow, and `&mut T` as `&mut dyn` is
+refused. Also reported: traits with parameters or constants, functions without `self`, `Self` in a
+signature, and methods lending `&mut`. Generic or non-struct, non-enum implementers are left out of the
+enum, and seeing one as `dyn` is reported.
 
 ## Crates
 
