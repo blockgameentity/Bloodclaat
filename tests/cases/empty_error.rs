@@ -2,7 +2,6 @@ struct Cell {
     n: u64,
 }
 
-enum Void {}
 
 impl Cell {
     fn try_get<F: FnOnce() -> Result<u64, E>, E>(&self, f: F) -> Result<u64, E> {
@@ -14,6 +13,7 @@ impl Cell {
     }
 
     fn get<F: FnOnce() -> u64>(&self, f: F) -> u64 {
+        enum Void {}
         match self.try_get(|| Ok::<u64, Void>(f())) {
             Ok(v) => v,
             Err(void) => match void {},
