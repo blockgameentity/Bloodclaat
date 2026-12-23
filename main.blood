@@ -5,7 +5,8 @@
 ///     bloodclaat place FROM INTO
 ///     bloodclaat migrate DIR [--to X.Y.Z] [--from X.Y.Z] [--check] [--force]
 ///
-/// `--times` says on stderr what each phase took.
+/// A run that reads what the last one into OUT_DIR read does nothing but say what that one said:
+/// `--fresh` translates again. `--times` says on stderr what each phase took.
 /// The second form takes a crate with its dependencies, one per line as `crates.read_list` says.
 /// `tools/translate` makes the dumps and the JSON and runs this. Where OUT_DIR holds a package that
 /// a person changed since it was translated, nothing is written unless `--force` is given.
@@ -23,8 +24,9 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     let all = false
     let force = false
     let times = false
+    let fresh = false
     let args: Vec<str> = []
-    for a in given { if a == "--all" { all = true } else if a == "--times" { times = true } else if a == "--force" { force = true } else { args.push(a.clone()) } }
+    for a in given { if a == "--all" { all = true } else if a == "--times" { times = true } else if a == "--fresh" { fresh = true } else if a == "--force" { force = true } else { args.push(a.clone()) } }
     if args.len() == 3 && args[0] == "place" { return bloodclaat.migrate.install(args[1], args[2], force) }
     if args.len() != 6 && args.len() != 3 {
         std.sys.Stdio.eprintln("usage: bloodclaat CRATE DUMP.thir DOC.json CRATE_DIR RUNTIME.blood OUT_DIR")
@@ -35,10 +37,10 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     }
     try {
         if args.len() == 3 {
-            translate(translated(bloodclaat.crates.read_list(read(args[0])?)), args[1], args[2], all, force, times)?
+            translate(translated(bloodclaat.crates.read_list(read(args[0])?)), args[1], args[2], Asked { all, force, times, fresh })?
         } else {
             let one = bloodclaat.crates.Crate { id: args[0].clone(), name: args[0].clone(), dump: args[1].clone(), doc: args[2].clone(), root: args[3].clone(), old: true, dependency: false, deps: [], key: "", hash: "", version: "" }
-            translate([one], args[4], args[5], all, force, times)?
+            translate([one], args[4], args[5], Asked { all, force, times, fresh })?
         }
     } catch {
         Refused { why } => {
@@ -50,6 +52,14 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             1
         }
     }
+}
+
+/// What the flags of a run ask for.
+struct Asked {
+    all: bool
+    force: bool
+    times: bool
+    fresh: bool
 }
 
 /// An input that is not what it should be.
@@ -79,11 +89,24 @@ priv fn read_doc(c: bloodclaat.crates.Crate, names: bloodclaat.names.Names) -> (
 /// needed only while its own crate is translated.
 const BATCH: u64 = 768 * 1024 * 1024
 
-priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: str, all: bool, force: bool, times: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refused, std.sys.IoError } {
+priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: str, asked_for: Asked) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refused, std.sys.IoError } {
     if crates.len() == 0 {
         std.sys.Stdio.eprintln("bloodclaat: no crates")
         return 2
     }
+    let Asked { all, force, times, fresh } = asked_for
+    // Everything the run is made from, before any of it is read.
+    let told = "$all ${std.sys.Env.var("BLOODCLAAT_COMMIT") ?? ""} ${std.sys.Env.var("BLOODCLAAT_RUSTC") ?? ""}"
+    let held = bloodclaat.incremental.hold(out)?
+    defer std.sys.Fs.close_quiet(move held)
+    std.sys.Fs.lock(held, std.os.FlockMode.Exclusive)?
+    let key = bloodclaat.incremental.key(crates, std.path.parent(runtime) ?? ".", told)?
+    if !fresh && bloodclaat.incremental.last(out, key)? is .Some(run) {
+        std.sys.Stdio.write_out(run.report)?
+        return run.code
+    }
+    let said = ""
+    let read_from: Set<str> = Set.new()
     let clock = bloodclaat.times.Times.new(times)
     let order = bloodclaat.crates.order(mut crates)
     let name = crates[0].key.clone()
@@ -177,6 +200,7 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
             let (open, hash) = o?
             let i = batch[opens.len()]
             inputs[i] = bloodclaat.migrate.hash_pair(hash, doc_hashes[i])
+            for file in open.sources.keys_view() { read_from.insert(std.path.join(open.root, file)) }
             opens.push(open)
         }
         clock.note("read dumps")
@@ -283,30 +307,33 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
         let stubbed = w.stub_dependents(from, to, root_of(crates, t.at), needs, moved, mut p)
         let made: view bloodclaat.emit.Specialised = copies[t.at]
         let done = t.done + made.done
-        std.sys.Stdio.write_out("${crates[t.at].key}: ${done - std.num.min(done, stubbed)} of ${t.total + made.total} items translated\n")?
+        said.push("${crates[t.at].key}: ${done - std.num.min(done, stubbed)} of ${t.total + made.total} items translated\n")
         // Not indented: neither done nor a gap.
-        if made.unused > 0 { std.sys.Stdio.write_out("${crates[t.at].key}: ${made.unused} items never used with concrete types\n")? }
+        if made.unused > 0 { said.push("${crates[t.at].key}: ${made.unused} items never used with concrete types\n") }
         let left = program.unreached_in(from, to)
-        if left > 0 { std.sys.Stdio.write_out("${crates[t.at].key}: $left items the program does not reach\n")? }
-        for n in t.from..t.to { report_one(p, n)? }
-        for (first, end) in made.problems { for n in first..end { report_one(p, n)? } }
-        report(p, late)?
+        if left > 0 { said.push("${crates[t.at].key}: $left items the program does not reach\n") }
+        for n in t.from..t.to { report_one(p, n, mut said) }
+        for (first, end) in made.problems { for n in first..end { report_one(p, n, mut said) } }
+        report(p, late, mut said)
         if made.done != made.total { whole = false }
     }
     // What only shows once the whole call graph is known.
     let problems = p.problems.len()
     w.finish(mut p, rt, moved)
-    report(p, problems)?
+    report(p, problems, mut said)
     clock.note("finish")
     p.files.push(bloodclaat.emit.File { path: "rt.blood", text: "$rt${p.helpers}" })
     for c in ["memory.c", "math.c", "process.c"] {
         p.files.push(bloodclaat.emit.File { path: c.clone(), text: read(std.path.join(std.path.parent(runtime) ?? ".", c))? })
     }
+    std.sys.Stdio.write_out(said.clone())?
     let lost = bloodclaat.migrate.place(p.files, described(crates, inputs, all), out, force)?
     clock.note("write")
     clock.report()
     if lost.len() > 0 { return bloodclaat.migrate.complain(out, lost) }
-    if whole && p.problems.len() == 0 { 0 } else { 3 }
+    let code: u8 = if whole && p.problems.len() == 0 { 0 } else { 3 }
+    bloodclaat.incremental.keep(held, bloodclaat.incremental.Run { key, code, sources: bloodclaat.incremental.sources(read_from)?, report: said })?
+    code
 }
 
 priv fn announce(c: bloodclaat.crates.Crate) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bloodclaat: translating ${c.id}") }
@@ -350,13 +377,13 @@ priv fn open(c: bloodclaat.crates.Crate, files: Vec<str>, types: Map<str, u64>, 
 }
 
 /// Lists the problems from `from` on.
-priv fn report(p: bloodclaat.emit.Output, from: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    for n in from..p.problems.len() { report_one(p, n)? }
+priv fn report(p: bloodclaat.emit.Output, from: u64, mut said: str) {
+    for n in from..p.problems.len() { report_one(p, n, mut said) }
 }
 
-priv fn report_one(p: bloodclaat.emit.Output, n: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn report_one(p: bloodclaat.emit.Output, n: u64, mut said: str) {
     let x: view bloodclaat.emit.Problem = p.problems[n]
-    std.sys.Stdio.write_out("  ${x.file}:${x.line}: ${x.item}: ${x.what}\n")?
+    said.push("  ${x.file}:${x.line}: ${x.item}: ${x.what}\n")
 }
 
 /// One crate's count, and where its problems are listed.

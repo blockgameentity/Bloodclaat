@@ -98,8 +98,9 @@ translate() {
     printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$u" "$name" "$work/dumps/$u.thir" "$OUT/json/$u/$name.json" "$root" "$(externs "$u" | tr "\n" " ")" "${edition:-2015}" "" "$(package_version "$u" "$root")" >> "$work/list"
   done
   while :; do
-    rm -rf "$work/out"; rc=0
-    (ulimit -v 24000000; BLOOD_THREADS=$threads timeout "$((${TRANSLATE_TIME:-300} * (threads == 1 ? 4 : 1)))" "$OUT/bloodclaat" ${ALL:-} "$work/list" "$RT" "$work/out") >"$work/report" 2>"$work/errors" || rc=$?
+    # What an earlier run left is written over, not remade: with nothing changed the translator does nothing.
+    [ -f "$work/out/bloodclaat.json" ] || rm -rf "$work/out"; rc=0
+    (ulimit -v 24000000; BLOOD_THREADS=$threads timeout "$((${TRANSLATE_TIME:-300} * (threads == 1 ? 4 : 1)))" "$OUT/bloodclaat" --force ${ALL:-} "$work/list" "$RT" "$work/out") >"$work/report" 2>"$work/errors" || rc=$?
     case $rc in 0|3) break;; esac
     # Only on one thread does it say which crate it was at.
     if [ "$threads" != 1 ]; then threads=1; continue; fi

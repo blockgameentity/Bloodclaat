@@ -603,3 +603,21 @@ the same memory.
 
 Not yet: fields that C cannot hold (`Vec`, `Arc`, locks), which are to be slab numbers released
 once when the box is dropped; `Drop`; structs nested by value; generic functions given the struct.
+
+## Incremental runs
+
+A run keeps `OUT_DIR.bloodclaat-run` beside the output folder, never inside the package: a key, the
+exit code, the report, and each Rust source it read with its hash.
+
+- The key is the translator binary, `--all`, the toolchain names it was told, the runtime files, and
+  for each crate its line of the list and the bytes of its dump and JSON.
+- A run with the same key, the same sources and an untouched package says the stored report again
+  and stops. Anything else translates all of it: too much work is allowed, an old answer never is.
+  `--fresh` translates whatever is stored.
+- The file is locked while a run works, so a second run into the same folder waits.
+- It carries a hash of itself. A cut,
+  foreign or older one counts as none.
+- Files with the same text are not touched and files no longer made are removed, with the folders
+  that leaves empty (`migrate.place`).
+- Nothing is kept per crate. Names, reach and specialisation go across crates, so reusing one
+  crate's output needs every fact it took from the others, and none of that is written down yet.

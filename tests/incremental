@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# A second translation into the same folder is byte for byte that of a clean run, whatever changed,
+# and writes nothing where nothing changed.
+#
+#     tests/incremental          # BLOODCLAAT, if set, is the translator to test
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+. "$here/tools/dumps.sh"; translator "$tmp/bloodclaat" --dev
+src=$tmp/src; mkdir -p "$src"
+
+cat > "$src/base.rs" <<'EOF'
+pub struct Count { pub n: u32 }
+pub fn double(x: u32) -> u32 { x * 2 }
+EOF
+cat > "$src/mid.rs" <<'EOF'
+mod extra;
+pub fn make(n: u32) -> base::Count { base::Count { n: base::double(n) + extra::offset() } }
+EOF
+echo 'pub fn offset() -> u32 { 1 }' > "$src/extra.rs"
+echo 'pub fn run() -> String { format!("{}", mid::make(20).n) }' > "$src/top.rs"
+crates="base mid top"
+
+# Dumps the crates and lists them, the one asked for first.
+dump() {
+  local c d deps externs; mkdir -p "$tmp/lib"; : > "$tmp/list"
+  for c in $crates; do
+    d=$tmp/dump/$c; mkdir -p "$d"; deps=; externs=()
+    case $c in mid) deps=base ;; top) deps="base mid" ;; esac
+    [ "$crates" != "base top" ] || deps=base
+    for x in $deps; do externs+=(--extern "$x=$tmp/lib/lib$x.rlib"); done
+    flags=(--edition 2024 --crate-name $c --crate-type rlib --cap-lints allow -C metadata=$c -L "$tmp/lib" "${externs[@]}")
+    rustc "${flags[@]}" -O "$src/$c.rs" -o "$tmp/lib/lib$c.rlib"
+    rustc "${flags[@]}" -C debug-assertions=off -Zunpretty=thir-flat "$src/$c.rs" -o "$d/dump.thir" 2>"$d/log"
+    rustdoc "${flags[@]}" -Zunstable-options --output-format json --document-private-items --document-hidden-items -o "$d" "$src/$c.rs" 2>"$d/log"
+    { printf '%s\t%s\t%s\t%s\t%s\t%s\t2024\n' $c $c "$d/dump.thir" "$d/$c.json" "$src" "$(for x in $deps; do printf '%s=%s ' $x $x; done)"; cat "$tmp/list"; } > "$tmp/list.new"
+    mv "$tmp/list.new" "$tmp/list"
+  done
+}
+
+# run OUT [FLAGS]: translates into OUT, keeping the report and the exit status beside it.
+run() {
+  local out=$1 rc=0; shift
+  "$tmp/bloodclaat" "$tmp/list" "$here/runtime/rt.blood" "$out" "$@" >"$out.report" 2>"$out.log" || rc=$?
+  [ $rc = 0 ] || [ $rc = 3 ] || { cat "$out.log" >&2; echo "FAIL incremental: the translator failed ($rc)"; exit 1; }
+  echo $rc > "$out.status"
+}
+
+stamps() { find "$tmp/kept" -type f -printf '%P %T@\n' | sort; }
+
+# same WHAT: the kept folder is what a clean run makes, and says what a clean run says.
+steps=0
+same() {
+  steps=$((steps + 1)); run "$tmp/kept"; run "$tmp/clean$steps"
+  diff -r "$tmp/kept" "$tmp/clean$steps" >&2 && diff "$tmp/kept.report" "$tmp/clean$steps.report" >&2 && diff "$tmp/kept.status" "$tmp/clean$steps.status" >&2 ||
+    { echo "FAIL incremental: $1 gives something else than a clean run"; exit 1; }
+}
+
+# untouched WHAT: a run changes no file of the kept folder.
+untouched() {
+  local before; before=$(stamps)
+  same "$1"
+  [ "$before" = "$(stamps)" ] || { echo "FAIL incremental: $1 wrote files"; exit 1; }
+}
+
+dump; same "the first run"
+untouched "nothing changed"
+sed -i 's/x \* 2/x * 3/' "$src/base.rs"; dump; same "a changed body"
+grep -rq 'x \* 3' "$tmp/kept" || { echo "FAIL incremental: the changed body is not there"; exit 1; }
+sed -i 's/double(x: u32) -> u32 { x \* 3 }/double(x: u16) -> u32 { x as u32 * 3 }/' "$src/base.rs"; sed -i 's/double(n)/double(n as u16)/' "$src/mid.rs"; dump; same "a changed signature"
+sed -i 's/pub n: u32 }/pub n: u32, pub m: u8 }/' "$src/base.rs"; sed -i 's/offset() }/offset(), m: 0 }/' "$src/mid.rs"; dump; same "changed fields"
+echo 'pub fn halve(x: u32) -> u32 { x / 2 }' >> "$src/base.rs"; dump; same "an added item"
+sed -i '/fn halve/d' "$src/base.rs"; dump; same "a removed item"
+# A file that only its text changes: no dump or JSON need change for a comment in it.
+echo '// One more than none.' | cat - "$src/extra.rs" > "$src/extra.new"; mv "$src/extra.new" "$src/extra.rs"; dump; same "a changed source file"
+sed -i '/^mod extra;/d; s/ + extra::offset()//' "$src/mid.rs"; dump; same "a removed file"
+echo 'pub fn run() -> String { format!("{}", base::double(20)) }' > "$src/top.rs"; crates="base top"; dump; same "a removed crate"
+
+# What stands beside the folder is not trusted when it is not what a run wrote.
+for damage in 'echo foreign > "$state"' 'truncate -s -3 "$state"' ': > "$state"' 'sed -i s/items/things/ "$state"'; do
+  state=$tmp/kept.bloodclaat-run; [ -s "$state" ] || run "$tmp/kept"
+  eval "$damage"; same "a damaged state ($damage)"
+done
+# A run that is cut short leaves what the next one can go on from.
+sed -i 's/x as u32 \* 3/x as u32 * 5/' "$src/base.rs"; dump
+{ timeout -s KILL 0.02 "$tmp/bloodclaat" "$tmp/list" "$here/runtime/rt.blood" "$tmp/kept"; } >/dev/null 2>&1 || true
+same "a run after one that was killed"
+# Two at once into one folder take turns and leave what one leaves.
+sed -i 's/x as u32 \* 5/x as u32 * 7/' "$src/base.rs"; dump
+"$tmp/bloodclaat" "$tmp/list" "$here/runtime/rt.blood" "$tmp/kept" >/dev/null 2>&1 &
+"$tmp/bloodclaat" --fresh "$tmp/list" "$here/runtime/rt.blood" "$tmp/kept" >/dev/null 2>&1 || true
+wait $! || true
+same "a run after two at once"
+untouched "nothing changed after all that"
+echo "incremental: $steps runs match clean ones"

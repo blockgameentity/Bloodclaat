@@ -1,0 +1,130 @@
+/// A run whose inputs are those of the last one into the same folder does nothing: see "Incremental
+/// runs" in docs/design.md.
+///
+/// What is kept stands beside the output folder, never inside the package: the key of everything the
+/// run read, the sources it read with their hashes, its exit code and its report.
+namespace bloodclaat.incremental
+
+/// What the last run into a folder left beside it.
+pub struct Run {
+    pub key: str
+    pub code: u8
+    /// Each source file read, and the hash of its text.
+    pub sources: Vec<(str, str)>
+    pub report: str
+}
+
+const HEAD: str = "bloodclaat-run 1 "
+
+/// The file kept for the output folder `out`.
+pub fn file_of(out: str) -> str {
+    let end = out.len()
+    while end > 1 && out.byte(end - 1) == '/' { end -= 1 }
+    "${out[..end]}.bloodclaat-run"
+}
+
+/// The key of a run that translates `crates` with the runtime in `runtime_dir`: the translator
+/// itself, what it was told, and every byte of the dumps, the JSON and the runtime.
+pub fn key(crates: Vec<bloodclaat.crates.Crate>, runtime_dir: str, told: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let all = "${of_file("/proc/self/exe")?}\n$told\n"
+    let names: Vec<str> = []
+    for f in std.sys.Fs.list(runtime_dir)? { names.push(f.name.clone()) }
+    names.sort()
+    for name in names { all.push("$name ${of_file(std.path.join(runtime_dir, name))?}\n") }
+    let numbers: Vec<u64> = []
+    for i in 0..crates.len() { numbers.push(i) }
+    let read = std.tasks.par_map_dynamic(numbers, 1) { i => try { (of_file(crates[i].dump)?, of_file(crates[i].doc)?) } }
+    let i = 0u64
+    for one in move read {
+        let (dump, doc) = one?
+        let c: view bloodclaat.crates.Crate = crates[i]
+        all.push("${c.id}\t${c.name}\t${c.root}\t${c.old}\t${c.dependency}\t${std.text.join(c.deps.clone(), " ")}\t${c.version}\t$dump\t$doc\n")
+        i += 1
+    }
+    bloodclaat.migrate.hash(all)
+}
+
+priv fn of_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    bloodclaat.migrate.hex(std.hash.xxh64(std.sys.Fs.read(path)?.view_of(), 0))
+}
+
+/// Each of `paths` with its hash, for the next run to compare.
+pub fn sources(paths: Set<str>) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sorted: Vec<str> = []
+    for p in paths.items_view() { sorted.push(p.clone()) }
+    sorted.sort()
+    let out: Vec<(str, str)> = []
+    for p in sorted { out.push((p.clone(), of_file(p)?)) }
+    out
+}
+
+/// The last run into `out`, if `key` is its key, the sources it read are as they were and the
+/// package is still as it wrote it. Anything else that stands there, or cannot be read, says nothing.
+pub fn last(out: str, key: str) -> Option<Run> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(text) = bloodclaat.migrate.text_of(file_of(out))? else { return .None }
+    let .Some(run) = parse(text) else { return .None }
+    if run.key != key { return .None }
+    for (path, hash) in run.sources {
+        if !std.sys.Fs.exists(path)? || of_file(path)? != hash { return .None }
+    }
+    let .Some(m) = bloodclaat.migrate.of(out)? else { return .None }
+    if bloodclaat.migrate.changed(out, m)?.len() > 0 { return .None }
+    .Some(run)
+}
+
+/// The file of `out`, open: a run locks it, so that a second one into the same folder waits. The lock
+/// goes with the process.
+pub fn hold(out: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = file_of(out)
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".")?
+    let fd = std.sys.Fs.open(file, std.sys.OpenHow.ReadWriteCreate)?
+    fd
+}
+
+/// Keeps `run` in the held file. A write that is cut short fails the checksum and counts as none.
+pub fn keep(held: std.os.Fd, run: Run) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.truncate(held, 0)?
+    std.sys.Fs.write_at(held, 0, std.bytes.of_str(render(run)).view_of())?
+    ()
+}
+
+fn render(run: Run) -> str {
+    let body = "${run.key}\n${run.code}\n${run.sources.len()}\n"
+    for (path, hash) in run.sources { body.push("$hash $path\n") }
+    body.push(run.report)
+    "$HEAD${bloodclaat.migrate.hash(body)}\n$body"
+}
+
+/// `.None` for a file that is not one of these, or not a whole one.
+fn parse(text: str) -> Option<Run> {
+    if !text.starts_with(HEAD) { return .None }
+    let first = text.find("\n") ?? return .None
+    let body: str = text[first + 1..].clone()
+    if bloodclaat.migrate.hash(body) != text[HEAD.len()..first] { return .None }
+    let at = 0u64
+    let key = line(body, mut at) ?? return .None
+    let code = std.text.parse_u64(line(body, mut at) ?? return .None) ?? return .None
+    let count = std.text.parse_u64(line(body, mut at) ?? return .None) ?? return .None
+    let sources: Vec<(str, str)> = []
+    for _ in 0..count {
+        let one = line(body, mut at) ?? return .None
+        let space = one.find(" ") ?? return .None
+        sources.push((one[space + 1..].clone(), one[..space].clone()))
+    }
+    .Some(Run { key, code: code.to_u8(), sources, report: body[at..].clone() })
+}
+
+/// The line of `s` at `at`, which is moved past it.
+priv fn line(s: str, mut at: u64) -> Option<str> {
+    let end = s.find_from("\n", at) ?? return .None
+    let out: str = s[at..end].clone()
+    at = end + 1
+    .Some(out)
+}
+
+test "a kept run is read back, and a cut or foreign file is not" {
+    let text = render(Run { key: "k", code: 3, sources: [("a b.rs", "00")], report: "one\ntwo\n" })
+    assert parse(text) is .Some(run) && run.key == "k" && run.code == 3 && run.sources.len() == 1 && run.report == "one\ntwo\n"
+    assert parse(text[..text.len() - 1].clone()).is_none()
+    assert parse("something else\n").is_none()
+}
