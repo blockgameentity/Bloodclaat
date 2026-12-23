@@ -5,6 +5,7 @@
 ///     bloodclaat place FROM INTO
 ///     bloodclaat migrate DIR [--to X.Y.Z] [--from X.Y.Z] [--check] [--force]
 ///
+/// `--times` says on stderr what each phase took.
 /// The second form takes a crate with its dependencies, one per line as `crates.read_list` says.
 /// `tools/translate` makes the dumps and the JSON and runs this. Where OUT_DIR holds a package that
 /// a person changed since it was translated, nothing is written unless `--force` is given.
@@ -21,8 +22,9 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     // writes over a package a person changed.
     let all = false
     let force = false
+    let times = false
     let args: Vec<str> = []
-    for a in given { if a == "--all" { all = true } else if a == "--force" { force = true } else { args.push(a.clone()) } }
+    for a in given { if a == "--all" { all = true } else if a == "--times" { times = true } else if a == "--force" { force = true } else { args.push(a.clone()) } }
     if args.len() == 3 && args[0] == "place" { return bloodclaat.migrate.install(args[1], args[2], force) }
     if args.len() != 6 && args.len() != 3 {
         std.sys.Stdio.eprintln("usage: bloodclaat CRATE DUMP.thir DOC.json CRATE_DIR RUNTIME.blood OUT_DIR")
@@ -33,10 +35,10 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     }
     try {
         if args.len() == 3 {
-            translate(translated(bloodclaat.crates.read_list(read(args[0])?)), args[1], args[2], all, force)?
+            translate(translated(bloodclaat.crates.read_list(read(args[0])?)), args[1], args[2], all, force, times)?
         } else {
             let one = bloodclaat.crates.Crate { id: args[0].clone(), name: args[0].clone(), dump: args[1].clone(), doc: args[2].clone(), root: args[3].clone(), old: true, dependency: false, deps: [], key: "", hash: "", version: "" }
-            translate([one], args[4], args[5], all, force)?
+            translate([one], args[4], args[5], all, force, times)?
         }
     } catch {
         Refused { why } => {
@@ -77,11 +79,12 @@ priv fn read_doc(c: bloodclaat.crates.Crate, names: bloodclaat.names.Names) -> (
 /// needed only while its own crate is translated.
 const BATCH: u64 = 768 * 1024 * 1024
 
-priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: str, all: bool, force: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refused, std.sys.IoError } {
+priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: str, all: bool, force: bool, times: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refused, std.sys.IoError } {
     if crates.len() == 0 {
         std.sys.Stdio.eprintln("bloodclaat: no crates")
         return 2
     }
+    let clock = bloodclaat.times.Times.new(times)
     let order = bloodclaat.crates.order(mut crates)
     let name = crates[0].key.clone()
     let program = bloodclaat.emit.Program.new(name)
@@ -99,6 +102,7 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
         read_at += 1
         docs.push(doc)
     }
+    clock.note("read JSON")
     // Dependencies first, so that what an alias stands for is known when it is followed.
     for n in 0..docs.len() { docs[n].name_in(mut program.names) }
     std.tasks.par_for_chunks_mut(mut docs, 1) { _, mut doc => doc[0].fix(program.names) }
@@ -109,8 +113,10 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
         modules[order[n]] = (from, program.krate.modules.len())
         n += 1
     }
+    clock.note("join")
     program.index()
     program.count_shared(name)
+    clock.note("index")
     let rt = runtime_text(runtime, name)?
     program.helpers = bloodclaat.emit.helper_names(rt)
     let p = bloodclaat.emit.Output.new(rt)
@@ -146,6 +152,7 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
         let left = program.unreached(ranges, graphs)
         program.skipped_fns = left.fns
         program.skipped_blocks = left.blocks
+        clock.note("reach")
     }
     // With one thread it says where it is, so that a crash can be laid to a crate.
     let alone = std.tasks.Tasks.width() == 1
@@ -168,6 +175,7 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
             inputs[i] = bloodclaat.migrate.hash_pair(hash, doc_hashes[i])
             opens.push(open)
         }
+        clock.note("read dumps")
         let numbers: Vec<u64> = []
         for n in 0..batch.len() { numbers.push(n) }
         let found: Vec<bloodclaat.emit.Claims> = []
@@ -179,6 +187,7 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
         } else {
             found = std.tasks.par_map_dynamic(numbers, 1) { n => program.world(opens[n]).claims(modules[batch[n]].0, modules[batch[n]].1) }
         }
+        clock.note("claims")
         let parts: Vec<Vec<bloodclaat.emit.Output>> = []
         let next = 0u64
         for claims in move found {
@@ -190,6 +199,7 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
             let first = bloodclaat.emit.Output.empty()
             program.assembly(opens[n], from, to, mut first)
             parts.push([first])
+            clock.note_crate("open crates", crates[batch[n]].id)
         }
         let jobs: Vec<(u64, bloodclaat.emit.Job)> = []
         for n in 0..batch.len() {
@@ -206,6 +216,7 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
         } else {
             made = std.tasks.par_map_dynamic(jobs, 1) { job => program.world(opens[job.0]).run(job.1) }
         }
+        clock.note("translate")
         let k = 0u64
         for one in move made {
             parts[jobs[k].0].push(one)
@@ -225,9 +236,11 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
         if at == order.len() { asked = opens.pop() ?? bloodclaat.emit.Open.none(name) }
     }
     // Every crate has asked for its copies by now.
+    clock.note("gather")
     let ranges: Vec<(u64, u64, str)> = []
     for i in 0..crates.len() { ranges.push((modules[i].0, modules[i].1, root_of(crates, i))) }
     let copies = program.specialise(ranges, mut p)
+    clock.note("copies")
     // Only now is it known what has no definition anywhere.
     let w = program.world(asked)
     w.dyn_effects(mut p)
@@ -256,11 +269,14 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
     let problems = p.problems.len()
     w.finish(mut p, rt, moved)
     report(p, problems)?
+    clock.note("finish")
     p.files.push(bloodclaat.emit.File { path: "rt.blood", text: "$rt${p.helpers}" })
     for c in ["memory.c", "math.c", "process.c"] {
         p.files.push(bloodclaat.emit.File { path: c.clone(), text: read(std.path.join(std.path.parent(runtime) ?? ".", c))? })
     }
     let lost = bloodclaat.migrate.place(p.files, described(crates, inputs, all), out, force)?
+    clock.note("write")
+    clock.report()
     if lost.len() > 0 { return bloodclaat.migrate.complain(out, lost) }
     if whole && p.problems.len() == 0 { 0 } else { 3 }
 }
