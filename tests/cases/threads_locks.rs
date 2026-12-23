@@ -1,39 +1,49 @@
-//! Threads that want one lock take turns.
+//! Many more threads than cores take the same locks: each waits its turn, and no update is lost.
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
 
-static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static TOTAL: Mutex<u64> = Mutex::new(0);
+
+struct Shared {
+    seen: Mutex<Vec<u64>>,
+    pair: RwLock<(u64, u64)>,
+}
+
+fn work(s: &Shared, i: u64, count: &Mutex<u64>) -> u64 {
+    let mut torn = 0;
+    for n in 0..500u64 {
+        *TOTAL.lock().unwrap() += 1;
+        {
+            let mut c = count.lock().unwrap();
+            *c += i;
+        }
+        if n % 100 == 0 {
+            s.seen.lock().unwrap().push(i);
+        }
+        {
+            let mut p = s.pair.write().unwrap();
+            p.0 += 1;
+            p.1 += 1;
+        }
+        let p = s.pair.read().unwrap();
+        if p.0 != p.1 {
+            torn += 1;
+        }
+    }
+    torn
+}
 
 fn main() {
-    let total = Arc::new(Mutex::new(0u64));
-    let table = Arc::new(RwLock::new(Vec::<u64>::new()));
-    let threads: Vec<_> = (0..16u64)
-        .map(|i| {
-            let total = Arc::clone(&total);
-            let table = table.clone();
-            thread::spawn(move || {
-                for _ in 0..20 {
-                    let mut held = total.lock().unwrap();
-                    let before = *held;
-                    if i % 4 == 0 {
-                        thread::sleep(Duration::from_micros(100));
-                    }
-                    *held = before + 1;
-                }
-                table.write().unwrap().push(i);
-                assert!(table.read().unwrap().contains(&i));
-                SEEN.lock().unwrap().push(i);
-            })
-        })
-        .collect();
-    for thread in threads {
-        thread.join().unwrap();
+    let shared = Arc::new(Shared { seen: Mutex::new(Vec::new()), pair: RwLock::new((0, 0)) });
+    let count = Arc::new(Mutex::new(0u64));
+    let mut workers = Vec::new();
+    for i in 0..64u64 {
+        let s = Arc::clone(&shared);
+        let c = Arc::clone(&count);
+        workers.push(thread::spawn(move || work(&s, i, &c)));
     }
-    let mut rows = table.read().unwrap().clone();
-    rows.sort();
-    let mut seen = SEEN.lock().unwrap().clone();
-    seen.sort();
-    println!("{} {:?}", *total.lock().unwrap(), rows == seen);
-    println!("{}", seen.len());
+    let torn: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
+    let seen = shared.seen.lock().unwrap().iter().sum::<u64>();
+    let pair = *shared.pair.read().unwrap();
+    println!("{} {} {seen} {} {} {torn}", *TOTAL.lock().unwrap(), *count.lock().unwrap(), pair.0, pair.1);
 }
