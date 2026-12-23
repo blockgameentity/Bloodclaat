@@ -162,8 +162,9 @@ put back where Rust drops the guard, on every way out; finding the slot empty pa
 copy, counted so that a writer panics. A temporary guard is named by a body pass around the chain that uses
 it (or the whole `match` or `if let`), so it ends there and not at the end of the statement: a second
 conflicting borrow later in that statement goes through here and panics in Rust. A `Mutex` is taken the same
-way; without threads, locking a held one panics where Rust hangs. A `RwLock` is read as `RefCell::borrow` is
-and written as a `Mutex` is taken. A lock that one value owns is released, and its value dropped, only where
+way, but where the slot is held it waits, pausing between tries, since another thread may hold it; one that
+locks what it already holds waits for ever, as in Rust. A `RwLock` is read as `RefCell::borrow` is and
+written as a `Mutex` is taken, waiting likewise. A lock that one value owns is released, and its value dropped, only where
 the value has drop work; a derived `Default` of what holds one is a reported gap.
 
 A `Weak` of a cell counts apart, and the slot is free once neither count holds it. A value that itself holds

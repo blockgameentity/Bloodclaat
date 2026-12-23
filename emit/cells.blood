@@ -94,7 +94,8 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
             "std::sync::poison::mutex::new" | "std::sync::poison::rwlock::new" | "lock_api::mutex::new" | "lock_api::rwlock::new" => if is_slot(ty) { call(mut b, e, "share", args.clone()) },
             "lock_api::mutex::lock" | "lock_api::rwlock::read" | "lock_api::rwlock::write" => if is_handle(on) {
                 let at = add_node(mut b, e, .Borrow { unique: false, of: place_of(b, args[0]) }, b.exprs[args[0]].ty.clone())
-                call(mut b, e, if name == "lock_api::rwlock::read" { "read" } else { "take" }, [at])
+                call(mut b, e, if name == "lock_api::rwlock::read" { "lock_read" } else { "lock" }, [at])
+
                 guards.push(e)
             },
             "alloc::rcs::arc::new" | "alloc::rcs::rc::new" => if is_counted(ty) && is_counted(b.exprs[args[0]].ty) {
@@ -129,7 +130,8 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
                 let locked = short(inner)
                 if !(locked is "std::sync::poison::mutex::lock" | "std::sync::poison::rwlock::read" | "std::sync::poison::rwlock::write") || held.len() != 1 || !is_handle(b.exprs[place_of(b, held[0])].ty.peel()) { continue }
                 let at = add_node(mut b, e, .Borrow { unique: false, of: place_of(b, held[0]) }, b.exprs[held[0]].ty.clone())
-                call(mut b, e, if locked == "std::sync::poison::rwlock::read" { "read" } else { "take" }, [at])
+                call(mut b, e, if locked == "std::sync::poison::rwlock::read" { "lock_read" } else { "lock" }, [at])
+
                 guards.push(e)
             }
             "alloc::rcs::arc::strong_count" | "alloc::rcs::rc::strong_count" => if is_handle(on) { call(mut b, e, "count", args.clone()) } else if is_weak(on) { call(mut b, e, "count_weak", args.clone()) },
@@ -167,7 +169,8 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
     for e in 0..b.exprs.len() {
         let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
         let used = match short(path) {
-            "bc::read" | "bc::take" | "bc::count" => is_handle(b.exprs[place_of(b, args[0])].ty),
+            "bc::read" | "bc::take" | "bc::lock" | "bc::lock_read" | "bc::count" =>
+ is_handle(b.exprs[place_of(b, args[0])].ty),
             "core::option::is_some" | "core::option::is_none" => true,
             _ => false,
         }
@@ -266,7 +269,8 @@ pub fn World.cell_op(w: World, mut c: Cx, value: bloodclaat.thir.Ty, op: str) ->
     let text = w.cell_name(mut c, value)
     c.uses.insert("cell:$text")
     if w.holds_interior(value, mut Set.new()) {
-        if op is "read" | "unread" | "peek" | "claim" | "fill" { return c.problem("reading a shared cell that holds a Cell or an atomic").s }
+        if op is "read" | "unread" | "try_lock_read" | "peek" | "claim" | "fill" {
+ return c.problem("reading a shared cell that holds a Cell or an atomic").s }
 
         c.uses.insert("inplace:$text")
     }
@@ -297,6 +301,13 @@ pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op
     let text = match op {
         "share" => "${w.cell_op(mut c, ty.args[0], "put")}(${w.value(b, mut c, args[0], true).flat()})",
         "held" => "$a.value",
+        // Another thread may hold a lock: wait for it, as Rust does.
+        "lock" | "lock_read" => {
+            let attempt = w.cell_op(mut c, on.args[0], "try_$op")
+            let pause = c.rt(w, "pause")
+            "{\nlet held: ${w.ty(mut c, ty.peel())} = loop {\nif $attempt($a) is .Some(got) { break got }\n$pause()\n}\nheld\n}"
+        }
+
         "once_get" => "${w.cell_op(mut c, on.args[0], "peek")}($a)",
         "once_set" => {
             let v = w.value(b, mut c, args[1], true).flat()
@@ -365,7 +376,8 @@ pub fn World.cell_service(w: World, uses: Set<str>) -> str {
         fields.push("let $held: std.sync.Shared<std.sync.Mutex<$rt.Slab<$t>>> = std.sync.Shared.new_mutex<$rt.Slab<$t>>($rt.Slab.empty<$t>());\n")
         for (op, head, result, body, given) in slab_ops(rt, t) {
             // Reading copies the value, which Blood does not do to one that changes in place.
-            if op is "read" | "unread" && uses.contains("inplace:$t") { continue }
+            if op is "read" | "unread" | "try_lock_read" && uses.contains("inplace:$t") { continue }
+
             if op is "peek" | "claim" | "fill" | "store" && (!uses.contains("once:$t") || uses.contains("inplace:$t") && op != "store") { continue }
 
             decls.push("fn ${s}_$op($head) -> $result\n")
@@ -386,6 +398,8 @@ priv fn slab_ops(rt: str, t: str) -> Vec<(str, str, str, str, str)> {
         ("put", "move v: $t", handle.clone(), "$handle { at: slab.put(std.mem.replace(mut given, .None) ?? $rt.panic<$t>(\"put twice\")) }", "let given: Option<$t> = .Some(v)\n"),
         ("take", "h: $handle", lease.clone(), "match slab.take(h.at) {\n.Some(value) => $lease { at: h.at, value },\n.None => $rt.panic<$lease>(\"already borrowed\"),\n}", ""),
         ("read", "h: $handle", lease.clone(), "match slab.read(h.at) {\n.Some(value) => $lease { at: h.at, value },\n.None => $rt.panic<$lease>(\"already mutably borrowed\"),\n}", ""),
+        ("try_lock", "h: $handle", "Option<$lease>", "match slab.take(h.at) {\n.Some(value) => .Some($lease { at: h.at, value }),\n.None => .None,\n}", ""),
+        ("try_lock_read", "h: $handle", "Option<$lease>", "match slab.read(h.at) {\n.Some(value) => .Some($lease { at: h.at, value }),\n.None => .None,\n}", ""),
         ("back", "move g: $lease", "()", "let back = std.mem.replace(mut given, .None) ?? $rt.panic<$lease>(\"put back twice\")\nslab.slots[back.at].value = .Some(back.value)", "let given: Option<$lease> = .Some(g)\n"),
         ("unread", "move g: $lease", "()", "slab.slots[g.at].readers -= 1", ""),
         // A cell filled once holds an `Option`, and the value that gets there first stays.
