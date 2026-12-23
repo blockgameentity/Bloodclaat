@@ -140,9 +140,23 @@ fn borrowed() -> String {
     format!("{} {a} {} {}", a.len(), pick("é").into_owned(), pick("x").to_uppercase())
 }
 
+fn pieces() -> String {
+    let s = "héllo";
+    let n = 2;
+    let small: Result<u8, _> = u8::try_from(300u32);
+    let bad = char::try_from(0xd800u32);
+    let below: Result<u32, _> = u32::try_from(-1i64);
+    let below = format!("{:?}", below);
+    format!(
+        "{:?} {:?} {:?} {:?} {:?} {:?} {small:?} {} {bad:?} {} {:?} {:?} {below}",
+        s.get(0..n), s.get(0..3), s.get(3..), s.get(9..), s.get(..6), s.get(..=1),
+        small.clone().unwrap_err(), bad.clone().unwrap_err(), 1..4u8, Some(-2i32..5)
+    )
+}
+
 pub fn run() -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         reversed("héllo wörld"),
         searching("héllo wörld"),
         splitting("a,bé,,c,"),
@@ -151,6 +165,7 @@ pub fn run() -> String {
         cases(),
         parsing(),
         bytes(),
-        borrowed()
+        borrowed(),
+        pieces()
     )
 }
