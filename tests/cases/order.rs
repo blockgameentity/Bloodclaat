@@ -23,6 +23,10 @@ impl Log {
 }
 
 fn assignments(l: &mut Log) {
+    let mut own = 5u32;
+    own ^= { own = own.wrapping_mul(3); own };
+    own += { own += 1; own * 2 };
+    writeln!(l.text, "own {own}").unwrap();
     let mut v = [10, 20, 30, 40];
     v[l.say("index", 1)] = l.say("value", 5);
     v[l.say("index", 2)] += l.say("value", 6);
