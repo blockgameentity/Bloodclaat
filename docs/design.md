@@ -129,7 +129,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 
 | Rust | Blood |
 |---|---|
-| a `&mut [T]` a function answers with, or a struct keeps | Blood's `[T]`, a view, which writes reach the owner through. One kept in a struct is lent to it (`rt.lent(mut v[1..])`), and a call's is named before it is written through. Blood cannot point such a view further along and keep writing, so assigning one is a gap |
+| a `&mut [T]` a function answers with, or a struct keeps | Blood's `[T]`, a view, which writes reach the owner through. One kept in a struct is lent to it (`rt.lent(mut v[1..])`), and a call's is named before it is written through. A call's answer counts only where the function visibly lends a part of a `&mut` parameter: any other view Blood may only read, and a slice of an answer cannot be lent, so both are gaps. Blood cannot point such a view further along and keep writing, so assigning one is a gap |
 | `let x = &mut a.b[i]`, `v.get_mut(i).unwrap()`, `v.get_unchecked_mut(i)` | `x` is another spelling of the element; the index is worked out once |
 | `part[i] = v`, `part` being `&mut list[lo..hi]` or a chunk of it | `list[lo + i] = v`, after the check Rust makes against the part |
 | `o.as_mut().unwrap()`, `match o { Some(ref mut x) => x, None => return }` | `let .Some(x) = o else ..` and `defer { o = .Some(x) }` |

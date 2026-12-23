@@ -46,9 +46,9 @@ priv fn World.held_field(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
 /// copy of what Rust's points at, so a write through it would not reach the owner either.
 priv fn World.from_call(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
     let at = strip(b, e)
-    if b.exprs[at].ty.kind != .RefMut || is_slice_mut(b.exprs[at].ty) { return false }
+    if b.exprs[at].ty.kind != .RefMut { return false }
     let .Call { path, .. } = b.exprs[at].kind else { return false }
-    is_own(path)
+    is_own(path) && !(is_slice_mut(b.exprs[at].ty) && w.lends_view(path, 0))
 }
 
 /// Whether writing to `e` writes through a `&mut` that a struct or variant holds, or that a call of the
@@ -173,6 +173,7 @@ pub fn World.expr(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: b
             if unique && w.slot_of(b, c, of) is .Some(_) { return c.problem("mutable reference to a static") }
             if unique && b.exprs[place_of(b, of)].kind is .Field { of: whole, .. } && w.union_of(b.exprs[whole].ty.peel()) is .Some(_) { return c.problem("mutable reference to a union field") }
             if unique && (w.lends_held(b, of) || w.repoints(b, of)) { return c.problem("write through a `&mut` held in a struct or answered by a call") }
+            if unique && slices_answer(b, of) { return c.problem("a mutable slice of what a function answers with") }
             if unique && w.through_member(b, of) { return c.problem("mutable reference into a union's struct") }
             let behind = b.exprs[place_of(b, of)].kind
             if unique && (behind is .Deref { of: at } && b.exprs[at].ty.kind == .Ptr && !is_static(b, at) || w.part_behind_pointer(b, of)) { return c.problem("mutable borrow through a raw pointer") }
@@ -747,5 +748,53 @@ pub fn World.name_view(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> 
             line
         }
         _ => "",
+    }
+}
+
+/// Whether the function `path` answers a view that writes reach an argument through: a part of
+/// what one of its `&mut` parameters leads to. Any other answer may be a view Blood only reads.
+pub fn World.lends_view(w: World, path: str, depth: u64) -> bool {
+    if depth > 4 || !w.has_body(path) { return false }
+    let b = w.body(path)
+    if b.exprs.len() == 0 || !w.lent_from(b, b.exprs.len() - 1, depth) { return false }
+    for i in 0..b.exprs.len() {
+        if b.exprs[i].kind is .Return { value } && value != bloodclaat.thir.NONE && !w.lent_from(b, value, depth) { return false }
+    }
+    true
+}
+
+priv fn World.lent_from(w: World, b: bloodclaat.thir.Body, e: u64, depth: u64) -> bool {
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } | .Field { of, .. } | .Index { of, .. } => w.lent_from(b, of, depth),
+        .Block { id } => b.blocks[id].tail != bloodclaat.thir.NONE && w.lent_from(b, b.blocks[id].tail, depth),
+        .Return { value } => value != bloodclaat.thir.NONE && w.lent_from(b, value, depth),
+        .Call { path, args, .. } => {
+            let parted = is_deref(short(path)) || short(path) == "core::ops::index::IndexMut::index_mut" || !is_own(path) && path.ends_with("::as_mut_slice")
+            args.len() > 0 && (parted || is_own(path) && w.lends_view(path, depth + 1)) && w.lent_from(b, args[0], depth)
+        }
+        .Var { id } => {
+            for p in b.params { if p.pat.kind is .Bind { id: bound, .. } && bound == id { return p.ty.kind == .RefMut } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Whether `e` is a slice of what a function of the program answers with. Blood lends no slice of a
+/// view that has no name, and the name cannot be given inside the expression that slices it.
+pub fn slices_answer(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => slices_answer(b, of),
+        .Call { path, args, .. } => short(path) == "core::ops::index::IndexMut::index_mut" && args.len() == 2 && called_view(b, args[0]),
+        .Index { of, .. } => b.exprs[e].ty.kind == .Slice && called_view(b, of),
+        _ => false,
+    }
+}
+
+priv fn called_view(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => called_view(b, of),
+        .Call { path, .. } => is_slice_mut(b.exprs[e].ty) && is_own(path) || slices_answer(b, e),
+        _ => slices_answer(b, e),
     }
 }

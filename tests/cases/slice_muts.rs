@@ -10,6 +10,9 @@ impl Table {
     fn method(&mut self) -> &mut [u64] {
         self.cells.as_mut_slice()
     }
+    fn again(&mut self) -> &mut [u64] {
+        self.method()
+    }
     fn grid(&mut self) -> &mut [u64] {
         self.grid.as_mut_slice()
     }
@@ -52,6 +55,7 @@ fn main() {
     t.method()[2] = 3;
     t.grid()[1] = 2;
     set(t.method());
+    set(t.again());
     t.method().swap(0, 2);
     t.grid().fill(8);
     for x in t.method().iter_mut() {
