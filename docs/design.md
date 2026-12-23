@@ -34,7 +34,8 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `panic!` | `rt.panic`, which stops the program |
 | I/O and other effects | `needs` on each function, computed over the call graph (`emit/effects.blood`); runtime helpers declare their own; trait methods must stay pure |
 | `u128`, `i128` | struct of two halves in `runtime/` |
-| raw pointers, `unsafe` | `std.ffi` pointers |
+| raw pointer, `NonNull` | `rt.Ptr`, the address alone; arithmetic takes Rust's element size. Reading or writing through it is not translated yet: Blood wants `needs { std.Unsafe }` there |
+| `size_of`, `align_of` | the number Rust gives, only where `repr` or the language fixes it |
 | `asm!`, `global_asm!`, `extern "win64"` | generated `.S` and C files next to the package |
 | `static`, `thread_local!` | generated C storage where Blood has none |
 

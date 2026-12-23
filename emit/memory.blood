@@ -1,0 +1,153 @@
+/// Raw pointers and memory layout.
+///
+/// A raw pointer is `rt.Ptr`, its address alone: making, comparing and moving one is plain
+/// arithmetic, as in Rust. Sizes and strides are Rust's, worked out here, never Blood's.
+namespace bloodclaat.emit
+
+/// Whether a pointer to `t` carries a length or a table beside its address.
+pub fn World.unsized(w: World, t: bloodclaat.thir.Ty) -> bool {
+    match t.kind {
+        .Slice | .Str | .Dyn => true,
+        .Adt => {
+            if t.name is "std::CStr" | "std::OsStr" | "std::Path" { return true }
+            let i = w.type_def(t.name)
+            if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum { return false }
+            let fields: view Vec<bloodclaat.krate.Field> = w.krate.types[i].variants[0].fields
+            fields.len() > 0 && w.unsized(fields[fields.len() - 1].ty)
+        }
+        _ => false,
+    }
+}
+
+/// The size and alignment Rust gives `t` on x86-64, where the language fixes them.
+pub fn World.layout(w: World, t: bloodclaat.thir.Ty) -> Option<(u64, u64)> {
+    match t.kind {
+        .Prim => {
+            let n: u64 = match t.name {
+                "bool" => 1,
+                "char" => 4,
+                "usize" | "isize" => 8,
+                _ => t.bits() / 8,
+            }
+            .Some((n, n))
+        }
+        .Ref | .RefMut | .Ptr => .Some((if w.unsized(t.args[0]) { 16 } else { 8 }, 8)),
+        .Array => {
+            let n = std.text.parse_u64(t.name) ?? return .None
+            let (size, align) = w.layout(t.args[0]) ?? return .None
+            .Some((size * n, align))
+        }
+        .Tuple => if t.args.len() == 0 { .Some((0, 1)) } else { .None },
+        .Adt => {
+            if t.name == "std::c_void" { return .Some((1, 1)) }
+            if t.name == "std::NonNull" { return .Some((if w.unsized(t.args[0]) { 16 } else { 8 }, 8)) }
+            if t.name is "std::ManuallyDrop" | "std::MaybeUninit" | "std::UnsafeCell" | "std::Cell" | "std::Wrapping" { return w.layout(t.args[0]) }
+            let i = w.type_def(t.name)
+            if i == bloodclaat.thir.NONE { .None } else { w.type_layout(i) }
+        }
+        _ => .None,
+    }
+}
+
+/// The layout of a local type whose `repr` settles it.
+priv fn World.type_layout(w: World, i: u64) -> Option<(u64, u64)> {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.generic { return .None }
+    if d.is_enum {
+        for v in d.variants { if v.shape != .Unit { return .None } }
+        let n: u64 = match d.repr.int {
+            "u8" | "i8" => 1,
+            "u16" | "i16" => 2,
+            "u32" | "i32" => 4,
+            "u64" | "i64" | "usize" | "isize" => 8,
+            _ => if d.repr.kind == "c" { 4 } else { return .None },
+        }
+        return .Some((n, n))
+    }
+    if d.repr.kind != "c" && d.repr.kind != "transparent" { return .None }
+    let size: u64 = 0
+    let align: u64 = 1
+    for f in d.variants[0].fields {
+        let (s, a) = w.layout(f.ty) ?? return .None
+        if d.repr.packed != 0 { a = std.num.min(a, d.repr.packed) }
+        size = round_up(size, a) + s
+        align = std.num.max(align, a)
+    }
+    align = std.num.max(align, d.repr.align)
+    .Some((round_up(size, align), align))
+}
+
+priv fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+/// A number whose type the surroundings may or may not fix.
+priv fn number_of(n: u64, typed: bool) -> Out { atom(if typed { "$n" } else { "${n}u64" }) }
+
+/// `core::mem::size_of` and `align_of`.
+pub fn World.call_mem(w: World, mut c: Cx, name: str, of: bloodclaat.thir.Ty, typed: bool) -> Out {
+    let .Some((size, align)) = w.layout(of) else { return c.problem("$name of ${of.name}, whose layout Rust does not fix") }
+    number_of(if name == "size_of" { size } else { align }, typed)
+}
+
+/// `core::ptr` and its pointer methods, and `NonNull`.
+pub fn World.call_ptr(w: World, b: bloodclaat.thir.Body, mut c: Cx, home: str, name: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>, typed: bool) -> Out {
+    let ptr = c.rt(w, "Ptr")
+    if args.len() == 0 {
+        if name is "null" | "null_mut" { return atom("$ptr.null()") }
+        if name == "dangling" || name == "dangling_mut" {
+            if targs.len() > 0 && w.layout(targs[0]) is .Some((_, align)) { return atom("$ptr { addr: $align }") }
+        }
+        return c.problem("call to $home::$name")
+    }
+    let first: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+    if name == "without_provenance" || name == "without_provenance_mut" { return atom("$ptr { addr: ${w.expr(b, mut c, args[0], true).flat()} }") }
+    if name == "new_unchecked" || name == "new" && home == "core::ptr::non_null" {
+        let p = w.expr(b, mut c, args[0], typed)
+        return if name == "new" { atom("${p.under(ATOM)}.non_null()") } else { p }
+    }
+    if first.kind != .Ptr && !first.is_std("NonNull") { return c.problem("call to $home::$name on ${first.name}") }
+    let of: view bloodclaat.thir.Ty = first.args[0]
+    if w.unsized(of) { return c.problem("call to $home::$name on an unsized pointer") }
+    let p = w.expr(b, mut c, args[0], false)
+    let r = p.under(ATOM)
+    match name {
+        "cast" | "cast_mut" | "cast_const" | "as_ptr" => return p,
+        "is_null" => return atom("$r.is_null()"),
+        "addr" => return atom("$r.addr"),
+        _ => {}
+    }
+    if args.len() != 2 { return c.problem("call to $home::$name") }
+    let (method, bytes) = match name {
+        "add" | "wrapping_add" => ("add", false),
+        "sub" | "wrapping_sub" => ("sub", false),
+        "offset" | "wrapping_offset" => ("offset", false),
+        "byte_add" | "wrapping_byte_add" => ("add", true),
+        "byte_sub" | "wrapping_byte_sub" => ("sub", true),
+        "byte_offset" | "wrapping_byte_offset" => ("offset", true),
+        "offset_from" | "offset_from_unsigned" => ("offset_from", false),
+        "byte_offset_from" | "byte_offset_from_unsigned" => ("offset_from", true),
+        _ => return c.problem("call to $home::$name"),
+    }
+    let size: u64 = 1
+    if !bytes {
+        let .Some((s, _)) = w.layout(of) else { return c.problem("$name on a pointer to ${of.name}, whose layout Rust does not fix") }
+        size = s
+    }
+    let other = w.expr(b, mut c, args[1], true).flat()
+    let call = atom("$r.$method($other, $size)")
+    if name.ends_with("unsigned") { atom("${call.s}.to_u64()") } else { call }
+}
+
+/// `as` between pointers and integers.
+pub fn World.cast_ptr(w: World, mut c: Cx, a: Out, from: bloodclaat.thir.Ty, to: bloodclaat.thir.Ty) -> Out {
+    if from.kind == .Ptr && to.kind == .Ptr && w.unsized(from.args[0]) == w.unsized(to.args[0]) && !w.unsized(to.args[0]) { return a.clone() }
+    if from.kind == .Ptr && to.is_int() && !w.unsized(from.args[0]) {
+        let addr = "${a.under(ATOM)}.addr"
+        let want = w.ty(mut c, to)
+        return atom(if want == "u64" { addr } else { "$addr.to_$want()" })
+    }
+    if from.is_int() && to.kind == .Ptr && !w.unsized(to.args[0]) {
+        let n = if from.is_prim("usize") { a.flat() } else { "${a.under(ATOM)}.to_u64()" }
+        return atom("${c.rt(w, "Ptr")} { addr: $n }")
+    }
+    c.problem("cast from ${from.name} to ${to.name}")
+}
