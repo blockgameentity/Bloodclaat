@@ -62,22 +62,43 @@ pub struct File {
 
 const HOLE: str = "\u{3}"
 
-/// Joins the items of the crate that `o` holds, whose modules are `from..to`, with the bodies in
-/// its dump.
-pub fn Program.open(mut p: Program, o: Open, from: u64, to: u64) {
+/// Which bodies of one crate are those of which of its items.
+pub struct Claims {
+    fn_at: Map<str, u64>
+    const_at: Map<str, u64>
+    fn_body: Map<u64, str>
+    const_body: Map<u64, str>
+    /// The bodies that no item of the JSON has.
+    left: Vec<str>
+}
+
+/// Joins the items of the crate that `w` is for, whose modules are `from..to`, with the bodies in its dump.
+pub fn World.claims(w: World, from: u64, to: u64) -> Claims {
+    let own = Claims { fn_at: Map.new(), const_at: Map.new(), fn_body: Map.new(), const_body: Map.new(), left: [] }
     let here: Set<str> = Set.new()
-    for i in from..to { here.insert(p.krate.modules[i].path.clone()) }
-    p.join_blocks(o, from, to)
+    for i in from..to { here.insert(w.krate.modules[i].path.clone()) }
+    w.join_blocks(from, to, mut own)
     let left: Vec<str> = []
-    for i in 0..o.dump.order.len() {
-        let path = o.dump.order[i].clone()
+    for path in w.dump.order {
         if path.contains("{closure") || path.contains("{constant") { continue }
-        if p.fn_at.contains(path) || p.const_at.contains(path) { continue }
-        if !claim(mut p, o, here, path, true) { left.push(path) }
+        if own.fn_at.contains(path) || own.const_at.contains(path) { continue }
+        if !w.claim(mut own, here, path, true) { left.push(path.clone()) }
     }
     // A macro's bodies point at its definition, not at its use, so only the file can match.
+    for path in left { if !w.claim(mut own, here, path, false) && !w.claim_path(mut own, path) { own.left.push(path.clone()) } }
+    own
+}
+
+/// Notes what `claims` found, and what the bodies in `o` say that later crates need to know.
+pub fn Program.open(mut p: Program, o: Open, move claims: Claims, from: u64, to: u64) {
+    let Claims { fn_at, const_at, fn_body, const_body, left } = move claims
+    absorb(mut p.fn_at, move fn_at)
+    absorb(mut p.const_at, move const_at)
+    absorb(mut p.fn_body, move fn_body)
+    absorb(mut p.const_body, move const_body)
+    let here: Set<str> = Set.new()
+    for i in from..to { here.insert(p.krate.modules[i].path.clone()) }
     for path in left {
-        if claim(mut p, o, here, path, false) || claim_path(mut p, path) { continue }
         if p.nested(o, path) { continue }
         if last_name(path) == "default" { note_default(mut p, o, path) }
     }
@@ -114,52 +135,52 @@ pub fn Program.name_apart(mut p: Program) {
 }
 
 /// Finds the constant or function a macro of another file made at `path`, outside any impl.
-priv fn claim_path(mut p: Program, path: str) -> bool {
+priv fn World.claim_path(w: World, mut own: Claims, path: str) -> bool {
     if path.contains("{") { return false }
     let cut = path.rfind("::") ?? return false
-    for n in p.fns_in.lookup(path[..cut]) ?? [] {
-        if p.krate.fns[n].owner.len() > 0 || p.krate.fns[n].name != path[cut + 2..] || p.fn_body.contains(n) { continue }
-        p.fn_at.insert(path.clone(), n)
-        p.fn_body.insert(n, path.clone())
+    for n in w.fns_in.lookup(path[..cut]) ?? [] {
+        if w.krate.fns[n].owner.len() > 0 || w.krate.fns[n].name != path[cut + 2..] || own.fn_body.contains(n) { continue }
+        own.fn_at.insert(path.clone(), n)
+        own.fn_body.insert(n, path.clone())
         return true
     }
-    for n in p.consts_in.lookup(path[..cut]) ?? [] {
+    for n in w.consts_in.lookup(path[..cut]) ?? [] {
         // `globals.blood` and `statics.blood` read a `thread_local!` by its initialiser instead.
-        if p.krate.consts[n].ty.is_std("LocalKey") { continue }
-        if p.krate.consts[n].owner.len() > 0 || p.krate.consts[n].name != path[cut + 2..] || p.const_body.contains(n) { continue }
-        p.const_at.insert(path.clone(), n)
-        p.const_body.insert(n, path.clone())
+        if w.krate.consts[n].ty.is_std("LocalKey") { continue }
+        if w.krate.consts[n].owner.len() > 0 || w.krate.consts[n].name != path[cut + 2..] || own.const_body.contains(n) { continue }
+        own.const_at.insert(path.clone(), n)
+        own.const_body.insert(n, path.clone())
         return true
     }
     false
 }
 
 /// Finds the item `path` is the body of. `strict` wants its lines to agree as well.
-priv fn claim(mut p: Program, o: Open, here: Set<str>, path: str, strict: bool) -> bool {
-    let at = body_loc(o.dump, path)
+priv fn World.claim(w: World, mut own: Claims, here: Set<str>, path: str, strict: bool) -> bool {
+    let at = body_loc(w.dump, path)
     let name = last_name(path)
     let method = path.contains("{impl#")
     // A block `join_blocks` could not place: its lines are only its own where no macro made it.
     if method && (!strict || at.expanded) { return false }
-    if p.fns_named.get_view(name) is .Some(all) {
+    if w.fns_named.get_view(name) is .Some(all) {
         for j in 0..all.len() {
             let n = all[j]
-            let f: view bloodclaat.krate.FnDef = p.krate.fns[n]
+            let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
             if (f.owner.len() > 0) != method || !covers(f.at, at, strict) || !here.contains(f.module) { continue }
-            if !method && "${f.module}::$name" != path || p.fn_body.contains(n) { continue }
-            p.fn_at.insert(path.clone(), n)
-            p.fn_body.insert(n, path.clone())
+            if !method && "${f.module}::$name" != path || own.fn_body.contains(n) { continue }
+            own.fn_at.insert(path.clone(), n)
+            own.fn_body.insert(n, path.clone())
             return true
         }
     }
-    if p.consts_named.get_view(name) is .Some(all) {
+    if w.consts_named.get_view(name) is .Some(all) {
         for j in 0..all.len() {
             let n = all[j]
-            let k: view bloodclaat.krate.ConstDef = p.krate.consts[n]
+            let k: view bloodclaat.krate.ConstDef = w.krate.consts[n]
             if (k.owner.len() > 0) != method || !covers(k.at, at, strict) || !here.contains(k.module) { continue }
-            if !method && "${k.module}::$name" != path || p.const_body.contains(n) { continue }
-            p.const_at.insert(path.clone(), n)
-            p.const_body.insert(n, path.clone())
+            if !method && "${k.module}::$name" != path || own.const_body.contains(n) { continue }
+            own.const_at.insert(path.clone(), n)
+            own.const_body.insert(n, path.clone())
             return true
         }
     }
