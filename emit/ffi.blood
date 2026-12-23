@@ -171,7 +171,7 @@ priv fn mangle(params: Vec<str>) -> str {
         if p.starts_with("mut ") { out.push("_mut") }
         out.push("_")
         let ty = "${p[(p.find(": ") ?? 0) + 2..]}"
-        out.push("${ty.replace(".", "_")}")
+        out.push("${ty.replace(".", "_").replace("]", "").replace("[", "list_")}")
     }
     out
 }
@@ -191,7 +191,8 @@ pub fn World.call_foreign(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64, 
     }
     let symbol = w.linker_name(i)
     let back = if sig.ret.blood.len() > 0 { "return " } else { "" }
-    let held = w.by_address(b, types, args, mut sig)
+    let cells: Vec<(u64, str)> = []
+    let held = w.by_address(b, mut c, types, args, mut sig, mut cells)
     let shim = w.shim_name("c_${f.name}${mangle(sig.params)}_to_${if sig.ret.blood.len() > 0 { sig.ret.blood } else { "unit" }}")
     let params = sig.params.clone()
     let decl = sig.decl.clone()
@@ -202,9 +203,10 @@ pub fn World.call_foreign(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64, 
     for l in f.libs { c.machine.libs.push(l.clone()) }
     let call = w.shim(mut c, shim, params, sig.ret.blood, code)
     let passed: Vec<str> = []
-    if args.len() > 0 { passed.push(w.passed(b, mut c, args, held)) }
+    if args.len() > 0 { passed.push(w.passed(b, mut c, args, held, cells)) }
     for k in kept { passed.push(k.clone()) }
-    w.answered(mut c, sig.ret, "$call(${std.text.join(passed, ", ")})")
+    let out = w.answered(mut c, sig.ret, "$call(${std.text.join(passed, ", ")})")
+    w.written_back(b, mut c, sig.ret.blood.len() > 0, cells, move out)
 }
 
 /// What C answered, as Blood holds it.
@@ -219,11 +221,17 @@ priv fn World.answered(w: World, mut c: Cx, ret: Crossing, call: str) -> Out {
     atom(w.raised(ret, call, names))
 }
 
-priv fn World.passed(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>, held: Vec<u64>) -> str {
+priv fn World.passed(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>, held: Vec<u64>, cells: Vec<(u64, str)>) -> str {
     let parts: Vec<str> = []
     for n in 0..args.len() {
         let a = args[n]
         if held[n] != bloodclaat.thir.NONE {
+            let cell = ""
+            for (of, name) in cells { if of == held[n] { cell = name.clone() } }
+            if cell.len() > 0 {
+                parts.push("mut $cell")
+                continue
+            }
             let place = w.expr(b, mut c, held[n], false).flat()
             parts.push(if w.mutably(b, a) { "mut $place" } else { place })
             continue
@@ -274,7 +282,7 @@ pub fn World.omitted(w: World, i: u64, field: u64) -> bool {
 /// The arguments that are a reference to such a struct made into a pointer: C is given the
 /// struct itself, so that what it writes there is what the reference sees. Answers for each
 /// argument the place given, or `NONE`, and writes those parameters into `sig`.
-priv fn World.by_address(w: World, b: bloodclaat.thir.Body, types: Vec<bloodclaat.thir.Ty>, args: Vec<u64>, mut sig: Signature) -> Vec<u64> {
+priv fn World.by_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, types: Vec<bloodclaat.thir.Ty>, args: Vec<u64>, mut sig: Signature, mut cells: Vec<(u64, str)>) -> Vec<u64> {
     let held: Vec<u64> = []
     for n in 0..args.len() {
         held.push(bloodclaat.thir.NONE)
@@ -286,6 +294,16 @@ priv fn World.by_address(w: World, b: bloodclaat.thir.Body, types: Vec<bloodclaa
         // A static has one address, which a copy handed to C would not have.
         if !(b.exprs[reference].ty.kind is .Ref | .RefMut) || b.exprs[reference].kind is .Static { .. } { continue }
         let ty: view bloodclaat.thir.Ty = b.exprs[place].ty
+        if ty.kind == .Prim && w.mutably(b, args[n]) && b.exprs[reference].kind is .Var { id } && (b.params.any { p => p.pat.kind is .Bind { id: own, .. } && own == id }) {
+            let .Some(x) = crossing(ty) else { continue }
+            let cell = c.fresh("cell")
+            sig.params[n] = "mut a$n: [${x.blood}]"
+            sig.decl[n] = "void *a$n, unsigned long a${n}_len"
+            sig.names[n] = "(uint64_t)a$n"
+            held[n] = place
+            cells.push((place, cell))
+            continue
+        }
         if ty.kind != .Adt { continue }
         let i = w.type_def(ty.name)
         if i == bloodclaat.thir.NONE || !w.c_laid(i) { continue }
@@ -299,6 +317,24 @@ priv fn World.by_address(w: World, b: bloodclaat.thir.Body, types: Vec<bloodclaa
         held[n] = place
     }
     held
+}
+
+/// Blood hands C a copy of a number, so one behind a `&mut` parameter goes in a list of one,
+/// which C is given the address of, and is read back once C has returned.
+priv fn World.written_back(w: World, b: bloodclaat.thir.Body, mut c: Cx, answers: bool, cells: Vec<(u64, str)>, move out: Out) -> Out {
+    if cells.len() == 0 { return out }
+    let pre = ""
+    let post = ""
+    for cell in cells {
+        let number = w.expr(b, mut c, cell.0, false).flat()
+        let of = if crossing(b.exprs[cell.0].ty) is .Some(x) { x.blood.clone() } else { "UNSUPPORTED" }
+        pre.push("let ${cell.1}: Vec<$of> = [$number]\n")
+        post.push("$number = ${cell.1}[0]\n")
+    }
+    pre.push(out.pre)
+    if !answers { return Out { pre: "$pre${out.s}\n$post", s: "()", p: ATOM } }
+    let answer = c.fresh("answer")
+    Out { pre: "${pre}let $answer = ${out.s}\n$post", s: answer, p: ATOM }
 }
 
 /// `e` under the casts that turn one raw pointer into another, which keep its address.
@@ -356,7 +392,8 @@ pub fn World.call_pointer(w: World, b: bloodclaat.thir.Body, mut c: Cx, fun: u64
         formal.truncate(ty.args.len() - 1)
         formal.push("...")
     }
-    let held = w.by_address(b, types, args, mut sig)
+    let cells: Vec<(u64, str)> = []
+    let held = w.by_address(b, mut c, types, args, mut sig, mut cells)
     let shim = w.shim_name("p_${ty.name}${mangle(sig.params)}_to_${if sig.ret.blood.len() > 0 { sig.ret.blood } else { "unit" }}${if variadic { "_var${ty.args.len() - 1}" } else { "" }}")
     let params: Vec<str> = ["f: u64"]
     for p in sig.params { params.push(p.clone()) }
@@ -366,8 +403,9 @@ pub fn World.call_pointer(w: World, b: bloodclaat.thir.Body, mut c: Cx, fun: u64
     let code = "${sig.ret.c} $shim(${std.text.join(decl, ", ")}) { $back((${sig.ret.c} (${attr}*)(${c_types(formal)}))f)(${std.text.join(sig.names, ", ")}); }\n"
     let call = w.shim(mut c, shim, params, sig.ret.blood, code)
     let pointer = w.expr(b, mut c, fun, true).flat()
-    let rest = w.passed(b, mut c, args, held)
-    w.answered(mut c, sig.ret, "$call($pointer${if rest.len() > 0 { ", $rest" } else { "" }})")
+    let rest = w.passed(b, mut c, args, held, cells)
+    let out = w.answered(mut c, sig.ret, "$call($pointer${if rest.len() > 0 { ", $rest" } else { "" }})")
+    w.written_back(b, mut c, sig.ret.blood.len() > 0, cells, move out)
 }
 
 /// What names the C side of function `i`: its number, or for a copy made for const values the
