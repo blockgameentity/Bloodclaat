@@ -262,7 +262,7 @@ primitive's is the plain function `u8_method` in the module of the `impl`: `u8.m
 name for the whole package. Tuples, arrays, slices, `()` and `str` are named so too (`tuple_method`).
 
 Reported, not translated: blanket impls, impls for references, two
-impls of one generic trait for one type (also `usize` beside `u64`).
+impls of one generic trait for one type (also `usize` beside `u64`, unless the two translate to the same code).
 Blood itself refuses a generic `impl` whose method stores a type parameter into `Self`.
 
 `dyn Trait` is `DynTrait`, declared beside the trait with a variant for each implementing type, so calls
@@ -274,7 +274,9 @@ and hands it back after. A `Vec` or an `Option` of one of the program's types an
 their own get a variant like a primitive. Also reported: traits with parameters or constants, functions without `self`, `Self` in a
 signature, and methods lending `&mut`. A primitive, `str` or `String` with a block of its own gets a
 variant when something is turned into the `dyn` from it; `usize` and `u64` are one type to Blood, as are
-`String` and `str`, so only the first block of each pair is written and the other is reported. A blanket
+`String` and `str`, so only the first block of each pair is written. Where the other translates to the same code
+(compared while the trait's crate is open) the first stands for it and its variant holds either; otherwise it is
+reported, and so is seeing its type as `dyn`. A blanket
 `impl for &T` that hands every method on is dropped. Generic implementers and other non-struct, non-enum ones are left out of the
 enum, and seeing one as `dyn` is reported.
 
