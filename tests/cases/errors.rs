@@ -18,6 +18,20 @@ impl From<Low> for High {
     }
 }
 
+pub struct Meters(u32);
+
+impl From<u32> for Meters {
+    fn from(n: u32) -> Meters {
+        Meters(n)
+    }
+}
+
+impl From<&u32> for Meters {
+    fn from(n: &u32) -> Meters {
+        Meters(*n + 1)
+    }
+}
+
 pub enum Wrapped {
     Low(Low),
     Text(String),
@@ -162,7 +176,18 @@ fn sure(x: u32) -> u32 {
     let Some(n) = name(x + 1) else { return 0 };
     let r: Result<u32, String> = Ok(x);
     let some: Option<u32> = Some(n.starts_with("n") as u32);
-    r.unwrap() + some.expect("there")
+    let r2: Result<u32, u32> = if x > 100 { Err(x) } else { Ok(x) };
+    match x % 3 {
+        0 | 1 | 2 => {}
+        _ => unreachable!(),
+    }
+    if x > 100 {
+        todo!();
+    }
+    if x > 101 {
+        unimplemented!("x is {x}");
+    }
+    r.unwrap() + some.expect("there") + r2.expect("small") + u32::from(Meters::from(&x).0 + Meters::from(x).0 > 0)
 }
 
 pub fn run() -> String {
