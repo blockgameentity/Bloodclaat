@@ -191,3 +191,16 @@ uint64_t bc_pool_swap(uint64_t held) {
     pool_held = held;
     return before;
 }
+
+/* The count moved, or a negated `errno`. */
+int64_t bc_read_at(int32_t fd, uint8_t *into, size_t room, uint64_t at) {
+    ssize_t n = pread(fd, into, room, (off_t)at);
+    return n < 0 ? -errno : n;
+}
+
+int64_t bc_write_at(int32_t fd, const uint8_t *from, size_t len, uint64_t at) {
+    ssize_t n = pwrite(fd, from, len, (off_t)at);
+    return n < 0 ? -errno : n;
+}
+
+_Bool bc_is_terminal(int32_t fd) { return isatty(fd); }
