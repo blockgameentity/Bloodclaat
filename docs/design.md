@@ -26,6 +26,8 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | local `&mut` alias | another spelling of the place it borrows (`Cx.alias`) |
 | generics and trait bounds | the same, when Blood can say it; otherwise one copy per set of types |
 | associated type | extra type parameter of the trait |
+| `Box<T>` | `T`; `Box<[T]>` is `Vec<T>` |
+| `Deref` and `DerefMut` that borrow a field | the field, at every use |
 | `dyn Trait`, stored closure | enum of all implementers or closures in the program, with a dispatch function |
 | `Drop` | explicit calls at every scope exit |
 | `?` | `match` with an early `return`; Rust errors stay ordinary `Result` values |

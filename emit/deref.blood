@@ -1,0 +1,89 @@
+/// `Deref` and `Box`, rewritten in a typed body into the places they mean.
+namespace bloodclaat.emit
+
+/// The body at `path`, with calls that only name a place replaced by that place.
+pub fn World.body(w: World, path: str) -> bloodclaat.thir.Body {
+    let b = bloodclaat.thir.Body.read(w.dump, path)
+    for e in 0..b.exprs.len() {
+        let .Call { path: callee, args, .. } = b.exprs[e].kind.clone() else { continue }
+        let name = short(callee)
+        if name == "alloc::boxed::new" { b.exprs[e].kind = .Wrap { of: args[0] } }
+        if is_deref(name) { w.lower_deref(mut b, e, args[0], last_name(name)) }
+    }
+    b
+}
+
+priv fn is_deref(name: str) -> bool { name is "core::ops::deref::Deref::deref" | "core::ops::deref::DerefMut::deref_mut" }
+
+/// One step from a value to a field inside it.
+pub struct Step {
+    pub variant: u64
+    pub index: u64
+    pub ty: bloodclaat.thir.Ty
+}
+
+/// Makes the call `e` to `method` the field of `receiver` that the implementation returns a borrow of.
+priv fn World.lower_deref(w: World, mut b: bloodclaat.thir.Body, e: u64, receiver: u64, method: str) {
+    let on: view bloodclaat.thir.Ty = b.exprs[receiver].ty.peel()
+    if on.kind != .Adt { return }
+    let .Some(n) = w.deref_impl(on.name, method) else { return }
+    let .Some(steps) = w.projection(n) else { return }
+    let at = receiver
+    for i in 0..steps.len() {
+        let kind: bloodclaat.thir.Kind = .Field { of: at, variant: steps[i].variant, index: steps[i].index }
+        if i + 1 == steps.len() {
+            b.exprs[e].kind = kind
+        } else {
+            let x = b.exprs[e].clone()
+            x.kind = kind
+            x.ty = steps[i].ty.clone()
+            at = b.exprs.len()
+            b.exprs.push(move x)
+        }
+    }
+}
+
+/// Which of the crate's functions is `method` of `Deref` or `DerefMut` for the type at `path`.
+priv fn World.deref_impl(w: World, path: str, method: str) -> Option<u64> {
+    let t = w.type_def(path)
+    if t == bloodclaat.thir.NONE { return .None }
+    for n in 0..w.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        if f.name == method && f.of_trait is "std::Deref" | "std::DerefMut" && f.owner == w.krate.types[t].path { return .Some(n) }
+    }
+    .None
+}
+
+/// The fields function `n` walks from `self`, when borrowing a field is all it does.
+pub fn World.projection(w: World, n: u64) -> Option<Vec<Step>> {
+    let path = body_of(w.fn_at, n, w.dump.order)
+    if path.len() == 0 { return .None }
+    let b = w.body(path)
+    let steps: Vec<Step> = []
+    let at = b.exprs.len() - 1
+    loop {
+        match b.exprs[at].kind {
+            .Wrap { of } | .Deref { of } | .Coerce { of, .. } => { at = of },
+            .Borrow { of, .. } => { at = of },
+            .Block { id } => {
+                let blk: view bloodclaat.thir.Block = b.blocks[id]
+                if blk.stmts.len() != 0 || blk.tail == bloodclaat.thir.NONE { return .None }
+                at = blk.tail
+            }
+            .Field { of, variant, index } => {
+                steps.push(Step { variant, index, ty: b.exprs[at].ty.clone() })
+                at = of
+            }
+            // A field that is itself a `Vec`, `String` or `[T]` behind its own `Deref`.
+            .Call { path: callee, args, .. } => {
+                if !is_deref(short(callee)) { return .None }
+                at = args[0]
+            }
+            .Var { .. } => break,
+            _ => return .None,
+        }
+    }
+    if steps.len() == 0 { return .None }
+    steps.reverse()
+    .Some(steps)
+}
