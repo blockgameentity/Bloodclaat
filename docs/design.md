@@ -67,6 +67,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | C function pointer | its address, `u64`; calls through it go to a C shim |
 | C function pointer to a Rust function | C definition in front of an `@c_fn`, which Blood keeps only while something names it |
 | `repr(transparent)` struct, `Option` of a C function pointer at the boundary | what it holds, `None` as null; both `transmute` to and from an address |
+| `IoSlice` | the bytes it borrows, as a `Vec<u8>` of its own |
 | `fn` declared in a function | an item of the module, its C signature read off its body |
 | `std::ffi::c_int` and kin | the x86-64 Linux integer |
 | immutable `static` | `const` |
