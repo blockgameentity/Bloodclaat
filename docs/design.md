@@ -30,7 +30,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `Drop` | explicit calls at every scope exit |
 | `?` | `match` with an early `return`; Rust errors stay ordinary `Result` values |
 | `panic!` | `rt.panic`, which stops the program |
-| I/O and other effects | `needs` on each function, computed over the call graph |
+| I/O and other effects | `needs` on each function, computed over the call graph (`emit/effects.blood`); runtime helpers declare their own; trait methods must stay pure |
 | `u128`, `i128` | struct of two halves in `runtime/` |
 | raw pointers, `unsafe` | `std.ffi` pointers |
 | `asm!`, `global_asm!`, `extern "win64"` | generated `.S` and C files next to the package |

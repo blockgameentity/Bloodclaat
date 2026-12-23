@@ -31,7 +31,7 @@ need changes in `thir/`. Last used with 1.102.0-nightly (2026-12-13) and Blood 0
 - `thir/`: reads rustc's typed, macro-expanded function bodies
 - `krate.blood`: reads rustdoc JSON (items, docs, visibility)
 - `emit/`: writes Blood
-- `runtime/rt.blood`: helpers copied into every translated package
+- `runtime/`: helpers joined into the `rt` namespace of every translated package
 - `tools/rustc-dump`, `tools/census`: dump every crate of a cargo build, and count which constructs it uses
 - `tools/coverage`: translate every dumped crate and report how much of each went through
 - `tests/cases/`: one small Rust crate per feature; `tests/all` runs every check
