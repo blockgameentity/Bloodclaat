@@ -75,7 +75,8 @@ Type parameters stay type parameters. Each is bound by `std.Clone`, which every 
 body can copy out of a borrow wherever Rust moved or copied. `Copy`, `Eq`, `Ord`, `Hash`, `Debug`
 and `Default` bounds become the `std` ones; a `Copy` bound also decides between a copy and a move.
 Other standard bounds are left off, and a call of one of their methods is reported at the call.
-`where` clauses are merged into the parameter list, `impl Trait` arguments become named parameters,
+`where` clauses are merged into the parameter list, those of a method on its `impl`'s parameters
+and on associated types included, `impl Trait` arguments become named parameters,
 type aliases are expanded, `PhantomData` is `()`, and a call spells its type arguments only when no
 parameter's type settles them. Const generics are not translated.
 

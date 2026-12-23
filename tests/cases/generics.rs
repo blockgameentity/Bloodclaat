@@ -114,6 +114,44 @@ fn pick<T: Copy>(v: &[T], i: usize) -> T {
     v[i]
 }
 
+/// Bounds a `where` clause adds to the parameters of the `impl` and to an associated type.
+pub struct Boxed<S: Source>(S);
+
+pub trait Source {
+    type Item;
+    fn item(&self) -> Self::Item;
+}
+
+pub struct Seven;
+
+impl Source for Seven {
+    type Item = u32;
+    fn item(&self) -> u32 {
+        7
+    }
+}
+
+impl<S: Source> Boxed<S> {
+    fn show(&self) -> String
+    where
+        S::Item: std::fmt::Debug,
+    {
+        format!("{:?}", self.0.item())
+    }
+}
+
+impl<L, R> Either<L, R> {
+    fn describe_left(&self) -> String
+    where
+        L: std::fmt::Display,
+    {
+        match self {
+            Either::Left(l) => format!("left {l}"),
+            Either::Right(_) => String::from("right"),
+        }
+    }
+}
+
 pub fn run() -> String {
     let p = Pair { a: 3u32, b: 9 };
     let q = p.swapped();
@@ -137,5 +175,6 @@ pub fn run() -> String {
     let t = Table { rows: vec![p, q] };
     out.push_str(&format!("{} {} {}\n", user.n, pick(&[10i64, -20], 1), t.rows[1].a));
     let _ = user.of;
+    out.push_str(&format!("{} {} {}\n", Boxed(Seven).show(), e.describe_left(), f.describe_left()));
     out
 }
