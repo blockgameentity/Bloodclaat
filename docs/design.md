@@ -428,7 +428,9 @@ dependencies first.
 An item's identity is its key and definition path, which is what DefIds and rustdoc's `paths` print (the
 crate hash in a DefId tells two builds apart). Types, constructors and patterns in a dump are printed by a
 path the item is reachable at instead; `names.blood` follows those through `use` items and the direct
-dependencies. A path that matches nothing stays as written and becomes a gap.
+dependencies. A `use` of an item of `std`, as a crate that offers `Arc` under a path of its own has, leads to the
+standard type, which is then read as it would be under its own path; a glob of a `std` module says nothing, since
+rustdoc does not list what it holds. A path that matches nothing stays as written and becomes a gap.
 
 ### Matching bodies to items
 
