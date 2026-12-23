@@ -9,7 +9,7 @@ fn dyn_name(path: str) -> (str, str) {
 }
 
 /// The types of the program that implement `path`, in the order their blocks were read.
-priv fn World.implementers(w: World, path: str) -> Vec<u64> {
+pub fn World.implementers(w: World, path: str) -> Vec<u64> {
     let all: Vec<u64> = []
     for n in w.blocks_of(path) {
         let block: view bloodclaat.krate.Impl = w.krate.trait_impls[n]
@@ -58,6 +58,46 @@ priv fn World.std_held(w: World, path: str, from: bloodclaat.thir.Ty) -> Option<
     }
     for (variant, _) in w.std_implementers(path) { if variant == name { return .Some(name) } }
     .None
+}
+
+/// Whether a generic type of the program has a block for `path` that holds whatever it is given.
+priv fn World.has_generic_implementer(w: World, path: str) -> bool {
+    for n in w.blocks_of(path) {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[n]
+        if block.generics.len() > 0 && block.self_ty.kind == .Adt && w.type_def(block.self_ty.name) != bloodclaat.thir.NONE { return true }
+    }
+    false
+}
+
+/// The variant of `dyn path` that holds `t`, a generic type of the program with its arguments, which
+/// the enum gets when something is turned into it. Marks it as needed.
+priv fn World.generic_held(w: World, mut c: Cx, path: str, t: bloodclaat.thir.Ty) -> Option<str> {
+    let i = if t.kind == .Adt && t.args.len() > 0 { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || names_any_param(t) || w.droppy(t, mut Set.new()) { return .None }
+    let block = false
+    for n in w.blocks_of(path) {
+        let on: view bloodclaat.thir.Ty = w.krate.trait_impls[n].self_ty
+        if on.name == t.name && w.krate.trait_impls[n].generics.len() > 0 && on.args.len() == t.args.len() { block = true }
+    }
+    if !block { return .None }
+    // Spelled as the enum's own module has to write it.
+    let at = Cx.new(dyn_name(path).0, "")
+    let spelled = w.ty(mut at, t)
+    if at.problems.len() > 0 { return .None }
+    for u in at.uses.items_view() { c.uses.insert(u.clone()) }
+    let variant = ""
+    for n in 0..spelled.len() {
+        let byte = spelled.byte(n)
+        variant.push(if byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9' { std.text.from_scalar(byte.to_u32()) } else { "_" })
+    }
+    c.uses.insert("dyn+ $path|$variant|$spelled")
+    .Some(variant)
+}
+
+priv fn names_any_param(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind == .Param { return true }
+    for a in t.args { if names_any_param(a) { return true } }
+    false
 }
 
 /// The variant of `dyn path` that holds type `i`: its name, numbered when two implementers share it.
@@ -179,7 +219,7 @@ pub fn World.renders_for_all(w: World, f: bloodclaat.krate.FnDef) -> bool {
 /// Why `dyn path` cannot be an enum, or nothing.
 priv fn World.dyn_refusal(w: World, path: str) -> str {
     if w.trait_at(path).is_none() { return "a trait of another crate" }
-    if w.implementers(path).len() == 0 && w.std_implementers(path).len() == 0 && w.renderer(path).is_none() { return "no type is known to implement it" }
+    if w.implementers(path).len() == 0 && w.std_implementers(path).len() == 0 && w.renderer(path).is_none() && !w.has_generic_implementer(path) { return "no type is known to implement it" }
     let traits: Vec<u64> = []
     w.with_supers(path, mut traits)
     for i in traits {
@@ -215,6 +255,7 @@ pub fn World.unsize(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, to: b
     let target: view bloodclaat.thir.Ty = to.peel()
     if target.kind != .Dyn || from.peel().kind == .Dyn { return w.expr(b, mut c, of, typed) }
     if is_boxed_fn(to) { return if to.kind == .Dyn { w.boxed(b, mut c, of, target.args.clone(), target.name.contains("ops::FnOnce<")) } else { c.problem("borrowed `dyn Fn` kept as a value") } }
+    if from.kind == .Ref && w.static_held(b, mut c, target.name, of) is .Some(variant) { return atom("${w.dyn_type(mut c, target)}.$variant") }
     // The enum holds the value, so what changes through it has to be its only copy.
     if from.kind == .RefMut { return c.problem("a `&mut` of a value as `&mut dyn`") }
     // What is only written keeps nothing of the value.
@@ -231,10 +272,11 @@ pub fn World.unsize(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, to: b
     if from.kind == .Ref && w.shares(from.peel(), mut Set.new()) { return c.problem("a shared cell as `&dyn`") }
     let i = if from.peel().kind == .Adt { w.type_def(from.peel().name) } else { bloodclaat.thir.NONE }
     let own = i != bloodclaat.thir.NONE && w.implementers(target.name).contains(i)
-    let variant = if own { w.variant_of(target.name, i) } else { w.std_held(target.name, from) ?? "" }
+    let variant = if own { w.variant_of(target.name, i) } else { w.std_held(target.name, from) ?? w.generic_held(mut c, target.name, from.peel()) ?? "" }
     if variant.len() == 0 { return c.problem("${from.peel().name} as dyn ${target.name}") }
+    if own && w.site_type(i) { return c.problem("a value with atomics, no static, as dyn") }
     // The enum gets a variant for a standard type only when something is turned into it.
-    if !own { c.uses.insert("dyn ${target.name} $variant") }
+    if !own && variant.starts_with("Std_") { c.uses.insert("dyn ${target.name} $variant") }
     let spelled = w.dyn_type(mut c, target)
     let held = w.value(b, mut c, of, true)
     Out { pre: held.pre.clone(), s: "$spelled.$variant(${held.s})", p: ATOM }
@@ -244,6 +286,8 @@ pub fn World.unsize(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, to: b
 pub fn World.shares(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
     // What a handle leads to is in its slab, whoever copies the handle.
     if is_handle(t) || is_weak(t) { return false }
+    // Copies of such a struct reach the same cells.
+    if w.site_struct(t) { return false }
     if t.kind == .Adt && (t.name.ends_with("Cell") || t.name.contains("Atomic") || t.name.ends_with("Mutex") || t.name.ends_with("Lock") || t.name.ends_with("::Once") || t.name.ends_with("::Condvar") || t.name.ends_with("::Barrier")) { return true }
     for a in t.args { if w.shares(a, mut seen) { return true } }
     let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
@@ -285,6 +329,7 @@ priv fn World.dyn_decl(w: World, path: str, moved: Set<str>, mut out: Output) ->
     let held: Vec<str> = []
     let variants = ""
     for i in w.implementers(path) {
+        if w.site_type(i) { continue }
         let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
         held.push(w.variant_of(path, i))
         variants.push("${w.variant_of(path, i)}(${w.spell(mut c, d.module, d.name)}),\n")
@@ -294,6 +339,26 @@ priv fn World.dyn_decl(w: World, path: str, moved: Set<str>, mut out: Output) ->
         if !(out.uses.contains("dyn $path $variant") || w.implementers(path).len() == 0) { continue }
         held.push(variant.clone())
         variants.push("$variant(${w.ty(mut c, ty)}),\n")
+    }
+    let generic = "dyn+ $path|"
+    let made: Vec<str> = []
+    for u in out.uses.items_view() { if u.starts_with(generic) { made.push(u[generic.len()..].clone()) } }
+    std.slice.sort_by(mut made) { a, b => a.cmp(b) }
+    for u in made {
+        let cut = u.find("|") ?? continue
+        held.push(u[..cut].clone())
+        variants.push("${u[..cut]}(${u[cut + 1..]}),\n")
+    }
+    let named = "dyn@ $path|"
+    let statics: Map<str, str> = Map.new()
+    let kept: Vec<str> = []
+    for u in out.uses.items_view() { if u.starts_with(named) { kept.push(u[named.len()..].clone()) } }
+    std.slice.sort_by(mut kept) { a, b => a.cmp(b) }
+    for u in kept {
+        let cut = u.find("|") ?? continue
+        held.push(u[..cut].clone())
+        statics.insert(u[..cut].clone(), u[cut + 1..].clone())
+        variants.push("${u[..cut]},\n")
     }
     let rendered = w.renderer(path).is_some() && (out.uses.contains("dyn $path $RENDERED") || variants.len() == 0)
     if rendered { variants.push("$RENDERED(str),\n") }
@@ -307,7 +372,7 @@ priv fn World.dyn_decl(w: World, path: str, moved: Set<str>, mut out: Output) ->
         for m in t.methods {
             if m.generics.len() > 0 { continue }
             if !moved.contains("${t.path}::${m.name}") {
-                methods.push(w.dispatch(mut c, t, m, name, held, [], rendered))
+                methods.push(w.dispatch(mut c, t, m, name, held, [], rendered, statics))
                 continue
             }
             let calls: Vec<str> = []
@@ -319,7 +384,7 @@ priv fn World.dyn_decl(w: World, path: str, moved: Set<str>, mut out: Output) ->
                     calls.push("")
                 }
             }
-            plain.push("\npub ${w.dispatch(mut c, t, m, name, held, calls, false)}")
+            plain.push("\npub ${w.dispatch(mut c, t, m, name, held, calls, false, statics)}")
         }
         text.push("\nimpl ${w.spell(mut c, t.module, t.name)} for $name {\n$methods}\n$plain")
     }
@@ -330,7 +395,7 @@ priv fn World.dyn_decl(w: World, path: str, moved: Set<str>, mut out: Output) ->
 }
 
 /// Method `m` of trait `t` for the enum `name`.
-priv fn World.dispatch(w: World, mut c: Cx, t: bloodclaat.krate.Trait, m: bloodclaat.krate.FnDef, name: str, held: Vec<str>, calls: Vec<str>, rendered: bool) -> str {
+priv fn World.dispatch(w: World, mut c: Cx, t: bloodclaat.krate.Trait, m: bloodclaat.krate.FnDef, name: str, held: Vec<str>, calls: Vec<str>, rendered: bool, statics: Map<str, str>) -> str {
     let mode = w.trait_param(mut c, m.params[0]).0
     let params: Vec<str> = ["${mode}this: $name"]
     let args: Vec<str> = [if mode == "mut " { "mut inner" } else if mode == "move " { "move v" } else { "v" }]
@@ -347,7 +412,17 @@ priv fn World.dispatch(w: World, mut c: Cx, t: bloodclaat.krate.Trait, m: bloodc
     for i in 0..held.len() {
         let variant: view str = held[i]
         let call = "${if i < calls.len() { calls[i].clone() } else { through.clone() }}($list)"
-        let answer = if m.output.kind == .Ref && !w.copies(m.output) { "$call.clone()" } else { call.clone() }
+        let answer = if m.output.kind == .Ref && !w.copies(m.output) && !w.held_ref(m.output) { "$call.clone()" } else { call.clone() }
+        // A static is seen through the value it starts as, so only what nothing changes is read.
+        if statics.lookup(variant) is .Some(made) {
+            if !w.held_ref(m.output) || calls.len() > 0 {
+                let _ = c.problem("a method of a static with atomics seen as dyn")
+                arms.push(".$variant => ${c.rt(w, "panic")}<${w.ty(mut c, m.output)}>(\"not translated\"),\n")
+            } else {
+                arms.push(".$variant => {\nlet v = $made\n$answer\n},\n")
+            }
+            continue
+        }
         arms.push(if mode != "mut " {
             ".$variant(v) => $answer,\n"
         } else if unit {
@@ -368,9 +443,10 @@ priv fn World.dyn_glue(w: World, path: str, mut out: Output) -> str {
     let name = "$held.dispose"
     let c = Cx.new(module, name)
     let arms = ""
-    let idle = w.std_implementers(path).len() > 0 && (w.implementers(path).len() == 0 || out.uses.items_view().any() { u => u.starts_with("dyn $path Std_") })
+    let idle = out.uses.items_view().any() { u => u.starts_with("dyn+ $path|") || u.starts_with("dyn@ $path|") } || w.std_implementers(path).len() > 0 && (w.implementers(path).len() == 0 || out.uses.items_view().any() { u => u.starts_with("dyn $path Std_") })
     if out.uses.contains("dyn $path $RENDERED") { idle = true }
     for i in w.implementers(path) {
+        if w.site_type(i) { continue }
         let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
         let ty = bloodclaat.thir.Ty { kind: .Adt, name: d.path.clone() }
         if !w.needs_drop(ty) {
@@ -397,6 +473,7 @@ pub fn World.same_dyn(w: World, a: bloodclaat.thir.Ty, b: bloodclaat.thir.Ty) ->
 fn World.dyn_held(w: World, path: str, out: Output) -> Vec<(str, bloodclaat.thir.Ty)> {
     let all: Vec<(str, bloodclaat.thir.Ty)> = []
     for i in w.implementers(path) {
+        if w.site_type(i) { continue }
         for n in w.blocks_of(path) {
             let block: view bloodclaat.krate.Impl = w.krate.trait_impls[n]
             if block.self_ty.kind != .Adt || w.type_def(block.self_ty.name) != i { continue }

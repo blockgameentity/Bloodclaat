@@ -1,0 +1,156 @@
+/// Immutable statics of a struct with atomics and references, as `tracing`'s callsites are. Each is
+/// one value for good, so it is a field of the generated `Sites` layer, its atomics inline, and a
+/// call that takes it runs in a closure the layer lends it to. A reference to it seen as `dyn` needs
+/// only to tell it from the others: a variant of the enum names it.
+namespace bloodclaat.emit
+
+const SITES: str = "Sites"
+
+/// Whether `t` is such a struct.
+pub fn World.site_struct(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let p: view bloodclaat.thir.Ty = t.peel()
+    let i = if p.kind == .Adt { w.type_def(p.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum { return false }
+    let atomics = false
+    let refers = false
+    for f in w.krate.types[i].variants[0].fields {
+        if atomic_of(f.ty).len() > 0 { atomics = true }
+        if f.ty.kind == .Ref { refers = true }
+    }
+    atomics && refers
+}
+
+/// Whether the static at `path` is one of these.
+pub fn World.site_static(w: World, path: str) -> bool {
+    let .Some(i) = w.const_at.lookup(path) else { return false }
+    let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+    if !k.is_static || k.mutable || !w.has_body(path) { return false }
+    let b = w.body(path)
+    b.exprs.len() > 0 && w.site_struct(b.exprs[b.exprs.len() - 1].ty)
+}
+
+/// The static that `e` refers to, when it is one of these.
+priv fn World.site_named(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<str> {
+    // The reference may be borrowed again any number of times.
+    let behind = place_of(b, e)
+    let .Deref { of: x } = b.exprs[behind].kind else { return .None }
+    let .Static { path } = b.exprs[strip(b, x)].kind else { return .None }
+    if !w.site_static(path) { return .None }
+    .Some(path.clone())
+}
+
+/// The name a static has as a field and as a variant.
+priv fn site_name(path: str) -> str { "site_${path.replace("::", "_").replace("{", "").replace("}", "").replace("#", "_")}" }
+
+/// The static among `args` that the layer has yet to lend to this call.
+pub fn World.site_arg(w: World, b: bloodclaat.thir.Body, c: Cx, args: Vec<u64>) -> Option<str> {
+    for a in args {
+        if w.site_named(b, a) is .Some(path) && !c.sites.contains(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// The call `e` with the static at `path` lent to it: the call goes into a closure, and its answer
+/// comes out through a local.
+pub fn World.lend_site(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, to: str, targs: Vec<bloodclaat.thir.Ty>, fun: u64, args: Vec<u64>, typed: bool) -> Out {
+    let service = "${w.krate.name}.$SITES"
+    c.need(service)
+    let held = c.fresh("site")
+    c.sites.insert(path.clone(), held.clone())
+    let o = w.call(b, mut c, e, to, targs, fun, args, typed)
+    let _ = c.sites.remove(path)
+    // Spelled as the root module, where the layer is, has to write it.
+    let i = w.const_at.lookup(path) ?? return c.problem("static $path")
+    let made = w.body(path)
+    let ty: view bloodclaat.thir.Ty = made.exprs[made.exprs.len() - 1].ty
+    let root = Cx.new(w.krate.name, "")
+    for top in w.tops { root.roots.insert(top.clone()) }
+    let spelled = w.ty(mut root, ty)
+    let value = "${w.named(mut root, path, ty.to_owned()).s}()"
+    for u in root.uses.items_view() { c.uses.insert(u.clone()) }
+    for r in root.effect.calls.items_view() { c.effect.calls.insert(r.clone()) }
+    let name = site_name(path)
+    c.uses.insert("site+ $name|$spelled|$value")
+    let lend = "$service.with_$name"
+    let answer: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if answer.is_unit() || answer.kind == .Never { return Out { pre: "", s: "$lend({ $held =>\n${o.pre}${o.s}\n})", p: ATOM } }
+    let out = c.fresh("lent")
+    let of = w.ty(mut c, answer)
+    let pre = "let $out: Option<$of> = .None\n$lend({ $held =>\n${o.pre}$out = .Some(${o.s})\n})\n"
+    Out { pre, s: "($out ?? ${c.rt(w, "panic")}<$of>(\"a static that was not lent\"))", p: ATOM }
+}
+
+/// The `Sites` service and the layer behind it, empty when the program calls on no such static.
+pub fn World.site_service(w: World, uses: Set<str>) -> str {
+    let held: Vec<str> = []
+    for u in uses.items_view() { if u.starts_with("site+ ") { held.push(u[6..].clone()) } }
+    if held.len() == 0 { return "" }
+    std.slice.sort_by(mut held) { a, b => a.cmp(b) }
+    let decls = ""
+    let fields = ""
+    let ops = ""
+    for h in held {
+        let parts = h.split("|")
+        decls.push("fn with_${parts[0]}(f: |${parts[1]}| -> ())\n")
+        fields.push("let ${parts[0]}: ${parts[1]} = ${parts[2]};\n")
+        ops.push("fn with_${parts[0]}(f: |${parts[1]}| -> ()) { f(${parts[0]}) }\n")
+    }
+    "\n/// The statics with atomics, each lent to whoever calls on it.\npub shareable service $SITES {\n$decls}\n\npub layer $SITES.Store: $SITES {\n$fields$ops}\n"
+}
+
+/// The variant of `dyn path` for `of`, a reference to such a static. Marks it as needed.
+pub fn World.static_held(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, of: u64) -> Option<str> {
+    let found = w.site_named(b, of) ?? return .None
+    let t: view bloodclaat.thir.Ty = b.exprs[place_of(b, of)].ty
+    if !w.implementers(path).contains(w.type_def(t.name)) { return .None }
+    // Spelled as the enum's own module has to write it. Only what nothing changes is read from this.
+    let own = Cx.new(dyn_name(path).0, "")
+    let value = "${w.named(mut own, found, t.to_owned()).s}()"
+    for u in own.uses.items_view() { c.uses.insert(u.clone()) }
+    for r in own.effect.calls.items_view() { c.effect.calls.insert(r.clone()) }
+    let variant = site_name(found)
+    c.uses.insert("dyn@ $path|$variant|$value")
+    .Some(variant)
+}
+
+/// Finds the types a static that is its address reaches: those with atomics and references, as
+/// `cell_struct` has them, and whatever their fields name. Such data is never changed, so a copy of
+/// it does where Rust has a `&'static`.
+pub fn Program.hold_by_value(mut p: Program) {
+    let found: Vec<u64> = []
+    for i in 0..p.krate.types.len() {
+        let d: view bloodclaat.krate.TypeDef = p.krate.types[i]
+        if d.is_enum { continue }
+        let atomics = false
+        let refers = false
+        for f in d.variants[0].fields {
+            if atomic_of(f.ty).len() > 0 { atomics = true }
+            if f.ty.kind == .Ref { refers = true }
+        }
+        if atomics && refers { found.push(i) }
+    }
+    let next = 0u64
+    while next < found.len() {
+        let i = found[next]
+        next += 1
+        if !p.by_value.insert(p.krate.types[i].path.clone()) { continue }
+        for v in p.krate.types[i].variants { for f in v.fields { p.named_types(f.ty, mut found) } }
+    }
+}
+
+priv fn Program.named_types(p: Program, t: bloodclaat.thir.Ty, mut into: Vec<u64>) {
+    if t.kind == .Adt && p.krate.type_at.lookup(t.name) is .Some(i) { into.push(i) }
+    for a in t.args { p.named_types(a, mut into) }
+}
+
+/// Whether `t` is a shared reference that is written as the value itself.
+pub fn World.held_ref(w: World, t: bloodclaat.thir.Ty) -> bool {
+    if t.kind != .Ref || t.args.len() != 1 || t.args[0].kind != .Adt { return false }
+    let i = w.type_def(t.args[0].name)
+    i != bloodclaat.thir.NONE && w.by_value.contains(w.krate.types[i].path)
+}
+
+/// Whether type `i` is such a struct: only its statics are seen as `dyn`, so no enum holds one.
+pub fn World.site_type(w: World, i: u64) -> bool {
+    w.site_struct(bloodclaat.thir.Ty { kind: .Adt, name: w.krate.types[i].path.clone() })
+}

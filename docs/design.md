@@ -89,6 +89,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `fmt::Arguments` as a value | `rt.Arguments`, holding the text made where `format_args!` is: the formatting impls are pure, so when they run cannot be told |
 | `std::ffi::c_int` and kin | the x86-64 Linux integer |
 | immutable `static` | `const` |
+| a `static` of a struct with atomics and references, as `tracing`'s callsites are | a field of the `Sites` layer; see Statics with atomics |
 | `static mut` and atomic statics of integers and `bool`, arrays of them, `thread_local!` `Cell`s | C storage in `statics.c`, reached through one `extern service Statics`, so their users declare `needs`; initial values are worked out in the translator; values cross, references do not |
 | a static C reads by address (pointers, integers, arrays, `repr(C)` structs) that is mutable or points in a cycle | C data in `statics.c`; Rust code gets its address and nothing else |
 | `OnceLock`, `OnceCell`, `LazyLock` statics and lazy `thread_local!` values | a `Globals` service holding each value; reads are copies, so the value may hold nothing that changes through a shared reference or has `Drop`. A lazy one is made by a generated `NAME_force` |
@@ -114,6 +115,26 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 
 A copy that is stored back is allowed only where nothing in the rest of the block or arm can see the
 place it came from, other fields of the same value aside, and no `&mut` leaves it.
+
+## Statics with atomics
+
+Such a static is one value that never moves, is never copied and is never freed. It is a field of the generated
+`Sites` layer, its atomics inline as `std.sync.Atomic`, which changes through a read borrow. A layer may not
+lend its state as a return value, so a call that takes the static runs in a closure the layer lends it to
+(`Sites.with_NAME({ s => .. })`), and the answer comes out through a local. Any other use of the static is a
+gap. What refers to it as `dyn` needs only to tell it from the others: the enum has a variant without a value
+for each such static, and no variant that holds the struct, since a copy of its atomics would be another
+object. So a `dyn` method of one answers only what nothing changes (a `&'static` it holds), read from a value
+made as the static starts; others are gaps. A `const` may not hold an atomic, so the static is written as the
+function that makes its starting value.
+
+The `&'static` fields of these structs, and of whatever their fields name, hold the value itself: Blood keeps
+no view in a constant, and nothing changes what they lead to. Two statics that name each other, as a callsite
+and its metadata do, meet at the variant.
+
+The other forms tried: a layer that returns a view of its field is refused (`view_escapes`), a generic service
+operation is not built yet (`not_built_yet`), and a `const` cannot hold the atomics. Cells in C storage named
+by number would work, but would put every callsite behind a table and an untyped address.
 
 ## Shared cells
 
