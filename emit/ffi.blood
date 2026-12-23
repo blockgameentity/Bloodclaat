@@ -8,11 +8,14 @@ namespace bloodclaat.emit
 pub struct Crossing {
     pub blood: str
     pub c: str
+    /// A raw pointer, which crosses as its address.
+    pub pointer: bool
 }
 
 pub fn crossing(t: bloodclaat.thir.Ty) -> Option<Crossing> {
-    if t.kind == .FnPtr && t.name.len() > 0 { return .Some(Crossing { blood: "u64", c: "uint64_t" }) }
-    if t.is_unit() || t.kind == .Never { return .Some(Crossing { blood: "", c: "void" }) }
+    if t.kind == .FnPtr && t.name.len() > 0 { return .Some(Crossing { blood: "u64", c: "uint64_t", pointer: false }) }
+    if t.kind == .Ptr && t.args.len() == 1 && !(t.args[0].kind is .Slice | .Str | .Dyn) { return .Some(Crossing { blood: "u64", c: "uint64_t", pointer: true }) }
+    if t.is_unit() || t.kind == .Never { return .Some(Crossing { blood: "", c: "void", pointer: false }) }
     if t.kind != .Prim { return .None }
     let (blood, c) = match t.name {
         "bool" => ("bool", "bool"),
@@ -28,7 +31,7 @@ pub fn crossing(t: bloodclaat.thir.Ty) -> Option<Crossing> {
         "f64" => ("f64", "double"),
         _ => return .None,
     }
-    .Some(Crossing { blood: blood.clone(), c: c.clone() })
+    .Some(Crossing { blood: blood.clone(), c: c.clone(), pointer: false })
 }
 
 /// The C attribute for an ABI on x86-64 Linux, or `?` for one with no C spelling.
@@ -63,7 +66,7 @@ struct Signature {
 
 priv fn World.c_signature(w: World, mut c: Cx, types: Vec<bloodclaat.thir.Ty>, ret: bloodclaat.thir.Ty) -> Option<Signature> {
     let _ = w
-    let out = Signature { params: [], decl: [], names: [], ret: Crossing { blood: "", c: "void" } }
+    let out = Signature { params: [], decl: [], names: [], ret: Crossing { blood: "", c: "void", pointer: false } }
     for i in 0..types.len() {
         let .Some(x) = crossing(types[i]) else {
             let _ = c.problem("${describe(types[i])} passed to C")
@@ -121,16 +124,30 @@ pub fn World.call_foreign(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64, 
     }
     let symbol = w.linker_name(i)
     let back = if sig.ret.blood.len() > 0 { "return " } else { "" }
+    let params = sig.params.clone()
+    let decl = sig.decl.clone()
+    let kept = w.keeps(mut c, symbol, mut params, mut decl)
     // A local label keeps the declaration from clashing with a header's.
-    let code = "${attr}extern ${sig.ret.c} ${shim}_to(${c_types(formal)}) __asm__(\"$symbol\");\n${sig.ret.c} $shim(${c_types(sig.decl)}) { ${back}${shim}_to(${std.text.join(sig.names, ", ")}); }\n"
+    let code = "${attr}extern ${sig.ret.c} ${shim}_to(${c_types(formal)}) __asm__(\"$symbol\");\n${sig.ret.c} $shim(${c_types(decl)}) { ${back}${shim}_to(${std.text.join(sig.names, ", ")}); }\n"
     for l in f.libs { c.machine.libs.push(l.clone()) }
-    let call = w.shim(mut c, shim, sig.params, sig.ret.blood, code)
-    atom("$call(${w.passed(b, mut c, args)})")
+    let call = w.shim(mut c, shim, params, sig.ret.blood, code)
+    let passed: Vec<str> = []
+    if args.len() > 0 { passed.push(w.passed(b, mut c, args)) }
+    for k in kept { passed.push(k.clone()) }
+    w.answered(mut c, sig.ret, "$call(${std.text.join(passed, ", ")})")
+}
+
+/// What C answered, as Blood holds it.
+priv fn World.answered(w: World, mut c: Cx, ret: Crossing, call: str) -> Out {
+    atom(if ret.pointer { "${c.rt(w, "Ptr")} { addr: $call }" } else { call.clone() })
 }
 
 priv fn World.passed(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> str {
     let parts: Vec<str> = []
-    for a in args { parts.push(w.expr(b, mut c, a, true).flat()) }
+    for a in args {
+        let v = w.expr(b, mut c, a, true)
+        parts.push(if b.exprs[a].ty.kind == .Ptr { "${v.under(ATOM)}.addr" } else { v.flat() })
+    }
     std.text.join(parts, ", ")
 }
 
@@ -160,7 +177,7 @@ pub fn World.call_pointer(w: World, b: bloodclaat.thir.Body, mut c: Cx, fun: u64
     let call = w.shim(mut c, shim, params, sig.ret.blood, code)
     let pointer = w.expr(b, mut c, fun, true).flat()
     let rest = w.passed(b, mut c, args)
-    atom("$call($pointer${if rest.len() > 0 { ", $rest" } else { "" }})")
+    w.answered(mut c, sig.ret, "$call($pointer${if rest.len() > 0 { ", $rest" } else { "" }})")
 }
 
 /// The symbol C knows the crate's own function `i` by.
@@ -185,6 +202,7 @@ pub fn World.reify(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Out
     } else {
         let .Some(i) = w.fn_at.lookup(item.name) else { return c.problem("function used as a value") }
         let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if f.foreign { return c.problem("address of a naked function") }
         if f.abi.len() == 0 { return c.problem("function used as a value") }
         if w.export_of(i).len() == 0 { return c.problem("C function pointer to ${f.name}") }
         c.machine.exports.push(i)
@@ -205,13 +223,13 @@ pub fn World.reify(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Out
 }
 
 /// The Blood function behind the C definition of function `i`, as a C function value.
-priv fn World.callback(w: World, mut c: Cx, i: u64) -> str {
+pub fn World.callback(w: World, mut c: Cx, i: u64) -> str {
     let name = w.shim_name("ref_fn$i")
     c.machine.ops.push("@c_symbol(\"${w.shim_name("back_fn$i")}\")\nfn $name() -> ${w.callback_type(i)}\n")
     "${w.service()}.$name()"
 }
 
-priv fn World.callback_type(w: World, i: u64) -> str {
+pub fn World.callback_type(w: World, i: u64) -> str {
     let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
     let params: Vec<str> = []
     for p in f.params { if crossing(p) is .Some(x) { params.push(x.blood.clone()) } }
@@ -238,15 +256,17 @@ pub fn World.export(w: World, i: u64, needs: Set<str>, mut machine: Machine, mut
     let types: Vec<str> = []
     let decl: Vec<str> = []
     let names: Vec<str> = []
+    let passed: Vec<str> = []
     for n in 0..f.params.len() {
         let .Some(x) = crossing(f.params[n]) else { return }
         params.push("a$n: ${x.blood}")
         types.push(x.c.clone())
         decl.push("${x.c} a$n")
         names.push("a$n")
+        passed.push(if x.pointer { "${w.krate.name}.rt.Ptr { addr: a$n }" } else { "a$n" })
     }
     let .Some(r) = crossing(f.output) else { return }
-    let call = "${dotted(f.module)}.${w.fn_name(f)}(${std.text.join(names, ", ")})"
+    let call = "${dotted(f.module)}.${w.fn_name(f)}(${std.text.join(passed, ", ")})${if r.pointer { ".addr" } else { "" }}"
     let provided: Vec<str> = []
     for e in needs.items_view() { provided.push(e.clone()) }
     let body = if provided.len() > 0 { "provide { ${std.text.join(provided, ", ")} } {\n$call\n}\n" } else { "$call\n" }

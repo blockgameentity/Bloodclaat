@@ -48,7 +48,9 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `std::alloc` | C `malloc` through `rt.Mem` (`memory.c`), which the program's entry point provides |
 | `as_ptr` on a slice or `Vec` | not translated: Blood frees a list at its last use, so the pointer could outlive it |
 | `size_of`, `align_of` | the number Rust gives, only where `repr` or the language fixes it |
-| `asm!`, `global_asm!`, naked functions | generated `.S` next to the package |
+| `asm!` | a C function of GNU extended `asm` per block; the translator picks the registers and writes their names into the template; blocks naming `rsp` or `rbp` are gaps |
+| `global_asm!`, naked functions | generated `.S`; a naked function is called like a foreign one, and calls into the assembly pass the Rust functions it names, so Blood keeps them |
+| raw pointers across the C boundary | the address, as `u64` |
 | `extern` blocks, C-ABI calls, variadics | a generated C shim per callee, declared in the `bc_native` service |
 | C function pointer | its address, `u64`; calls through it go to a C shim |
 | C function pointer to a Rust function | C definition in front of an `@c_fn`, which Blood keeps only while something names it |
