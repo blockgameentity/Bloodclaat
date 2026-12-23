@@ -128,9 +128,10 @@ object. So a `dyn` method of one answers only what nothing changes (a `&'static`
 made as the static starts; others are gaps. A `const` may not hold an atomic, so the static is written as the
 function that makes its starting value.
 
-The `&'static` fields of these structs, and of whatever their fields name, hold the value itself: Blood keeps
+The `&'static` fields of these structs, and of whatever those references lead to, hold the value itself: Blood keeps
 no view in a constant, and nothing changes what they lead to. Two statics that name each other, as a callsite
-and its metadata do, meet at the variant.
+and its metadata do, meet at the variant. A C callback cannot provide a layer yet, so one that reaches such a
+static fails `blood check`, as one that reaches `Globals` does.
 
 The other forms tried: a layer that returns a view of its field is refused (`view_escapes`), a generic service
 operation is not built yet (`not_built_yet`), and a `const` cannot hold the atomics. Cells in C storage named
