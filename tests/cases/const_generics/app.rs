@@ -1,4 +1,4 @@
-use base::{filled, total, FieldName, Flag, Grid, Ring};
+use base::{filled, total, FieldName, Flag, Grid, Ring, Sized2};
 
 const WIDTH: usize = 4;
 pub const GREETING: FieldName<5> = FieldName::new("hello");
@@ -32,5 +32,10 @@ pub fn run() -> String {
     out += &format!("{:?} {} {}\n", grid, copy == grid, other.area());
     out += &format!("{:?} {}\n", grid.row::<1>(), other.twice());
     out += &format!("{} {} {}\n", Flag::<true>.word(), Flag::<false>.word(), FieldName::len("four"));
+    let row = base::Row { cells: [1, 2, 3], name: FieldName::new("row") };
+    out += &format!("{:?} {}\n", row.cells, row.name.as_str());
+    let made: Vec<[u8; 3]> = vec![1u8, 2].into_iter().map(filled::<3>).collect();
+    out += &format!("{:?} {:?}\n", made, Some(3u8).map(filled::<2>));
+    out += &format!("{} {} {}\n", row.name.count(), h.ring.twice_count(), base::counted(&h.name));
     out
 }

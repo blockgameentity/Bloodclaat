@@ -97,10 +97,43 @@ impl<const W: usize, const H: usize> Grid<W, H> {
     }
 }
 
+const WIDTH: usize = 2 + 1;
+
+/// Lengths named by a constant of the module.
+pub struct Row {
+    pub cells: [u8; WIDTH],
+    pub name: FieldName<WIDTH>,
+}
+
 pub struct Flag<const ON: bool>;
 
 impl<const ON: bool> Flag<ON> {
     pub fn word(&self) -> &'static str {
         if ON { "on" } else { "off" }
     }
+}
+
+/// A trait of the program, implemented for types with const generics.
+pub trait Sized2 {
+    fn count(&self) -> usize;
+
+    fn twice_count(&self) -> usize {
+        self.count() * 2
+    }
+}
+
+impl<const N: usize> Sized2 for FieldName<N> {
+    fn count(&self) -> usize {
+        N
+    }
+}
+
+impl<T: Copy, const N: usize> Sized2 for Ring<T, N> {
+    fn count(&self) -> usize {
+        N + self.next
+    }
+}
+
+pub fn counted<S: Sized2>(of: &S) -> usize {
+    of.twice_count()
 }

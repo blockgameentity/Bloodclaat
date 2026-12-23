@@ -154,8 +154,11 @@ past which it is a gap. A type's copy brings the standard traits it implements, 
 name. An item counts as translated when all its copies are; one that nothing gives values is listed
 as never used, and counts neither way.
 
-Reported: a value written as an expression in a declaration (`[u8; WIDTH]`, `Name<WIDTH>`), a crate's
-own trait implemented for such a type, and such a function passed as a value.
+An `impl` of one of the program's traits for such a type is copied with the type. A length or argument
+that a declaration names by a constant of its own module takes that constant's value.
+
+Reported: a value written as any other expression in a declaration (`[u8; N * 2]`), and a trait that
+itself takes const generics.
 
 ### Traits
 
