@@ -25,6 +25,7 @@ pub fn Program.find_needs(mut p: Program, o: Open, from: u64, to: u64) needs { s
         }
     }
     let found = std.tasks.par_map_dynamic(open, 8) { n => p.needs_of(o, n) }
+    let defaults = p.generic_defaults(o, from, to)
     loop {
         let grew = false
         for k in 0..open.len() {
@@ -48,6 +49,87 @@ pub fn Program.find_needs(mut p: Program, o: Open, from: u64, to: u64) needs { s
         }
         if !grew { break }
     }
+    p.add_defaults(o, move defaults)
+}
+
+/// A trait's generic default method as one implementation has it: a function of its type that the
+/// package writes, with what `Self` and the trait's names stand for in the body.
+struct Defaulted {
+    key: str
+    path: str
+    f: bloodclaat.krate.FnDef
+    with: Map<str, bloodclaat.thir.Ty>
+}
+
+/// Where a generic default method that is only copied is in `Program.default_at`.
+pub fn default_key(block: bloodclaat.krate.Impl, name: str) -> str { "${block.module} ${block.at.id} $name" }
+
+/// The generic default methods that the implementations in crates `from..to` take.
+priv fn Program.generic_defaults(p: Program, o: Open, from: u64, to: u64) -> Vec<Defaulted> {
+    let here: Set<str> = Set.new()
+    for m in from..to { here.insert(p.krate.modules[m].path.clone()) }
+    let w = p.world(o)
+    let all: Vec<Defaulted> = []
+    for block in p.krate.trait_impls {
+        if !here.contains(block.module) || !has_own_type(block) { continue }
+        let n = w.trait_at(block.of_trait) ?? continue
+        let t: view bloodclaat.krate.Trait = w.krate.traits[n]
+        for m in t.methods {
+            let path = "${t.path}::${m.name}"
+            if !is_generic_method(m) || !t.defaults.contains(m.name) || !w.has_body(path) { continue }
+            let written = false
+            for k in w.fns_in.lookup(block.module) ?? [] {
+                let f: view bloodclaat.krate.FnDef = w.krate.fns[k]
+                written = written || f.of_trait == block.of_trait && f.block == block.at.id && f.name == m.name
+            }
+            if written { continue }
+            let quiet = Cx.new(block.module, "")
+            let on = w.ty(mut quiet, block.self_ty)
+            let with = standing(block, t)
+            let renamed = renamed_params(block, m)
+            for key in renamed.keys_view() { if renamed.lookup(key) is .Some(ty) { with.insert(key.clone(), ty.clone()) } }
+            all.push(Defaulted { key: default_key(block, m.name), path, f: w.default_method(block, t, m, on), with })
+        }
+    }
+    all
+}
+
+/// Makes each of `defaults` that needs types a function that only copies are written of.
+priv fn Program.add_defaults(mut p: Program, o: Open, move defaults: Vec<Defaulted>) needs { std.tasks.Tasks } {
+    let numbers: Vec<u64> = []
+    for n in 0..defaults.len() { numbers.push(n) }
+    let found = std.tasks.par_map_dynamic(numbers, 8) { n => p.needs_of_default(o, defaults[n]) }
+    let k = 0u64
+    for d in move defaults {
+        let wanted: Vec<str> = found[k].0.clone()
+        for (callee, targs) in found[k].1 {
+            let g: view bloodclaat.krate.FnDef = p.krate.fns[callee]
+            if targs.len() != g.generics.len() { continue }
+            for name in p.needs.lookup(callee) ?? [] {
+                for n in 0..g.generics.len() { if g.generics[n].name == name { params_in(targs[n], d.f, mut wanted) } }
+            }
+        }
+        k += 1
+        let all: Vec<str> = []
+        for g in d.f.generics { if !g.is_const && wanted.contains(g.name) { all.push(g.name.clone()) } }
+        if all.len() == 0 { continue }
+        let at = p.krate.fns.len()
+        p.needs.insert(at, all)
+        p.fn_body.insert(at, d.path.clone())
+        p.base_subst.insert(at, d.with.clone())
+        p.default_at.insert(d.key.clone(), at)
+        add(mut p.fns_in, d.f.module, at)
+        p.krate.fns.push(d.f.clone())
+    }
+}
+
+priv fn Program.needs_of_default(p: Program, o: Open, d: Defaulted) -> (Vec<str>, Vec<(u64, Vec<bloodclaat.thir.Ty>)>) {
+    let direct: Vec<str> = []
+    let calls: Vec<(u64, Vec<bloodclaat.thir.Ty>)> = []
+    let w = p.world(o)
+    w.subst = d.with.clone()
+    w.needs_in(d.path, d.f, mut direct, mut calls)
+    (direct, calls)
 }
 
 /// The parameters function `n` calls a generic trait method on, and the functions it calls with
@@ -70,7 +152,12 @@ priv fn World.needs_in(w: World, path: str, f: bloodclaat.krate.FnDef, mut direc
     let b = w.read_body(path)
     for x in b.exprs {
         match x.kind {
-            .Closure { path: inner } => if w.dump.has(inner) { w.needs_in(inner, f, mut direct, mut calls) },
+            .Closure { path: inner } => if w.has_body(inner) { w.needs_in(inner, f, mut direct, mut calls) },
+            // A value of a parameter's type read as one of the program's structs, whose layout only
+            // the type given says.
+            .Cast { of } => {
+                if x.ty.kind == .Ptr && b.exprs[of].ty.kind is .Ptr | .Ref | .RefMut && x.ty.args.len() > 0 && b.exprs[of].ty.args.len() > 0 && w.is_own_type(x.ty.args[0]) { params_in(b.exprs[of].ty.args[0], f, mut direct) }
+            },
             // A value of a parameter's type seen as `dyn` is a variant of the enum only in a copy.
             .Coerce { of, how } => if how == "Unsize" && becomes_dyn(x.ty) { params_in(b.exprs[of].ty, f, mut direct) },
             .Call { path: callee, targs, args, .. } => {
@@ -78,6 +165,7 @@ priv fn World.needs_in(w: World, path: str, f: bloodclaat.krate.FnDef, mut direc
                     calls.push((g, targs.clone()))
                     continue
                 }
+                if callee.contains("::ptr::") && callee.ends_with("::cast") && targs.len() == 2 && w.is_own_type(targs[1]) { params_in(targs[0], f, mut direct) }
                 let .Some((i, name)) = w.trait_item(callee) else { continue }
                 for m in w.krate.traits[i].methods {
                     if m.name != name || targs.len() == 0 { continue }
@@ -98,6 +186,9 @@ priv fn World.needs_in(w: World, path: str, f: bloodclaat.krate.FnDef, mut direc
         }
     }
 }
+
+/// Whether `t` is a struct or union of the program.
+priv fn World.is_own_type(w: World, t: bloodclaat.thir.Ty) -> bool { t.kind == .Adt && w.type_def(t.name) != bloodclaat.thir.NONE }
 
 /// Whether `f` bounds the parameter that `name` is by `Copy`.
 priv fn is_copy_bound(f: bloodclaat.krate.FnDef, name: str) -> bool {

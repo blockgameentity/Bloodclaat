@@ -238,6 +238,10 @@ trait method is copied as a plain function of its type. An item counts once, whe
 translate; one that nothing gives types counts neither way. Growth without end stops at a limit of
 rounds and is a gap.
 
+A trait's generic default method is such a function for each implementation that takes it, where it
+needs types: the `impl` writes nothing for it, and one that nothing calls is listed as never used. A
+pointer to a parameter's value that is read as one of the program's structs needs the type as well.
+
 Where the type given has its head but not its arguments (`Wrap<O>`, in a generic impl or its default
 methods), the head says which implementations the calls reach, and the copy is generic over the
 arguments, with the bounds the caller has on them.
