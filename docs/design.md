@@ -335,6 +335,12 @@ this is a gap.
 the `else` starts by dropping it (before 2024 an `if let` keeps it to the end). A `for` over items with
 drop work that names none of them (`for _ in`) binds each, so it ends with its turn of the loop.
 
+**Calls that hand a value on.** A call of std's that is given a value with drop work by value is a gap
+unless every such value is known to stay owned. `map`, `and_then`, `map_err` and the like take one with a
+closure or one of the program's functions, whose body ends it; not with std's own function handed on as
+a value (`.map(drop)`), which nothing would see end it. A list's `extend` from another list or array and
+a `VecDeque`'s pushes and pops only move items; a `VecDeque` is ended from the front.
+
 **A value bound after its `let`.** Blood has no local without a value. A `let x;` with drop work that one
 `match` later binds, in its only arm that goes on (`parenthesized!` of `syn`), becomes the `let`: the `match`
 answers `x` beside what it answered (`emit/late.blood`). Any other late binding with drop work is a gap. A field

@@ -44,6 +44,10 @@ pub fn World.dispose(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> 
     if is_handle(t) || is_guard(t) || is_weak(t) { return w.dispose_cell(mut c, t, place) }
     if t.is_std("RefCell") && t.args.len() == 1 { return w.dispose(mut c, t.args[0], "$place.value") }
     if t.kind == .Dyn { return w.dyn_dispose(mut c, t, place) }
+    if t.is_std("VecDeque") {
+        let item = c.fresh("item")
+        return "while $place.pop_front() is .Some($item) {\n${w.dispose(mut c, t.args[0], item)}}\n"
+    }
     if t.kind == .Array || t.is_std("Vec") {
         let item = c.fresh("item")
         return "for $item in move $place {\n${w.dispose(mut c, t.args[0], item)}}\n"
@@ -812,6 +816,7 @@ priv fn World.handed_on(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<
     if name is "core::slice::iter" | "core::slice::iter_mut" | "core::option::unwrap" | "core::option::expect" | "core::option::take" | "core::option::replace" | "core::option::is_some" | "core::option::is_none" | "core::option::as_ref" | "core::option::as_mut" | "core::result::unwrap" | "core::result::expect" { return true }
     // The number goes on owning the descriptor.
     if name.starts_with("std::os::fd::") && last_name(name) == "into_raw_fd" { return true }
+    if w.only_moves(b, name, args) { return true }
     if w.passes_side(b, name, args) { return true }
     if w.moves_across(b, name, args) { return true }
     for a in args {
@@ -823,6 +828,17 @@ priv fn World.handed_on(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<
     true
 }
 
+/// Whether `name` is a method that only moves values on to their next owner: nothing ends in it.
+priv fn World.only_moves(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<u64>) -> bool {
+    let _ = w
+    if name is "alloc::collections::vec_deque::push_back" | "alloc::collections::vec_deque::push_front" | "alloc::collections::vec_deque::pop_front" | "alloc::collections::vec_deque::pop_back" { return true }
+    // A list takes every item of another; an iterator of the program's may hold more than it yields.
+    if name != "core::iter::traits::collect::Extend::extend" || args.len() != 2 { return false }
+    let to: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    let from: view bloodclaat.thir.Ty = b.exprs[args[1]].ty
+    (to.is_std("Vec") || to.is_std("VecDeque")) && (from.kind == .Array || from.is_std("Vec") || from.is_std("VecDeque"))
+}
+
 /// Whether `name` is a method of `Option` or `Result` that moves what it is given into its answer or
 /// its closure, and ends nothing with drop work on the way: the side it throws away has none.
 priv fn World.moves_across(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<u64>) -> bool {
@@ -832,13 +848,17 @@ priv fn World.moves_across(w: World, b: bloodclaat.thir.Body, name: str, args: V
     if !(on.is_std("Option") || on.is_std("Result")) || on.args.len() == 0 { return false }
     let held = w.needs_drop(on.args[0])
     let lost = on.args.len() > 1 && w.needs_drop(on.args[1])
+    // A closure or a function of the program ends what it takes by value. One of std's, as `drop`
+    // handed on as a value, would not be seen to.
+    let takes = args.len() > 1 && (b.exprs[args[1]].ty.kind == .Closure || b.exprs[args[1]].ty.kind == .FnDef && w.fn_at.contains(b.exprs[args[1]].ty.name))
     match last_name(name) {
-        "unwrap_or_else" | "or_else" => !lost,
+        "unwrap_or_else" | "or_else" => !lost || takes,
         "ok_or" => !w.needs_drop(b.exprs[args[1]].ty),
         "ok_or_else" => true,
         "unwrap_or" => !lost && !w.needs_drop(b.exprs[args[1]].ty),
-        "ok" | "map_err" => !lost,
-        "map" | "and_then" => !held,
+        "ok" => !lost,
+        "map_err" => !lost || takes,
+        "map" | "and_then" => !held || takes,
         _ => false,
     }
 }
