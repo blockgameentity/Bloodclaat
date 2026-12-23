@@ -187,7 +187,7 @@ included; a call that knows the type reaches it there. Such a call on a type par
 Where more than one block could give a type a function of that name, the trait goes into it
 (`Type.Trait_method`), then what sets the blocks' types apart (`Type.Trait_method_array_u8_2`). A
 primitive's is the plain function `u8_method` in the module of the `impl`: `u8.method` would be one
-name for the whole package.
+name for the whole package. Tuples, arrays, slices, `()` and `str` are named so too (`tuple_method`).
 
 Reported, not translated: blanket impls, impls for references, two
 impls of one generic trait for one type (also `usize` beside `u64`).
