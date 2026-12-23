@@ -62,6 +62,7 @@ pub fn World.plain_name(w: World, f: bloodclaat.krate.FnDef) -> str {
     if f.owner.len() == 0 { return ident(f.name) }
     let owner = f.owner[(f.owner.rfind("::") ?? 0) + 2..].clone()
     if w.fmt_how(f).len() > 0 { return "$owner.${w.method_name(f)}" }
+    if is_op_trait(f.of_trait) { return "$owner.${op_name(f)}" }
     if f.of_trait == "std::From" && f.trait_args.len() == 1 {
         // Two sources whose names end alike go by their full paths, and a reference says it is one.
         let from: view bloodclaat.thir.Ty = f.trait_args[0]
@@ -97,7 +98,7 @@ priv fn long_name(t: bloodclaat.thir.Ty) -> str {
     }
 }
 
-priv fn snake(t: bloodclaat.thir.Ty) -> str {
+fn snake(t: bloodclaat.thir.Ty) -> str {
     let p = t.peel()
     if p.kind == .Str || p.is_std("String") { return "str" }
     if p.kind != .Adt && p.kind != .Prim { return "value" }
@@ -182,7 +183,11 @@ pub fn World.call_std(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path
     let home = path[..path.len() - std.num.min(name.len() + 2, path.len())].clone()
     let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
     if w.call_system(b, mut c, e, path, args, typed) is .Some(o) { return o }
+    if home.starts_with("core::ops::arith::") || home.starts_with("core::ops::bit::") { return w.call_op(b, mut c, last_name(home), name, args, typed) }
     match home {
+        "core::convert::TryFrom" | "core::convert::TryInto" => return w.try_from(b, mut c, e, args[0]),
+        "core::cmp::Ord" => return w.call_ord(b, mut c, name, args, typed),
+        "core::char" | "core::char::methods" => return w.call_char(b, mut c, name, bloodclaat.thir.Ty.prim("char"), ty, args),
         "core::convert::From" | "core::convert::Into" => return w.convert(b, mut c, e, args[0]),
         "core::clone::Clone" => {
             let v = w.expr(b, mut c, args[0], typed)
@@ -196,6 +201,7 @@ pub fn World.call_std(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path
             return w.apply_value(b, mut c, e, args[0], items, typed)
         }
         "core::cmp::PartialEq" | "core::cmp::PartialOrd" => {
+            if name == "partial_cmp" { return w.call_ord(b, mut c, name, args, typed) }
             let sign = match name {
                 "eq" => "==",
                 "ne" => "!=",
@@ -208,12 +214,6 @@ pub fn World.call_std(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path
             let l = w.expr(b, mut c, args[0], false)
             let r = w.expr(b, mut c, args[1], true)
             return bind("${l.under(12)} $sign ${r.under(12)}", if name is "eq" | "ne" { 10 } else { 11 })
-        }
-        "core::cmp::Ord" => {
-            if !(name is "min" | "max" | "clamp") || !ty.is_int() { return c.problem("call to $path on ${ty.name}") }
-            let parts: Vec<str> = []
-            for i in 0..args.len() { parts.push(w.expr(b, mut c, args[i], i > 0 || !is_open(b, args[0]) || typed).flat()) }
-            return atom("std.num.$name(${std.text.join(parts, ", ")})")
         }
         // `vec![a, b]`: the array behind the box the macro writes it through.
         "alloc::boxed" => if name == "box_assume_init_into_vec_unsafe" {
@@ -259,6 +259,7 @@ pub fn World.call_std(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path
         "core::f32" | "core::f64" | "std::f32" | "std::f64" => return w.call_float(b, mut c, name, on, ty, args),
         "core::bool" => {
             let r = w.expr(b, mut c, args[0], false)
+            if name == "then" { return w.then(b, mut c, args[0], args[1]) }
             if name == "then_some" { return atom("${c.rt(w, "then_some")}(${r.flat()}, ${w.value(b, mut c, args[1], !is_open(b, args[1])).flat()})") }
         }
         "core::option" | "core::result" => return w.call_enum(b, mut c, e, name, args, typed),
@@ -312,45 +313,6 @@ pub fn World.index_by(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, at:
         "std::RangeTo" => atom("${r.under(ATOM)}[..${parts[0]}]"),
         "std::RangeFull" => atom("${r.under(ATOM)}[..]"),
         _ => c.problem("index by $path"),
-    }
-}
-
-pub fn World.call_num(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, on: bloodclaat.thir.Ty, ty: bloodclaat.thir.Ty, args: Vec<u64>) -> Out {
-    if on.is_int() && on.bits() > 64 { return c.problem("128-bit integer") }
-    if name == "from_le_bytes" { return atom("${c.rt(w, "${ty.name}_from_le")}(${w.expr(b, mut c, args[0], true).flat()})") }
-    let r = w.expr(b, mut c, args[0], false).under(ATOM)
-    let spelled = w.ty(mut c, on)
-    let second = if args.len() > 1 { w.expr(b, mut c, args[1], true).flat() } else { "" }
-    match name {
-        "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add" | "saturating_sub" | "saturating_mul" => atom("$r.$name($second)"),
-        "overflowing_add" => atom(if on.is_signed() { "${c.rt(w, "overflowing_add_$spelled")}($r, $second)" } else { "$r.carrying_add($second, false)" }),
-        "overflowing_sub" => atom(if on.is_signed() { "${c.rt(w, "overflowing_sub_$spelled")}($r, $second)" } else { "$r.borrowing_sub($second, false)" }),
-        "checked_add" | "checked_sub" | "checked_mul" => atom("(try $r.$name($second)).ok()"),
-        "count_ones" => w.count(mut c, "$r.popcount()", on),
-        "count_zeros" => w.count(mut c, "(~$r).popcount()", on),
-        "trailing_zeros" | "leading_zeros" => w.count(mut c, "$r.$name()", on),
-        "rotate_left" | "rotate_right" => {
-            let n = w.expr(b, mut c, args[1], is_open(b, args[1]))
-            atom("$r.$name(${if is_open(b, args[1]) { n.flat() } else { w.cast(mut c, n, b.exprs[args[1]].ty, on).flat() }})")
-        }
-        "reverse_bits" | "unsigned_abs" => atom("$r.$name()"),
-        "to_le_bytes" => atom("${c.rt(w, "${on.name}_to_le")}($r)"),
-        _ => c.problem("call to ${on.name}::$name"),
-    }
-}
-
-pub fn World.call_float(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, on: bloodclaat.thir.Ty, ty: bloodclaat.thir.Ty, args: Vec<u64>) -> Out {
-    if name == "from_bits" { return atom("std.${ty.name}.from_bits(${w.expr(b, mut c, args[0], true).flat()})") }
-    let r = w.expr(b, mut c, args[0], false).under(ATOM)
-    let rest: Vec<str> = []
-    for a in args[1..] { rest.push(w.expr(b, mut c, a, true).flat()) }
-    let tail = std.text.join(rest, ", ")
-    match name {
-        "to_bits" | "is_nan" | "is_finite" | "is_infinite" | "abs" | "sqrt" | "floor" | "ceil" | "trunc" | "round_ties_even" | "exp2" | "log2" | "sin" | "cos" | "copysign" => atom("$r.$name($tail)"),
-        "mul_add" => atom("$r.fma($tail)"),
-        "is_sign_negative" => bind("$r.to_bits() >> ${on.bits() - 1} != 0", 10),
-        "classify" => if on.name == "f32" { atom("${c.rt(w, "classify")}($r)") } else { c.problem("call to f64::classify") },
-        _ => c.problem("call to ${on.name}::$name"),
     }
 }
 
