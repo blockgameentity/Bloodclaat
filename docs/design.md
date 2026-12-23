@@ -228,7 +228,7 @@ is copied for the types the program gives it, with the machinery of the const ge
 rounds and names. A type parameter a function is copied for is gone from the copy, so every call in it
 on that type is direct and every drop known.
 
-So far that is a function or method that calls a generic trait method on one of its type parameters, or
+So far that is a function or method that calls a generic trait method, or one of `std::io`'s, on one of its type parameters, or
 hands one to a function that does (`emit/type_copies.blood`), and a function that passes a variable
 of a `Copy` parameter to a method that takes `self`, which Blood allows only of a `move` parameter. Its
 other parameters stay. A call that
