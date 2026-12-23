@@ -33,8 +33,6 @@ pub fn Program.find_global(mut p: Program, o: Open, i: u64, path: str, body: blo
         value = bloodclaat.thir.Ty { kind: .Tuple }
     } else if k.is_static && is_slot(whole) {
         from = body.path.clone()
-    } else if (whole.is_std("OnceLock") || whole.is_std("OnceCell")) && whole.args.len() == 1 {
-        value = whole.args[0].clone()
     } else if (whole.is_std("LazyLock") || whole.is_std("LazyCell")) && whole.args.len() > 0 {
         value = whole.args[0].clone()
         let .Call { args, .. } = body.exprs[place_of(body, e)].kind.clone() else { return }
@@ -87,7 +85,10 @@ pub fn World.force(w: World, mut c: Cx, path: str) -> Out {
     let at = path.split("::")
     let name = "${at[at.len() - 1]}_force"
     c.need("${w.krate.name}.$GLOBALS")
-    atom("${w.spell(mut c, path[..path.len() - at[at.len() - 1].len() - 2], name)}()")
+    let module = path[..path.len() - at[at.len() - 1].len() - 2].clone()
+    // Whatever making the value needs, its caller needs too.
+    c.called(module, name)
+    atom("${w.spell(mut c, module, name)}()")
 }
 
 /// A call on a global: the methods of the cell or lazy value it is.
@@ -101,19 +102,9 @@ pub fn World.call_global(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str
         return .Some(if name is "force" | "deref" { w.force(mut c, path) } else { c.problem("call to $name on a lazy static") })
     }
     if g.once { return .Some(w.call_once(b, mut c, path, name, args)) }
-    .Some(match name {
-        "get" => atom("${w.global_op(mut c, path, "get")}()"),
-        "set" => {
-            let v = w.value(b, mut c, args[1], true)
-            Out { pre: v.pre.clone(), s: "${w.global_op(mut c, path, "set")}(${v.s})", p: ATOM }
-        }
-        "get_or_init" => {
-            let f = w.apply(b, mut c, args[1], [], true)
-            bind("match ${w.global_op(mut c, path, "get")}() {\n.Some(found) => found,\n.None => ${w.global_op(mut c, path, "fill")}(${f.body}),\n}", 0)
-        }
-        _ => c.problem("call to $name on a static cell"),
-    })
+    .Some(c.problem("call to $name on a static cell"))
 }
+
 
 /// `Once::call_once` and `is_completed`. Calling it again from inside, which Rust hangs on, panics.
 priv fn World.call_once(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, name: str, args: Vec<u64>) -> Out {
@@ -136,17 +127,12 @@ pub fn World.force_text(w: World, mut c: Cx, path: str, g: Global) -> Option<str
         w.apply(body, mut c, g.maker, [], true).body
     }
     let ty = w.ty(mut c, g.value)
-    // The function's row names the service alone, so the value may be made of nothing else.
-    // A lock in the value takes its slot from `Cells`.
-    let cells = false
-    for need in c.effect.needs.items_view() {
-        if need == "${w.krate.name}.Cells" { cells = true } else if need != "${w.krate.name}.$GLOBALS" { return .None }
-    }
-    let row = if cells { "${w.krate.name}.$GLOBALS, ${w.krate.name}.Cells" } else { "${w.krate.name}.$GLOBALS" }
     let get = w.global_op(mut c, path, "get")
     let fill = w.global_op(mut c, path, "fill")
     let name = path.split("::")
-    .Some("fn ${name[name.len() - 1]}_force() -> $ty needs { $row } {\nmatch $get() {\n.Some(found) => found,\n.None => $fill({\n${value.trim()}\n}),\n}\n}\n")
+    let claim = w.global_op(mut c, path, "claim")
+    let pause = c.rt(w, "pause")
+    .Some("fn ${name[name.len() - 1]}_force() -> $ty ${slot("${path[..path.len() - name[name.len() - 1].len() - 2]}::${name[name.len() - 1]}_force")} {\nloop {\nif $get() is .Some(found) { return found }\nif $claim() {\nreturn $fill({\n${value.trim()}\n})\n}\n$pause()\n}\n}\n")
 }
 
 /// The paths of the globals the program touches, in a settled order.
@@ -188,6 +174,14 @@ pub fn World.global_service(w: World, mut c: Cx, uses: Set<str>) -> str {
         let get = w.operation(path, "get")
         decls.push("fn $get() -> Option<$t>\n")
         ops.push("fn $get() -> Option<$t> {\n${lock("Option<$t>", held, "Option<$t>", "slot.clone()")}}\n")
+        if g.body.len() > 0 {
+            // One thread makes a lazy value.
+            let claimed = "claimed_${w.short_name(path)}"
+            fields.push("let $claimed: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false);\n")
+            let claim = w.operation(path, "claim")
+            decls.push("fn $claim() -> bool\n")
+            ops.push("fn $claim() -> bool {\n${lock("bool", claimed, "bool", "let first = !slot\nslot = true\nfirst")}}\n")
+        }
         let fill = w.operation(path, "fill")
         decls.push("fn $fill(move v: $t) -> $t\n")
         ops.push("fn $fill(move v: $t) -> $t {\n${lock("Option<$t>", held, t, "if slot is .None { slot = .Some(v.clone()) }\nslot.clone() ?? v.clone()")}}\n")
@@ -204,11 +198,8 @@ pub fn World.global_service(w: World, mut c: Cx, uses: Set<str>) -> str {
             decls.push("fn $put(move v: $t)\n")
             ops.push("fn $put(move v: $t) {\n${lock("Option<$t>", held, "()", "slot = .Some(v.clone())")}}\n")
         }
-        if g.body.len() > 0 { continue }
-        let set = w.operation(path, "set")
-        decls.push("fn $set(move v: $t) -> Result<(), $t>\n")
-        ops.push("fn $set(move v: $t) -> Result<(), $t> {\n${lock("Option<$t>", held, "Result<(), $t>", "if slot is .None {\nslot = .Some(v.clone())\n.Ok(())\n} else {\n.Err(v.clone())\n}")}}\n")
     }
+
     if decls.len() == 0 { return "" }
     "\n/// The statics whose values are made while the program runs.\npub service $GLOBALS {\n$decls}\n\npub layer $GLOBALS.Store: $GLOBALS {\n$fields$ops}\n"
 }

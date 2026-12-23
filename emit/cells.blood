@@ -3,7 +3,7 @@
 /// calls go to the `Cells` service.
 namespace bloodclaat.emit
 
-const CELLS: str = "Cells"
+pub const CELLS: str = "Cells"
 
 /// The index of a value in a slab: what `Rc` and `Arc` hold of a cell, or a lock that one value owns.
 pub fn is_handle(t: bloodclaat.thir.Ty) -> bool { t.is_std("Handle") || is_slot(t) }
@@ -63,10 +63,15 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
         let ty = b.exprs[e].ty.clone()
         if args.len() == 0 {
             if is_weak(ty) && name is "alloc::rcs::arc::new" | "alloc::rcs::rc::new" { call(mut b, e, "dangling", []) }
+            if is_slot(ty) && name is "std::sync::once_lock::new" | "core::cell::once::new" { call(mut b, e, "vacant", []) }
+
             continue
         }
         let on = b.exprs[place_of(b, args[0])].ty.peel().to_owned()
         match name {
+            "std::sync::once_lock::get" | "core::cell::once::get" => if is_handle(on) { call(mut b, e, "once_get", args.clone()) },
+            "std::sync::once_lock::set" | "core::cell::once::set" => if is_handle(on) { call(mut b, e, "once_set", args.clone()) },
+            "std::sync::once_lock::get_or_init" | "core::cell::once::get_or_init" => if is_handle(on) { call(mut b, e, "once_init", args.clone()) },
             "std::sync::poison::mutex::new" | "std::sync::poison::rwlock::new" | "lock_api::mutex::new" | "lock_api::rwlock::new" => if is_slot(ty) { call(mut b, e, "share", args.clone()) },
             "lock_api::mutex::lock" | "lock_api::rwlock::read" | "lock_api::rwlock::write" => if is_handle(on) {
                 let at = add_node(mut b, e, .Borrow { unique: false, of: place_of(b, args[0]) }, b.exprs[args[0]].ty.clone())
@@ -220,10 +225,13 @@ pub fn World.cell_op(w: World, mut c: Cx, value: bloodclaat.thir.Ty, op: str) ->
     let text = w.cell_name(mut c, value)
     c.uses.insert("cell:$text")
     if w.holds_interior(value, mut Set.new()) {
-        if op is "read" | "unread" { return c.problem("reading a shared cell that holds a Cell or an atomic").s }
+        if op is "read" | "unread" | "peek" | "claim" | "fill" { return c.problem("reading a shared cell that holds a Cell or an atomic").s }
+
         c.uses.insert("inplace:$text")
     }
+    if op is "peek" | "claim" | "fill" | "store" { c.uses.insert("once:$text") }
     "$service.${symbol(text)}_$op"
+
 }
 
 /// A `bc::` call of the pass above.
@@ -238,13 +246,33 @@ pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op
     if op == "exclusive" { return c.problem("get_mut or make_mut on a shared cell") }
     if op == "dangling" { return atom("${c.rt(w, "WeakHandle")}.dangling()") }
     let ty = b.exprs[e].ty.clone()
+    if op == "vacant" { return atom("${w.cell_op(mut c, ty.args[0], "put")}(.None)") }
     let first = w.expr(b, mut c, args[0], true)
+
     let pre = first.pre.clone()
     let a = first.bare(ATOM)
     let on = b.exprs[place_of(b, args[0])].ty.peel().to_owned()
     let text = match op {
         "share" => "${w.cell_op(mut c, ty.args[0], "put")}(${w.value(b, mut c, args[0], true).flat()})",
         "held" => "$a.value",
+        "once_get" => "${w.cell_op(mut c, on.args[0], "peek")}($a)",
+        "once_set" => {
+            let v = w.value(b, mut c, args[1], true).flat()
+            let store = w.cell_op(mut c, on.args[0], "store")
+            let peek = w.cell_op(mut c, on.args[0], "peek")
+            let pause = c.rt(w, "pause")
+            "{\nlet given: ${w.ty(mut c, b.exprs[args[1]].ty)} = $v\nlet done: ${w.ty(mut c, ty)} = loop {\nif $store($a, .Some(given.clone())) { break .Ok(()) }\nif $peek($a).is_some() { break .Err(given.clone()) }\n$pause()\n}\ndone\n}"
+        }
+        "once_init" => {
+            let made = w.apply(b, mut c, args[1], [], true).body
+            let peek = w.cell_op(mut c, on.args[0], "peek")
+            let claim = w.cell_op(mut c, on.args[0], "claim")
+            let fill = w.cell_op(mut c, on.args[0], "fill")
+            let pause = c.rt(w, "pause")
+            // Whoever claims the empty slot makes the value, and the others wait for it.
+            "{\nlet held: ${w.ty(mut c, ty.peel())} = loop {\nif $peek($a) is .Some(found) { break found.clone() }\nif $claim($a) {\nlet made = $made\nbreak $fill($a, .Some(made.clone())) ?? made\n}\n$pause()\n}\nheld\n}"
+        }
+
         "same" => "$a.at == ${w.expr(b, mut c, args[1], true).flat()}.at",
         "owned" => "$a.value",
         "replace" => if is_handle(on) { "${w.cell_op(mut c, on.args[0], op)}($a, ${w.value(b, mut c, args[1], true).flat()})" } else { return c.problem("call to std::Cell::replace") },
@@ -294,6 +322,8 @@ pub fn World.cell_service(w: World, uses: Set<str>) -> str {
         for (op, head, result, body, given) in slab_ops(rt, t) {
             // Reading copies the value, which Blood does not do to one that changes in place.
             if op is "read" | "unread" && uses.contains("inplace:$t") { continue }
+            if op is "peek" | "claim" | "fill" | "store" && (!uses.contains("once:$t") || uses.contains("inplace:$t") && op != "store") { continue }
+
             decls.push("fn ${s}_$op($head) -> $result\n")
             ops.push("fn ${s}_$op($head) -> $result {\n$given${lock_slab(held, "$rt.Slab<$t>", result, body)}}\n")
         }
@@ -314,6 +344,11 @@ priv fn slab_ops(rt: str, t: str) -> Vec<(str, str, str, str, str)> {
         ("read", "h: $handle", lease.clone(), "match slab.read(h.at) {\n.Some(value) => $lease { at: h.at, value },\n.None => $rt.panic<$lease>(\"already mutably borrowed\"),\n}", ""),
         ("back", "move g: $lease", "()", "let back = std.mem.replace(mut given, .None) ?? $rt.panic<$lease>(\"put back twice\")\nslab.slots[back.at].value = .Some(back.value)", "let given: Option<$lease> = .Some(g)\n"),
         ("unread", "move g: $lease", "()", "slab.slots[g.at].readers -= 1", ""),
+        // A cell filled once holds an `Option`, and the value that gets there first stays.
+        ("peek", "h: $handle", t.clone(), "slab.slots[h.at].value.clone() ?? .None", ""),
+        ("claim", "h: $handle", "bool", "if slab.slots[h.at].readers == 0 && slab.slots[h.at].value is .Some(.None) {\nslab.slots[h.at].readers = 1\ntrue\n} else {\nfalse\n}", ""),
+        ("fill", "h: $handle, move v: $t", t.clone(), "let next = std.mem.replace(mut given, .None) ?? .None\nif slab.slots[h.at].value is .Some(.None) { slab.slots[h.at].value = .Some(next) }\nslab.slots[h.at].value.clone() ?? .None", "let given: Option<$t> = .Some(v)\n"),
+        ("store", "h: $handle, move v: $t", "bool", "let next = std.mem.replace(mut given, .None) ?? .None\nif slab.slots[h.at].readers == 0 && slab.slots[h.at].value is .Some(.None) {\nslab.slots[h.at].value = .Some(next)\ntrue\n} else {\nfalse\n}", "let given: Option<$t> = .Some(v)\n"),
         ("retain", "h: $handle", handle.clone(), "slab.slots[h.at].strong += 1\n$handle { at: h.at }", ""),
         ("release", "move h: $handle", "Option<$t>", "slab.release(h.at)", ""),
         ("count", "h: $handle", "u64", "slab.slots[h.at].strong", ""),
