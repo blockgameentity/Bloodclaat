@@ -46,6 +46,8 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `std::time`, `env`, `fs`, `path`, `io` | runtime helpers named after type and method (`emit/system.blood`); `Path` is `str`; files go through the same system calls as Rust, so errors carry its `errno` |
 | binary crate, `fn main` | `rust_main`, run by a generated `main` that provides every service and answers Rust's exit status |
 | `u128`, `i128` | struct of two halves in `runtime/` |
+| transcendental float methods | glibc's libm through `rt.Libm` (`math.c`), which Rust calls too; `cbrt`, which Rust links itself, is rounded correctly there |
+| `NonZero<T>` | `T`, marked so that `new` answers `None`, `try_from` errors and `MIN` is one |
 | raw pointer, `NonNull` | `rt.Ptr`, the address alone; arithmetic takes Rust's element size |
 | `*p`, `read`, `write` | numbers, `bool`, pointers and `repr(transparent)` wrappers of them only, so a write is never made to a copy; `needs { std.Unsafe }` |
 | `mem::replace`, `swap`, `take`, `zeroed` | `std.mem`, and a value spelled out with every field zero |
