@@ -10,13 +10,16 @@ pub fn strip(b: bloodclaat.thir.Body, e: u64) -> u64 {
     }
 }
 
+/// Whether `e` is the reference to a `static`.
+pub fn is_static(b: bloodclaat.thir.Body, e: u64) -> bool { b.exprs[strip(b, e)].kind is .Static { .. } }
+
 /// `e` without wrappers, borrows, dereferences or unsizing: the place itself.
 pub fn place_of(b: bloodclaat.thir.Body, e: u64) -> u64 {
     if e >= b.exprs.len() { return e }
     match b.exprs[e].kind {
         .Wrap { of } => place_of(b, of),
         // What a raw pointer points at is no place Blood can name.
-        .Deref { of } => if b.exprs[of].ty.kind == .Ptr { e } else { place_of(b, of) },
+        .Deref { of } => if b.exprs[of].ty.kind == .Ptr || is_static(b, of) { e } else { place_of(b, of) },
         .Borrow { of, .. } => place_of(b, of),
         .Coerce { of, .. } => place_of(b, of),
         _ => e,
@@ -97,10 +100,14 @@ pub fn World.expr(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: b
     if x.loc.line > 0 { c.loc = x.loc.clone() }
     match x.kind {
         .Wrap { of } => w.expr(b, mut c, of, typed),
-        .Deref { of } => if b.exprs[of].ty.kind == .Ptr { w.load(b, mut c, of) } else { w.expr(b, mut c, of, typed) },
+        .Deref { of } => if b.exprs[strip(b, of)].kind is .Static { path } {
+            w.static_value(mut c, path, b.exprs[of].ty)
+        } else if b.exprs[of].ty.kind == .Ptr { w.load(b, mut c, of) } else { w.expr(b, mut c, of, typed) },
+        .Static { .. } => c.problem("address of a static"),
         .Borrow { unique, of } => {
+            if unique && w.slot_of(b, c, of) is .Some(_) { return c.problem("mutable reference to a static") }
             let behind = b.exprs[place_of(b, of)].kind
-            if unique && (behind is .Deref { of: at } && b.exprs[at].ty.kind == .Ptr || w.part_behind_pointer(b, of)) { return c.problem("mutable borrow through a raw pointer") }
+            if unique && (behind is .Deref { of: at } && b.exprs[at].ty.kind == .Ptr && !is_static(b, at) || w.part_behind_pointer(b, of)) { return c.problem("mutable borrow through a raw pointer") }
             w.expr(b, mut c, of, typed)
         }
         .Coerce { of, how } => {
@@ -167,14 +174,20 @@ pub fn World.expr(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: b
             Out { pre: v.pre.clone(), s: "return ${v.s}", p: 0 }
         }
         .Assign { lhs, rhs } => {
+            if w.slot_of(b, c, lhs) is .Some(s) { return w.static_write(b, mut c, s, "", lhs, rhs) }
             if w.part_behind_pointer(b, lhs) { return c.problem("write to a part of what a raw pointer points at") }
             if w.through_pointer(b, lhs) is .Some(at) { return w.assign_through(b, mut c, at, "", rhs) }
             let l = w.expr(b, mut c, lhs, true)
             let r = w.value(b, mut c, rhs, true)
             Out { pre: "${l.pre}${r.pre}", s: "${l.s} = ${r.s}", p: 0 }
         }
-        .OpAssign { op, lhs, rhs } => w.op_assign(b, mut c, op, lhs, rhs),
+        .OpAssign { op, lhs, rhs } => if w.slot_of(b, c, lhs) is .Some(s) { w.static_write(b, mut c, s, op, lhs, rhs) } else { w.op_assign(b, mut c, op, lhs, rhs) },
         .Index { of, at } => {
+            if w.slot_of(b, c, e) is .Some(s) {
+                if s.native.atomic || s.native.thread { return c.problem("reference to a static") }
+                let i = w.slot_index(b, mut c, s)
+                return Out { pre: i.pre.clone(), s: w.native_call(mut c, s.path, "get_at", i.s).s.clone(), p: ATOM }
+            }
             let a = w.expr(b, mut c, of, false)
             let i = w.expr(b, mut c, at, true)
             atom("${a.under(ATOM)}[${i.flat()}]")
@@ -200,6 +213,7 @@ pub fn World.expr(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: b
 /// Local `id` read as a value.
 priv fn World.local(w: World, mut c: Cx, id: u64) -> Out {
     let _ = w
+    if c.statics.contains(id) { return c.problem("reference to a thread-local") }
     if c.callables.contains(id) { return c.problem("closure parameter kept as a value") }
     if c.names.lookup(id) is .Some(name) { return atom(name) }
     if c.closures.lookup(id) is .Some(n) {

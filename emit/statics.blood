@@ -1,0 +1,486 @@
+/// Statics. One that never changes is a `const`. Blood has no other global storage, so a mutable or
+/// atomic one, and a `thread_local!` `Cell`, lives in generated C behind Blood functions that hand
+/// out values, never references.
+namespace bloodclaat.emit
+
+/// A static held in C.
+pub struct Native {
+    /// Its place in `krate.consts`.
+    pub at: u64
+    pub elem: str
+    /// The array's length, or zero for a scalar.
+    pub count: u64
+    pub atomic: bool
+    pub thread: bool
+    /// Each element's starting bits.
+    pub init: Vec<u64>
+}
+
+/// Where the generated C goes. `package.blood` builds every `.c` and `.S` file of the output.
+pub const STATICS_C: str = "statics.c"
+
+const SERVICE: str = "Statics"
+
+/// The path a static is named by: its body's, or for a thread-local, whose body rustdoc's item
+/// does not claim, its own.
+pub fn World.native_path(w: World, i: u64) -> str {
+    let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+    if k.ty.is_std("LocalKey") { "${k.module}::${k.name}" } else { w.const_body.lookup(i) ?? "" }
+}
+
+/// Decides which statics of the open crate, whose modules are `here`, need C storage.
+pub fn World.find_natives(mut w: World, here: Set<str>) {
+    for i in 0..w.krate.consts.len() {
+        let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+        let thread = k.ty.is_std("LocalKey")
+        if !thread && !k.is_static || !here.contains(k.module) { continue }
+        let path = w.native_path(i)
+        let body = if thread {
+            let plain = "$path::__RUST_STD_INTERNAL_INIT"
+            w.body(if w.dump.has(plain) { plain } else { "$path::__rust_std_internal_init_fn" })
+        } else {
+            w.body(path)
+        }
+        if body.exprs.len() == 0 { continue }
+        let e = body.exprs.len() - 1
+        let whole = body.exprs[e].ty.clone()
+        let count: u64 = 0
+        let elem = whole.clone()
+        if !thread && whole.kind == .Array && whole.args.len() == 1 {
+            count = std.num.parse_u64(whole.name) ?? continue
+            elem = whole.args[0].clone()
+        }
+        if thread {
+            if !elem.is_std("Cell") || elem.args.len() != 1 { continue }
+            elem = elem.args[0].clone()
+        }
+        let atomic = atomic_of(elem)
+        if atomic.len() == 0 && !((thread || k.mutable) && is_scalar(elem)) { continue }
+        let spelled = if atomic.len() > 0 { atomic } else {
+            match elem.name { "usize" => "u64", "isize" => "i64", _ => elem.name.clone() }
+        }
+        let init: Vec<u64> = []
+        if !w.evaluate(body, e, mut init, 0) || init.len() != std.num.max(count, 1) { continue }
+        w.natives.insert(path, Native { at: i, elem: spelled, count, atomic: atomic.len() > 0, thread, init })
+    }
+}
+
+priv fn is_scalar(t: bloodclaat.thir.Ty) -> bool { t.is_prim("bool") || t.is_int() && t.bits() <= 64 }
+
+/// `bits` cut to the width of `t`.
+priv fn truncated(bits: u64, t: bloodclaat.thir.Ty) -> u64 {
+    if t.is_prim("bool") { return bits & 1 }
+    if t.bits() >= 64 { bits } else { bits & (1u64 << t.bits().to_u32()) - 1 }
+}
+
+/// `bits` of type `t` widened to 64, keeping the sign.
+@overflow(wrap)
+priv fn extended(bits: u64, t: bloodclaat.thir.Ty) -> u64 {
+    if !t.is_signed() || t.bits() >= 64 { return bits }
+    let top = 1u64 << (t.bits() - 1).to_u32()
+    (bits ^ top) - top
+}
+
+/// Works out a static's starting value as Rust's const evaluation would, element by element.
+/// False when the initialiser does anything this does not follow.
+@overflow(wrap)
+priv fn World.evaluate(w: World, b: bloodclaat.thir.Body, e: u64, mut out: Vec<u64>, depth: u64) -> bool {
+    if e >= b.exprs.len() || depth > 40 { return false }
+    let x = b.exprs[e].clone()
+    match x.kind {
+        .Wrap { of } | .Deref { of } => w.evaluate(b, of, mut out, depth + 1),
+        .Int { digits, neg } => {
+            let .Some(n) = number(digits) else { return false }
+            out.push(truncated(if neg { 0 - n } else { n }, x.ty))
+            true
+        }
+        .Bool { yes } => {
+            out.push(if yes { 1 } else { 0 })
+            true
+        }
+        .Scalar { hex } => {
+            out.push(truncated(parse_hex(hex), x.ty))
+            true
+        }
+        .Call { path, args, .. } => {
+            if last_name(path) != "new" || args.len() != 1 || !interior(x.ty) { return false }
+            w.evaluate(b, args[0], mut out, depth + 1)
+        }
+        .Const { path, .. } => {
+            let name = last_name(path)
+            if (path.starts_with("core::") || path.starts_with("std::")) && x.ty.is_int() && name is "MAX" | "MIN" {
+                let top = truncated(0 - 1u64, x.ty)
+                let high = if x.ty.is_signed() { top >> 1 } else { top }
+                out.push(if name == "MAX" { high } else { truncated(high + 1, x.ty) })
+                return true
+            }
+            let body = w.body(path)
+            body.stmts.len() == 0 && body.exprs.len() > 0 && w.evaluate(body, body.exprs.len() - 1, mut out, depth + 1)
+        }
+        .Block { id } => b.blocks[id].stmts.len() == 0 && w.evaluate(b, b.blocks[id].tail, mut out, depth + 1),
+        .Array { items } => {
+            for i in items { if !w.evaluate(b, i, mut out, depth + 1) { return false } }
+            true
+        }
+        .Repeat { value, count } => {
+            let n = (try std.num.parse_u64(count)).ok() ?? return false
+            let one: Vec<u64> = []
+            if n > 65536 || !w.evaluate(b, value, mut one, depth + 1) || one.len() != 1 { return false }
+            for _ in 0..n { out.push(one[0]) }
+            true
+        }
+        .Unary { not, arg } => {
+            let one: Vec<u64> = []
+            if !w.evaluate(b, arg, mut one, depth + 1) || one.len() != 1 { return false }
+            let v = if !not { 0 - one[0] } else if x.ty.is_prim("bool") { one[0] ^ 1 } else { ~one[0] }
+            out.push(truncated(v, x.ty))
+            true
+        }
+        .Cast { of } => {
+            let one: Vec<u64> = []
+            if !is_scalar(x.ty) || !w.evaluate(b, of, mut one, depth + 1) || one.len() != 1 { return false }
+            out.push(truncated(extended(one[0], b.exprs[of].ty), x.ty))
+            true
+        }
+        .Binary { op, lhs, rhs } => {
+            let two: Vec<u64> = []
+            if !w.evaluate(b, lhs, mut two, depth + 1) || !w.evaluate(b, rhs, mut two, depth + 1) || two.len() != 2 { return false }
+            let l = two[0]
+            let r = two[1]
+            let signed = x.ty.is_signed()
+            let v = match op {
+                "Add" => l + r,
+                "Sub" => l - r,
+                "Mul" => l * r,
+                "BitAnd" => l & r,
+                "BitOr" => l | r,
+                "BitXor" => l ^ r,
+                "Shl" => l << r.to_u32(),
+                "Shr" if !signed => l >> r.to_u32(),
+                "Div" if !signed && r != 0 => l / r,
+                "Rem" if !signed && r != 0 => l % r,
+                _ => return false,
+            }
+            out.push(truncated(v, x.ty))
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether a `t` can change through a shared reference, looking into the crate's own types.
+pub fn World.changes(w: World, t: bloodclaat.thir.Ty, depth: u64) -> bool {
+    if atomic_of(t).len() > 0 || depth > 8 { return true }
+    for name in ["Cell", "RefCell", "OnceCell", "LazyCell", "UnsafeCell", "Mutex", "RwLock", "Once", "OnceLock", "LazyLock", "Condvar", "Barrier"] {
+        if t.is_std(name) { return true }
+    }
+    for a in t.args { if w.changes(a, depth + 1) { return true } }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE { return false }
+    for v in w.krate.types[i].variants { for f in v.fields { if w.changes(f.ty, depth + 1) { return true } } }
+    false
+}
+
+/// A static or thread-local named where its value is read.
+pub fn World.static_value(w: World, mut c: Cx, path: str, ty: bloodclaat.thir.Ty) -> Out {
+    if w.natives.lookup(path) is .Some(n) {
+        if n.atomic || n.count > 0 || n.thread { return c.problem("reference to the static $path") }
+        return w.native_call(mut c, path, "get", "")
+    }
+    let .Some(i) = w.const_at.lookup(path) else { return c.problem("static $path") }
+    let of = if ty.args.len() == 1 { ty.args[0].clone() } else { ty.clone() }
+    if ty.kind == .Ptr || w.krate.consts[i].mutable || w.changes(of, 0) { return c.problem("static $path of type ${of.name}") }
+    w.named(mut c, path, of)
+}
+
+/// A place in C storage: which static, and the element of an array.
+pub struct Slot {
+    pub path: str
+    pub native: Native
+    /// The index expression, or `NONE`.
+    pub index: u64
+}
+
+/// The C storage `e` names, if it does.
+pub fn World.slot_of(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> Option<Slot> {
+    let at = place_of(b, e)
+    if at >= b.exprs.len() { return .None }
+    let index = bloodclaat.thir.NONE
+    if b.exprs[at].kind is .Index { of, at: i } {
+        index = i
+        at = place_of(b, of)
+    }
+    let path = match b.exprs[at].kind {
+        .Deref { of } => match b.exprs[strip(b, of)].kind {
+            .Static { path } => path.clone(),
+            _ => return .None,
+        },
+        .Var { id } => c.statics.lookup(id) ?? return .None,
+        _ => return .None,
+    }
+    let native = w.natives.lookup(path) ?? return .None
+    if (native.count > 0) != (index != bloodclaat.thir.NONE) { return .None }
+    .Some(Slot { path, native, index })
+}
+
+/// The index of `s` as an argument, evaluated once whatever is done with it.
+pub fn World.slot_index(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: Slot) -> Out {
+    if s.index == bloodclaat.thir.NONE { return atom("") }
+    let v = w.expr(b, mut c, s.index, true)
+    if b.exprs[strip(b, s.index)].kind is .Var { .. } | .Int { .. } { return v }
+    let own = c.fresh("index")
+    Out { pre: "${v.pre}let $own = ${v.s}\n", s: own, p: ATOM }
+}
+
+/// `path` as part of an identifier.
+priv fn symbol(path: str) -> str {
+    let out = ""
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { out.push_ascii(b) } else { out.push("_") }
+    }
+    out
+}
+
+/// The name the service gives the function doing `op` to the static at `path`.
+priv fn World.operation(w: World, path: str, op: str) -> str { "${w.short_name(path)}_$op" }
+
+/// `path` as part of an identifier: the root crate's own without its name, a dependency's with it.
+priv fn World.short_name(w: World, path: str) -> str {
+    let own = "${w.krate.name}::"
+    symbol(if path.starts_with(own) { path[own.len()..].clone() } else { path.clone() })
+}
+
+/// A call of the function that does `op` to the static at `path`, given its arguments as one list.
+/// The caller then needs the service, which the needs pass carries up the call graph.
+pub fn World.native_call(w: World, mut c: Cx, path: str, op: str, args: str) -> Out {
+    let service = "${w.krate.name}.$SERVICE"
+    c.need(service)
+    c.uses.insert("$path#$op")
+    atom("$service.${w.operation(path, op)}($args)")
+}
+
+priv fn listed(a: str, b: str) -> str { if a.len() == 0 { b.clone() } else if b.len() == 0 { a.clone() } else { "$a, $b" } }
+
+/// `STATIC = rhs` and `STATIC op= rhs`; `op` is empty for the first.
+pub fn World.static_write(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: Slot, op: str, lhs: u64, rhs: u64) -> Out {
+    if s.native.atomic || s.native.thread { return c.problem("assignment to a static") }
+    let value = w.value(b, mut c, rhs, true)
+    let pre = value.pre.clone()
+    let v = value.s.clone()
+    // Rust reads the static after the right side has run.
+    if op.len() > 0 && !(b.exprs[strip(b, rhs)].kind is .Var { .. } | .Int { .. } | .Bool { .. }) {
+        let own = c.fresh("operand")
+        pre.push("let $own = $v\n")
+        v = own
+    }
+    let at = w.slot_index(b, mut c, s)
+    pre.push(at.pre)
+    let scalar = s.index == bloodclaat.thir.NONE
+    if op.len() > 0 {
+        let plain = if op.ends_with("Assign") { op[..op.len() - 6].clone() } else { op.clone() }
+        let sign = match plain {
+            "Add" => "+",
+            "Sub" => "-",
+            "Mul" => "*",
+            "Div" => "/",
+            "Rem" => "%",
+            "BitAnd" => "&",
+            "BitOr" => "|",
+            "BitXor" => "^",
+            _ => return c.problem("operator $op on a static"),
+        }
+        if b.exprs[lhs].ty.is_int() && plain is "Add" | "Sub" | "Mul" { c.wraps = true }
+        v = "${w.native_call(mut c, s.path, if scalar { "get" } else { "get_at" }, at.s).s} $sign $v"
+    }
+    let set = w.native_call(mut c, s.path, if scalar { "set" } else { "set_at" }, listed(at.s, v))
+    Out { pre, s: set.s.clone(), p: 0 }
+}
+
+/// An atomic operation on a static. C does every one with the strongest ordering, which any of
+/// Rust's allows, so the orderings are dropped.
+pub fn World.static_atomic(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: Slot, name: str, args: Vec<u64>) -> Out {
+    if !s.native.atomic { return c.problem("atomic $name on a static") }
+    let at = w.slot_index(b, mut c, s)
+    let pre = at.pre.clone()
+    let values: u64 = match name {
+        "load" | "fetch_update" | "try_update" => 0,
+        "compare_exchange" | "compare_exchange_weak" => 2,
+        "store" | "swap" | "fetch_add" | "fetch_sub" | "fetch_and" | "fetch_or" | "fetch_xor" | "fetch_nand" | "fetch_max" | "fetch_min" => 1,
+        _ => return c.problem("call to atomic $name on a static"),
+    }
+    if name == "fetch_update" || name == "try_update" {
+        let load = w.native_call(mut c, s.path, "load", at.s).s.clone()
+        let f = w.inline_closure(b, mut c, args[3])
+        return Out { pre, s: "${c.rt(w, "try_update")}($load, $f, ${w.exchange(mut c, s, at.s)})", p: ATOM }
+    }
+    let parts: Vec<str> = []
+    for a in args[1..1 + values] {
+        let v = w.expr(b, mut c, a, true)
+        pre.push(v.pre)
+        parts.push(v.s.clone())
+    }
+    if name is "fetch_nand" | "fetch_max" | "fetch_min" {
+        let v = c.fresh("operand")
+        pre.push("let $v = ${parts[0]}\n")
+        let new = match name {
+            "fetch_nand" => if s.native.elem == "bool" { "!(old && $v)" } else { "~(old & $v)" },
+            "fetch_max" => "std.num.max(old, $v)",
+            _ => "std.num.min(old, $v)",
+        }
+        let load = w.native_call(mut c, s.path, "load", at.s).s.clone()
+        return Out { pre, s: "${c.rt(w, "update")}($load, { old => $new }, ${w.exchange(mut c, s, at.s)})", p: ATOM }
+    }
+    if values == 2 {
+        let expected = parts[0].clone()
+        if !(b.exprs[strip(b, args[1])].kind is .Var { .. } | .Int { .. } | .Bool { .. }) {
+            expected = c.fresh("expected")
+            pre.push("let $expected = ${parts[0]}\n")
+        }
+        let call = w.native_call(mut c, s.path, "compare_exchange", listed(at.s, "$expected, ${parts[1]}"))
+        return Out { pre, s: "${c.rt(w, "exchanged")}(${c.rt(w, "paired")}(${call.s}, $expected))", p: ATOM }
+    }
+    let call = w.native_call(mut c, s.path, name, listed(at.s, std.text.join(parts, ", ")))
+    Out { pre, s: call.s.clone(), p: ATOM }
+}
+
+/// The closure `update` exchanges a static with.
+priv fn World.exchange(w: World, mut c: Cx, s: Slot, index: str) -> str {
+    let call = w.native_call(mut c, s.path, "compare_exchange", listed(index, "old, new"))
+    "{ old, new => ${c.rt(w, "paired")}(${call.s}, old) }"
+}
+
+/// `get`, `set`, `replace` and `take` on a thread-local `Cell`.
+pub fn World.static_cell(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: Slot, name: str, args: Vec<u64>) -> Out {
+    match name {
+        "get" => w.native_call(mut c, s.path, "get", ""),
+        "set" | "replace" => {
+            let v = w.value(b, mut c, args[1], true)
+            let call = w.native_call(mut c, s.path, if name == "set" { "set" } else { "swap" }, v.s)
+            Out { pre: v.pre.clone(), s: call.s.clone(), p: ATOM }
+        }
+        "take" => w.native_call(mut c, s.path, "swap", if s.native.elem == "bool" { "false" } else { "0" }),
+        _ => c.problem("call to $name on a thread-local"),
+    }
+}
+
+/// `std::thread::LocalKey`: `with` splices its closure in, the rest are the `Cell`'s own.
+pub fn World.call_local(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Out {
+    let at = place_of(b, args[0])
+    let .Const { path, .. } = b.exprs[at].kind.clone() else { return c.problem("thread-local passed as a value") }
+    let .Some(native) = w.natives.lookup(path) else { return c.problem("thread-local $path") }
+    if name != "with" { return w.static_cell(b, mut c, Slot { path: path.clone(), native, index: bloodclaat.thir.NONE }, name, args) }
+    let closure = closure_at(b, args[1])
+    if closure.len() == 0 { return c.problem("function passed as a value") }
+    let body = w.body(closure)
+    if returns(body) { return c.problem("return inside a thread-local closure") }
+    for p in closure_params(body) {
+        let .Bind { id, .. } = p.pat.kind else { return c.problem("pattern on a thread-local") }
+        c.statics.insert(id, path.clone())
+    }
+    let text = w.tail(body, mut c, body.exprs.len() - 1, true)
+    let line = text.trim()
+    atom(if line.contains("\n") { "{\n$text}" } else { line.clone() })
+}
+
+priv fn c_type(elem: str) -> str {
+    match elem {
+        "bool" => "_Bool",
+        _ => "${if elem.starts_with("u") { "u" } else { "" }}int${elem[1..]}_t",
+    }
+}
+
+/// The operations the program uses on the static at `path`: name, parameters, result.
+priv fn operations(path: str, n: Native, uses: Set<str>) -> Vec<(str, Vec<str>, str)> {
+    let t: str = n.elem.clone()
+    let all: Vec<(str, Vec<str>, str)> = [
+        ("get", [], t.clone()), ("set", ["v"], ""), ("load", [], t.clone()), ("store", ["v"], ""), ("swap", ["v"], t.clone()),
+        ("compare_exchange", ["expected", "v"], t.clone()), ("fetch_add", ["v"], t.clone()), ("fetch_sub", ["v"], t.clone()),
+        ("fetch_and", ["v"], t.clone()), ("fetch_or", ["v"], t.clone()), ("fetch_xor", ["v"], t.clone()),
+    ]
+    let out: Vec<(str, Vec<str>, str)> = []
+    for (op, params, result) in all {
+        let name = if n.count > 0 && op is "get" | "set" { "${op}_at" } else { op.clone() }
+        if uses.contains("$path#$name") { out.push((name, params.clone(), result.clone())) }
+    }
+    out
+}
+
+/// The paths of the statics held in C, in a settled order.
+priv fn World.native_paths(w: World) -> Vec<str> {
+    let out: Vec<str> = []
+    w.natives.for_each { path, _ => out.push(path.clone()) }
+    out.sort()
+    out
+}
+
+/// The `extern service` the program reaches its statics through, empty when it touches none.
+pub fn World.native_service(w: World, uses: Set<str>) -> str {
+    let decls = ""
+    for path in w.native_paths() {
+        let .Some(n) = w.natives.lookup(path) else { continue }
+        for (op, params, result) in operations(path, n, uses) {
+            let typed: Vec<str> = []
+            if n.count > 0 { typed.push("i: u64") }
+            for p in params { typed.push("$p: ${n.elem}") }
+            let ret = if result.len() > 0 { " -> $result" } else { "" }
+            decls.push("fn ${w.operation(path, op)}(${std.text.join(typed, ", ")})$ret = \"bc_${w.krate.name}_${w.operation(path, op)}\"\n")
+        }
+    }
+    if decls.len() == 0 { return "" }
+    "\n/// The statics and thread-locals, held in $STATICS_C.\npub shareable extern service $SERVICE {\n$decls}\n"
+}
+
+priv fn c_literal(bits: u64, elem: str) -> str {
+    if bits <= 0x7fff_ffff { "$bits" } else { "(${c_type(elem)})${bits}ull" }
+}
+
+/// The C side of every static the program touches, empty when there is none.
+pub fn World.native_c(w: World, uses: Set<str>) -> str {
+    let out = ""
+    for path in w.native_paths() {
+        let .Some(n) = w.natives.lookup(path) else { continue }
+        let ops = operations(path, n, uses)
+        if ops.len() == 0 { continue }
+        out.push(definitions("bc_${w.krate.name}_${w.short_name(path)}", n, ops))
+    }
+    if out.len() == 0 { return "" }
+    "/* Rust's statics, which Blood has no storage for. */\n#include <stdatomic.h>\n#include <stdint.h>\n$out"
+}
+
+priv fn definitions(id: str, n: Native, ops: Vec<(str, Vec<str>, str)>) -> str {
+    let t = c_type(n.elem)
+    let held = if n.elem == "bool" { "uint8_t" } else { t.clone() }
+    let values: Vec<str> = []
+    let zero = true
+    for v in n.init {
+        values.push(c_literal(v, n.elem))
+        if v != 0 { zero = false }
+    }
+    let init = if zero && n.count > 0 { "{0}" } else if n.count > 0 { "{${std.text.join(values, ", ")}}" } else { values[0].clone() }
+    let storage = "${if n.thread { "_Thread_local " } else { "" }}${if n.atomic { "_Atomic " } else { "" }}$held"
+    let out = "\nstatic $storage $id${if n.count > 0 { "[${n.count}]" } else { "" }} = $init;\n"
+    for (op, params, result) in ops {
+        let typed: Vec<str> = []
+        let place = "$id"
+        let check = ""
+        if n.count > 0 {
+            typed.push("uint64_t i")
+            place = "$id[i]"
+            check = "if (i >= ${n.count}) __builtin_trap(); "
+        }
+        for p in params { typed.push("$t $p") }
+        let list = if typed.len() == 0 { "void" } else { std.text.join(typed, ", ") }
+        let body = match op {
+            "get" | "get_at" => "return $place;",
+            "set" | "set_at" => "$place = v;",
+            "load" => "return atomic_load(&$place);",
+            "store" => "atomic_store(&$place, v);",
+            "swap" => if n.atomic { "return atomic_exchange(&$place, v);" } else { "$held old = $place; $place = v; return old;" },
+            "compare_exchange" => "$held seen = expected; atomic_compare_exchange_strong(&$place, &seen, v); return seen;",
+            _ => "return atomic_$op(&$place, v);",
+        }
+        out.push("${if result.len() > 0 { t.clone() } else { "void" }} ${id}_$op($list) { $check$body }\n")
+    }
+    out
+}

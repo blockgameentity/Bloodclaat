@@ -48,7 +48,9 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `as_ptr` on a slice or `Vec` | not translated: Blood frees a list at its last use, so the pointer could outlive it |
 | `size_of`, `align_of` | the number Rust gives, only where `repr` or the language fixes it |
 | `asm!`, `global_asm!`, `extern "win64"` | generated `.S` and C files next to the package |
-| `static`, `thread_local!` | generated C storage where Blood has none |
+| immutable `static` | `const` |
+| `static mut` and atomic statics of integers and `bool`, arrays of them, `thread_local!` `Cell`s | C storage in `statics.c`, reached through one `extern service Statics`, so their users declare `needs`; initial values are worked out in the translator; values cross, references do not |
+| C and assembly files | every `.c` and `.S` file in the output is built by `package.blood`; C symbols start with `bc_` |
 
 Where this table turns out wrong, change it together with the code.
 
