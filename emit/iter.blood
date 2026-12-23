@@ -1437,7 +1437,7 @@ priv fn World.stored_cursor(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u6
     if b.exprs[at].kind is .Call { path, args, .. } && last_name(short(path)) is "peekable" | "fuse" { at = args[0] }
     let p = w.pipe(b, mut c, at)
     if p.bad { return .Some("") }
-    for s in p.stages { if runs_code(s.kind) { return .Some(c.problem("a stepped iterator that runs closures").s) } }
+    for s in p.stages { if runs_code(s.kind) { return .Some(w.lazy_cursor(b, mut c, id, name, ty, at, step, move p)) } }
     let of: view bloodclaat.thir.Ty = b.exprs[step].ty.args[0]
     if w.shares(of, mut Set.new()) { return .Some(c.problem("iterator over items that can change while shared, held as a value").s) }
     let (pre, items) = w.gather(b, mut c, move p, of)
@@ -1445,6 +1445,42 @@ priv fn World.stored_cursor(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u6
     let cursor = mark(mut c)
     c.chains.insert(id, Pipe { pre: "", mark: cursor.clone(), over: "", item: Item { s: cursor }, len: "", at: Item { s: "" }, pull: "$it.next()" })
     .Some("${pre}let $it = ${c.rt(w, "cursor")}(move $items)\n")
+}
+
+/// A stepped iterator whose closures run as it is stepped: the source's items make a list and a
+/// position, and each `next` pulls from it through the stages. A stage that counts or remembers
+/// between items would start over at each `next`, so only those that do not are written.
+priv fn World.lazy_cursor(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, ty: view bloodclaat.thir.Ty, at: u64, step: u64, move p: Pipe) -> str {
+    let no = "a stepped iterator that runs closures"
+    // What stands before the first closure is part of the source.
+    let before: Vec<Stage> = []
+    let stages: Vec<Stage> = []
+    for s in p.stages {
+        if stages.len() == 0 && !runs_code(s.kind) { before.push(s.clone()) } else { stages.push(s.clone()) }
+    }
+    let from = strip(b, at)
+    while b.exprs[from].kind is .Call { args, .. } && args.len() > 0 && b.exprs[from].ty.peel().name is "std::Map" | "std::Filter" | "std::FilterMap" | "std::MapWhile" | "std::Inspect" | "std::Cloned" | "std::Copied" { from = strip(b, args[0]) }
+    let stateless = stages.all { s => s.kind is "map" | "filter" | "filter_map" | "map_while" | "inspect" | "cloned" }
+    if !stateless || b.exprs[step].kind is .Call { path, .. } && last_name(short(path)) != "next" { return c.problem(no).s }
+    if w.shares(b.exprs[from].ty, mut Set.new()) || w.shares(b.exprs[step].ty.args[0], mut Set.new()) { return c.problem("iterator over items that can change while shared, held as a value").s }
+    let source: view bloodclaat.thir.Ty = b.exprs[from].ty.peel()
+    let of: bloodclaat.thir.Ty = if source.name is "std::Split" | "std::SplitN" | "std::SplitTerminator" | "std::SplitInclusive" | "std::RSplit" | "std::RSplitN" | "std::SplitWhitespace" | "std::SplitAsciiWhitespace" | "std::Lines" | "std::Matches" {
+        bloodclaat.thir.Ty { kind: .Prim, name: "str" }
+    } else if source.name == "std::Chars" {
+        bloodclaat.thir.Ty { kind: .Prim, name: "char" }
+    } else {
+        let .Some(item) = cursor_item(source.to_owned()) else { return c.problem(no).s }
+        item
+    }
+    p.stages = before
+    let m = p.mark.clone()
+    let (pre, l) = w.open_loop(b, mut c, move p)
+    let items = c.fresh("items")
+    let filled = close_pipe(mut c, l, "$items.push(${w.kept(l.item, of.peel())})\n", m)
+    let it = c.declare(id, name, ty)
+    let cursor = mark(mut c)
+    c.chains.insert(id, Pipe { pre: "", mark: cursor.clone(), over: "", item: Item { s: cursor }, len: "", at: Item { s: "" }, pull: "$it.next()", stages })
+    "${pre}let $items: Vec<${w.ty(mut c, of.peel())}> = []\n${filled}let $it = ${c.rt(w, "cursor")}(move $items)\n"
 }
 
 /// Takes the next number off a range held in `place`.
@@ -1460,6 +1496,13 @@ pub fn World.step(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args:
     let stored = chain_of(b, c, of)
     if stored != bloodclaat.thir.NONE {
         if c.chains.lookup(stored) is .Some(p) && p.pull.len() > 0 {
+            if p.stages.len() > 0 {
+                if name != "next" { return .Some(c.problem("$name of an iterator that runs closures")) }
+                let one = p.clone()
+                let m = one.mark.clone()
+                let (pre, l) = w.open_loop(b, mut c, move one)
+                return .Some(w.pick(b, mut c, "next", args, ty, move l, pre, m))
+            }
             let it = p.pull[..p.pull.len() - 7].clone()
             return .Some(atom("$it.$name()"))
         }
