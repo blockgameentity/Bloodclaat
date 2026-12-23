@@ -1,13 +1,20 @@
 mod parts {
+    #[derive(Clone, Copy)]
+    pub enum Which {
+        First,
+        Last,
+    }
+
     pub struct Table {
         ctrl: Vec<u8>,
         items: usize,
+        pub at: usize,
         rows: [u32; 4],
     }
 
     impl Table {
         pub fn new() -> Self {
-            Table { ctrl: vec![0; 3], items: 0, rows: [0; 4] }
+            Table { ctrl: vec![0; 3], items: 0, at: 1, rows: [0; 4] }
         }
         pub fn items_mut(&mut self) -> &mut usize {
             &mut self.items
@@ -17,6 +24,16 @@ mod parts {
         }
         pub fn row(&mut self, i: usize) -> &mut u32 {
             &mut self.rows[i]
+        }
+        /// Indexes worked out from a field, a cast and an enum.
+        pub fn flag(&mut self) -> &mut u8 {
+            &mut self.ctrl[usize::from(self.at as u16)]
+        }
+        pub fn near(&mut self, i: usize) -> &mut u32 {
+            &mut self.rows[i + self.at]
+        }
+        pub fn pick(&mut self, which: Which) -> &mut u32 {
+            &mut self.rows[which as usize]
         }
         pub fn bytes(&mut self) -> &mut Vec<u8> {
             &mut self.ctrl
@@ -52,5 +69,11 @@ fn main() {
     let r = o.table().row(2);
     *r += 1;
     *o.count() += 3;
+    *o.table().flag() += 1;
+    *o.table().flag() <<= 2;
+    o.table.at = 2;
+    *o.table().near(1) += 40;
+    *o.table().pick(parts::Which::Last) += 9;
+    *o.table().pick(parts::Which::First) += 8;
     println!("{}", o.table.show());
 }
