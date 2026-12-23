@@ -46,6 +46,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `panic!` | `rt.panic`, which stops the program. It writes the message with `dbg`, which only a `blood build --dev` keeps: a release build stops without it |
 | I/O and other effects | `needs` on each function, computed over the call graph (`emit/effects.blood`); runtime helpers declare their own; trait methods must stay pure |
 | `std::time`, `env`, `fs`, `path`, `io` | runtime helpers named after type and method (`emit/system.blood`); `Path` is `str`; files go through the same system calls as Rust, so errors carry its `errno` |
+| `OwnedFd`, `File` | a number in a `rt` struct, closed where Rust drops it by the same pass as `Drop`; `BorrowedFd` is the bare number; `AsFd` bounds are the runtime's trait |
 | binary crate, `fn main` | `rust_main`, run by a generated `main` that provides every service and answers Rust's exit status |
 | `u128`, `i128` | struct of two halves in `runtime/` |
 | transcendental float methods | glibc's libm through `rt.Libm` (`math.c`), which Rust calls too; `cbrt`, which Rust links itself, is rounded correctly there |
