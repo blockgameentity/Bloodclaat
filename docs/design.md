@@ -147,7 +147,7 @@ A copy that is stored back is allowed only where nothing in the rest of the bloc
 place it came from, other fields of the same value aside, and no `&mut` leaves it. A lock guard is
 released before the block's `defer`s run, so what is reached through one is put back by lines before
 each release instead.
-A `&mut` local that is only ever read through is a shared borrow by another name, and is translated as one.
+A `&mut` local that is only ever read through is a shared borrow by another name, and is translated as one. Pointing a `&mut` local again at the place it already names does nothing.
 
 A function that only answers a `&mut` of a field or element of an argument is not called: its call is
 replaced by the place, so whatever is done with the `&mut` is done to the owner. An index it computes
