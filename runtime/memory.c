@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -74,3 +75,4 @@ uint64_t bc_atomic_compare(uint64_t at, uint64_t size, uint64_t want, uint64_t v
     return seen; }
     BY_SIZE(COMPARE)
 }
+int32_t bc_errno(void) { return errno; }

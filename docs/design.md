@@ -49,6 +49,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | I/O and other effects | `needs` on each function, computed over the call graph (`emit/effects.blood`); runtime helpers declare their own; trait methods that need effects leave their trait |
 | `std::time`, `env`, `fs`, `path`, `io` | runtime helpers named after type and method (`emit/system.blood`); `Path` is `str`; files go through the same system calls as Rust, so errors carry its `errno` |
 | `OwnedFd`, `File` | a number in a `rt` struct, closed where Rust drops it by the same pass as `Drop`; `BorrowedFd` is the bare number; `AsFd` bounds are the runtime's trait |
+| `Metadata`, `FileType`, `DirEntry` | runtime structs filled by the same system calls; `read_dir` lists the whole directory at once, as a `Vec` |
 | binary crate, `fn main` | `rust_main`, run by a generated `main` that provides every service and answers Rust's exit status |
 | `u128`, `i128` | struct of two halves in `runtime/` |
 | transcendental float methods | glibc's libm through `rt.Libm` (`math.c`), which Rust calls too; `cbrt`, which Rust links itself, is rounded correctly there |

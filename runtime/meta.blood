@@ -1,0 +1,146 @@
+/// File metadata and directory listings on Linux x86-64, on the calls Rust makes.
+namespace bloodclaat.rt
+
+/// The words of `struct stat` that Rust reads.
+@derive(Copy)
+pub struct Metadata { pub mode: u32, pub size: u64, pub mtime: i64, pub mtime_nanos: i64 }
+
+/// The type bits of a mode.
+@derive(Copy)
+pub struct FileType { pub mode: u32 }
+
+pub struct DirEntry { pub dir: str, pub name: str, pub mode: u32 }
+
+fn metadata_of(st: std.sys.CStat) -> Metadata {
+    Metadata { mode: (st.words[3] & 0xffffffff).to_u32(), size: st.words[6].to_u64(), mtime: st.words[11], mtime_nanos: st.words[12] }
+}
+
+fn fstat_metadata(fd: i32) -> Result<Metadata, IoError> needs { std.os.Libc } {
+    let st = std.sys.stat_of(0u16, 0)
+    let got: Result<i32, std.os.Errno> = try std.os.Libc.fstat(fd, mut st)
+    match got {
+        .Ok(_) => .Ok(metadata_of(st)),
+        .Err(e) => .Err(os_error(e)),
+    }
+}
+
+priv fn path_metadata(path: str, flags: i32) -> Result<Metadata, IoError> needs { std.os.Libc } {
+    match open_fd(path, flags) {
+        .Ok(fd) => {
+            let got = fstat_metadata(fd)
+            close_fd(fd)
+            got
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+/// The file is opened as a path only, which needs the same rights as `stat`.
+pub fn fs_metadata(path: str) -> Result<Metadata, IoError> needs { std.os.Libc } { path_metadata(path, 0x200000) }
+
+/// A link itself is described: it is opened as a path only, without following it.
+pub fn fs_symlink_metadata(path: str) -> Result<Metadata, IoError> needs { std.os.Libc } { path_metadata(path, 0x220000) }
+
+pub fn file_metadata(f: File) -> Result<Metadata, IoError> needs { std.os.Libc } { fstat_metadata(f.fd) }
+
+pub fn metadata_len(m: Metadata) -> u64 { m.size }
+pub fn metadata_is_dir(m: Metadata) -> bool { filetype_is_dir(metadata_file_type(m)) }
+pub fn metadata_is_file(m: Metadata) -> bool { filetype_is_file(metadata_file_type(m)) }
+pub fn metadata_is_symlink(m: Metadata) -> bool { filetype_is_symlink(metadata_file_type(m)) }
+pub fn metadata_file_type(m: Metadata) -> FileType { FileType { mode: m.mode } }
+pub fn metadata_modified(m: Metadata) -> Result<SystemTime, IoError> { .Ok(SystemTime { ns: m.mtime * 1000000000 + m.mtime_nanos }) }
+
+pub fn filetype_is_dir(t: FileType) -> bool { (t.mode & 0xf000u32) == 0x4000u32 }
+pub fn filetype_is_file(t: FileType) -> bool { (t.mode & 0xf000u32) == 0x8000u32 }
+pub fn filetype_is_symlink(t: FileType) -> bool { (t.mode & 0xf000u32) == 0xa000u32 }
+
+/// Every entry but `.` and `..`, in the order the file system gives them. They are read at once,
+/// where Rust reads as the loop goes.
+pub fn fs_read_dir(path: str) -> Result<Vec<Result<DirEntry, IoError>>, IoError> needs { std.os.FdAtSys, std.os.Libc } {
+    match open_fd(path, 0x10000) {
+        .Ok(fd) => {
+            let out: Vec<Result<DirEntry, IoError>> = []
+            let got = read_entries(fd, path, mut out)
+            close_fd(fd)
+            match got {
+                .Ok(_) => .Ok(out),
+                .Err(e) => .Err(e),
+            }
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+fn read_entries(fd: i32, dir: str, mut out: Vec<Result<DirEntry, IoError>>) -> Result<(), IoError> needs { std.os.FdAtSys } {
+    let buf: [u8; 4096] = [0; 4096]
+    loop {
+        let got: Result<i64, std.os.Errno> = try std.os.getdents64(fd, mut buf)
+        match got {
+            .Ok(n) => {
+                if n == 0 { return .Ok(()) }
+                let at: u64 = 0
+                while at < n.to_u64() {
+                    // `d_reclen` at 16, `d_type` at 18, the name from 19 to its NUL.
+                    let next = at + buf[at + 16].to_u64() + buf[at + 17].to_u64() * 256
+                    let stop = at + 19
+                    while buf[stop] != 0 { stop += 1 }
+                    let name: Vec<u8> = []
+                    for i in at + 19..stop { name.push(buf[i]) }
+                    let text = try std.text.from_utf8(name)
+                    match text {
+                        .Ok(t) => if t != "." && t != ".." { out.push(.Ok(DirEntry { dir: "$dir", name: t, mode: buf[at + 18].to_u32() * 4096 })) },
+                        .Err(_) => panic<()>("file name is not UTF-8"),
+                    }
+                    at = next
+                }
+            }
+            .Err(e) => return .Err(os_error(e)),
+        }
+    }
+}
+
+pub fn direntry_path(e: DirEntry) -> str { path_join(e.dir, e.name) }
+pub fn direntry_file_name(e: DirEntry) -> str { "${e.name}" }
+pub fn direntry_metadata(e: DirEntry) -> Result<Metadata, IoError> needs { std.os.Libc } { fs_symlink_metadata(direntry_path(e)) }
+
+/// The type the listing gave, asked for where the file system gives none.
+pub fn direntry_file_type(e: DirEntry) -> Result<FileType, IoError> needs { std.os.Libc } {
+    if e.mode != 0u32 { return .Ok(FileType { mode: e.mode }) }
+    match direntry_metadata(e) {
+        .Ok(m) => .Ok(metadata_file_type(m)),
+        .Err(x) => .Err(x),
+    }
+}
+
+pub fn thread_panicking() -> bool {
+    // A panic stops the program without unwinding, so no code runs during one.
+    false
+}
+
+pub fn io_error_last_os_error() -> IoError needs { bloodclaat.rt.Mem } { io_error_from_raw_os_error(bloodclaat.rt.Mem.errno()) }
+
+/// Links are removed, never followed, as Rust removes a tree.
+pub fn fs_remove_dir_all(path: str) -> Result<(), IoError> needs { std.os.FdAtSys, std.os.Libc, std.sys.Fs } {
+    match fs_symlink_metadata(path) {
+        .Ok(m) => {
+            if metadata_is_symlink(m) { return fs_remove_file(path) }
+            match fs_read_dir(path) {
+                .Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            .Ok(e) => {
+                                let inner = direntry_path(e)
+                                let done = if (e.mode & 0xf000u32) == 0x8000u32 || (e.mode & 0xf000u32) == 0xa000u32 { fs_remove_file(inner) } else { fs_remove_dir_all(inner) }
+                                if done is .Err(x) { return .Err(x.clone()) }
+                            }
+                            .Err(x) => return .Err(x.clone()),
+                        }
+                    }
+                    fs_remove_dir(path)
+                }
+                .Err(x) => .Err(x),
+            }
+        }
+        .Err(x) => .Err(x),
+    }
+}
