@@ -146,7 +146,8 @@ fn pieces() -> String {
     let small: Result<u8, _> = u8::try_from(300u32);
     let bad = char::try_from(0xd800u32);
     let below: Result<u32, _> = u32::try_from(-1i64);
-    let below = format!("{:?}", below);
+    let zero = std::num::NonZeroU32::try_from(0u32).unwrap_err();
+    let below = format!("{below:?} {zero:?} {zero}");
     format!(
         "{:?} {:?} {:?} {:?} {:?} {:?} {small:?} {} {bad:?} {} {:?} {:?} {below}",
         s.get(0..n), s.get(0..3), s.get(3..), s.get(9..), s.get(..6), s.get(..=1),
