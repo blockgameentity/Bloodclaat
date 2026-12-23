@@ -29,9 +29,19 @@ fn show(o: &Offset) -> String {
     }
 }
 
+fn through_guard() -> u32 {
+    let shared = std::sync::Mutex::new(Lexer { at: 5 });
+    {
+        let mut held = shared.lock().unwrap();
+        held.next();
+    }
+    let at = shared.lock().unwrap().at;
+    at
+}
+
 pub fn run() -> String {
     let mut lexer = Lexer { at: 0 };
     let peek = lexer.clone().next().map(|t| t * 10);
     let got = lexer.next();
-    format!("{peek:?} {got:?} {} {}", show(&Offset::Custom { minutes: -90 }), show(&Offset::Z))
+    format!("{} {peek:?} {got:?} {} {}", through_guard(), show(&Offset::Custom { minutes: -90 }), show(&Offset::Z))
 }
