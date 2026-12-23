@@ -1,0 +1,183 @@
+/// `std::thread`. Blood's tasks end with their scope and a Rust thread may outlive its caller, so a
+/// program that spawns one runs its `main` inside a scope with a starter task: `spawn` puts what
+/// the thread is to run, a variant of the generated `Spawned` enum, on a channel, and the starter
+/// forks a task for it. The process ends when Rust's `main` returns.
+namespace bloodclaat.emit
+
+const SPAWNED: str = "\u{1}spawned\u{1}"
+
+/// The payload of `thread::Result`: `dyn Any + Send`.
+pub fn is_payload(t: bloodclaat.thir.Ty) -> bool { t.kind == .Dyn && t.name.contains("std::any::Any") && t.name.contains("AutoTrait") }
+
+priv fn option_of(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Adt, name: "std::Option", args: [t.clone()] } }
+
+/// A call into `std::thread` that makes or waits for a thread, if `path` is one.
+pub fn World.call_spawn(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
+    match path {
+        "std::thread::functions::spawn" => .Some(atom(w.spawn(b, mut c, args[0], ".None"))),
+        "std::thread::builder::spawn" => {
+            let builder = w.value(b, mut c, args[0], true)
+            let held = c.fresh("builder")
+            let made = w.spawn(b, mut c, args[1], "$held.name")
+            let answered = c.fresh("spawned")
+            let spelled = w.ty(mut c, b.exprs[e].ty)
+            .Some(Out { pre: "${builder.pre}let $held = ${builder.s}\nlet $answered: $spelled = .Ok($made)\n", s: answered, p: ATOM })
+        }
+        "std::thread::builder::new" => .Some(atom("${c.rt(w, "builder_new")}()")),
+        "std::thread::builder::name" | "std::thread::builder::stack_size" => {
+            let builder = w.value(b, mut c, args[0], true)
+            let given = w.value(b, mut c, args[1], true)
+            let set = c.rt(w, "builder_${last_name(path)}")
+            .Some(Out { pre: "${builder.pre}${given.pre}", s: "$set(${builder.s}, ${given.s})", p: ATOM })
+        }
+        "std::thread::join_handle::join" => {
+            let handle = w.value(b, mut c, args[0], true)
+            let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+            if !ty.is_std("Result") { return .Some(c.problem("a join that answers no `thread::Result`")) }
+            let release = w.cell_op(mut c, option_of(ty.args[0]), "release")
+            let held = c.fresh("joined")
+            let wait = c.rt(w, "thread_wait")
+            .Some(Out { pre: "${handle.pre}let $held = ${handle.s}\n", s: "{\n$wait($held.t)\nlet answer: ${w.ty(mut c, ty)} = match $release(${c.rt(w, "Handle")} { at: $held.at }) {\n.Some(.Some(value)) => .Ok(value),\n_ => ${c.rt(w, "panic")}(\"a thread joined twice\"),\n}\nanswer\n}", p: ATOM })
+        }
+        _ => .None,
+    }
+}
+
+/// Starts a thread running the closure or function `e`, answering its `JoinHandle`.
+priv fn World.spawn(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, name: str) -> str {
+    let root = w.root_cx("Spawner.run")
+    let path = closure_at(b, place_of(b, e))
+    let payload: Vec<str> = ["u64", "u64"]
+    let bound: Vec<str> = ["t", "at"]
+    let values: Vec<str> = []
+    let passed: Vec<str> = []
+    let lines = ""
+    let call = ""
+    let out = bloodclaat.thir.Ty { kind: .Tuple }
+    let module = c.module.clone()
+    let own = ""
+    if path.len() > 0 {
+        let body = w.body(path)
+        out = body.exprs[body.exprs.len() - 1].ty.clone()
+        let caps: Vec<u64> = []
+        let muts: Vec<bool> = []
+        w.captures(c, body, mut caps, mut muts)
+        let owned: Vec<(u64, bloodclaat.thir.Ty)> = []
+        for i in 0..caps.len() {
+            let ty: view bloodclaat.thir.Ty = (c.tys.lookup(caps[i]) ?? bloodclaat.thir.Ty { kind: .Other }).peel().to_owned()
+            if c.callables.contains(caps[i]) || !is_handle(ty) && !is_weak(ty) && w.shares(ty, mut Set.new()) { return c.problem("thread closure over ${ty.name}").s }
+            let place = c.names.lookup(caps[i]) ?? return c.problem("closure capture out of scope").s
+            payload.push(w.ty(mut root, ty))
+            // What the closure moved is gone from here, so a copy of it is the thing itself.
+            values.push(if w.copies(ty) { place } else { "$place.clone()" })
+            bound.push("c$i")
+            if muts[i] {
+                lines.push("let kept$i = c$i.clone()\n")
+                passed.push("mut kept$i")
+            } else {
+                passed.push(if w.copies(ty) { "c$i" } else { "move c$i" })
+            }
+            if w.needs_drop(ty) { owned.push((caps[i], ty.to_owned())) }
+        }
+        if c.boxes.lookup(path) is .Some(made) {
+            own = made
+        } else {
+            let id = bloodclaat.thir.NONE + c.lifted.len()
+            let number = path[(path.rfind("{closure#") ?? 0) + 9..path.len() - 1].clone()
+            c.keeps = true
+            c.owned = owned
+            w.lift(mut c, id, "spawned_$number", path, "")
+            c.keeps = false
+            c.owned = []
+            own = c.lifted[c.closures.lookup(id) ?? 0].name.clone()
+            // What runs it is in another module.
+            let text = c.lifted_text.pop() ?? ""
+            c.lifted_text.push(bloodclaat.layout.swap(text, "priv fn $own", "pub fn $own"))
+            c.boxes.insert(path.clone(), own.clone())
+        }
+        c.called(module, own)
+    } else {
+        let x: view bloodclaat.thir.Expr = b.exprs[place_of(b, e)]
+        let found: Option<u64> = if x.ty.kind == .FnDef { w.fn_at.lookup(x.ty.name) } else { Option.None }
+        let .Some(i) = found else { return c.problem("function value given to a thread").s }
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if f.generics.len() > 0 { return c.problem("generic function given to a thread").s }
+        let body = w.body(w.fn_body.lookup(i) ?? return c.problem("thread running ${f.name}").s)
+        out = body.exprs[body.exprs.len() - 1].ty.clone()
+        module = f.module.clone()
+        own = w.fn_name(f)
+        c.called(module, own)
+    }
+    call = w.spell(mut root, module, own)
+    let result = option_of(out)
+    let spelled = w.ty(mut root, result)
+    // Rust drops the result of a thread nothing joins, which nothing here would do.
+    if w.needs_drop(out) { return c.problem("a thread answering a value with drop work").s }
+    let take = w.cell_op(mut root, result, "take")
+    let back = w.cell_op(mut root, result, "back")
+    let put = w.cell_op(mut c, result, "put")
+    let handle = c.rt(w, "Handle")
+    let lease = c.rt(w, "Lease")
+    let arm = "${lines}let answered = $call(${std.text.join(passed, ", ")})\nlet held = $take($handle { at })\n$back($lease<$spelled> { at: held.at, value: .Some(answered) })\n"
+    passed_on(mut c, root)
+    let variant = "At_${bloodclaat.layout.swap(module, "::", "_")}_${bloodclaat.layout.swap(own, ".", "_")}"
+    c.uses.insert("$SPAWNED$variant\u{1}${std.text.join(payload, ", ")}\u{1}${std.text.join(bound, ", ")}\u{1}$module\u{1}$own\u{1}$arm")
+    let slot = c.fresh("slot")
+    let number = c.fresh("thread")
+    let open = c.rt(w, "Threads")
+    c.need(open)
+    c.need("${w.krate.name}.Spawner")
+    let given = if values.len() > 0 { ", ${std.text.join(values, ", ")}" } else { "" }
+    "{\nlet $slot = $put(.None)\nlet $number = $open.open($name)\n${w.krate.name}.Spawner.put(${w.spell(mut c, w.krate.name, "Spawned")}.$variant($number, $slot.at$given))\n${c.rt(w, "Join")} { t: $number, at: $slot.at }\n}"
+}
+
+/// Whether the program spawns a thread, so its `main` runs beside a starter.
+pub fn spawns(uses: Set<str>) -> bool {
+    for u in uses.items_view() { if u.starts_with(SPAWNED) { return true } }
+    false
+}
+
+/// What the root module holds for spawned threads: the jobs, the channel to the starter and the
+/// starter itself. Empty when nothing is spawned.
+pub fn World.spawner(w: World, mut out: Output) -> str {
+    let variants: Vec<str> = []
+    for u in out.uses.items_view() { if u.starts_with(SPAWNED) { variants.push(u[SPAWNED.len()..].clone()) } }
+    if variants.len() == 0 { return "" }
+    let c = w.root_cx("Spawner.run")
+    let threads = c.rt(w, "Threads")
+    let enter = c.rt(w, "thread_enter")
+    let leave = c.rt(w, "thread_leave")
+    let own = w.has_own_variables(out.uses)
+    if own { c.need("${w.krate.name}.Statics") }
+    let start = if own { "let own = ${w.krate.name}.Statics.enter_own()\n" } else { "" }
+    let end = if own { "${w.krate.name}.Statics.leave_own(own)\n" } else { "" }
+    let cases = ""
+    let arms = ""
+    let listed: Set<str> = Set.new()
+    for v in variants {
+        let part = std.text.split_views(v, "\u{1}")
+        let variant = part[0].to_owned()
+        if !listed.insert(variant.clone()) || !w.written(out, part[3].to_owned(), part[4].to_owned()) { continue }
+        cases.push("$variant(${part[1]}),\n")
+        arms.push(".$variant(${part[2]}) => {\nlet before = $enter(t)\n$start${part[5]}$end$leave(before)\n$threads.finish(t)\n},\n")
+        c.called(part[3].to_owned(), part[4].to_owned())
+    }
+    if cases.len() == 0 {
+        cases = "Nothing,\n"
+        arms = ".Nothing => ${c.rt(w, "panic")}(\"no thread of this kind is made\"),\n"
+    }
+    let k = w.krate.name
+    c.need(threads)
+    c.need("$k.Spawner")
+    c.need("$k.Cells")
+    out.effects.insert("$k::Spawner.run", c.effect.clone())
+    let serving = w.root_cx("Spawner.serve")
+    serving.called(k, "Spawner.run")
+    serving.need("$k.Spawner")
+    serving.need("std.tasks.Tasks")
+    out.effects.insert("$k::Spawner.serve", serving.effect.clone())
+    "\n/// What each thread the program spawns runs.\npub enum Spawned {\n$cases}\n\n/// The jobs on their way to the starter.\npub shareable service Spawner {\nfn put(move job: Spawned)\nfn wait() -> bool\nfn take() -> Option<Spawned>\n}\n\npub layer Spawner.Store: Spawner {\nlet jobs: std.sync.Channel<Spawned> = std.sync.Channel.new<Spawned>(0);\ndefer $k.end_jobs(move jobs)\nlet tickets: std.sync.Channel<u64> = std.sync.Channel.new<u64>(0);\ndefer $k.end_tickets(move tickets)\nfn put(move job: Spawned) {\nlet sent = jobs.try_send(move job)\nif !sent.is_ok() { $k.rt.panic<()>(\"the starter is gone\") }\nlet _ = tickets.try_send(1u64)\n}\nfn wait() -> bool { (try tickets.recv()).is_ok() }\nfn take() -> Option<Spawned> {\nlet got = try jobs.recv()\nmatch move got {\n.Ok(job) => .Some(job),\n.Err(_) => .None,\n}\n}\n}\n\npriv fn end_jobs(move jobs: std.sync.Channel<Spawned>) { let _ = std.sync.Channel.into_vec(move jobs) }\npriv fn end_tickets(move tickets: std.sync.Channel<u64>) { let _ = std.sync.Channel.into_vec(move tickets) }\n\npriv fn Spawner.run()${slot("$k::Spawner.run")} {\nlet .Some(job) = $k.Spawner.take() else { return }\nmatch move job {\n$arms}\n}\n\n/// The starter: a task for each job, until the process ends.\npub fn Spawner.serve()${slot("$k::Spawner.serve")} {\nscope {\nlet started: Vec<std.tasks.Task<(), std.tasks.NoError>> = []\nwhile $k.Spawner.wait() { started.push(fork { $k.Spawner.run() }) }\nfor task in move started { std.tasks.Task.join_ok(move task) }\n}\n}\n"
+}
+
+/// What goes before `service` for one a spawned thread reaches.
+pub fn shareable(uses: Set<str>) -> str { if spawns(uses) { "shareable " } else { "" } }

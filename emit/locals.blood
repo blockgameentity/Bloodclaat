@@ -166,6 +166,9 @@ priv fn World.used_locals(w: World, uses: Set<str>) -> Vec<str> {
 /// The declarations the `Statics` service has for thread-locals.
 pub fn World.local_decls(w: World, uses: Set<str>) -> str {
     let out = ""
+    if w.has_own_variables(uses) {
+        out.push("fn enter_own() -> u64 = \"bc_${w.krate.name}_enter_own\"\nfn leave_own(saved: u64) = \"bc_${w.krate.name}_leave_own\"\n")
+    }
     for path in w.used_locals(uses) {
         for (op, params, result) in [("get", "", " -> u64"), ("set", "v: u64", ""), ("reap", "", " -> u64")] {
             let name = w.operation(path, op)
@@ -222,4 +225,41 @@ uint64_t ID_reap(void) {
 priv fn sole(b: bloodclaat.thir.Body, e: u64) -> u64 {
     let at = place_of(b, e)
     if b.exprs[at].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { sole(b, b.blocks[id].tail) } else { at }
+}
+
+/// The C variables that are each thread's own, and whether each holds the number of a slot.
+priv fn World.own_variables(w: World, uses: Set<str>) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for path in w.native_paths() {
+        let .Some(n) = w.natives.lookup(path) else { continue }
+        if n.thread && operations(path, n, uses).len() > 0 { out.push(("bc_${w.krate.name}_${w.short_name(path)}", false)) }
+    }
+    for path in w.used_locals(uses) { out.push(("bc_${w.krate.name}_${w.short_name(path)}", true)) }
+    out
+}
+
+/// Whether a spawned thread has thread-locals to start afresh.
+pub fn World.has_own_variables(w: World, uses: Set<str>) -> bool { spawns(uses) && w.own_variables(uses).len() > 0 }
+
+/// The C that gives a spawned thread its own thread-locals. It runs on a thread of the pool, which
+/// may have run another before and may be in the middle of one: what is there is put aside, every
+/// value starts over, and at the end the thread's slots are let go and the old values come back.
+pub fn World.own_c(w: World, uses: Set<str>) -> str {
+    if !w.has_own_variables(uses) { return "" }
+    let fields = ""
+    let enter = ""
+    let leave = ""
+    for (id, slot) in w.own_variables(uses) {
+        fields.push("    __typeof__($id) $id;\n")
+        enter.push("    memcpy(&s->$id, &$id, sizeof $id);\n")
+        if slot {
+            enter.push("    $id = 0;\n    pthread_once(&${id}_once, ${id}_make);\n    pthread_setspecific(${id}_key, 0);\n")
+            leave.push("    if ($id) ${id}_end((void *)(uintptr_t)$id);\n    memcpy(&$id, &s->$id, sizeof $id);\n    pthread_setspecific(${id}_key, (void *)(uintptr_t)$id);\n")
+        } else {
+            enter.push("    memcpy(&$id, &${id}_start, sizeof $id);\n")
+            leave.push("    memcpy(&$id, &s->$id, sizeof $id);\n")
+        }
+    }
+    let k = w.krate.name
+    "\nstruct bc_${k}_own {\n$fields};\n\nuint64_t bc_${k}_enter_own(void) {\n    struct bc_${k}_own *s = malloc(sizeof *s);\n    if (!s) abort();\n$enter    return (uintptr_t)s;\n}\n\nvoid bc_${k}_leave_own(uint64_t saved) {\n    struct bc_${k}_own *s = (void *)(uintptr_t)saved;\n$leave    free(s);\n}\n"
 }

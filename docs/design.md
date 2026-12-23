@@ -310,6 +310,23 @@ bodies belong to the item block whose names, signatures, `Self` type, lines and 
 well, the items stay gaps, except for `fmt` blocks on one type, which both sides number in source order,
 and methods whose candidate bodies are all empty, which are all alike.
 
+## Spawned threads
+
+`thread::spawn` and `Builder::spawn` outlive their caller, which Blood's tasks cannot. A program that spawns runs its `main` inside one
+scope with a starter task (`emit/spawn.blood`). `spawn` puts a variant of the generated `Spawned` enum, one for each closure or function
+spawned, on a channel, and the starter forks a task for it. The closure's captures move in, and it ends those with drop work as it ends its
+parameters. A `JoinHandle` is the thread's number and a slot for its result. The process ends when Rust's `main` returns, whatever still
+runs.
+
+- A thread is a task of `PoolTasks`, which runs as many at once as there are cores. One that waits here (`join`, `sleep`) hands its turn
+  on, so any number may wait, up to the pool's 446 or so tasks in flight. One that spins without sleeping, or blocks inside C, keeps its
+  turn: with every core held by such a thread, the others do not run. Blood offers no thread of its own to give it.
+- A pool thread is reused, so a new Rust thread gets its own id and its thread-locals start over, and the old ones come back when it ends
+  (a task may be run inside another on one OS thread).
+- A panic ends the program. In Rust it ends the thread, and `join` answers `Err`: `Panicked` is that error's type, never made.
+- What the thread reaches is a `shareable` service.
+- Gaps: a closure over a value that changes in place without a shared handle, and a thread whose result has drop work.
+
 ## Threads
 
 The translator works in stages, and each hands the next something that no longer changes:

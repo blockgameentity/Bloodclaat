@@ -84,12 +84,23 @@ uint64_t bc_atomic_compare(uint64_t at, uint64_t size, uint64_t want, uint64_t v
 int32_t bc_errno(void) { return errno; }
 
 /* Rust's `ThreadId`: the main thread is 1, the others are counted as they ask. */
+static _Thread_local uint64_t own_thread;
+
 uint64_t bc_thread_id(void) {
-    static _Atomic uint64_t next = 2;
-    static _Thread_local uint64_t own;
-    if (!own) own = gettid() == getpid() ? 1 : next++;
-    return own;
+    static _Atomic uint64_t next = (uint64_t)1 << 32;
+    if (!own_thread) own_thread = gettid() == getpid() ? 1 : next++;
+    return own_thread;
 }
+
+/* A spawned thread runs as a task on a thread of the pool, which is that Rust thread until it
+ * leaves. A task may be run inside another on one OS thread, so leaving puts the old one back. */
+uint64_t bc_enter_thread(uint64_t id) {
+    uint64_t before = own_thread;
+    own_thread = id;
+    return before;
+}
+
+void bc_leave_thread(uint64_t before) { own_thread = before; }
 
 /* Rust's `available_parallelism`: the processors this thread may run on, no more than the
  * version 2 control group's quota over it and its parents. */
