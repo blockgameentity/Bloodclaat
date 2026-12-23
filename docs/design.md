@@ -26,7 +26,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `String`, `&str`, `OsStr`, `OsString`, `Path` | `str`; what could make one that is not UTF-8 is a gap |
 | `str` and `String` methods | `runtime/str.blood`; an iterator such as `split` is the list of its pieces, made at once; parse and UTF-8 errors print as Rust's |
 | `slice::Iter`, `vec::IntoIter`, also counted by `enumerate` | `rt.Cursor<T>`, a list and a position; items that can change while shared are a gap |
-| `BTreeMap::range`, `BTreeSet::range` | `range_cloned`, a copy of the entries in the window; `next` and `next_back` on it still copy the whole window |
+| `BTreeMap::range`, `BTreeSet::range` | `range_cloned`, a copy of the window. `.next()` right on it is where `for_each_range` stops, O(log n); `.next_back()` is searched for with such walks, O(log n) for each bit of the key, for unsigned integers and pairs of them. Other keys, and an end taken through an adapter (`.rev().take_while(..)`), copy the window |
 | `Cow<T>` | `T`; matching on `Borrowed` or `Owned` is a gap |
 | `&CStr`, `CString`, `c"..."` | `rt.CStr`, the bytes before the NUL, usable in a constant; `as_ptr` is a permanent copy in C memory, one for each content (`memory.c`); `from_ptr` copies the bytes; `into_raw` and `from_raw` are gaps |
 | `&T`, `&mut T` parameter | plain parameter, `mut` parameter |

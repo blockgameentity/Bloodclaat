@@ -478,13 +478,23 @@ priv fn World.entries(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: str, o
     indexed(pre, m.clone(), "$xs.len()", Item { s: "", parts: [Item { s: "$keys[$m]", owned }, Item { s: "$values[$m]", owned }] })
 }
 
-/// `range` of a `BTreeMap` or `BTreeSet`: the entries between the bounds, in order. Only those are
-/// copied.
-priv fn World.window(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Pipe {
+/// A `range` call taken apart: the map and its two bounds, as Blood values.
+struct Between {
+    pre: str
+    map: str
+    from: str
+    to: str
+}
+
+priv fn World.between(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Option<Between> {
     let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
-    let map = shape(on) == "tree"
     let key = w.ty(mut c, on.args[0])
-    for a in on.args { if w.shares(a, mut Set.new()) { return bad(mut c, "range over entries that can change while shared") } }
+    for a in on.args {
+        if w.shares(a, mut Set.new()) {
+            let _ = c.problem("range over entries that can change while shared")
+            return .None
+        }
+    }
     let r = w.expr(b, mut c, args[0], false)
     let pre = r.pre.clone()
     let xs = r.bare(ATOM)
@@ -499,15 +509,24 @@ priv fn World.window(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64
             "std::RangeTo" => { high = .Some(fields[0].value) }
             "std::RangeToInclusive" => { high = .Some(fields[0].value); closed = true }
             "std::RangeFull" => {}
-            _ => { return bad(mut c, "range of a BTreeMap with these bounds") }
+            _ => {
+                let _ = c.problem("range of a BTreeMap with these bounds")
+                return .None
+            }
         },
         .Call { path, args: ends, .. } => {
-            if !(short(path).ends_with("::RangeInclusive::new") || short(path).ends_with("ops::range::new")) { return bad(mut c, "range of a BTreeMap with these bounds") }
+            if !(short(path).ends_with("::RangeInclusive::new") || short(path).ends_with("ops::range::new")) {
+                let _ = c.problem("range of a BTreeMap with these bounds")
+                return .None
+            }
             low = .Some(ends[0])
             high = .Some(ends[1])
             closed = true
         }
-        _ => { return bad(mut c, "range of a BTreeMap with these bounds") }
+        _ => {
+                let _ = c.problem("range of a BTreeMap with these bounds")
+                return .None
+            }
     }
     let lo = ""
     let hi = ""
@@ -527,12 +546,71 @@ priv fn World.window(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64
     if lo.len() > 0 && hi.len() > 0 { pre.push("assert std.Ord.cmp($lo, $hi) != .Greater\n") }
     let from = if lo.len() > 0 { "std.Bound.Included($lo.clone())" } else { "std.Bound.Unbounded" }
     let to = if hi.len() > 0 { "std.Bound.${if closed { "Included" } else { "Excluded" }}($hi.clone())" } else { "std.Bound.Unbounded" }
+    .Some(Between { pre, map: xs.clone(), from, to })
+}
+
+/// `range` of a `BTreeMap` or `BTreeSet`: the entries between the bounds, in order. Only those are
+/// copied.
+priv fn World.window(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Pipe {
+    let map = shape(b.exprs[args[0]].ty) == "tree"
+    let .Some(of) = w.between(b, mut c, args) else { return bad(mut c, "range of a BTreeMap with these bounds") }
     let list = c.fresh("window")
-    pre.push("let $list = $xs.range_cloned($from, $to)\n")
+    let pre = "${of.pre}let $list = ${of.map}.range_cloned(${of.from}, ${of.to})\n"
     let m = mark(mut c)
     let here = "$list[$m]"
     let item = if map { Item { s: "", parts: [Item { s: "$here.0", owned: true }, Item { s: "$here.1", owned: true }] } } else { Item { s: here.clone(), owned: true } }
     indexed(pre, m, "$list.len()", item)
+}
+
+/// How many bits an unsigned integer type has, or none for any other type.
+priv fn unsigned_bits(name: str) -> u64 {
+    match name { "u8" => 8, "u16" => 16, "u32" => 32, "u64" => 64, _ => 0 }
+}
+
+/// The highest number of so many bits.
+priv fn most_of(bits: u64) -> str {
+    match bits { 8 => "255", 16 => "65535", 32 => "4294967295", _ => "18446744073709551615" }
+}
+
+priv fn widened(of: str, bits: u64) -> str { if bits == 64 { of.clone() } else { "$of.to_u64()" } }
+
+priv fn narrowed(of: str, to: str, bits: u64) -> str { if bits == 64 { of.clone() } else { "$of.to_$to()" } }
+
+/// `range(..).next()` and `.next_back()`, which ask for one entry and not for the window. The first
+/// is where a walk of the range stops. `std` cannot ask for the last, so that is searched for, which
+/// takes keys that count: unsigned integers and pairs of them. Other keys copy the window.
+priv fn World.range_end(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Option<Out> {
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    if !(shape(on) is "tree" | "treeset") || on.args.len() == 0 { return .None }
+    let map = shape(on) == "tree"
+    let rank = ""
+    let back = ""
+    let top = ""
+    let key = w.ty(mut c, on.args[0])
+    if name == "next_back" {
+        let whole: view bloodclaat.thir.Ty = on.args[0]
+        let high = if whole.kind == .Tuple && whole.args.len() == 2 { w.ty(mut c, whole.args[0]) } else { "" }
+        let low = if high.len() > 0 { w.ty(mut c, whole.args[1]) } else { key.clone() }
+        let under = unsigned_bits(low)
+        let over = unsigned_bits(high)
+        if under == 0 || high.len() > 0 && over == 0 { return .None }
+        if high.len() == 0 {
+            top = "(0, ${most_of(under)})"
+            rank = "{ (k: $key) -> (u64, u64) => (0, ${widened("k", under)}) }"
+            back = "{ (first: u64, r: u64) -> $key => ${narrowed("r", low, under)} }"
+        } else {
+            top = "(${most_of(over)}, ${most_of(under)})"
+            rank = "{ (k: $key) -> (u64, u64) => (${widened("k.0", over)}, ${widened("k.1", under)}) }"
+            back = "{ (first: u64, r: u64) -> $key => (${narrowed("first", high, over)}, ${narrowed("r", low, under)}) }"
+        }
+    }
+    let .Some(of) = w.between(b, mut c, args) else { return .Some(atom("UNSUPPORTED")) }
+    let found = if name == "next" {
+        "${c.rt(w, if map { "first_in" } else { "first_in_set" })}(${of.map}, ${of.from}, ${of.to})"
+    } else {
+        "${c.rt(w, if map { "last_in" } else { "last_in_set" })}(${of.map}, ${of.from}, ${of.to}, $top, $rank, $back)"
+    }
+    .Some(Out { pre: of.pre.clone(), s: found, p: ATOM })
 }
 
 /// A value that is iterated as it stands: a collection, a range or one of the crate's iterators.
@@ -1338,6 +1416,9 @@ pub fn World.step(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args:
         return .Some(Out { pre: "let $hint: (u64, Option<u64>) = ($r.len(), Option.Some($r.len()))\n", s: hint, p: ATOM })
     }
     if cursor_item(b.exprs[of].ty).is_some() && is_place(b, of) { return .Some(atom("${w.expr(b, mut c, of, false).under(ATOM)}.$name()")) }
+    if name is "next" | "next_back" && b.exprs[strip(b, of)].kind is .Call { path, args: of_range, .. } && short(path).starts_with("alloc::collections::btree::") && short(path).ends_with("::range") {
+        if w.range_end(b, mut c, name, of_range) is .Some(o) { return .Some(o) }
+    }
     let temporary = b.exprs[strip(b, of)].kind is .Call { .. } | .Block { .. }
     if name is "next" | "next_back" && temporary && !w.own_next(b.exprs[of].ty) { return .Some(w.consume(b, mut c, name, args, ty)) }
     .None
