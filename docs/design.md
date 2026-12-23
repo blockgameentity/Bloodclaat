@@ -201,8 +201,8 @@ every copy of the struct reaches. Rust's atomics are not `Clone`, so each copy i
 same value. A new cell is made only where Rust makes a new atomic: where one is put into its struct (also by a
 derived `Default`, then a function `T.default()` with `needs`). Calls on the field are C's atomics on the address
 (`rt.Mem`, sequentially consistent, which is at least what was asked for); borrowing or moving the field itself is a
-gap. Cells are never freed. A struct that a `static` or `const` holds or leads to keeps `std.sync.Atomic`, as does a
-C-laid one; atomics in a `Vec` or an array, and `Cell`s, are as before. A struct whose only shared state is such
+gap. Cells are never freed. A struct that a `static`, a `const` or a `const fn` (what a static inside a function starts from) holds or
+leads to keeps `std.sync.Atomic`, as does one with a `repr`; atomics in a `Vec` or an array, and `Cell`s, are as before. A struct whose only shared state is such
 fields needs no slot behind an `Arc`: each holder has its own copy. Four threads doing ten million `fetch_add` each
 on one `Arc` took 0.45 to 0.61 s, against 0.41 to 0.55 s in Rust.
 
