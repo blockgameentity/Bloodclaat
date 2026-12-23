@@ -195,7 +195,9 @@ itself takes const generics.
 - Methods are called through the trait, `Shape.area(x)`; a dot call is ambiguous when names are shared.
 - An associated type is a further parameter of the trait (`trait Shape<Unit>`), and a function
   bounded by the trait declares one too (`<S: Shape<S_Unit>, S_Unit>`). Its calls spell it, because
-  Blood does not work it out from `S`. Blood takes no bound on a trait's parameter.
+  Blood does not work it out from `S`. Blood takes no bound on a trait's parameter, so an associated
+  type of one that the trait's signatures name (`C::Error` of `Verify<C: Fallible>`) is a further
+  parameter too. A call that may reach a generic `impl` of such a trait is reported: Blood cannot infer it.
 - An associated constant is a function without parameters, `Shape.SIDES<S>()`.
 - A trait with parameters cannot hold a function that neither takes nor returns `Self` or them:
   those, and its constants, are in a second trait, `ShapeStatic`, bounded and implemented with it.
