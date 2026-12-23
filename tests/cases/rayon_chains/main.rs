@@ -7,6 +7,10 @@ struct Draw {
     size: u64,
 }
 
+struct Held {
+    pool: rayon::ThreadPool,
+}
+
 fn checked(n: u64) -> Result<(), String> {
     if n % 30 == 29 { Err(format!("bad {n}")) } else { Ok(()) }
 }
@@ -75,9 +79,10 @@ pub fn run() -> String {
         .collect();
     out += &format!("{slots:?} {} {}\n", tasks[19], written.iter().sum::<usize>());
 
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).thread_name(|i| format!("w{i}")).build().unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).thread_name(|i| format!("w{i}")).build().inspect_err(|e| println!("no pool: {e:?}")).unwrap();
+    let held = Held { pool };
     out += &format!("outside {}\n", rayon::current_thread_index().is_some());
-    let got = pool.install(|| {
+    let got = held.pool.install(|| {
         let seen: Vec<(bool, usize)> = (0..64u64).into_par_iter().map(|_| inside()).collect();
         (inside(), seen.iter().all(|s| s.0 && s.1 == 3))
     });
