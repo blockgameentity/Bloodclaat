@@ -37,7 +37,10 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | I/O and other effects | `needs` on each function, computed over the call graph (`emit/effects.blood`); runtime helpers declare their own; trait methods must stay pure |
 | `std::time`, `env`, `fs`, `path`, `io` | runtime helpers named after type and method (`emit/system.blood`); `Path` is `str`; files go through the same system calls as Rust, so errors carry its `errno` |
 | `u128`, `i128` | struct of two halves in `runtime/` |
-| raw pointer, `NonNull` | `rt.Ptr`, the address alone; arithmetic takes Rust's element size. Reading or writing through it is not translated yet: Blood wants `needs { std.Unsafe }` there |
+| raw pointer, `NonNull` | `rt.Ptr`, the address alone; arithmetic takes Rust's element size |
+| `*p`, `read`, `write` | numbers, `bool` and pointers only, so a write is never made to a copy; `needs { std.Unsafe }` |
+| `std::alloc` | C `malloc` through `rt.Mem` (`memory.c`), which the program's entry point provides |
+| `as_ptr` on a slice or `Vec` | not translated: Blood frees a list at its last use, so the pointer could outlive it |
 | `size_of`, `align_of` | the number Rust gives, only where `repr` or the language fixes it |
 | `asm!`, `global_asm!`, `extern "win64"` | generated `.S` and C files next to the package |
 | `static`, `thread_local!` | generated C storage where Blood has none |

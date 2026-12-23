@@ -109,6 +109,7 @@ pub fn World.call_ptr(w: World, b: bloodclaat.thir.Body, mut c: Cx, home: str, n
     if w.unsized(of) { return c.problem("call to $home::$name on an unsized pointer") }
     let p = w.expr(b, mut c, args[0], false)
     let r = p.under(ATOM)
+    if w.access(b, mut c, name, of, r, args) is .Some(o) { return o }
     match name {
         "cast" | "cast_mut" | "cast_const" | "as_ptr" => return p,
         "is_null" => return atom("$r.is_null()"),
@@ -216,4 +217,98 @@ pub fn World.from_discriminant_functions(w: World, module: str, uses: Set<str>) 
         out.push("_ => ${w.krate.name}.rt.panic(\"not a value of ${d.name}\"),\n}\n}\n")
     }
     out
+}
+
+/// Whether a value of `t` can be read from memory: its bytes are the same in Blood.
+priv fn scalar_in_memory(t: bloodclaat.thir.Ty) -> bool {
+    t.kind == .Ptr || t.kind == .Prim && !(t.name is "u128" | "i128" | "f16" | "f128")
+}
+
+/// The pointer, when `place` is `*pointer`.
+pub fn World.through_pointer(w: World, b: bloodclaat.thir.Body, place: u64) -> Option<u64> {
+    let _ = w
+    if b.exprs[strip(b, place)].kind is .Deref { of } && b.exprs[of].ty.kind == .Ptr { .Some(of) } else { .None }
+}
+
+/// `*pointer` as a value. Only numbers and pointers: a write to a part of a larger value read
+/// this way would be lost.
+pub fn World.load(w: World, b: bloodclaat.thir.Body, mut c: Cx, pointer: u64) -> Out {
+    let of: view bloodclaat.thir.Ty = b.exprs[pointer].ty.args[0]
+    if !scalar_in_memory(of) { return c.problem("read through a raw pointer to ${of.name}") }
+    let p = w.expr(b, mut c, pointer, false)
+    Out { pre: p.pre.clone(), s: "${c.rt(w, "read")}<${w.ty(mut c, of)}>(${p.s})", p: ATOM }
+}
+
+/// `*pointer = rhs`, or `*pointer op= rhs`. Rust works out `rhs` before the place.
+pub fn World.assign_through(w: World, b: bloodclaat.thir.Body, mut c: Cx, pointer: u64, sign: str, rhs: u64) -> Out {
+    let of: view bloodclaat.thir.Ty = b.exprs[pointer].ty.args[0]
+    if !scalar_in_memory(of) { return c.problem("write through a raw pointer to ${of.name}") }
+    let value = w.value(b, mut c, rhs, true)
+    let pre = value.pre.clone()
+    let by = value.s.clone()
+    if !(b.exprs[strip(b, rhs)].kind is .Int { .. } | .Var { .. } | .Bool { .. }) {
+        let name = c.fresh("value")
+        pre.push("let $name: ${w.ty(mut c, of)} = $by\n")
+        by = name
+    }
+    let p = w.expr(b, mut c, pointer, false)
+    pre.push(p.pre)
+    let at = p.s.clone()
+    let ty = w.ty(mut c, of)
+    if sign.len() > 0 {
+        if !(b.exprs[strip(b, pointer)].kind is .Var { .. }) {
+            let name = c.fresh("at")
+            pre.push("let $name = $at\n")
+            at = name
+        }
+        by = "${c.rt(w, "read")}<$ty>($at) $sign $by"
+    }
+    Out { pre, s: "${c.rt(w, "write")}<$ty>($at, $by)", p: 0 }
+}
+
+/// The methods that reach memory, on the pointer `r` to `of`.
+priv fn World.access(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, of: bloodclaat.thir.Ty, r: str, args: Vec<u64>) -> Option<Out> {
+    let copying = name is "copy_to" | "copy_to_nonoverlapping" | "copy_from" | "copy_from_nonoverlapping" | "copy" | "copy_nonoverlapping" | "write_bytes"
+    if !copying && !(name is "read" | "write" | "read_unaligned" | "write_unaligned") { return .None }
+    let rest: Vec<str> = []
+    for a in args[1..] { rest.push(w.value(b, mut c, a, true).flat()) }
+    if copying {
+        if rest.len() != 2 { return .Some(c.problem("call to $name")) }
+        let .Some((size, _)) = w.layout(of) else { return .Some(c.problem("$name of ${of.name}, whose layout Rust does not fix")) }
+        let count = if size == 1 { rest[1].clone() } else { "${rest[1]} * $size" }
+        if name == "write_bytes" { return .Some(atom("${c.rt(w, "fill_bytes")}($r, ${rest[0]}, $count)")) }
+        let (from, to) = if name.starts_with("copy_from") { (rest[0].clone(), r.clone()) } else { (r.clone(), rest[0].clone()) }
+        return .Some(atom("${c.rt(w, "copy_bytes")}($from, $to, $count)"))
+    }
+    if !scalar_in_memory(of) { return .Some(c.problem("$name of ${of.name} through a raw pointer")) }
+    let ty = w.ty(mut c, of)
+    if name == "read" { return .Some(atom("${c.rt(w, "read")}<$ty>($r)")) }
+    if name == "write" { return .Some(atom("${c.rt(w, "write")}<$ty>($r, ${rest[0]})")) }
+    // The unaligned forms go byte by byte through a `u64`.
+    if !of.is_int() { return .Some(c.problem("$name of ${of.name}")) }
+    let size = of.bits() / 8
+    if name == "read_unaligned" {
+        let bits = "${c.rt(w, "load")}($r, $size)"
+        return .Some(atom(if ty == "u64" { bits } else { "$bits.to_$ty()" }))
+    }
+    let value = w.expr(b, mut c, args[1], false).under(ATOM)
+    let bits = if ty == "u64" { value } else { "$value.to_u64()" }
+    .Some(atom("${c.rt(w, "store")}($r, $size, $bits)"))
+}
+
+/// `std::alloc` and `Layout`.
+pub fn World.call_alloc(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Out {
+    let parts: Vec<str> = []
+    for a in args { parts.push(w.value(b, mut c, a, true).flat()) }
+    let list = std.text.join(parts, ", ")
+    match name {
+        "new" => {
+            if targs.len() == 1 && w.layout(targs[0]) is .Some((size, align)) { return atom("${c.rt(w, "Layout")} { size: $size, align: $align }") }
+            c.problem("Layout::new of a type whose layout Rust does not fix")
+        }
+        "from_size_align_unchecked" => atom("${c.rt(w, "Layout")} { size: ${parts[0]}, align: ${parts[1]} }"),
+        "size" | "align" => atom("${parts[0]}.$name"),
+        "alloc" | "alloc_zeroed" | "realloc" | "dealloc" => atom("${c.rt(w, name)}($list)"),
+        _ => c.problem("call to Layout::$name"),
+    }
 }
