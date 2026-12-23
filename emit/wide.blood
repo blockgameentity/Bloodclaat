@@ -1,0 +1,122 @@
+/// `u128` and `i128`, which are structs in the runtime, so every operator is a call.
+namespace bloodclaat.emit
+
+pub fn is_wide(t: bloodclaat.thir.Ty) -> bool { t.kind == .Prim && t.name is "u128" | "i128" }
+
+/// The runtime type of a 128-bit `t`.
+pub fn World.wide_type(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> str { c.rt(w, if t.name == "u128" { "U128" } else { "I128" }) }
+
+/// A literal, given as its magnitude in decimal.
+pub fn World.wide_int(w: World, mut c: Cx, digits: str, neg: bool, ty: bloodclaat.thir.Ty) -> Out {
+    let (hi, lo) = halves(digits)
+    let kind = w.wide_type(mut c, ty)
+    let signed = ty.name == "i128"
+    if hi == 0 && lo <= std.i64.MAX.to_u64() {
+        return atom(if !signed { "$kind.from_u64($lo)" } else if neg { "$kind.from_i64(-$lo)" } else { "$kind.from_i64($lo)" })
+    }
+    if neg {
+        lo = std.u64.wrapping_sub(0, lo)
+        hi = std.u64.wrapping_sub(if lo == 0 { 0 } else { std.u64.MAX }, hi)
+    }
+    let bits = "${c.rt(w, "U128")} { hi: 0x${lower_hex(hi)}, lo: 0x${lower_hex(lo)} }"
+    atom(if signed { "($bits).to_i128()" } else { bits })
+}
+
+priv fn halves(digits: str) -> (u64, u64) {
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' { continue }
+        let low = (lo & 0xffff_ffff) * 10 + (b - '0').to_u64()
+        let high = (lo >> 32) * 10 + (low >> 32)
+        lo = high.wrapping_mul(0x1_0000_0000) | low & 0xffff_ffff
+        hi = hi.wrapping_mul(10).wrapping_add(high >> 32)
+    }
+    (hi, lo)
+}
+
+/// The runtime method for a `core::ops` operator.
+priv fn wide_op(op: str) -> str {
+    match op {
+        "Add" => "add",
+        "Sub" => "sub",
+        "Mul" => "mul",
+        "Div" => "div",
+        "Rem" => "rem",
+        "BitAnd" => "and",
+        "BitOr" => "or",
+        "BitXor" => "xor",
+        "Shl" => "shl",
+        "Shr" => "shr",
+        _ => "",
+    }
+}
+
+/// `a op b` on 128-bit integers, comparisons aside: the derived order already serves those.
+pub fn World.wide_binary(w: World, b: bloodclaat.thir.Body, mut c: Cx, op: str, lhs: u64, rhs: u64) -> Out {
+    let name = wide_op(op)
+    let ty: view bloodclaat.thir.Ty = b.exprs[lhs].ty.peel()
+    if name.len() == 0 { return c.problem("operator $op on ${ty.name}") }
+    let l = w.expr(b, mut c, lhs, true).flat()
+    let r = if op is "Shl" | "Shr" { w.wide_count(b, mut c, rhs) } else { w.expr(b, mut c, rhs, true).flat() }
+    atom("${w.wide_type(mut c, ty)}.$name($l, $r)")
+}
+
+/// A shift count as the `u32` the runtime takes.
+priv fn World.wide_count(w: World, b: bloodclaat.thir.Body, mut c: Cx, rhs: u64) -> str {
+    let have: view bloodclaat.thir.Ty = b.exprs[rhs].ty.peel()
+    let open = is_open(b, rhs) && b.exprs[place_of(b, rhs)].kind is .Int { .. }
+    let n = w.expr(b, mut c, rhs, open)
+    if open { return n.flat() }
+    w.cast(mut c, n, have, bloodclaat.thir.Ty.prim("u32")).flat()
+}
+
+pub fn World.wide_unary(w: World, b: bloodclaat.thir.Body, mut c: Cx, not: bool, arg: u64) -> Out {
+    let ty: view bloodclaat.thir.Ty = b.exprs[arg].ty.peel()
+    let a = w.expr(b, mut c, arg, true).flat()
+    atom("${w.wide_type(mut c, ty)}.${if not { "not" } else { "neg" }}($a)")
+}
+
+/// `x as T` where `x` or `T` is 128 bits wide.
+pub fn World.wide_cast(w: World, mut c: Cx, a: Out, from: bloodclaat.thir.Ty, to: bloodclaat.thir.Ty) -> Out {
+    let x = a.under(ATOM)
+    if is_wide(from) {
+        if from.name == to.name { return a.clone() }
+        if is_wide(to) { return atom("$x.to_${to.name}()") }
+        if to.is_float() { return atom("$x.to_${to.name}()") }
+        if !to.is_int() { return c.problem("cast from ${from.name} to ${to.name}") }
+        let want = w.ty(mut c, to)
+        return atom(if want == "u64" { "$x.lo" } else { "$x.lo.to_$want()" })
+    }
+    let kind = w.wide_type(mut c, to)
+    if from.is_float() { return atom("$kind.from_f64(${if from.name == "f64" { a.flat() } else { "$x.to_f64()" }})") }
+    if from.is_signed() {
+        return atom("$kind.from_i64(${if w.ty(mut c, from) == "i64" { a.flat() } else { "$x.to_i64()" }})")
+    }
+    let wide = if from.is_prim("bool") { "${c.rt(w, "bit")}(${a.flat()}).to_u64()" } else if w.ty(mut c, from) == "u64" { a.flat() } else { "$x.to_u64()" }
+    atom("$kind.from_u64($wide)")
+}
+
+/// A method or associated function of `u128` or `i128`.
+pub fn World.wide_method(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, on: bloodclaat.thir.Ty, args: Vec<u64>) -> Out {
+    let called = match name {
+        "cast_signed" => "to_i128",
+        "cast_unsigned" => "to_u128",
+        "wrapping_add" => "add",
+        "wrapping_sub" => "sub",
+        "wrapping_mul" => "mul",
+        "wrapping_neg" => "neg",
+        "wrapping_pow" => "pow",
+        "to_ne_bytes" => "to_le_bytes",
+        "from_ne_bytes" => "from_le_bytes",
+        _ => name,
+    }
+    let shared = called is "add" | "sub" | "mul" | "neg" | "pow" | "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem" | "checked_pow" | "overflowing_add" | "overflowing_sub" | "overflowing_mul" | "overflowing_pow" | "saturating_add" | "saturating_sub" | "saturating_mul" | "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" | "to_le_bytes" | "to_be_bytes" | "from_le_bytes" | "from_be_bytes"
+    let signed = on.name == "i128"
+    let own = if signed { called is "abs" | "unsigned_abs" | "signum" | "is_negative" | "is_positive" | "to_u128" } else { called is "swap_bytes" | "reverse_bits" | "rotate_left" | "rotate_right" | "is_power_of_two" | "to_i128" }
+    if !shared && !own { return c.problem("call to ${on.name}::$name") }
+    let parts: Vec<str> = []
+    for a in args { parts.push(w.expr(b, mut c, a, true).flat()) }
+    atom("${w.wide_type(mut c, on)}.$called(${std.text.join(parts, ", ")})")
+}

@@ -9,7 +9,7 @@ One crate goes through completely: `victory-isa-ref` from Bloody (no dependencie
 The result type-checks and gives Rust's answers on every opcode, apart from the sign and payload of NaNs.
 
 Not translated yet: crate-to-crate references, user generics and traits, `dyn`, `Drop`, raw pointers and `unsafe`,
-statics and thread-locals, 128-bit integers, inline assembly, SIMD, labelled breaks, stored capturing closures, foreign function pointers and `async`.
+statics and thread-locals, inline assembly, SIMD, labelled breaks, stored capturing closures, foreign function pointers and `async`.
 Across 203 of the crates Bloody builds (7 gave no rustdoc JSON; `victory-hle` and the app are not dumped yet), 42% of external items and 35% of its own go through without a reported gap.
 That is an upper bound: it does not mean the result passes `blood check`.
 Anything unsupported is listed with its file and line, and that function's body becomes a stub that panics.
