@@ -108,6 +108,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | `o.as_mut().unwrap()`, `match o { Some(ref mut x) => x, None => return }` | `let .Some(x) = o else ..` and `defer { o = .Some(x) }` |
 | `ref mut` into an enum variant | the arm binds copies and stores the variant back through `defer` |
 | `*(if c { &mut a } else { &mut b }) = v` | the assignment goes into each branch |
+| `let x = if c { &mut a } else { &mut b }`, or a `match` of places | the number of the branch is kept; `x` is a copy of the value there, stored back through `defer` |
 
 A copy that is stored back is allowed only where nothing in the rest of the block or arm can see the
 place it came from, other fields of the same value aside, and no `&mut` leaves it.
