@@ -8,20 +8,20 @@ The goal is whole codebases with all their external crates, as readable Blood wi
 One crate goes through completely: `victory-isa-ref` from Bloody (no dependencies, no `unsafe`), 199 of 199 items.
 The result type-checks and gives Rust's answers on every opcode, apart from the sign and payload of NaNs.
 
-The test build is Bloody with all its external crates: 212 crates, 223,903 items. Measured at 1cc3dc1 (2026-12-23):
+The test build is Bloody with all its external crates: 212 crates, 238,197 items. Measured at c7a020e (2026-12-23):
 
 | | Items without a reported gap |
 |---|---|
-| Bloody's own 19 crates | 17,194 of 27,069 (63.5%) |
-| 193 external crates | 147,297 of 196,834 (74.8%) |
-| All | 164,491 of 223,903 (73.5%) |
+| Bloody's own 19 crates | 19,068 of 27,083 (70.4%) |
+| 193 external crates | 164,834 of 211,114 (78.1%) |
+| All | 183,902 of 238,197 (77.2%) |
 
-That is an upper bound for what works. Taken with only its own dependencies, 35 of the 212 crates pass `blood check`; the build as
-one package does not load yet (106 errors, and more behind those). A crate counts as finished only when it also behaves as in Rust.
-Fourteen crates have no gap; eight of those hold no code.
+That is an upper bound for what works. Taken with only its own dependencies, 35 of the 212 crates passed `blood check` at 1cc3dc1; the
+build as one package does not load yet (5 errors, and more behind those). A crate counts as finished only when it also behaves as in Rust.
+Sixteen crates have no gap; eight of those hold no code.
 
-The largest gaps: generic methods in traits and const generics, shared values that change (`Rc<RefCell<_>>`, `Arc<Mutex<_>>`),
-stored closures that change what they captured, drop order in temporaries, statics of C types, and `async`.
+The largest gaps: generic code that calls generic trait methods through a bound, shared values that cannot be copied or are seen as `dyn`,
+drop order in temporaries, statics of C types, addresses kept beyond a call, and `async`.
 Anything unsupported is listed with its file and line, and that function's body becomes a stub that panics.
 
 ## Use
