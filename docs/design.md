@@ -272,8 +272,12 @@ Where more than one block could give a type a function of that name, the trait g
 primitive's is the plain function `u8_method` in the module of the `impl`: `u8.method` would be one
 name for the whole package. Tuples, arrays, slices, `()` and `str` are named so too (`tuple_method`).
 
-Reported, not translated: blanket impls, impls for references, two
-impls of one generic trait for one type (also `usize` beside `u64`, unless the two translate to the same code).
+An `impl` Blood cannot hold beside another (a second one of a trait for what it has as one type, as
+`Pow<u16>` beside `Pow<u8>` for `u64`, or one for a reference) has its methods as plain functions, and
+a call whose types are known goes to its own (`emit/apart.blood`).
+
+Reported, not translated: blanket impls, and impls for references or second ones with parameters,
+constants or generic methods (unless a second one translates to the same code as the first).
 Blood itself refuses a generic `impl` whose method stores a type parameter into `Self`.
 
 `dyn Trait` is `DynTrait`, declared beside the trait with a variant for each implementing type, so calls
