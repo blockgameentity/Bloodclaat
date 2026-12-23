@@ -16,6 +16,8 @@ pub struct Native {
     pub thread: bool
     /// Each element's starting bits.
     pub init: Vec<u64>
+    /// A thread-local `UnsafeCell` of an array, which its users reach by address.
+    pub memory: bool = false
 }
 
 /// Where the generated C goes. `package.blood` builds every `.c` and `.S` file of the output.
@@ -57,17 +59,22 @@ pub fn Program.find_natives(mut p: Program, o: Open, here: Set<str>) {
             count = std.num.parse_u64(whole.name) ?? continue
             elem = whole.args[0].clone()
         }
+        let memory = thread && whole.is_std("UnsafeCell") && whole.args.len() == 1 && whole.args[0].kind == .Array && whole.args[0].args.len() == 1 && whole.args[0].args[0].is_int()
+        if memory {
+            count = std.num.parse_u64(whole.args[0].name) ?? continue
+            elem = whole.args[0].args[0].clone()
+        }
         let row: u64 = 0
         if count > 0 && elem.kind == .Array && elem.args.len() == 1 {
             row = std.num.parse_u64(elem.name) ?? continue
             count *= row
             elem = elem.args[0].clone()
         }
-        if thread && !(elem.is_std("Cell") && elem.args.len() == 1 && (is_scalar(elem.args[0]) || atomic_of(elem.args[0]).len() > 0)) {
+        if thread && !memory && !(elem.is_std("Cell") && elem.args.len() == 1 && (is_scalar(elem.args[0]) || atomic_of(elem.args[0]).len() > 0)) {
             p.find_local(o, i, path, body)
             continue
         }
-        if thread { elem = elem.args[0].clone() }
+        if thread && !memory { elem = elem.args[0].clone() }
         let atomic = atomic_of(elem)
         if atomic.len() == 0 && !((thread || mutable) && is_scalar(elem)) { continue }
         let spelled = if atomic.len() > 0 { atomic } else {
@@ -75,7 +82,7 @@ pub fn Program.find_natives(mut p: Program, o: Open, here: Set<str>) {
         }
         let init: Vec<u64> = []
         if !p.world(o).evaluate(body, e, mut init, 0) || init.len() != std.num.max(count, 1) { continue }
-        p.natives.insert(path, Native { at: i, elem: spelled, count, row, atomic: atomic.len() > 0, thread, init })
+        p.natives.insert(path, Native { at: i, elem: spelled, count, row, atomic: atomic.len() > 0, thread, init, memory })
     }
 }
 
@@ -117,7 +124,7 @@ pub fn World.evaluate(w: World, b: bloodclaat.thir.Body, e: u64, mut out: Vec<u6
             true
         }
         .Call { path, args, .. } => {
-            if last_name(path) != "new" || args.len() != 1 || !interior(x.ty) { return false }
+            if last_name(path) != "new" || args.len() != 1 || !interior(x.ty) && !x.ty.is_std("UnsafeCell") { return false }
             w.evaluate(b, args[0], mut out, depth + 1)
         }
         .Const { path, .. } => {
@@ -137,6 +144,7 @@ pub fn World.evaluate(w: World, b: bloodclaat.thir.Body, e: u64, mut out: Vec<u6
             true
         }
         .Repeat { value, count } => {
+            // A count written as a constant is in the array's type.
             let n = (try std.num.parse_u64(count)).ok() ?? return false
             let one: Vec<u64> = []
             if n > 65536 || !w.evaluate(b, value, mut one, depth + 1) || one.len() == 0 || n * one.len() > 65536 { return false }
@@ -469,6 +477,10 @@ pub fn operations(path: str, n: Native, uses: Set<str>) -> Vec<(str, Vec<str>, s
         ("fetch_and", ["v"], t.clone()), ("fetch_or", ["v"], t.clone()), ("fetch_xor", ["v"], t.clone()),
     ]
     let out: Vec<(str, Vec<str>, str)> = []
+    if n.memory {
+        if uses.contains("$path#address") { out.push(("address", [], "u64")) }
+        return out
+    }
     for (op, params, result) in all {
         let name = if n.count > 0 && op is "get" | "set" { "${op}_at" } else { op.clone() }
         if uses.contains("$path#$name") { out.push((name, params.clone(), result.clone())) }
@@ -491,7 +503,7 @@ pub fn World.native_service(w: World, uses: Set<str>) -> str {
         let .Some(n) = w.natives.lookup(path) else { continue }
         for (op, params, result) in operations(path, n, uses) {
             let typed: Vec<str> = []
-            if n.count > 0 { typed.push("i: u64") }
+            if n.count > 0 && op != "address" { typed.push("i: u64") }
             for p in params { typed.push("$p: ${n.elem}") }
             let ret = if result.len() > 0 { " -> $result" } else { "" }
             decls.push("fn ${w.operation(path, op)}(${std.text.join(typed, ", ")})$ret = \"bc_${w.krate.name}_${w.operation(path, op)}\"\n")
@@ -543,7 +555,7 @@ priv fn definitions(id: str, n: Native, ops: Vec<(str, Vec<str>, str)>) -> str {
         let typed: Vec<str> = []
         let place = "$id"
         let check = ""
-        if n.count > 0 {
+        if n.count > 0 && op != "address" {
             typed.push("uint64_t i")
             place = "$id[i]"
             check = "if (i >= ${n.count}) __builtin_trap(); "
@@ -551,6 +563,7 @@ priv fn definitions(id: str, n: Native, ops: Vec<(str, Vec<str>, str)>) -> str {
         for p in params { typed.push("$t $p") }
         let list = if typed.len() == 0 { "void" } else { std.text.join(typed, ", ") }
         let body = match op {
+            "address" => "return (uint64_t)(uintptr_t)$id;",
             "get" | "get_at" => "return $place;",
             "set" | "set_at" => "$place = v;",
             "load" => "return atomic_load(&$place);",
@@ -559,7 +572,17 @@ priv fn definitions(id: str, n: Native, ops: Vec<(str, Vec<str>, str)>) -> str {
             "compare_exchange" => "$held seen = expected; atomic_compare_exchange_strong(&$place, &seen, v); return seen;",
             _ => "return atomic_$op(&$place, v);",
         }
-        out.push("${if result.len() > 0 { t.clone() } else { "void" }} ${id}_$op($list) { $check$body }\n")
+        out.push("${if op == "address" { "uint64_t" } else if result.len() > 0 { t.clone() } else { "void" }} ${id}_$op($list) { $check$body }\n")
     }
     out
+}
+
+/// The thread-local held as memory that `e`, the parameter of its `with`, names.
+pub fn World.memory_static(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> Option<str> {
+    let at = place_of(b, e)
+    if at >= b.exprs.len() { return .None }
+    let .Var { id } = b.exprs[at].kind else { return .None }
+    let path = c.statics.lookup(id) ?? return .None
+    let native = w.natives.lookup(path) ?? return .None
+    if native.memory { .Some(path) } else { .None }
 }
