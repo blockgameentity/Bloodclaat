@@ -350,6 +350,8 @@ unless every such value is known to stay owned. `map`, `and_then`, `map_err` and
 closure or one of the program's functions, whose body ends it; not with std's own function handed on as
 a value (`.map(drop)`), which nothing would see end it. A list's `extend` from another list or array and
 a `VecDeque`'s pushes and pops only move items; a `VecDeque` is ended from the front.
+A `for` over a list or array by value binds each item, which ends with its turn; leaving it early (`break`,
+`return`, `?`, a jump to an outer loop) would have to end the items not reached, and is a gap.
 
 **A value bound after its `let`.** Blood has no local without a value. A `let x;` with drop work that one
 `match` later binds, in its only arm that goes on (`parenthesized!` of `syn`), becomes the `let`: the `match`

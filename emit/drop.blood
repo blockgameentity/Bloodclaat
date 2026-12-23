@@ -264,6 +264,8 @@ struct Scope {
     /// The label of the loop whose body this is.
     loop_of: u64
     exits: Vec<Flow>
+    /// The body of a `for` over a list it took, whose items not yet reached nothing ends.
+    owns: bool = false
 }
 
 pub struct Pass {
@@ -280,6 +282,10 @@ pub struct Pass {
     returns_ref: bool
     /// Why the body cannot be rewritten, and where.
     gap: Option<(str, u64)>
+    /// In the arm a `for` takes when its list has run out.
+    ran_out: bool = false
+    /// The loop about to be walked takes the items of its list.
+    taking: bool = false
 }
 
 priv fn Flow.fork(f: Flow) -> Flow { Flow { gone: f.gone.clone(), dead: f.dead } }
@@ -697,7 +703,8 @@ priv fn World.walk(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, v
         .Block { id } => w.walk_block(mut b, mut p, e, id),
         .Loop { body } => {
             let label = b.exprs[e].scope
-            p.scopes.push(Scope { locals: [], loop_of: label, exits: [] })
+            let owns = std.mem.replace(mut p.taking, false)
+            p.scopes.push(Scope { locals: [], loop_of: label, exits: [], owns })
             p.close(b, body)
             w.walk(mut b, mut p, body, true)
             let out = Flow { gone: Map.new(), dead: true }
@@ -845,6 +852,8 @@ priv fn World.handed_on(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<
 priv fn World.only_moves(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<u64>) -> bool {
     let _ = w
     if name is "alloc::collections::vec_deque::push_back" | "alloc::collections::vec_deque::push_front" | "alloc::collections::vec_deque::pop_front" | "alloc::collections::vec_deque::pop_back" { return true }
+    // A list's iterator moves an item out; what it still holds is seen to where the `for` is.
+    if name == "core::iter::traits::iterator::Iterator::next" && args.len() == 1 && b.exprs[args[0]].ty.peel().is_std("IntoIter") { return true }
     // A list takes every item of another; an iterator of the program's may hold more than it yields.
     if name != "core::iter::traits::collect::Extend::extend" || args.len() != 2 { return false }
     let to: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
@@ -1006,7 +1015,14 @@ priv fn World.walk_match(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on:
     let scrutinee = strip(b, on)
     let place = lasting(b, on)
     let guarded = !b.exprs[on].ty.is_std("Option") && (arms.any { i => b.arms[i].guard != bloodclaat.thir.NONE && w.takes_drop(b.arms[i].pat) })
-    w.walk(mut b, mut p, on, for_loop || !place)
+    // A `for` over a list by value binds each item, which ends with its turn of the loop.
+    let taken: Option<u64> = if for_loop { w.items_taken(b, on) } else { .None }
+    if taken is .Some(list) {
+        w.walk(mut b, mut p, list, true)
+        p.taking = true
+    } else {
+        w.walk(mut b, mut p, on, for_loop || !place)
+    }
     let before = p.flow.fork()
     let out = Flow { gone: Map.new(), dead: true }
     for i in arms {
@@ -1029,12 +1045,16 @@ priv fn World.walk_match(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on:
         // A temporary that no arm takes over lasts to the end of the `match`.
         if !place && !for_loop && w.leaves(arm.pat) { p.give_up(on, "a temporary with drop work") }
         let pat = arm.pat.clone()
-        w.declare_pat(mut b, mut p, mut pat, bloodclaat.thir.NONE, arm.body, true)
+        // The iterator a `for` made of a list is no value of its own here.
+        if taken is .None { w.declare_pat(mut b, mut p, mut pat, bloodclaat.thir.NONE, arm.body, true) }
         b.arms[i].pat = pat
         p.close(b, arm.body)
         w.scope_temporaries(mut b, mut p, arm.body)
         w.walk(mut b, mut p, arm.guard, true)
+        // The `break` of a `for` that ran out leaves nothing behind.
+        p.ran_out = for_loop && arm.pat.kind is .Variant { index: 0, .. }
         w.walk(mut b, mut p, arm.body, true)
+        p.ran_out = false
         let drops = w.leave(mut b, mut p, p.scopes.len() - 1)
         w.after(mut b, mut p, arm.body, drops)
         let _ = p.scopes.pop() ?? Scope { locals: [], loop_of: 0, exits: [] }
@@ -1054,8 +1074,26 @@ priv fn World.name_item(w: World, mut p: Pass, mut pat: bloodclaat.thir.Pat) -> 
     true
 }
 
+/// The list that the `for` whose source is `on` takes, where its items have drop work.
+priv fn World.items_taken(w: World, b: bloodclaat.thir.Body, on: u64) -> Option<u64> {
+    let .Call { path, args, .. } = b.exprs[strip(b, on)].kind.clone() else { return .None }
+    if short(path) != "core::iter::traits::collect::IntoIterator::into_iter" || args.len() != 1 { return .None }
+    let ty: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+    if !(ty.kind == .Array || ty.is_std("Vec")) || !w.needs_drop(ty) { return .None }
+    .Some(args[0])
+}
+
+/// Gives up where `e` leaves, from the scope at `from` in, a `for` that took its list.
+priv fn Pass.stays(mut p: Pass, e: u64, from: u64) {
+    if p.ran_out { return }
+    for k in from..p.scopes.len() {
+        if p.scopes[k].owns { p.give_up(e, "leaving a `for` over a list it took with items still in it") }
+    }
+}
+
 /// `x?` hands `x` to the check, and only its early return leaves.
 priv fn World.walk_try(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on: u64, arms: Vec<u64>) {
+    p.stays(on, 0)
     let call = strip(b, on)
     if b.exprs[call].kind.clone() is .Call { args, .. } { w.walk(mut b, mut p, args[0], true) }
     let before = p.flow.fork()
@@ -1074,6 +1112,7 @@ priv fn World.walk_jump(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u
     let depth = p.scopes.len()
     while depth > 0 && p.scopes[depth - 1].loop_of != label { depth -= 1 }
     if depth == 0 { return p.give_up(e, "leaving a labelled block around a value with drop work") }
+    p.stays(e, if b.exprs[e].kind is .Break { .. } { depth - 1 } else { depth })
     let drops = w.leave(mut b, mut p, depth - 1)
     if b.exprs[e].kind is .Break { .. } {
         let here = p.flow.fork()
@@ -1084,6 +1123,7 @@ priv fn World.walk_jump(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u
 }
 
 priv fn World.walk_return(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, value: u64) {
+    p.stays(e, 0)
     w.walk(mut b, mut p, value, true)
     let drops = w.leave(mut b, mut p, 0)
     w.before_exit(mut b, mut p, e, value, drops)
