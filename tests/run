@@ -9,6 +9,8 @@
 # one line per crate, `ID CRATE FILE [EXTERN=ID]...`, dependencies first; the last
 # line is the crate with `run`.
 # A case must translate with no gaps and print exactly what Rust prints (optimised build).
+# A program, a single file with `fn main`, reads NAME.stdin if there is one and must also leave
+# with Rust's exit status.
 # CASES=DIR runs the cases of another directory.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -26,34 +28,45 @@ one() {
   else
     lines=("$n $n $n.rs"); src_dir=$cases
   fi
+  kind=rlib; input=/dev/null; status=0
+  if [ ! -d "$cases/$n" ] && grep -q '^fn main' "$cases/$n.rs"; then kind=bin; fi
+  [ ! -f "$cases/$n.stdin" ] || input=$here/$cases/$n.stdin
   : > "$d/list"; mkdir -p "$d/lib"
   for line in "${lines[@]}"; do
     read -r id crate file deps <<<"$line"
     src=$src_dir/$file; c=$d/$id; mkdir -p "$c"
-    flags=(--edition 2024 --crate-name "$crate" --crate-type rlib --cap-lints allow -C "metadata=$id" -L "$d/lib")
+    flags=(--edition 2024 --crate-name "$crate" --crate-type $kind --cap-lints allow -C "metadata=$id" -L "$d/lib")
     for dep in $deps; do flags+=(--extern "${dep%%=*}=$d/lib/lib${dep#*=}.rlib"); done
-    rustc "${flags[@]}" -O "$src" -o "$d/lib/lib$id.rlib" >"$d/log" 2>&1 || { no "rustc" "$d/log"; return; }
+    out=$d/lib/lib$id.rlib; [ $kind = rlib ] || out=$d/rust
+    rustc "${flags[@]}" -O "$src" -o "$out" >"$d/log" 2>&1 || { no "rustc" "$d/log"; return; }
     rustc "${flags[@]}" -Zunpretty=thir-flat "$src" -o "$c/dump.thir" >"$d/log" 2>&1 || { no "dump" "$d/log"; return; }
     rustdoc "${flags[@]}" -Zunstable-options --output-format json --document-private-items --document-hidden-items -o "$c" "$src" >"$d/log" 2>&1 || { no "rustdoc" "$d/log"; return; }
     # The list the translator takes starts with the crate asked for.
     { printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$crate" "$c/dump.thir" "$c/$crate.json" "$here" "$deps"; cat "$d/list"; } > "$d/list.new"
     mv "$d/list.new" "$d/list"
   done
-  echo "fn main() { print!(\"{}\", $crate::run()) }" > "$d/main.rs"
-  rustc --edition 2024 -O "$d/main.rs" -L "$d/lib" --extern "$crate=$d/lib/lib$id.rlib" -o "$d/rust" >"$d/log" 2>&1 || { no "rustc" "$d/log"; return; }
-  "$d/rust" > "$d/rust.txt" 2> "$d/rust.err" || { no "the Rust program failed"; return; }
+  if [ $kind = rlib ]; then
+    echo "fn main() { print!(\"{}\", $crate::run()) }" > "$d/main.rs"
+    rustc --edition 2024 -O "$d/main.rs" -L "$d/lib" --extern "$crate=$d/lib/lib$id.rlib" -o "$d/rust" >"$d/log" 2>&1 || { no "rustc" "$d/log"; return; }
+  fi
+  (cd "$d" && ./rust < "$input" > rust.txt 2> rust.err) || status=$?
+  [ $kind = bin ] || [ $status = 0 ] || { no "the Rust program failed"; return; }
   [ -s "$d/rust.txt" ] || { no "the Rust program printed nothing"; return; }
   "$tmp/bloodclaat" "$d/list" runtime/rt.blood "$d/out" >"$d/report" 2>"$d/log" || { cat "$d/log" >>"$d/report"; no "not fully translated" "$d/report"; return; }
-  sed -i '/^pub fn main() {}/d' "$d/out/main.blood"
-  printf 'pub fn main() fails { std.sys.IoError } { provide { std.sys.Host, std.os.Libc, std.Unsafe, %s.rt.Mem } { std.sys.Stdio.write_out(%s.run())? } }\n' "$crate" "$crate" >> "$d/out/main.blood"
+  if [ $kind = rlib ]; then
+    sed -i '/^pub fn main() {}/d' "$d/out/main.blood"
+    printf 'pub fn main() fails { std.sys.IoError } { provide { std.sys.Host, std.os.Libc, std.Unsafe, %s.rt.Mem } { std.sys.Stdio.write_out(%s.run())? } }\n' "$crate" "$crate" >> "$d/out/main.blood"
+  fi
   (cd "$d/out" && blood build -o "$d/blood") >"$d/log" 2>&1 || { no "Blood rejects the translation" "$d/log"; return; }
-  timeout 60 "$d/blood" > "$d/blood.txt" 2>"$d/blood.err" || { no "the Blood program failed ($?)" "$d/blood.err"; return; }
-  diff "$d/rust.err" "$d/blood.err" > "$d/diff" || { no "different stderr (< Rust, > Blood)" "$d/diff"; return; }
+  got=0; (cd "$d" && timeout 60 ./blood < "$input" > blood.txt 2> blood.err) || got=$?
+  [ $got = $status ] || { no "exit status $got, Rust's $status" "$d/blood.err"; return; }
+  # A panic's message names a thread and a place, so only its status is compared.
+  [ $status = 101 ] || diff "$d/rust.err" "$d/blood.err" > "$d/diff" || { no "different stderr (< Rust, > Blood)" "$d/diff"; return; }
   diff "$d/rust.txt" "$d/blood.txt" > "$d/diff" || { no "different answers (< Rust, > Blood)" "$d/diff"; return; }
   echo "ok   $n"
 }
 export -f one
-(cd "$here" && ls "${CASES:-tests/cases}") | sed 's/\.rs$//' | { grep -E "${1:-.}" || true; } > "$tmp/names"
+(cd "$here" && ls "${CASES:-tests/cases}") | sed '/\.stdin$/d; s/\.rs$//' | { grep -E "${1:-.}" || true; } > "$tmp/names"
 [ -s "$tmp/names" ] || { echo "tests/run: no case matches ${1:-.}" >&2; exit 2; }
 xargs -P "${JOBS:-4}" -I{} bash -c 'one {} || true' < "$tmp/names" | tee "$tmp/results"
 good=$(grep -c '^ok ' "$tmp/results" || true); all=$(wc -l < "$tmp/names")
