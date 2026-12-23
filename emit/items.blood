@@ -24,11 +24,13 @@ pub struct Output {
     uses: Set<str>
     /// Each module's place in `krate.modules`, with its items.
     pieces: Vec<(u64, Vec<Piece>)>
+    /// The C and assembly the translated functions ask for.
+    machine: Machine
 }
 
 /// `runtime` is the text of the package's `rt` namespace, whose helpers declare their own `needs`.
 pub fn Output.new(runtime: str) -> Output {
-    let out = Output { files: [], helpers: "", problems: [], effects: Map.new(), done: 0, total: 0, uses: Set.new(), pieces: [] }
+    let out = Output { files: [], helpers: "", problems: [], effects: Map.new(), done: 0, total: 0, uses: Set.new(), pieces: [], machine: Machine.new() }
     declared(runtime, mut out.effects)
     out
 }
@@ -244,7 +246,10 @@ fn World.fn_piece(w: World, f: bloodclaat.krate.FnDef, path: str, move b: bloodc
     for u in c.uses.items_view() { uses.insert(u.clone()) }
     let docs = doc_lines(f.docs)
     let wrap = if c.wraps { "@overflow(wrap)\n" } else { "" }
-    if c.problems.len() == 0 { out.done += 1 } else {
+    if c.problems.len() == 0 {
+        out.done += 1
+        out.machine.add(std.mem.replace(mut c.machine, Machine.new()))
+    } else {
         body = "// Not translated: ${c.problems[0].what} (${c.problems[0].file}:${c.problems[0].line})\n${c.rt(w, "panic")}(\"$name is not translated\")\n"
         c.lifted_text = []
         c.effect = Effect.new()
@@ -296,6 +301,7 @@ priv fn World.const_piece(w: World, k: bloodclaat.krate.ConstDef, path: str, mut
     out.total += 1
     for u in c.uses.items_view() { uses.insert(u.clone()) }
     for p in c.problems { out.problems.push(p.clone()) }
+    if c.machine.ops.len() > 0 { let _ = c.problem("constant that calls C") }
     if c.problems.len() > 0 || v.pre.len() > 0 {
         piece.text = "// Not translated: $name\n"
         return piece
@@ -382,6 +388,7 @@ pub fn World.emit_crate(w: World, from: u64, to: u64, root: str, mut out: Output
             for j in 0..all.len() {
                 let i = all[j]
                 if w.trait_at(w.krate.fns[i].of_trait).is_some() { continue }
+                if w.krate.fns[i].foreign { continue }
                 if w.fn_body.lookup(i) is .Some(body) { list.push(w.fn_piece(w.krate.fns[i], body, w.body(body), mut out, mut uses)) } else { missing(mut out, w.krate.fns[i].name, w.krate.fns[i].at) }
             }
         }
@@ -403,6 +410,15 @@ pub fn World.emit_crate(w: World, from: u64, to: u64, root: str, mut out: Output
 pub fn World.finish(w: World, mut out: Output, runtime: str) {
     let name: view str = w.krate.name
     let needs = close(out.effects)
+    let callbacks = ""
+    let exported: Set<u64> = Set.new()
+    for i in out.machine.exports.clone() {
+        if !exported.insert(i) { continue }
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        let key = "${f.module}::${w.fn_name(f)}"
+        w.export(i, needs.lookup(key.clone()) ?? Set.new(), mut out.machine, mut callbacks)
+        out.uses.insert(key)
+    }
     for f in w.krate.fns {
         if (f.of_trait == "std::Default" || w.trait_at(f.of_trait).is_some()) && needs.lookup("${f.module}::${w.fn_name(f)}") is .Some(set) && set.len() > 0 {
             out.problems.push(Problem { what: "effects in a trait method, which Blood keeps pure", file: f.at.file.clone(), line: f.at.line, item: w.fn_name(f) })
@@ -433,15 +449,21 @@ pub fn World.finish(w: World, mut out: Output, runtime: str) {
     out.done += w.natives.len()
     let c = w.native_c(out.uses)
     if c.len() > 0 { out.files.push(File { path: STATICS_C, text: c }) }
-    out.files.push(File { path: "package.blood", text: w.manifest(out.files) })
+    for f in w.machine_files(out.machine, callbacks) { out.files.push(File { path: f.path.clone(), text: f.text.clone() }) }
+    out.files.push(File { path: "package.blood", text: w.manifest(out.files, out.machine.libs) })
 }
 
 /// `package.blood`, which builds the runtime's C and whatever C and assembly the files hold.
-priv fn World.manifest(w: World, files: Vec<File>) -> str {
+priv fn World.manifest(w: World, files: Vec<File>, libs: Vec<str>) -> str {
     let sources: Vec<str> = ["\"memory.c\""]
     for f in files { if f.path.ends_with(".c") || f.path.ends_with(".S") { sources.push("\"${f.path}\"") } }
     let name: view str = w.krate.name
-    "Package {\n    name: \"$name\"\n    version: \"0.1.0\"\n    entry: \"$name.main\"\n    ffi: .Some { value: Ffi { symbols: [\"bc_*\"], common: Link { c_sources: [${std.text.join(sources, ", ")}] } } }\n}\n"
+    let link = "c_sources: [${std.text.join(sources, ", ")}]"
+    let named: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for l in libs { if seen.insert(l.clone()) { named.push("\"$l\"") } }
+    if named.len() > 0 { link.push(", libs: [${std.text.join(named, ", ")}]") }
+    "Package {\n    name: \"$name\"\n    version: \"0.1.0\"\n    entry: \"$name.main\"\n    ffi: .Some { value: Ffi { symbols: [\"bc_*\", \"@indirect\"], common: Link { $link } } }\n}\n"
 }
 
 /// Whether constant `i` is a static or thread-local that is no `const`: held in C, or not translated.

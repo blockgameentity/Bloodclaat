@@ -1,0 +1,256 @@
+/// The C boundary: `extern` blocks, C-ABI functions and function pointers.
+///
+/// A C function pointer is its address as a `u64`. Every call that leaves Blood goes
+/// through a C shim, so the C compiler handles calling conventions and variadics.
+namespace bloodclaat.emit
+
+/// A type at the boundary, as Blood and as C spell it.
+pub struct Crossing {
+    pub blood: str
+    pub c: str
+}
+
+pub fn crossing(t: bloodclaat.thir.Ty) -> Option<Crossing> {
+    if t.kind == .FnPtr && t.name.len() > 0 { return .Some(Crossing { blood: "u64", c: "uint64_t" }) }
+    if t.is_unit() || t.kind == .Never { return .Some(Crossing { blood: "", c: "void" }) }
+    if t.kind != .Prim { return .None }
+    let (blood, c) = match t.name {
+        "bool" => ("bool", "bool"),
+        "u8" => ("u8", "uint8_t"),
+        "u16" => ("u16", "uint16_t"),
+        "u32" | "char" => ("u32", "uint32_t"),
+        "u64" | "usize" => ("u64", "uint64_t"),
+        "i8" => ("i8", "int8_t"),
+        "i16" => ("i16", "int16_t"),
+        "i32" => ("i32", "int32_t"),
+        "i64" | "isize" => ("i64", "int64_t"),
+        "f32" => ("f32", "float"),
+        "f64" => ("f64", "double"),
+        _ => return .None,
+    }
+    .Some(Crossing { blood: blood.clone(), c: c.clone() })
+}
+
+/// The C attribute for an ABI on x86-64 Linux, or `?` for one with no C spelling.
+pub fn abi_attribute(abi: str) -> str {
+    match abi {
+        "C" | "System" | "SysV64" | "Cdecl" => "",
+        "Win64" | "EfiApi" => "__attribute__((ms_abi)) ",
+        _ => "?",
+    }
+}
+
+/// A foreign function's body path carries the `extern` block it sits in.
+pub fn World.foreign(w: World, path: str) -> Option<u64> {
+    let at = path.find("::{extern#") ?? return .None
+    let end = path.find_from("}", at) ?? return .None
+    w.foreign_at.lookup("${path[..at]}${path[end + 1..]}")
+}
+
+/// The linker name of the function an `extern` block declares.
+pub fn World.linker_name(w: World, i: u64) -> str {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if f.symbol.len() > 0 { f.symbol.clone() } else { f.name.clone() }
+}
+
+/// The signature of a call: the shim's Blood parameters, its C ones, and both ways of naming the result.
+struct Signature {
+    params: Vec<str>
+    decl: Vec<str>
+    names: Vec<str>
+    ret: Crossing
+}
+
+priv fn World.c_signature(w: World, mut c: Cx, types: Vec<bloodclaat.thir.Ty>, ret: bloodclaat.thir.Ty) -> Option<Signature> {
+    let _ = w
+    let out = Signature { params: [], decl: [], names: [], ret: Crossing { blood: "", c: "void" } }
+    for i in 0..types.len() {
+        let .Some(x) = crossing(types[i]) else {
+            let _ = c.problem("${describe(types[i])} passed to C")
+            return .None
+        }
+        out.params.push("a$i: ${x.blood}")
+        out.decl.push("${x.c} a$i")
+        out.names.push("a$i")
+    }
+    let .Some(r) = crossing(ret) else {
+        let _ = c.problem("${describe(ret)} returned by C")
+        return .None
+    }
+    out.ret = r
+    .Some(out)
+}
+
+priv fn describe(t: bloodclaat.thir.Ty) -> str {
+    if t.kind == .Ptr || t.kind == .Ref || t.kind == .RefMut { return "pointer" }
+    if t.name.len() > 0 { t.name.clone() } else { "value" }
+}
+
+priv fn c_types(types: Vec<str>) -> str {
+    if types.len() == 0 { return "void" }
+    std.text.join(types, ", ")
+}
+
+/// The C types of a signature's parameters, without their names.
+priv fn bare(decl: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in decl { out.push(d[..d.rfind(" ") ?? d.len()].clone()) }
+    out
+}
+
+priv fn mangle(params: Vec<str>) -> str {
+    let out = ""
+    for p in params { out.push("_${p[(p.find(": ") ?? 0) + 2..]}") }
+    out
+}
+
+/// A call to a function an `extern` block declares.
+pub fn World.call_foreign(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64, args: Vec<u64>) -> Out {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    let attr = abi_attribute(f.abi)
+    if attr == "?" { return c.problem("call with the ${f.abi} ABI") }
+    let types: Vec<bloodclaat.thir.Ty> = []
+    for n in 0..args.len() { types.push(if n < f.params.len() { f.params[n].clone() } else { b.exprs[args[n]].ty.clone() }) }
+    let .Some(sig) = w.c_signature(mut c, types, f.output) else { return atom("UNSUPPORTED") }
+    // Named for the types too: two declarations of one symbol may differ, and a variadic one does at each call.
+    let shim = w.shim_name("c_${f.name}${mangle(sig.params)}_to_${if sig.ret.blood.len() > 0 { sig.ret.blood } else { "unit" }}")
+    let formal = bare(sig.decl)
+    if f.variadic {
+        formal.truncate(f.params.len())
+        formal.push("...")
+    }
+    let symbol = w.linker_name(i)
+    let back = if sig.ret.blood.len() > 0 { "return " } else { "" }
+    // A local label keeps the declaration from clashing with a header's.
+    let code = "${attr}extern ${sig.ret.c} ${shim}_to(${c_types(formal)}) __asm__(\"$symbol\");\n${sig.ret.c} $shim(${c_types(sig.decl)}) { ${back}${shim}_to(${std.text.join(sig.names, ", ")}); }\n"
+    for l in f.libs { c.machine.libs.push(l.clone()) }
+    let call = w.shim(mut c, shim, sig.params, sig.ret.blood, code)
+    atom("$call(${w.passed(b, mut c, args)})")
+}
+
+priv fn World.passed(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> str {
+    let parts: Vec<str> = []
+    for a in args { parts.push(w.expr(b, mut c, a, true).flat()) }
+    std.text.join(parts, ", ")
+}
+
+/// A call through a C function pointer.
+pub fn World.call_pointer(w: World, b: bloodclaat.thir.Body, mut c: Cx, fun: u64, args: Vec<u64>) -> Out {
+    let ty: view bloodclaat.thir.Ty = b.exprs[fun].ty
+    if ty.kind != .FnPtr || ty.name.len() == 0 { return c.problem("call through a function pointer") }
+    let attr = abi_attribute(ty.name)
+    if attr == "?" { return c.problem("call with the ${ty.name} ABI") }
+    let types: Vec<bloodclaat.thir.Ty> = []
+    for n in 0..ty.args.len() - 1 { types.push(ty.args[n].clone()) }
+    for n in types.len()..args.len() { types.push(b.exprs[args[n]].ty.clone()) }
+    let .Some(sig) = w.c_signature(mut c, types, ty.args[ty.args.len() - 1]) else { return atom("UNSUPPORTED") }
+    let formal = bare(sig.decl)
+    let variadic = args.len() >= ty.args.len()
+    if variadic {
+        formal.truncate(ty.args.len() - 1)
+        formal.push("...")
+    }
+    let shim = w.shim_name("p_${ty.name}${mangle(sig.params)}_to_${if sig.ret.blood.len() > 0 { sig.ret.blood } else { "unit" }}${if variadic { "_var${ty.args.len() - 1}" } else { "" }}")
+    let params: Vec<str> = ["f: u64"]
+    for p in sig.params { params.push(p.clone()) }
+    let decl: Vec<str> = ["uint64_t f"]
+    for d in sig.decl { decl.push(d.clone()) }
+    let back = if sig.ret.blood.len() > 0 { "return " } else { "" }
+    let code = "${sig.ret.c} $shim(${std.text.join(decl, ", ")}) { $back((${sig.ret.c} (${attr}*)(${c_types(formal)}))f)(${std.text.join(sig.names, ", ")}); }\n"
+    let call = w.shim(mut c, shim, params, sig.ret.blood, code)
+    let pointer = w.expr(b, mut c, fun, true).flat()
+    let rest = w.passed(b, mut c, args)
+    atom("$call($pointer${if rest.len() > 0 { ", $rest" } else { "" }})")
+}
+
+/// The symbol C knows the crate's own function `i` by.
+priv fn World.c_symbol(w: World, i: u64) -> str {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if f.symbol.len() > 0 { f.symbol.clone() } else { w.shim_name("fn$i") }
+}
+
+/// A function used as a C function pointer.
+pub fn World.reify(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Out {
+    let item: view bloodclaat.thir.Ty = b.exprs[of].ty
+    if item.kind != .FnDef { return c.problem("function used as a value") }
+    let symbol = ""
+    let shim = ""
+    // Blood drops a callback nothing names, so taking the address passes it to the shim.
+    let root = ""
+    if w.foreign(item.name) is .Some(i) {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        symbol = w.linker_name(i)
+        shim = w.shim_name("addr_c_${f.name}")
+        for l in f.libs { c.machine.libs.push(l.clone()) }
+    } else {
+        let .Some(i) = w.fn_at.lookup(item.name) else { return c.problem("function used as a value") }
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if f.abi.len() == 0 { return c.problem("function used as a value") }
+        if w.export_of(i).len() == 0 { return c.problem("C function pointer to ${f.name}") }
+        c.machine.exports.push(i)
+        symbol = w.c_symbol(i)
+        shim = w.shim_name("addr_fn$i")
+        root = w.callback(mut c, i)
+    }
+    // A label of its own keeps this declaration from clashing with the function's real one.
+    let params: Vec<str> = []
+    let unused = "void"
+    if root.len() > 0 {
+        params.push("keep: ${w.callback_type(w.fn_at.lookup(item.name) ?? 0)}")
+        unused = "void *keep"
+    }
+    // A label of its own keeps this declaration from clashing with the function's real one.
+    let code = "extern void ${shim}_to(void) __asm__(\"$symbol\");\nuint64_t $shim($unused) { return (uint64_t)&${shim}_to; }\n"
+    atom("${w.shim(mut c, shim, params, "u64", code)}($root)")
+}
+
+/// The Blood function behind the C definition of function `i`, as a C function value.
+priv fn World.callback(w: World, mut c: Cx, i: u64) -> str {
+    let name = w.shim_name("ref_fn$i")
+    c.machine.ops.push("@c_symbol(\"${w.shim_name("back_fn$i")}\")\nfn $name() -> ${w.callback_type(i)}\n")
+    "${w.service()}.$name()"
+}
+
+priv fn World.callback_type(w: World, i: u64) -> str {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    let params: Vec<str> = []
+    for p in f.params { if crossing(p) is .Some(x) { params.push(x.blood.clone()) } }
+    let ret = if crossing(f.output) is .Some(r) && r.blood.len() > 0 { " -> ${r.blood}" } else { "" }
+    "std.ffi.CFn<fn(${std.text.join(params, ", ")})$ret>"
+}
+
+/// The C definition and the Blood callback that let C call function `i`; empty when its types cannot cross.
+pub fn World.export_of(w: World, i: u64) -> str {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if abi_attribute(f.abi) == "?" || f.generics.len() > 0 || f.variadic || f.owner.len() > 0 { return "" }
+    for p in f.params { if crossing(p) is .None { return "" } }
+    if crossing(f.output) is .None { return "" }
+    w.c_symbol(i)
+}
+
+/// What `export_of` promised: the C function, and in `callbacks` the Blood function behind it.
+pub fn World.export(w: World, i: u64, needs: Set<str>, mut machine: Machine, mut callbacks: str) {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    let symbol = w.export_of(i)
+    if symbol.len() == 0 { return }
+    let blood = w.shim_name("back_fn$i")
+    let params: Vec<str> = []
+    let types: Vec<str> = []
+    let decl: Vec<str> = []
+    let names: Vec<str> = []
+    for n in 0..f.params.len() {
+        let .Some(x) = crossing(f.params[n]) else { return }
+        params.push("a$n: ${x.blood}")
+        types.push(x.c.clone())
+        decl.push("${x.c} a$n")
+        names.push("a$n")
+    }
+    let .Some(r) = crossing(f.output) else { return }
+    let call = "${dotted(f.module)}.${w.fn_name(f)}(${std.text.join(names, ", ")})"
+    let provided: Vec<str> = []
+    for e in needs.items_view() { provided.push(e.clone()) }
+    let body = if provided.len() > 0 { "provide { ${std.text.join(provided, ", ")} } {\n$call\n}\n" } else { "$call\n" }
+    callbacks.push("\n@c_fn(\"$blood\")\npub fn $blood(${std.text.join(params, ", ")})${if r.blood.len() > 0 { " -> ${r.blood}" } else { "" }} {\n$body}\n")
+    let back = if r.blood.len() > 0 { "return " } else { "" }
+    machine.c.push("extern ${r.c} $blood(${c_types(types)});\n${abi_attribute(f.abi)}${r.c} $symbol(${c_types(decl)}) { $back$blood(${std.text.join(names, ", ")}); }\n")
+}

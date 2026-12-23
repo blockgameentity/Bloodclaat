@@ -109,6 +109,14 @@ pub struct FnDef {
     /// Each parameter's name, `_` for a pattern.
     pub param_names: Vec<str>
     pub output: bloodclaat.thir.Ty
+    /// The C ABI by its rustdoc name; empty for Rust's own.
+    pub abi: str
+    /// Declared in an `extern` block.
+    pub foreign: bool
+    /// The linker name, when `no_mangle`, `export_name` or `link_name` fixes one.
+    pub symbol: str
+    pub variadic: bool
+    pub libs: Vec<str>
     pub at: Where
 }
 
@@ -479,8 +487,10 @@ priv fn read_fn(it: std.json.Value, f: std.json.Value, module: str, owner: str, 
     let params: Vec<bloodclaat.thir.Ty> = []
     let has_self = false
     let param_names: Vec<str> = []
+    let variadic = false
     let output = bloodclaat.thir.Ty { kind: .Tuple }
     if f.get_view("sig") is .Some(sig) {
+        variadic = sig.get_view("is_c_variadic") is .Some(v) && v.as_bool() is .Some(true)
         if sig.get_view("inputs") is .Some(ins) {
             for i in 0..ins.len() {
                 let .Some(pair) = ins.at_view(i) else { continue }
@@ -493,6 +503,10 @@ priv fn read_fn(it: std.json.Value, f: std.json.Value, module: str, owner: str, 
         }
         if sig.get_view("output") is .Some(o) && !o.is_null() { output = ty_of(o, x) }
     }
+    let name = text(it, "name")
+    let abi = if f.get_view("header") is .Some(h) { abi_of(h) } else { "" }
+    let foreign = f.get_view("has_body") is .Some(body) && body.as_bool() is .Some(false) && owner.len() == 0
+    let (symbol, libs) = linkage(it, name)
     let outer = generics.len()
     for g in read_generics(f, x) { generics.push(g.clone()) }
     read_closures(mut generics, outer, mut params, output)
@@ -504,9 +518,53 @@ priv fn read_fn(it: std.json.Value, f: std.json.Value, module: str, owner: str, 
         }
     }
     FnDef {
-        module: module.clone(), owner: owner.clone(), of_trait: of_trait.clone(), trait_args, name: text(it, "name"), docs: text(it, "docs"),
-        public: is_public(it) || of_trait.len() > 0, generics, outer, unread_generics: false, has_self, params, param_names, output, at: where_of(it),
+        module: module.clone(), owner: owner.clone(), of_trait: of_trait.clone(), trait_args, name: name.clone(), docs: text(it, "docs"),
+        public: is_public(it) || of_trait.len() > 0, generics, outer, unread_generics: false, has_self, params, param_names, output, abi, foreign, symbol, variadic, libs, at: where_of(it),
     }
+}
+
+/// A header's ABI: `"Rust"`, or an object keyed by the ABI's name.
+priv fn abi_of(header: std.json.Value) -> str {
+    let .Some(abi) = header.get_view("abi") else { return "" }
+    if abi is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            if key != "Other" { return key }
+            if abi.get_view(key) is .Some(v) && v.as_str() is .Some(s) { return s.replace("\"", "") }
+        }
+    }
+    ""
+}
+
+/// The fixed symbol and the libraries an item's attributes name.
+priv fn linkage(it: std.json.Value, name: str) -> (str, Vec<str>) {
+    let symbol = ""
+    let libs: Vec<str> = []
+    let .Some(attrs) = it.get_view("attrs") else { return (symbol, libs) }
+    for i in 0..attrs.len() {
+        let .Some(a) = attrs.at_view(i) else { continue }
+        if a.as_str() is .Some(s) && s == "no_mangle" { symbol = name.clone() }
+        if a.get_view("export_name") is .Some(n) && n.as_str() is .Some(s) { symbol = s.clone() }
+        let other = text(a, "other")
+        if other.starts_with("#[attr = LinkName") { symbol = first_name(other, 0) }
+        if other.starts_with("#[attr = Link(") {
+            let at: u64 = 0
+            loop {
+                let n = other.find_from("name: \"", at) ?? other.len()
+                if n == other.len() { break }
+                libs.push(first_name(other, n))
+                at = n + 7
+            }
+        }
+    }
+    (symbol, libs)
+}
+
+/// The text inside the first `name: "..."` at or after `from`.
+priv fn first_name(s: str, from: u64) -> str {
+    let at = s.find_from("name: \"", from) ?? return ""
+    let end = s.find_from("\"", at + 7) ?? return ""
+    s[at + 7..end].clone()
 }
 
 priv fn ty_under(v: std.json.Value, key: str, x: Index) -> bloodclaat.thir.Ty {
@@ -518,6 +576,7 @@ priv fn ty_under(v: std.json.Value, key: str, x: Index) -> bloodclaat.thir.Ty {
 priv fn named(v: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
     let id = num(v, "id")
     let path = x.paths.lookup(id) ?? text(v, "path")
+    if c_alias(path) is .Some(name) { return bloodclaat.thir.Ty.prim(name) }
     let args: Vec<bloodclaat.thir.Ty> = []
     if v.get_view("args") is .Some(a) {
         if a.get_view("angle_bracketed") is .Some(b) {
@@ -542,6 +601,25 @@ priv fn named(v: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
     if x.aliases.get_view(id) is .Some(a) { return substitute(a.ty, a.params, args) }
     if path == "std::Box" && args.len() > 0 { return bloodclaat.thir.unboxed(args[0].clone()) }
     bloodclaat.thir.Ty { kind: .Adt, name: path, args }
+}
+
+/// `std::ffi::c_int` and its kin, as x86-64 Linux defines them.
+priv fn c_alias(path: str) -> Option<str> {
+    let name = path.strip_prefix("std::c_") ?? return .None
+    let rust: str = match name {
+        "char" | "schar" => "i8",
+        "uchar" => "u8",
+        "short" => "i16",
+        "ushort" => "u16",
+        "int" => "i32",
+        "uint" => "u32",
+        "long" | "longlong" => "i64",
+        "ulong" | "ulonglong" => "u64",
+        "float" => "f32",
+        "double" => "f64",
+        _ => return .None,
+    }
+    .Some(rust)
 }
 
 pub fn ty_of(v: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
@@ -591,8 +669,8 @@ pub fn ty_of(v: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
 
 priv fn fn_pointer(f: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
     let args: Vec<bloodclaat.thir.Ty> = []
-    let abi = ""
-    if f.get_view("header") is .Some(h) && h.get_view("abi") is .Some(a) && (a.as_str() ?? "Rust") != "Rust" { abi = "extern" }
+    let abi = if f.get_view("header") is .Some(h) { abi_of(h) } else { "" }
+    if abi == "Rust" { abi = "" }
     if f.get_view("sig") is .Some(sig) {
         if sig.get_view("inputs") is .Some(ins) {
             for i in 0..ins.len() { if ins.at_view(i) is .Some(pair) && pair.at_view(1) is .Some(t) { args.push(ty_of(t, x)) } }

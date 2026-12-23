@@ -47,7 +47,11 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `std::alloc` | C `malloc` through `rt.Mem` (`memory.c`), which the program's entry point provides |
 | `as_ptr` on a slice or `Vec` | not translated: Blood frees a list at its last use, so the pointer could outlive it |
 | `size_of`, `align_of` | the number Rust gives, only where `repr` or the language fixes it |
-| `asm!`, `global_asm!`, `extern "win64"` | generated `.S` and C files next to the package |
+| `asm!`, `global_asm!`, naked functions | generated `.S` next to the package |
+| `extern` blocks, C-ABI calls, variadics | a generated C shim per callee, declared in the `bc_native` service |
+| C function pointer | its address, `u64`; calls through it go to a C shim |
+| C function pointer to a Rust function | C definition in front of an `@c_fn`, which Blood keeps only while something names it |
+| `std::ffi::c_int` and kin | the x86-64 Linux integer |
 | immutable `static` | `const` |
 | `static mut` and atomic statics of integers and `bool`, arrays of them, `thread_local!` `Cell`s | C storage in `statics.c`, reached through one `extern service Statics`, so their users declare `needs`; initial values are worked out in the translator; values cross, references do not |
 | C and assembly files | every `.c` and `.S` file in the output is built by `package.blood`; C symbols start with `bc_` |
