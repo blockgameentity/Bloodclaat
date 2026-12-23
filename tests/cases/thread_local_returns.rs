@@ -6,6 +6,7 @@ thread_local! {
     static IN_FENCE: Cell<bool> = const { Cell::new(false) };
     static NAMES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     static BASE: (u32, u32) = (3, 4);
+    static LAST: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
 }
 
 fn slot(next: u16) -> u16 {
@@ -28,6 +29,12 @@ fn name(n: u32) -> usize {
     })
 }
 
+fn seen(n: u32) -> (bool, u32) {
+    let same = LAST.with(|l| l.get() == (n, 1));
+    LAST.with(|l| l.set((n, 1)));
+    (same, LAST.with(|l| l.get().0))
+}
+
 fn base(n: u32) -> u32 {
     BASE.with(|b| {
         if n > b.0 {
@@ -43,5 +50,6 @@ pub fn run() -> String {
     let a = [slot(7), slot(9)];
     let b = [name(5), name(5), name(2)];
     let c = [base(1), base(10)];
-    format!("{before} {after} {a:?} {b:?} {c:?}")
+    let d = [seen(4), seen(4), seen(6)];
+    format!("{before} {after} {a:?} {b:?} {c:?} {d:?}")
 }
