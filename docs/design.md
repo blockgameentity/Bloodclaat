@@ -163,6 +163,9 @@ by number would work, but would put every callsite behind a table and an untyped
 
 ## Shared cells
 
+A slab's part of the `Cells` service has only the operations the program calls on it, each of them the slab's lock
+around one method of `Slab<T>` in the runtime: there are very many cell types.
+
 A value that changes while shared has one slot in the slab of its type. A handle is the slot's index, and
 Blood copies it freely: only Rust's own `clone` of an `Rc` or `Arc` counts up, and only where Rust drops an
 owner (the `Drop` rewrite) counts down. A writing guard is `rt.Lease` with the value taken out of the slot,

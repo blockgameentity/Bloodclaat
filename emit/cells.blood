@@ -286,14 +286,11 @@ pub fn World.cell_op(w: World, mut c: Cx, value: bloodclaat.thir.Ty, op: str) ->
     c.need(service)
     let text = w.cell_name(mut c, value)
     c.uses.insert("cell:$text")
-    if w.holds_interior(value, mut Set.new()) {
-        if op is "read" | "lend" | "unread" | "try_lock_read" | "peek" | "claim" | "fill" { return c.problem("reading a shared cell that holds a Cell or an atomic").s }
-
-        c.uses.insert("inplace:$text")
-    }
-    if op is "peek" | "claim" | "fill" | "store" { c.uses.insert("once:$text") }
+    // Reading copies the value, which Blood does not do to one that changes in place.
+    if op is "read" | "lend" | "unread" | "try_lock_read" | "peek" | "claim" | "fill" && w.holds_interior(value, mut Set.new()) { return c.problem("reading a shared cell that holds a Cell or an atomic").s }
+    // Only what is asked for here is written.
+    c.uses.insert("op:$text:$op")
     "$service.${symbol(text)}_$op"
-
 }
 
 /// A `bc::` call of the pass above.
@@ -434,11 +431,6 @@ priv fn World.used_cells(w: World, uses: Set<str>) -> Vec<str> {
 /// Whether the program needs the `Cells` service.
 pub fn World.uses_cells(w: World, uses: Set<str>) -> bool { w.used_cells(uses).len() > 0 }
 
-/// A layer function's body: `body` run on the slab `held` of type `of`.
-priv fn lock_slab(held: str, of: str, result: str, body: str) -> str {
-    "std.sync.Shared.with_mutex<$of, $result>($held, |mut slab: $of| -> $result {\n$body\n})\n"
-}
-
 /// The `Cells` service and the layer behind it, empty when the program shares nothing.
 pub fn World.cell_service(w: World, uses: Set<str>) -> str {
     let decls = ""
@@ -449,61 +441,61 @@ pub fn World.cell_service(w: World, uses: Set<str>) -> str {
         let s = symbol(t)
         let held = "held_$s"
         fields.push("let $held: std.sync.Shared<std.sync.Mutex<$rt.Slab<$t>>> = std.sync.Shared.new_mutex<$rt.Slab<$t>>($rt.Slab.empty<$t>());\n")
-        for (op, head, result, body, given) in slab_ops(rt, t) {
-            // Reading copies the value, which Blood does not do to one that changes in place.
-            if op is "read" | "lend" | "unread" | "try_lock_read" && uses.contains("inplace:$t") { continue }
-            if op.starts_with("cv_") && !t.ends_with("Waiters") { continue }
-            if op is "peek" | "claim" | "fill" | "store" &&
- (!uses.contains("once:$t") || uses.contains("inplace:$t") && op != "store") { continue }
-
+        for (op, head, result, args) in slab_ops(rt, t) {
+            if !uses.contains("op:$t:$op") { continue }
             decls.push("fn ${s}_$op($head) -> $result\n")
-            ops.push("fn ${s}_$op($head) -> $result {\n$given${lock_slab(held, "$rt.Slab<$t>", result, body)}}\n")
+            // A value to move in goes into an `Option`, which the closure may take from.
+            let given = ""
+            let passed = args.clone()
+            for (name, held_as) in [("v", t.clone()), ("g", "$rt.Lease<$t>")] {
+                if !head.contains("move $name: ") { continue }
+                given = "let given: Option<$held_as> = .Some($name)\n"
+                passed = bloodclaat.layout.swap(passed, "move $name", "mut given")
+            }
+            let slab = "$rt.Slab<$t>"
+            ops.push("fn ${s}_$op($head) -> $result {\n${given}std.sync.Shared.with_mutex<$slab, $result>($held, |mut slab: $slab| -> $result { slab.cell_$op($passed) })\n}\n")
+
         }
     }
     if decls.len() == 0 { return "" }
     "\n/// The shared values that change.\npub ${shareable(uses)}service $CELLS {\n$decls}\n\npub layer $CELLS.Store: $CELLS {\n$fields$ops}\n"
 }
 
-/// Each operation on a slab of `t`: name, parameter, result, body and what runs before the lock is taken.
-priv fn slab_ops(rt: str, t: str) -> Vec<(str, str, str, str, str)> {
+/// Each operation on a slab of `t`: name, parameters, result and what the runtime's `cell_` function of
+/// that name is handed besides the slab.
+priv fn slab_ops(rt: str, t: str) -> Vec<(str, str, str, str)> {
     let lease = "$rt.Lease<$t>"
     let handle = "$rt.Handle"
     let weak = "$rt.WeakHandle"
     [
-        // A value moves into the lock through an `Option`: a closure cannot move what it captures.
-        ("put", "move v: $t", handle.clone(), "$handle { at: slab.put(std.mem.replace(mut given, .None) ?? $rt.panic<$t>(\"put twice\")) }", "let given: Option<$t> = .Some(v)\n"),
-        ("take", "h: $handle", lease.clone(), "match slab.take(h.at) {\n.Some(value) => $lease { at: h.at, value },\n.None => $rt.panic<$lease>(\"already borrowed\"),\n}", ""),
-        ("read", "h: $handle", lease.clone(), "match slab.read(h.at) {\n.Some(value) => $lease { at: h.at, value },\n.None => $rt.panic<$lease>(\"already mutably borrowed\"),\n}", ""),
-        ("cv_enroll", "h: $handle", "u64", "slab.enroll(h.at)", ""),
-        ("cv_waiting", "h: $handle, ticket: u64", "bool", "slab.waiting(h.at, ticket)", ""),
-        ("cv_wake", "h: $handle, most: u64", "u64", "slab.wake(h.at, most)", ""),
-        ("cv_cancel", "h: $handle, ticket: u64", "bool", "slab.cancel(h.at, ticket)", ""),
-
-        ("try_lock", "h: $handle", "Option<$lease>", "match slab.take(h.at) {\n.Some(value) => .Some($lease { at: h.at, value }),\n.None => .None,\n}", ""),
-        ("try_lock_read", "h: $handle", "Option<$lease>", "match slab.read(h.at) {\n.Some(value) => .Some($lease { at: h.at, value }),\n.None => .None,\n}", ""),
-        ("back", "move g: $lease", "()", "let back = std.mem.replace(mut given, .None) ?? $rt.panic<$lease>(\"put back twice\")\nslab.slots[back.at].value = .Some(back.value)", "let given: Option<$lease> = .Some(g)\n"),
-        // As `read`, but without the copy when nothing else reads: the value is out of its slot until
-        // `unread`, so only who cannot come back for it may ask.
-        ("lend", "h: $handle", lease.clone(), "if slab.slots[h.at].readers == 0 {\nmatch slab.take(h.at) {\n.Some(value) => {\nslab.slots[h.at].readers = 1\n$lease { at: h.at, value }\n},\n.None => $rt.panic<$lease>(\"already mutably borrowed\"),\n}\n} else {\nmatch slab.read(h.at) {\n.Some(value) => $lease { at: h.at, value },\n.None => $rt.panic<$lease>(\"already mutably borrowed\"),\n}\n}", ""),
-        ("unread", "move g: $lease", "()", "let back = std.mem.replace(mut given, .None) ?? $rt.panic<$lease>(\"put back twice\")\nslab.slots[back.at].readers -= 1\nif slab.slots[back.at].value.is_none() { slab.slots[back.at].value = .Some(back.value) }", "let given: Option<$lease> = .Some(g)\n"),
-        // A cell filled once holds an `Option`, and the value that gets there first stays.
-        ("peek", "h: $handle", t.clone(), "slab.slots[h.at].value.clone() ?? .None", ""),
-        ("claim", "h: $handle", "bool", "if slab.slots[h.at].readers == 0 && slab.slots[h.at].value is .Some(.None) {\nslab.slots[h.at].readers = 1\ntrue\n} else {\nfalse\n}", ""),
-        ("fill", "h: $handle, move v: $t", t.clone(), "let next = std.mem.replace(mut given, .None) ?? .None\nif slab.slots[h.at].value is .Some(.None) { slab.slots[h.at].value = .Some(next) }\nslab.slots[h.at].value.clone() ?? .None", "let given: Option<$t> = .Some(v)\n"),
-        ("store", "h: $handle, move v: $t", "bool", "let next = std.mem.replace(mut given, .None) ?? .None\nif slab.slots[h.at].readers == 0 && slab.slots[h.at].value is .Some(.None) {\nslab.slots[h.at].value = .Some(next)\ntrue\n} else {\nfalse\n}", "let given: Option<$t> = .Some(v)\n"),
-        ("retain", "h: $handle", handle.clone(), "slab.slots[h.at].strong += 1\n$handle { at: h.at }", ""),
-        ("release", "move h: $handle", "Option<$t>", "slab.release(h.at)", ""),
-        ("count", "h: $handle", "u64", "slab.slots[h.at].strong", ""),
-        ("weak_count", "h: $handle", "u64", "slab.weak_of(h.at)", ""),
-        ("downgrade", "h: $handle", weak.clone(), "slab.slots[h.at].weak += 1\n$weak { at: h.at }", ""),
-        ("upgrade", "w: $weak", "Option<$handle>", "slab.upgrade(w.at)", ""),
-        ("count_weak", "w: $weak", "u64", "slab.strong_of(w.at)", ""),
-        ("retain_weak", "w: $weak", weak.clone(), "if w.at < slab.slots.len() { slab.slots[w.at].weak += 1 }\n$weak { at: w.at }", ""),
-        ("release_weak", "move w: $weak", "()", "slab.release_weak(w.at)", ""),
-        ("try_unwrap", "move h: $handle", "Result<$rt.Owned<$t>, $handle>", "match slab.unwrap(h.at) {\n.Some(v) => .Ok(v),\n.None => .Err($handle { at: h.at }),\n}", ""),
-        ("replace", "h: $handle, move v: $t", t.clone(), "let next = std.mem.replace(mut given, .None) ?? $rt.panic<$t>(\"replaced twice\")\nmatch slab.take(h.at) {\n.Some(old) => {\nslab.slots[h.at].value = .Some(next)\nold\n},\n.None => $rt.panic<$t>(\"already borrowed\"),\n}", "let given: Option<$t> = .Some(v)\n"),
-        // The handle is dropped either way, and another owner keeps the value.
-        ("into_inner", "move h: $handle", "Option<$rt.Owned<$t>>", "match slab.unwrap(h.at) {\n.Some(v) => .Some(v),\n.None => {\nlet _ = slab.release(h.at)\n.None\n}\n}", ""),
+        ("put", "move v: $t", handle.clone(), "move v"),
+        ("take", "h: $handle", lease.clone(), "h"),
+        ("read", "h: $handle", lease.clone(), "h"),
+        ("cv_enroll", "h: $handle", "u64", "h"),
+        ("cv_waiting", "h: $handle, ticket: u64", "bool", "h, ticket"),
+        ("cv_wake", "h: $handle, most: u64", "u64", "h, most"),
+        ("cv_cancel", "h: $handle, ticket: u64", "bool", "h, ticket"),
+        ("try_lock", "h: $handle", "Option<$lease>", "h"),
+        ("try_lock_read", "h: $handle", "Option<$lease>", "h"),
+        ("back", "move g: $lease", "()", "move g"),
+        ("lend", "h: $handle", lease.clone(), "h"),
+        ("unread", "move g: $lease", "()", "move g"),
+        ("peek", "h: $handle", t.clone(), "h"),
+        ("claim", "h: $handle", "bool", "h"),
+        ("fill", "h: $handle, move v: $t", t.clone(), "h, move v"),
+        ("store", "h: $handle, move v: $t", "bool", "h, move v"),
+        ("retain", "h: $handle", handle.clone(), "h"),
+        ("release", "move h: $handle", "Option<$t>", "move h"),
+        ("count", "h: $handle", "u64", "h"),
+        ("weak_count", "h: $handle", "u64", "h"),
+        ("downgrade", "h: $handle", weak.clone(), "h"),
+        ("upgrade", "w: $weak", "Option<$handle>", "w"),
+        ("count_weak", "w: $weak", "u64", "w"),
+        ("retain_weak", "w: $weak", weak.clone(), "w"),
+        ("release_weak", "move w: $weak", "()", "move w"),
+        ("try_unwrap", "move h: $handle", "Result<$rt.Owned<$t>, $handle>", "move h"),
+        ("replace", "h: $handle, move v: $t", t.clone(), "h, move v"),
+        ("into_inner", "move h: $handle", "Option<$rt.Owned<$t>>", "move h"),
     ]
 }
 
