@@ -153,3 +153,82 @@ pub fn within(a: bloodclaat.thir.Loc, outer: bloodclaat.thir.Loc) -> bool {
     a.file == outer.file && (a.line > outer.line || a.line == outer.line && a.col >= outer.col)
         && (a.end_line < outer.end_line || a.end_line == outer.end_line && a.end_col <= outer.end_col)
 }
+
+/// A `&mut` that a local holds, for an initialiser that says which place it points into. Nothing
+/// when it does not say, and whoever asked goes on to other ways.
+pub fn World.held_mut(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, init: u64, ty: bloodclaat.thir.Ty) -> Option<str> {
+    // Through an `unsafe` block and the reborrows around it.
+    let at = place_of(b, only(b, place_of(b, init)))
+    match b.exprs[at].kind {
+        .Call { path, args, .. } if short(path) == "core::slice::get_unchecked_mut" => w.held_element(b, mut c, id, name, args, ty, ""),
+        .Call { path, args, .. } if short(path) is "core::option::unwrap" | "core::option::expect" => {
+            let inner = strip(b, args[0])
+            let .Call { path: how, args: of, .. } = b.exprs[inner].kind else { return .None }
+            match short(how) {
+                // An element keeps its place, so the local is another name for it.
+                "core::slice::get_mut" => w.held_element(b, mut c, id, name, of, ty, "called `Option::unwrap()` on a `None` value"),
+                "core::option::as_mut" => {
+                    let panic = c.rt(w, "panic")
+                    w.held_payload(b, mut c, id, name, of[0], ty, "{ return $panic(\"called `Option::unwrap()` on a `None` value\") }")
+                }
+                _ => .None,
+            }
+        }
+        // `match x { Some(ref mut v) => v, None => return }`, a `let else` written out.
+        .Match { on, arms, .. } if arms.len() == 2 => {
+            for n in 0..2u64 {
+                let taken: view bloodclaat.thir.Arm = b.arms[arms[n]]
+                let other: view bloodclaat.thir.Arm = b.arms[arms[1 - n]]
+                if taken.guard != bloodclaat.thir.NONE || other.guard != bloodclaat.thir.NONE || !never_back(b, other.body) { continue }
+                let .Some(bound) = some_ref_mut(taken.pat) else { continue }
+                if !(b.exprs[place_of(b, taken.body)].kind is .Var { id: read } && read == bound) { continue }
+                let diverges = w.braces(b, mut c, other.body, false)
+                return w.held_payload(b, mut c, id, name, on, ty, diverges)
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// A local that holds `v.get_mut(i)` of a list, `args` being `v` and `i`: another name for the
+/// element. `missing` is what Rust panics with when there is none, if it looks.
+priv fn World.held_element(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, args: Vec<u64>, ty: bloodclaat.thir.Ty, missing: str) -> Option<str> {
+    if !is_place(b, args[0]) || !b.exprs[args[1]].ty.is_prim("usize") { return .None }
+    let pre = ""
+    let list = w.frozen(b, mut c, place_of(b, args[0]), mut pre)
+    let i = w.expr(b, mut c, args[1], true)
+    let index = c.fresh("at")
+    pre.push("${i.pre}let $index: u64 = ${i.s}\n")
+    if missing.len() > 0 { pre.push("if $index >= $list.len() { ${c.rt(w, "panic")}<()>(\"$missing\") }\n") }
+    c.alias(id, name, "$list[$index]", ty)
+    .Some(pre)
+}
+
+/// Whether the arm body `e` never comes back.
+priv fn never_back(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = strip(b, e)
+    b.exprs[at].ty.kind == .Never || b.exprs[at].kind is .Coerce { how, .. } && how.starts_with("NeverToAny")
+}
+
+/// The local `Some(ref mut v)` binds.
+priv fn some_ref_mut(p: bloodclaat.thir.Pat) -> Option<u64> {
+    if p.kind is .Deref { sub } { return some_ref_mut(sub[0]) }
+    let .Variant { path, index, subs, .. } = p.kind else { return .None }
+    if path != "std::Option" || index != 1 || subs.len() != 1 { return .None }
+    let .Bind { id, by_ref, mutable, sub, .. } = subs[0].kind else { return .None }
+    if by_ref && mutable && sub.len() == 0 { .Some(id) } else { .None }
+}
+
+/// A local that holds what the `Option` at `on` carries: a copy, stored back as the block is left.
+priv fn World.held_payload(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, on: u64, ty: bloodclaat.thir.Ty, otherwise: str) -> Option<str> {
+    let after: bloodclaat.thir.Loc = c.after.clone()
+    if !is_place(b, on) || escapes(w, b, c, on, after) { return .None }
+    let pre = ""
+    let place = w.frozen(b, mut c, place_of(b, on), mut pre)
+    if pre.len() > 0 { return .None }
+    let found = c.fresh("found")
+    let own = c.declare(id, name, ty)
+    let copy = if w.copies(ty.peel()) { found.clone() } else { "$found.clone()" }
+    .Some("let .Some($found) = $place else $otherwise\nlet $own = $copy\ndefer { $place = .Some($own) }\n")
+}

@@ -93,6 +93,21 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 
 Where this table turns out wrong, change it together with the code.
 
+## A `&mut` that is held or chosen
+
+Blood passes `mut` to a call but has no `&mut` to keep, so what is kept is the place, by the first
+of these that names it. A copy would be a silently wrong answer, so anything else is a gap.
+
+| Rust | Blood |
+|---|---|
+| `let x = &mut a.b[i]`, `v.get_mut(i).unwrap()`, `v.get_unchecked_mut(i)` | `x` is another spelling of the element; the index is worked out once |
+| `o.as_mut().unwrap()`, `match o { Some(ref mut x) => x, None => return }` | `let .Some(x) = o else ..` and `defer { o = .Some(x) }` |
+| `ref mut` into an enum variant | the arm binds copies and stores the variant back through `defer` |
+| `*(if c { &mut a } else { &mut b }) = v` | the assignment goes into each branch |
+
+A copy that is stored back is allowed only where nothing in the rest of the block or arm can see the
+place it came from, other fields of the same value aside, and no `&mut` leaves it.
+
 ## Shared cells
 
 A value that changes while shared has one slot in the slab of its type. A handle is the slot's index, and
