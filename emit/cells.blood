@@ -69,6 +69,7 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
             }
             "alloc::rcs::arc::strong_count" | "alloc::rcs::rc::strong_count" => if is_handle(on) { call(mut b, e, "count", args.clone()) },
             "alloc::rcs::arc::ptr_eq" | "alloc::rcs::rc::ptr_eq" => if is_handle(on) { call(mut b, e, "same", args.clone()) },
+            "alloc::slice::to_vec" | "alloc::borrow::to_owned" | "core::iter::traits::iterator::cloned" | "core::option::cloned" | "alloc::vec::extend_from_slice" | "alloc::vec::from_elem" | "core::slice::clone_from_slice" => if w.holds_handle(ty, mut Set.new()) || w.holds_handle(on, mut Set.new()) { call(mut b, e, "bulk_clone", args.clone()) },
             _ => if is_deref(name) && is_guard(on) { call(mut b, e, "held", args.clone()) },
         }
     }
@@ -164,7 +165,13 @@ pub fn World.cell_op(w: World, mut c: Cx, value: bloodclaat.thir.Ty, op: str) ->
 
 /// A `bc::` call of the pass above.
 pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op: str, args: Vec<u64>) -> Out {
-    if op == "deep_clone" { return c.problem("cloning a value that holds shared handles") }
+    if op == "deep_clone" {
+        let of = b.exprs[place_of(b, args[0])].ty.peel().to_owned()
+        let made = c.fresh("made")
+        let v = w.expr(b, mut c, args[0], true).flat()
+        return atom("{\nlet $made = $v.clone()\n${w.retains(mut c, of, made)}$made\n}")
+    }
+    if op == "bulk_clone" { return c.problem("copying several shared handles at once") }
     let ty = b.exprs[e].ty.clone()
     let first = w.expr(b, mut c, args[0], true)
     let pre = first.pre.clone()
@@ -239,4 +246,83 @@ priv fn slab_ops(rt: str, t: str) -> Vec<(str, str, str, str)> {
         ("release", "move h: $handle", "Option<$t>", "slab.release(h.at)"),
         ("count", "h: $handle", "u64", "slab.slots[h.at].strong"),
     ]
+}
+
+/// Whether Rust's `Clone` of `t` reaches handles this can count.
+priv fn World.cloned_by_field(w: World, i: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    d.derives.contains("std::Clone") && d.generics.len() == 0
+}
+
+/// Lines that count the handles in a copy of a `t` just made at `place`, as Rust's `Clone` does.
+pub fn World.retains(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> str {
+    if !w.holds_handle(t, mut Set.new()) { return "" }
+    if is_handle(t) { return "let _ = ${w.cell_op(mut c, t.args[0], "retain")}($place)\n" }
+    if t.kind == .Array || t.is_std("Vec") || t.is_std("VecDeque") {
+        let item = c.fresh("item")
+        return "for $item in $place {\n${w.retains(mut c, t.args[0], item)}}\n"
+    }
+    if t.is_std("HashMap") && !w.holds_handle(t.args[0], mut Set.new()) {
+        let item = c.fresh("item")
+        return "for $item in $place.values() {\n${w.retains(mut c, t.args[1], item)}}\n"
+    }
+    if t.kind == .Tuple {
+        let out = ""
+        for i in 0..t.args.len() { out.push(w.retains(mut c, t.args[i], "$place.$i")) }
+        return out
+    }
+    if t.is_std("Option") || t.is_std("Result") {
+        let heads: Vec<str> = if t.is_std("Option") { [".Some"] } else { [".Ok", ".Err"] }
+        let out = "match $place {\n"
+        for i in 0..heads.len() {
+            let held = if w.holds_handle(t.args[i], mut Set.new()) { c.fresh("held") } else { "_" }
+            out.push("${heads[i]}($held) => {\n${w.retains(mut c, t.args[i], held)}},\n")
+        }
+        if t.is_std("Option") { out.push(".None => {},\n") }
+        return "$out}\n"
+    }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !w.cloned_by_field(i) { return c.problem("cloning a ${t.name} that holds shared handles").s }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let name = "${d.name}.retain"
+    c.called(d.module, name)
+    "${w.spell(mut c, d.module, name)}($place)\n"
+}
+
+/// The function that counts the handles of a cloned value of type `i`, when its `Clone` is derived.
+pub fn World.retain_glue(w: World, i: u64, mut out: Output, mut uses: Set<str>) -> str {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if !w.cloned_by_field(i) || !w.holds_handle(bloodclaat.thir.Ty { kind: .Adt, name: d.path.clone() }, mut Set.new()) { return "" }
+    let name = "${d.name}.retain"
+    let c = Cx.new(d.module, name)
+    let body = ""
+    if !d.is_enum {
+        let v: view bloodclaat.krate.Variant = d.variants[0]
+        for n in 0..v.fields.len() { body.push(w.retains(mut c, v.fields[n].ty, "this.${field_name(v, n)}")) }
+    } else {
+        let arms = ""
+        let idle = false
+        for v in d.variants {
+            let binds: Vec<str> = []
+            let lines = ""
+            for n in 0..v.fields.len() {
+                let counted = w.holds_handle(v.fields[n].ty, mut Set.new())
+                let held = if counted { c.fresh("held") } else { "_" }
+                if counted { lines.push(w.retains(mut c, v.fields[n].ty, held)) }
+                if v.shape != .Named { binds.push(held) } else if counted { binds.push("${ident(v.fields[n].name)}: $held") }
+            }
+            if lines.len() == 0 {
+                idle = true
+                continue
+            }
+            let head = if v.shape == .Named { "{ ${std.text.join(binds, ", ")}, .. }" } else { "(${std.text.join(binds, ", ")})" }
+            arms.push(".${v.name}${if v.shape == .Named { " " } else { "" }}$head => {\n$lines},\n")
+        }
+        if arms.len() > 0 { body.push("match this {\n$arms${if idle { "_ => {},\n" } else { "" }}}\n") }
+    }
+    for u in c.uses.items_view() { uses.insert(u.clone()) }
+    for p in c.problems { out.problems.push(p.clone()) }
+    if c.problems.len() > 0 { body = "// Not translated: ${c.problems[0].what}\n${c.rt(w, "panic")}(\"cloning a ${d.name} is not translated\")\n" }
+    out.effects.insert("${d.module}::$name", c.effect.clone())
+    "\npub fn $name(this: ${d.name})${slot("${d.module}::$name")} {\n$body}\n"
 }
