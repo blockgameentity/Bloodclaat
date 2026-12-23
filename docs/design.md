@@ -113,7 +113,22 @@ Other standard bounds are left off, and a call of one of their methods is report
 `where` clauses are merged into the parameter list, those of a method on its `impl`'s parameters
 and on associated types included, `impl Trait` arguments become named parameters,
 type aliases are expanded, `PhantomData` is `()`, and a call spells its type arguments only when no
-parameter's type settles them. Const generics are not translated.
+parameter's type settles them.
+
+### Const generics
+
+Blood has none, so an item that takes them is written once for each set of values: `Name<4>` is
+`Name_4`, its methods are `Name_4.method`, and `total::<3>` is `total_3`. Type parameters stay
+parameters. A copy's bodies are the generic ones with the values put in, types included.
+
+Translating a crate only asks for copies, for the values its types and calls name. Once every crate is
+translated, the copies are made and translated in rounds, since they may ask for more, up to a limit
+past which it is a gap. A type's copy brings the standard traits it implements, which nothing calls by
+name. An item counts as translated when all its copies are; one that nothing gives values is listed
+as never used, and counts neither way.
+
+Reported: a value written as an expression in a declaration (`[u8; WIDTH]`, `Name<WIDTH>`), a crate's
+own trait implemented for such a type, and such a function passed as a value.
 
 ### Traits
 

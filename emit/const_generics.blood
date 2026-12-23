@@ -1,0 +1,333 @@
+/// Const generics, which Blood has none of: one copy of the item for each set of values.
+///
+/// A type named with values has them in its path, as `base::Name#4`, and in Blood it is `Name_4`.
+/// Translating a crate only asks for copies, among what an item uses: a `#T path` for a type, a
+/// `#F index values` for a function. They are made and translated once every crate is, and may
+/// ask for more.
+namespace bloodclaat.emit
+
+/// The place in `krate.types` of the type at `path`, or of the one it is a copy of.
+pub fn World.type_def(w: World, path: str) -> u64 {
+    if w.krate.type_at.lookup(path) is .Some(i) { return i }
+    let at = path.find("#") ?? return bloodclaat.thir.NONE
+    w.krate.type_at.lookup(path[..at]) ?? bloodclaat.thir.NONE
+}
+
+/// The place of the type that `path` is or is a copy of, as it was declared.
+priv fn World.declared(w: World, path: str) -> u64 {
+    let at = path.find("#") ?? path.len()
+    w.krate.type_at.lookup(path[..at]) ?? bloodclaat.thir.NONE
+}
+
+/// What Rust calls type `i`, which may be a copy of another.
+pub fn World.rust_name(w: World, i: u64) -> str {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let of = w.declared(d.path)
+    w.krate.types[if of == bloodclaat.thir.NONE { i } else { of }].name.clone()
+}
+
+/// What the values in `path` add to the name of the type and of its functions.
+priv fn suffix(path: str) -> str {
+    let at = path.find("#") ?? return ""
+    "_${bloodclaat.layout.swap(path[at + 1..], ",", "_")}"
+}
+
+/// The name of type `i` as `path` names it.
+pub fn World.type_name(w: World, i: u64, path: str) -> str {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.path.contains("#") { d.name.clone() } else { "${d.name}${suffix(path)}" }
+}
+
+/// Whether type `i` takes const generics, so that only its copies are written.
+pub fn World.is_const_type(w: World, i: u64) -> bool {
+    for g in w.krate.types[i].generics { if g.is_const { return true } }
+    false
+}
+
+/// Whether only copies of `f` are written: it takes const generics, or its type does.
+pub fn World.is_const_fn(w: World, f: bloodclaat.krate.FnDef) -> bool {
+    for g in f.generics { if g.is_const { return true } }
+    if f.on.kind != .Adt || f.owner.contains("#") { return false }
+    let i = w.declared(f.on.name)
+    i != bloodclaat.thir.NONE && w.is_const_type(i)
+}
+
+priv fn value(of: str) -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Const, name: of.clone() } }
+
+/// The copy of `f` for `values` of its const generics, in their order.
+priv fn World.fn_copy(w: World, f: bloodclaat.krate.FnDef, values: Vec<str>) -> Option<bloodclaat.krate.FnDef> {
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    let kept: Vec<bloodclaat.krate.Generic> = []
+    let own = ""
+    let outer = 0u64
+    let n = 0u64
+    for k in 0..f.generics.len() {
+        if !f.generics[k].is_const {
+            kept.push(f.generics[k].clone())
+            if k < f.outer { outer += 1 }
+            continue
+        }
+        if n >= values.len() { return .None }
+        with.insert(f.generics[k].name.clone(), value(values[n]))
+        if k >= f.outer { own.push("_${values[n]}") }
+        n += 1
+    }
+    let copy = f.clone()
+    copy.generics = kept
+    copy.outer = outer
+    for i in 0..copy.params.len() { copy.params[i] = substituted(copy.params[i].clone(), with) }
+    for i in 0..copy.trait_args.len() { copy.trait_args[i] = substituted(copy.trait_args[i].clone(), with) }
+    copy.output = substituted(copy.output.clone(), with)
+    copy.on = substituted(copy.on.clone(), with)
+    copy.name = "${f.name}$own"
+    let of = if copy.on.kind == .Adt { w.declared(copy.on.name) } else { bloodclaat.thir.NONE }
+    if of != bloodclaat.thir.NONE && w.is_const_type(of) {
+        // A value that is not worked out names no type.
+        if !copy.on.name.contains("#") { return .None }
+        copy.owner = copy.on.name.clone()
+    }
+    .Some(copy)
+}
+
+/// A call of function `i`, of which only copies are written: of the one its arguments name.
+pub fn World.call_copy(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Out {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    let values: Vec<str> = []
+    let kept: Vec<bloodclaat.thir.Ty> = []
+    for k in 0..targs.len() {
+        if k >= f.generics.len() || !f.generics[k].is_const {
+            kept.push(targs[k].clone())
+            continue
+        }
+        if targs[k].kind != .Const || !bloodclaat.thir.is_literal(targs[k].name) { return c.problem("const generic value that is not known") }
+        values.push(targs[k].name.clone())
+    }
+    let copy = w.fn_copy(f, values) ?? return c.problem("const generic value that is not known")
+    c.uses.insert("#F $i ${std.text.join(values, ",")}")
+    w.call_def(b, mut c, copy, kept, args)
+}
+
+/// An item made for one set of values.
+struct OneCopy {
+    /// The item it is a copy of: `T index` or `F index`.
+    of: str
+    module: u64
+    job: Work
+    with: Map<str, bloodclaat.thir.Ty>
+}
+
+priv fn values_in(list: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for one in list.split(",") { all.push("$one") }
+    all
+}
+
+/// The values that the const generics of `f` take for `f.on` to be the type at `path`.
+priv fn World.values_on(w: World, f: bloodclaat.krate.FnDef, path: str) -> Option<Vec<str>> {
+    let at = path.find("#") ?? return .None
+    let given: Vec<str> = values_in(path[at + 1..])
+    let with: Map<str, str> = Map.new()
+    let n = 0u64
+    let written: Vec<str> = []
+    // Rustdoc's own block: `base::Name#4` where it names values, arguments where it names parameters.
+    let named = f.on.name.find("#") ?? f.on.name.len()
+    if named < f.on.name.len() {
+        written = values_in(f.on.name[named + 1..])
+    } else {
+        for a in f.on.args { if a.kind == .Const { written.push(a.name.clone()) } }
+    }
+    for a in written {
+        if n >= given.len() { return .None }
+        if bloodclaat.thir.is_literal(a) { if a != given[n] { return .None } } else { with.insert(a.clone(), given[n].clone()) }
+        n += 1
+    }
+    let values: Vec<str> = []
+    for g in f.generics { if g.is_const { values.push((with.lookup(g.name) ?? return .None).clone()) } }
+    .Some(values)
+}
+
+priv fn Program.module_of(p: Program, path: str) -> u64 {
+    for m in 0..p.krate.modules.len() { if p.krate.modules[m].path == path { return m } }
+    0
+}
+
+/// Makes the function copy `request` asks for, if it has a body.
+priv fn Program.copy_fn(mut p: Program, i: u64, values: Vec<str>, mut out: Output) -> Option<OneCopy> {
+    let none = Open.none("")
+    let f = p.krate.fns[i].clone()
+    let copy = p.world(none).fn_copy(f, values) ?? return .None
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    let n = 0u64
+    for g in f.generics {
+        if !g.is_const || n >= values.len() { continue }
+        with.insert(g.name.clone(), value(values[n]))
+        n += 1
+    }
+    let at = p.krate.fns.len()
+    let module = p.module_of(f.module)
+    if p.fn_body.lookup(i) is .Some(body) {
+        let path = body.clone()
+        p.fn_body.insert(at, path)
+    } else {
+        let name = p.world(none).fn_name(copy)
+        out.absent.insert("${f.module}::$name")
+        missing(mut out, f.name, f.at)
+    }
+    if copy.of_trait.len() > 0 { add(mut p.trait_fns, copy.owner, at) }
+    add(mut p.fns_in, f.module, at)
+    p.krate.fns.push(copy)
+    .Some(OneCopy { of: "F $i", module, job: .Fn { at }, with })
+}
+
+/// Makes the copy of the type at `path`, and asks for the standard traits it implements.
+priv fn Program.copy_type(mut p: Program, path: str, mut asked: Vec<str>) -> Option<OneCopy> {
+    let none = Open.none("")
+    if p.krate.type_at.contains(path) { return .None }
+    let i = p.world(none).type_def(path)
+    if i == bloodclaat.thir.NONE { return .None }
+    let d = p.krate.types[i].clone()
+    let values: Vec<str> = values_in(path[(path.find("#") ?? return .None) + 1..])
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    let kept: Vec<bloodclaat.krate.Generic> = []
+    let n = 0u64
+    for g in d.generics {
+        if !g.is_const {
+            kept.push(g.clone())
+            continue
+        }
+        if n >= values.len() { return .None }
+        with.insert(g.name.clone(), value(values[n]))
+        n += 1
+    }
+    let copy = d.clone()
+    copy.path = path.clone()
+    copy.name = p.world(none).type_name(i, path)
+    copy.generics = kept
+    for v in 0..copy.variants.len() {
+        for f in 0..copy.variants[v].fields.len() {
+            copy.variants[v].fields[f].ty = substituted(copy.variants[v].fields[f].ty.clone(), with)
+        }
+    }
+    let at = p.krate.types.len()
+    p.krate.type_at.insert(path.clone(), at)
+    if p.droppers.contains(d.path) { let _ = p.droppers.insert(path.clone()) }
+    // Nothing calls these by name where the type is used: a format, a comparison and a drop do.
+    for k in p.trait_fns.lookup(d.path) ?? [] {
+        let f: view bloodclaat.krate.FnDef = p.krate.fns[k]
+        if p.trait_places.contains(f.of_trait) { continue }
+        if p.world(none).values_on(f, path) is .Some(found) { asked.push("#F $k ${std.text.join(found, ",")}") }
+    }
+    let module = p.module_of(d.module)
+    add(mut p.types_in, d.module, at)
+    p.krate.types.push(copy)
+    .Some(OneCopy { of: "T $i", module, job: .Type { at }, with })
+}
+
+/// How many times copies may ask for more, and how many there may be.
+const ROUNDS: u64 = 32
+const COPIES: u64 = 20000
+
+/// What the copies came to, for the items of one crate.
+pub struct Specialised {
+    pub done: u64
+    pub total: u64
+    /// Items with const generics that nothing gives values.
+    pub unused: u64
+    /// The problems of their copies, as ranges in `Output.problems`.
+    pub problems: Vec<(u64, u64)>
+}
+
+/// Makes and translates every copy the items asked for, those copies' own included.
+/// `crates` gives each crate's modules and directory; the answers are in the same order.
+pub fn Program.specialise(mut p: Program, crates: Vec<(u64, u64, str)>, mut out: Output) -> Vec<Specialised> needs { std.tasks.Tasks } {
+    let seen: Set<str> = Set.new()
+    // Whether every copy of an item translated.
+    let whole: Map<str, bool> = Map.new()
+    let made = 0u64
+    let rounds = 0u64
+    let problems: Vec<Vec<(u64, u64)>> = []
+    for _ in crates { problems.push([]) }
+    loop {
+        let asked: Vec<str> = []
+        for u in out.uses.items_view() { if u.starts_with("#") && !seen.contains(u) { asked.push(u.clone()) } }
+        if asked.len() == 0 { break }
+        asked.sort()
+        rounds += 1
+        if rounds > ROUNDS || made > COPIES {
+            out.problems.push(Problem { what: "const generic copies without end", file: "", line: 0, item: asked[0].clone() })
+            break
+        }
+        let copies: Vec<OneCopy> = []
+        // Types first, so that the functions of one see it.
+        let next = 0u64
+        while next < asked.len() {
+            let request = asked[next].clone()
+            next += 1
+            if !seen.insert(request.clone()) { continue }
+            if request.starts_with("#T ") {
+                let path: str = "${request[3..]}"
+                if p.copy_type(path, mut asked) is .Some(copy) { copies.push(copy) }
+                continue
+            }
+            let rest: str = request[3..].clone()
+            let space = rest.find(" ") ?? continue
+            let i = std.text.parse_u64(rest[..space]) ?? continue
+            let values: Vec<str> = if space + 1 == rest.len() { [] } else { values_in(rest[space + 1..]) }
+            if p.copy_fn(i, values, mut out) is .Some(copy) { copies.push(copy) }
+        }
+        made += copies.len()
+        let numbers: Vec<u64> = []
+        for n in 0..copies.len() { numbers.push(n) }
+        let results = std.tasks.par_map_dynamic(numbers, 1) { n => p.run_copy(copies[n].module, copies[n].job, copies[n].with) }
+        let n = 0u64
+        for part in move results {
+            let copy: view OneCopy = copies[n]
+            n += 1
+            let ok = part.problems.len() == 0
+            whole.insert(copy.of.clone(), ok && (whole.lookup(copy.of) ?? true))
+            let at = 0u64
+            while at + 1 < crates.len() && !(copy.module >= crates[at].0 && copy.module < crates[at].1) { at += 1 }
+            let first = out.problems.len()
+            out.take_copy(move part, copy.module, copy.of, crates[at].2.clone())
+            problems[at].push((first, out.problems.len()))
+        }
+    }
+    p.tally_copies(crates, whole, problems)
+}
+
+priv fn Program.run_copy(p: Program, module: u64, job: Work, with: Map<str, bloodclaat.thir.Ty>) -> Output {
+    // Bodies come from those kept, which name their crate themselves.
+    let none = Open.none("")
+    let w = p.world(none)
+    w.subst = with
+    w.run(Job { module, items: [job.clone()] })
+}
+
+/// Counts the items that have copies, one each, and reports those without.
+priv fn Program.tally_copies(p: Program, crates: Vec<(u64, u64, str)>, whole: Map<str, bool>, problems: Vec<Vec<(u64, u64)>>) -> Vec<Specialised> {
+    let none = Open.none("")
+    let w = p.world(none)
+    let tallies: Vec<Specialised> = []
+    for (from, to, _) in crates {
+        let tally = Specialised { done: 0, total: 0, unused: 0, problems: problems[tallies.len()].clone() }
+        for m in from..to {
+            let path: view str = p.krate.modules[m].path
+            let keys: Vec<str> = []
+            for i in p.types_in.lookup(path) ?? [] { if !p.krate.types[i].path.contains("#") && w.is_const_type(i) { keys.push("T $i") } }
+            for i in p.fns_in.lookup(path) ?? [] {
+                let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+                if !f.foreign && !p.trait_places.contains(f.of_trait) && w.is_const_fn(f) { keys.push("F $i") }
+            }
+            for key in keys {
+                if whole.lookup(key) is .Some(ok) {
+                    tally.total += 1
+                    if ok { tally.done += 1 }
+                } else {
+                    tally.unused += 1
+                }
+            }
+        }
+        tallies.push(tally)
+    }
+    tallies
+}

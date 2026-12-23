@@ -12,6 +12,8 @@ struct Piece {
     lifted: str
     /// What takes a function's place if it refers to something that turns out to have no definition.
     stubs: Vec<Stub> = []
+    /// For a copy made for const generics, the item it is a copy of.
+    origin: str = ""
 }
 
 /// The stub for one function: `text` for `was`, without the closures `lifted` out of it.
@@ -33,6 +35,8 @@ struct Stub {
 pub struct Output {
     /// Functions and constants without a definition, as `module::name`.
     absent: Set<str>
+    /// Items with copies that are not to be taken from the count again when one of them is stubbed.
+    uncounted: Set<str>
     pub files: Vec<File>
     pub problems: Vec<Problem>
     pub effects: Map<str, Effect>
@@ -48,7 +52,7 @@ pub struct Output {
     machine: Machine
 }
 
-pub fn Output.empty() -> Output { Output { files: [], helpers: "", problems: [], effects: Map.new(), done: 0, total: 0, uses: Set.new(), pieces: [], machine: Machine.new(), absent: Set.new() } }
+pub fn Output.empty() -> Output { Output { files: [], helpers: "", problems: [], effects: Map.new(), done: 0, total: 0, uses: Set.new(), pieces: [], machine: Machine.new(), absent: Set.new(), uncounted: Set.new() } }
 
 /// `runtime` is the text of the package's `rt` namespace, whose helpers declare their own `needs`.
 pub fn Output.new(runtime: str) -> Output {
@@ -443,7 +447,8 @@ priv fn World.stub_pass(w: World, from: u64, to: u64, root: str, needs: Map<str,
                 out.effects.insert(stub.key.clone(), stub.effect.clone())
                 let file = if w.at == w.krate.name || stub.file.starts_with("/") { stub.file.clone() } else { std.path.join(root, stub.file) }
                 out.problems.push(Problem { what: why, file, line: stub.line, item: stub.name.clone() })
-                stubbed += 1
+                let origin: str = out.pieces[n].1[i].origin.clone()
+                if origin.len() == 0 || out.uncounted.insert(origin) { stubbed += 1 }
             }
         }
     }
@@ -580,7 +585,7 @@ priv fn World.type_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) 
     out.total += 1
     let params: Vec<str> = []
     for g in d.generics {
-        if g.is_const { let _ = c.problem("const generic") }
+        if g.is_const { let _ = c.problem("const generic trait") }
         params.push(ident(g.name))
     }
     let generics = if params.len() == 0 { "" } else { "<${std.text.join(params, ", ")}>" }
@@ -726,6 +731,8 @@ pub fn World.run(w: World, job: Job) -> Output {
 priv fn World.item_piece(w: World, item: Work, mut out: Output, mut uses: Set<str>) -> Option<Piece> {
     match item {
         .Type { at: i } => {
+            // A type with const generics is only written as its copies.
+            if w.is_const_type(i) { return .None }
             let piece = w.type_piece(i, mut out, mut uses)
             if w.krate.types[i].generics.len() == 0 && w.needs_drop(bloodclaat.thir.Ty { kind: .Adt, name: w.krate.types[i].path.clone() }) { piece.text.push(w.glue(i, mut out, mut uses)) }
             piece.text.push(w.retain_glue(i, mut out, mut uses))
@@ -746,6 +753,11 @@ priv fn World.item_piece(w: World, item: Work, mut out: Output, mut uses: Set<st
         .Fn { at: i } => {
             let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
             if f.foreign || w.trait_at(f.of_trait).is_some() { return .None }
+            if w.is_const_fn(f) {
+                // Nothing defines the name, so that whatever still uses it is stubbed.
+                out.absent.insert("${f.module}::${w.fn_name(f)}")
+                return .None
+            }
             if w.fn_body.lookup(i) is .Some(body) { return .Some(w.fn_piece(f, body, w.body(body), mut out, mut uses)) }
             out.absent.insert("${f.module}::${w.fn_name(f)}")
             missing(mut out, f.name, f.at)
@@ -761,7 +773,7 @@ priv fn World.item_piece(w: World, item: Work, mut out: Output, mut uses: Set<st
 pub fn Output.take(mut out: Output, move parts: Vec<Output>, root: str) {
     let first = out.pieces.len()
     for part in move parts {
-        let Output { files: _, helpers: _, problems, effects, done, total, uses, pieces, machine, absent } = move part
+        let Output { files: _, helpers: _, problems, effects, done, total, uses, pieces, machine, absent, uncounted: _ } = move part
         for x in move problems {
             if root.len() > 0 && !x.file.starts_with("/") { x.file = std.path.join(root, x.file) }
             out.problems.push(x)
@@ -787,6 +799,28 @@ pub fn Output.take(mut out: Output, move parts: Vec<Output>, root: str) {
         }
     }
     for n in first..out.pieces.len() { std.slice.sort_by(mut out.pieces[n].1) { a, b => a.line.cmp(b.line).then(a.id.cmp(b.id)) } }
+}
+
+/// Adds what translating one copy of the item `of` made to its module, after the crates.
+pub fn Output.take_copy(mut out: Output, move part: Output, module: u64, of: str, root: str) {
+    let done = out.done
+    let total = out.total
+    if part.problems.len() > 0 { let _ = out.uncounted.insert(of.clone()) }
+    let first = out.pieces.len()
+    out.take([part], root)
+    out.done = done
+    out.total = total
+    while out.pieces.len() > first {
+        let entry = out.pieces.pop() ?? break
+        let (_, list) = move entry
+        let at = 0u64
+        while at < first && out.pieces[at].0 != module { at += 1 }
+        for piece in move list {
+            piece.origin = of.clone()
+            out.pieces[at].1.push(piece)
+        }
+        std.slice.sort_by(mut out.pieces[at].1) { a, b => a.line.cmp(b.line).then(a.id.cmp(b.id)) }
+    }
 }
 
 /// Writes the files, now that it is known what every crate uses of the others and what each
