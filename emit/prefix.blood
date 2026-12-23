@@ -5,14 +5,25 @@
 /// is `self.next`: the fields are read and written where they are, and no pointer is made.
 namespace bloodclaat.emit
 
+/// A reference to what lies behind a raw pointer that is used only to reach its fields names the
+/// same place too.
+///
 /// Rewrites each such local of `b` into the value it names. One used in another way than
 /// through its fields, or as a pointer, is left as it was.
 pub fn World.lower_prefix(w: World, mut b: bloodclaat.thir.Body) {
+    reach_fields(mut b)
     for s in 0..b.stmts.len() {
         let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
         let .Bind { id, by_ref, sub, .. } = pat.kind else { continue }
         if by_ref || sub.len() > 0 || otherwise != bloodclaat.thir.NONE || init == bloodclaat.thir.NONE { continue }
-        let found = if w.read_as(b, init) is .Some(x) { Option.Some(x) } else { atomic_at(b, init) }
+        let fields = false
+        let found: Option<(u64, u64)> = if w.read_as(b, init) is .Some(x) { .Some(x) } else if borrowed_behind(b, init) is .Some(p) {
+            // What is not an atomic is read and written by its fields alone.
+            fields = atomic_of(b.exprs[p].ty).len() == 0
+            .Some((p, bloodclaat.thir.NONE))
+        } else {
+            .None
+        }
         let .Some((place, pointer)) = found else { continue }
         // Every use of the local must go through it: `base.next`, or `base` made a pointer.
         let through: Vec<u64> = []
@@ -29,7 +40,8 @@ pub fn World.lower_prefix(w: World, mut b: bloodclaat.thir.Body) {
         for e in 0..b.exprs.len() {
             if b.exprs[e].kind is .Var { id: named } && named == id && !covered.contains(e) { loose = true }
         }
-        if loose { continue }
+        let whole = through.any { d => !(b.exprs.any { x => x.kind is .Field { of, .. } && strip(b, of) == d }) }
+        if loose || fields && whole { continue }
         let kind = b.exprs[place].kind.clone()
         let ty = b.exprs[place].ty.clone()
         for d in through {
@@ -102,21 +114,45 @@ priv fn World.starts_as(w: World, whole: bloodclaat.thir.Ty, head: bloodclaat.th
     true
 }
 
-/// The atomic that `e` borrows behind a raw pointer, as `&*(p as *const AtomicU32)`, where `p` is
-/// a local that is only cast: the local that holds the reference names that place.
-priv fn atomic_at(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
+/// Makes `(&*p).field`, a field of what is borrowed behind a raw pointer only to reach it, the
+/// field of `*p`.
+priv fn reach_fields(mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        let .Field { of, .. } = b.exprs[e].kind else { continue }
+        let base = strip(b, of)
+        let .Deref { of: reference } = b.exprs[base].kind else { continue }
+        let .Some(place) = borrowed_place(b, reference) else { continue }
+        if !reached(b, place) { continue }
+        let kind = b.exprs[place].kind.clone()
+        b.exprs[base].kind = kind
+    }
+}
+
+/// The place `e` borrows, where it is nothing but a borrow.
+priv fn borrowed_place(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
     let at = strip(b, e)
     match b.exprs[at].kind {
-        .Block { id } => if b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { atomic_at(b, b.blocks[id].tail) } else { .None },
-        .Borrow { unique, of } => if unique { .None } else { atomic_at(b, of) },
-        .Deref { of } => if b.exprs[of].ty.kind != .Ptr {
-            atomic_at(b, of)
-        } else if atomic_of(b.exprs[at].ty).len() > 0 && unchanged(b, of) {
-            .Some((at, bloodclaat.thir.NONE))
-        } else {
-            .None
-        },
+        .Block { id } => if b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { borrowed_place(b, b.blocks[id].tail) } else { .None },
+        .Borrow { of, .. } => {
+            // What a block answers is borrowed again where it is used.
+            let place = strip(b, of)
+            if b.exprs[place].kind is .Deref { of: inner } && borrowed_place(b, inner) is .Some(x) { .Some(x) } else { .Some(place) }
+        }
         _ => .None,
+    }
+}
+
+/// The place behind a raw pointer that `e` borrows, as `&*p` or `&(*p).refs`, where `p` is a
+/// local that is only cast: the local that holds the reference names that place.
+priv fn borrowed_behind(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let place = borrowed_place(b, e) ?? return .None
+    let root = place
+    loop {
+        match b.exprs[root].kind {
+            .Field { of, .. } => root = strip(b, of),
+            .Deref { of } => return if b.exprs[of].ty.kind == .Ptr && unchanged(b, of) { .Some(place) } else { .None },
+            _ => return .None,
+        }
     }
 }
 
@@ -125,6 +161,7 @@ priv fn unchanged(b: bloodclaat.thir.Body, e: u64) -> bool {
     let at = strip(b, e)
     match b.exprs[at].kind {
         .Cast { of } => unchanged(b, of),
+        .Call { path, args, .. } => args.len() == 1 && short(path) is "core::ptr::const_ptr::cast" | "core::ptr::mut_ptr::cast" | "core::ptr::mut_ptr::cast_const" | "core::ptr::const_ptr::cast_mut" && unchanged(b, args[0]),
         .Var { id } => !(b.exprs.any { x => x.kind is .Assign { lhs, .. } && b.exprs[strip(b, lhs)].kind is .Var { id: own } && own == id }),
         _ => false,
     }
