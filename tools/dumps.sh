@@ -63,7 +63,7 @@ document() (
 # what it said is in WORK/errors.1, .2 and so on.
 # Answers the translator's exit code. TRANSLATE_TIME bounds each try, in seconds (300).
 translate() {
-  local work=$1 u name root rc tries=0 last; shift
+  local work=$1 u name root rc tries=0 last threads=${BLOOD_THREADS:-}; shift
   mkdir -p "$work/dumps"; : > "$work/list"; : > "$work/crashed"
   for u in "$@"; do
     [ -f "$OUT/json/$u/unit" ] || continue
@@ -73,11 +73,13 @@ translate() {
   done
   while :; do
     rm -rf "$work/out"; rc=0
-    (ulimit -v 12000000; timeout "${TRANSLATE_TIME:-300}" "$OUT/bloodclaat" "$work/list" "$RT" "$work/out") >"$work/report" 2>"$work/errors" || rc=$?
+    (ulimit -v 24000000; BLOOD_THREADS=$threads timeout "${TRANSLATE_TIME:-300}" "$OUT/bloodclaat" "$work/list" "$RT" "$work/out") >"$work/report" 2>"$work/errors" || rc=$?
     case $rc in 0|3) break;; esac
+    # Only on one thread does it say which crate it was at.
+    if [ "$threads" != 1 ]; then threads=1; continue; fi
     last=$(sed -n 's/^bloodclaat: translating //p' "$work/errors" | tail -1)
     [ -n "$last" ] && [ $((tries += 1)) -le 5 ] && ! grep -qxF "$last" "$work/crashed" || break
-    cp "$work/errors" "$work/errors.$tries"; echo "$last" >> "$work/crashed"; : > "$work/dumps/$last.thir"
+    cp "$work/errors" "$work/errors.$tries"; echo "$last" >> "$work/crashed"; : > "$work/dumps/$last.thir"; threads=${BLOOD_THREADS:-}
   done
   rm -rf "$work/dumps"
   return $rc

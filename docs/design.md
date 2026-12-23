@@ -114,9 +114,27 @@ enum, and seeing one as `dyn` is reported.
 
 The translator takes a crate with its dependencies and writes one package. Each build of a crate is one
 namespace, its key: the crate's name, or `name_2` for a second build of the same name. Crates are read
-dependencies first, and only one dump is in memory at a time.
+dependencies first.
 
 An item's identity is its key and definition path, which is what DefIds and rustdoc's `paths` print (the
 crate hash in a DefId tells two builds apart). Types, constructors and patterns in a dump are printed by a
 path the item is reachable at instead; `names.blood` follows those through `use` items and the direct
 dependencies. A path that matches nothing stays as written and becomes a gap.
+
+### Matching bodies to items
+
+The JSON names an impl block by an id and the dump by its place in the source, `{impl#4}`. `emit/join.blood` pairs whole blocks: a block's
+bodies belong to the item block whose names, signatures, `Self` type, lines and literal constants all agree. Where two blocks fit equally
+well, the items stay gaps, except for `fmt` blocks on one type, which both sides number in source order.
+
+## Threads
+
+The translator works in stages, and each hands the next something that no longer changes:
+
+1. Read every crate's JSON in parallel into a `krate.Part`, join their names in dependency order, and follow the types in parallel.
+2. Take the dumps in batches of bounded size. Read a batch in parallel, then `Program.open` its crates in dependency order.
+3. Translate in parallel. A `World` is a read-only view of the `Program` and one crate's dump, and a `Job` is a few items of one module.
+4. Join each job's `Output` in the order of the jobs, then close the effects and write the files.
+
+What an item's translation finds out goes into its own `Output` or `Cx`, never into something another item reads. So the output is the same
+for any number of threads, which `tests/run` checks. `BLOOD_THREADS=1` also names each crate as it is reached, to find a crash.
