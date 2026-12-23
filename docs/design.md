@@ -113,6 +113,13 @@ refused. Also reported: traits with parameters or constants, functions without `
 signature, and methods lending `&mut`. Generic or non-struct, non-enum implementers are left out of the
 enum, and seeing one as `dyn` is reported.
 
+### Std traits written by hand
+
+`PartialEq` of a type with itself, `Ord` and `Hash` are Blood's `std.Eq`, `std.Ord` and `std.Hash`, so
+operators, maps, sorts and derives run them. A `hash` folds what it feeds its hasher into the number
+Blood asks for. `PartialOrd` without `Ord`, `PartialEq` with another type, `TryFrom`, `AsRef` and the
+optional methods of `Iterator` are functions that the calls name.
+
 ## Crates
 
 The translator takes a crate with its dependencies and writes one package. Each build of a crate is one

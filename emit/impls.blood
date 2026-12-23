@@ -1,0 +1,205 @@
+/// Hand-written `std` trait implementations. `eq`, `cmp` and `hash` become Blood's own traits, so
+/// that operators, collections and derives use them; other methods become functions that explicit
+/// calls name.
+namespace bloodclaat.emit
+
+/// The Blood method that `f` implements, empty when it is none.
+pub fn World.std_how(w: World, f: bloodclaat.krate.FnDef) -> str {
+    if f.owner.len() == 0 || w.type_def(f.owner) == bloodclaat.thir.NONE || f.on.kind == .Ref || f.on.kind == .RefMut { return "" }
+    if f.of_trait == "std::PartialEq" && f.name == "eq" && f.params.len() == 2 && compares_self(f) { return "eq" }
+    if f.of_trait == "std::Ord" && f.name == "cmp" { return "cmp" }
+    if f.of_trait == "std::Hash" && f.name == "hash" && f.params.len() == 2 { return "hash" }
+    ""
+}
+
+priv fn compares_self(f: bloodclaat.krate.FnDef) -> bool {
+    let rhs: view bloodclaat.thir.Ty = f.params[1].peel()
+    rhs.kind == .Param && rhs.name == "Self" || same_written(rhs, f.on)
+}
+
+priv fn same_written(a: bloodclaat.thir.Ty, b: bloodclaat.thir.Ty) -> bool {
+    if a.kind != b.kind || a.name != b.name || a.args.len() != b.args.len() { return false }
+    for i in 0..a.args.len() { if !same_written(a.args[i], b.args[i]) { return false } }
+    true
+}
+
+/// Whether `f` is a method that only explicit calls can tell from the trait's default, so that it
+/// can be an ordinary function.
+pub fn World.plain_std(w: World, f: bloodclaat.krate.FnDef) -> bool {
+    if f.owner.len() == 0 || w.type_def(f.owner) == bloodclaat.thir.NONE { return false }
+    match f.of_trait {
+        "std::PartialEq" => f.name == "eq" && w.std_how(f).len() == 0,
+        "std::PartialOrd" => f.name == "partial_cmp",
+        "std::TryFrom" => f.name == "try_from",
+        "std::AsRef" => f.name == "as_ref",
+        "std::Iterator" => f.name is "size_hint" | "count" | "nth" | "last",
+        "std::ExactSizeIterator" => f.name == "len",
+        _ => false,
+    }
+}
+
+/// The function `impl`ementing `method` of `trait_name` for type `owner` that takes `args`.
+priv fn World.written_fn(w: World, b: bloodclaat.thir.Body, owner: u64, trait_name: str, method: str, args: Vec<u64>) -> Option<u64> {
+    let path: view str = w.krate.types[owner].path
+    let all = w.trait_fns.lookup(path) ?? return .None
+    for n in all {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        if f.name != method || f.of_trait != trait_name || f.params.len() != args.len() { continue }
+        let fits = true
+        for i in 0..args.len() { if !w.same_ty(f.params[i], b.exprs[args[i]].ty, owner) { fits = false } }
+        if fits { return .Some(n) }
+    }
+    .None
+}
+
+priv fn World.call_written(w: World, b: bloodclaat.thir.Body, mut c: Cx, n: u64, args: Vec<u64>) -> str {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    let parts: Vec<str> = []
+    for a in args { parts.push(w.arg(b, mut c, a)) }
+    c.called(f.module, w.fn_name(f))
+    "${w.spell(mut c, f.module, w.fn_name(f))}(${std.text.join(parts, ", ")})"
+}
+
+/// Whether type `i` has a `std.Ord` in Blood: a derived one or a hand-written `cmp`.
+pub fn World.has_ord(w: World, i: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.derives.contains("std::Ord") || d.derives.contains("std::PartialOrd") { return true }
+    w.has_method(i, "std::Ord", "cmp")
+}
+
+pub fn World.has_method(w: World, i: u64, trait_name: str, method: str) -> bool {
+    let .Some(all) = w.trait_fns.lookup(w.krate.types[i].path) else { return false }
+    for n in all { if w.krate.fns[n].of_trait == trait_name && w.krate.fns[n].name == method { return true } }
+    false
+}
+
+/// A call of a `std` trait's method on a type that implements it by hand, or compares by `Ord`.
+pub fn World.call_written_std(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, home: str, name: str, args: Vec<u64>) -> Option<Out> {
+    if args.len() == 0 { return .None }
+    let trait_name = match home {
+        "core::cmp::PartialEq" => "std::PartialEq",
+        "core::cmp::PartialOrd" => "std::PartialOrd",
+        "core::cmp::Ord" => "std::Ord",
+        "core::convert::TryFrom" | "core::convert::TryInto" => "std::TryFrom",
+        "core::convert::AsRef" => "std::AsRef",
+        "core::iter::traits::iterator::Iterator" => "std::Iterator",
+        "core::iter::traits::exact_size::ExactSizeIterator" => "std::ExactSizeIterator",
+        _ => return .None,
+    }
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    // A conversion belongs to the type it makes, every other method to the one it is called on.
+    let on: view bloodclaat.thir.Ty = if trait_name == "std::TryFrom" {
+        if !ty.is_std("Result") || ty.args.len() == 0 { return .None }
+        ty.args[0]
+    } else {
+        b.exprs[args[0]].ty.peel()
+    }
+    let ordering = trait_name is "std::Ord" | "std::PartialOrd"
+    if ordering && name is "cmp" && (on.kind == .Param || on.kind == .Str || on.is_std("String") || on.kind == .Tuple) {
+        return .Some(atom("std.Ord.cmp(${w.both(b, mut c, args)})"))
+    }
+    if on.kind != .Adt { return .None }
+    let owner = w.type_def(on.name)
+    if owner == bloodclaat.thir.NONE { return .None }
+    let method = if trait_name == "std::TryFrom" { "try_from" } else if name == "ne" { "eq" } else { name }
+    // A method that is Blood's own trait's goes by that trait below: `eq` as `==`.
+    if w.written_fn(b, owner, trait_name, method, args) is .Some(n) && w.std_how(w.krate.fns[n]).len() == 0 {
+        let call = w.call_written(b, mut c, n, args)
+        return .Some(if name == "ne" { bind("!$call", 18) } else { atom(call) })
+    }
+    if !ordering { return .None }
+    let partial = if w.written_fn(b, owner, "std::PartialOrd", "partial_cmp", args) is .Some(n) && !w.has_ord(owner) { n } else { bloodclaat.thir.NONE }
+    if partial != bloodclaat.thir.NONE {
+        let want = match name {
+            "lt" => ".Some(.Less)",
+            "gt" => ".Some(.Greater)",
+            "le" => ".Some(.Less) | .Some(.Equal)",
+            "ge" => ".Some(.Greater) | .Some(.Equal)",
+            _ => return .None,
+        }
+        return .Some(bind("${w.call_written(b, mut c, partial, args)} is $want", 11))
+    }
+    if !w.has_ord(owner) { return .None }
+    if name == "cmp" { return .Some(atom("std.Ord.cmp(${w.both(b, mut c, args)})")) }
+    if name == "partial_cmp" { return .Some(atom(".Some(std.Ord.cmp(${w.both(b, mut c, args)}))")) }
+    .None
+}
+
+priv fn World.both(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> str {
+    let l = w.expr(b, mut c, args[0], false).flat()
+    "$l, ${w.expr(b, mut c, args[1], true).flat()}"
+}
+
+/// The `impl` around a method that implements one of Blood's traits.
+pub fn std_impl_text(how: str, generics: str, own: str, head: str, body: str) -> str {
+    let name = match how {
+        "eq" => "std.Eq",
+        "cmp" => "std.Ord",
+        _ => "std.Hash",
+    }
+    let more = if how == "cmp" { "fn unordered(v: $own) -> bool { false }\n" } else { "" }
+    "impl$generics $name for $own {\n$head {\n$body}\n$more}\n"
+}
+
+/// `x.hash(state)` and `state.write_u32(x)` inside a hand-written `hash`, where the state is the
+/// number the method answers.
+pub fn World.call_hash(w: World, b: bloodclaat.thir.Body, mut c: Cx, home: str, name: str, args: Vec<u64>) -> Option<Out> {
+    if c.hasher == bloodclaat.thir.NONE || args.len() != 2 { return .None }
+    let feeds = home == "core::hash::Hash" && name == "hash"
+    let writes = home == "core::hash::Hasher" && name.starts_with("write")
+    if !feeds && !writes { return .None }
+    let (state, value) = if feeds { (args[1], args[0]) } else { (args[0], args[1]) }
+    if !(b.exprs[place_of(b, state)].kind is .Var { id } && id == c.hasher) { return .None }
+    let h: str = c.names.lookup(c.hasher) ?? return .None
+    let mix = c.rt(w, "hash_mix")
+    if b.exprs[place_of(b, value)].kind is .Call { path, args: inner, .. } && short(path) == "core::mem::discriminant" {
+        return .Some(w.hash_variant(b, mut c, h, mix, inner[0]))
+    }
+    let ty: view bloodclaat.thir.Ty = b.exprs[value].ty.peel()
+    let x = w.expr(b, mut c, value, true).flat()
+    if w.hashable(ty) { return .Some(atom("$h = $mix($h, std.Hash.hash($x))")) }
+    if (ty.kind == .Array || ty.kind == .Slice || ty.is_std("Vec")) && ty.args.len() > 0 && w.hashable(ty.args[0].peel()) {
+        let item = c.fresh("item")
+        return .Some(atom("for $item in $x { $h = $mix($h, std.Hash.hash($item)) }"))
+    }
+    .Some(c.problem("hash of ${ty.name}"))
+}
+
+/// `discriminant(self).hash(state)`: the variant's place in the declaration.
+priv fn World.hash_variant(w: World, b: bloodclaat.thir.Body, mut c: Cx, h: str, mix: str, of: u64) -> Out {
+    let ty: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
+    let i = if ty.kind == .Adt { w.type_def(ty.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !w.krate.types[i].is_enum { return c.problem("discriminant of ${ty.name}") }
+    let x = w.expr(b, mut c, of, true).flat()
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let arms = ""
+    for n in 0..d.variants.len() {
+        let skipped: Vec<str> = []
+        for _ in 0..d.variants[n].fields.len() { skipped.push("_") }
+        let rest = match d.variants[n].shape { .Unit => "", .Tuple => "(${std.text.join(skipped, ", ")})", .Named => " { .. }" }
+        arms.push(".${d.variants[n].name}$rest => $n,\n")
+    }
+    atom("$h = $mix($h, match $x {\n$arms})")
+}
+
+/// Whether Blood's `std.Hash` takes a value of `t`.
+priv fn World.hashable(w: World, t: bloodclaat.thir.Ty) -> bool {
+    match t.kind {
+        .Prim => t.name == "bool" || t.name == "char" || t.is_int() && t.bits() <= 64,
+        .Str | .Param => true,
+        .Ref | .RefMut => w.hashable(t.peel()),
+        .Tuple => {
+            for a in t.args { if !w.hashable(a) { return false } }
+            t.args.len() > 0
+        }
+        .Adt => {
+            if t.is_std("String") { return true }
+            for a in t.args { if a.name != "std::Global" && !w.hashable(a) { return false } }
+            if t.is_std("Option") || t.is_std("Vec") { return true }
+            let i = w.type_def(t.name)
+            if i == bloodclaat.thir.NONE { return false }
+            w.krate.types[i].derives.contains("std::Hash") || w.has_method(i, "std::Hash", "hash")
+        }
+        _ => false,
+    }
+}
