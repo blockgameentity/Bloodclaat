@@ -72,6 +72,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | a number, `bool`, or `MaybeUninit` of one, of a pointer or of a struct C can lay out, whose address is taken | the local is its address: `rt.alloc` at its `let`, `defer rt.dealloc`, and every read and write through the pointer. One also borrowed mutably otherwise, or in a body with closures, is a gap |
 | `MaybeUninit<T>` | `Option<T>`: empty until written; reading it empty panics. Its address and its bytes are gaps |
 | `*p`, `read`, `write` | numbers, `bool`, pointers and `repr(transparent)` wrappers of them only, so a write is never made to a copy; `needs { std.Unsafe }` |
+| `p.as_ref()` | `None` for null, else a copy of what is there (numbers, pointers, arrays and C-laid structs): nothing may write it while the shared borrow lasts. `as_mut` stays a gap, as writes to a copy would be lost |
 | `mem::replace`, `swap`, `take`, `zeroed` | `std.mem`, and a value spelled out with every field zero |
 | `std::alloc` | C `malloc` through `rt.Mem` (`memory.c`), which the program's entry point provides |
 | `as_ptr` on a borrowed slice or list | where it goes straight to a C call, which keeps no pointer, or cannot outlive the function; Blood frees a list at its last use, so otherwise a gap |
