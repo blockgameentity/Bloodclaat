@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# What breaks with another Blood: where the next step of migrate/steps.blood starts.
+#
+#     tools/next-blood X.Y.Z [OUT_DIR]      # OUT_DIR default: a temporary directory
+#
+# Takes that version with `blood toolchain install`, or the release unpacked in BLOOD_DIR, and
+# runs the translator's check, its tests and the cases with it (CASES_PATTERN: only those). Errors
+# are grouped by cause; the logs stay in OUT_DIR, with the release's own list of changed APIs.
+# Exit code: 0 nothing breaks, 3 something does, 1 or 2 it could not be tried.
+set -euo pipefail
+[ $# = 1 ] || [ $# = 2 ] || { sed -n '2,10s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+here=$(cd "$(dirname "$0")/.." && pwd); new=$1
+if [ $# = 2 ]; then mkdir -p "$2"; out=$(cd "$2" && pwd); else out=$(mktemp -d); fi
+if [ -n "${BLOOD_DIR:-}" ]; then
+  export PATH=$(cd "$BLOOD_DIR" && pwd):$PATH BLOOD_TOOLCHAIN=local
+else
+  blood toolchain install "$new" >"$out/install.log" 2>&1 || { cat "$out/install.log" >&2; exit 1; }
+  export BLOOD_TOOLCHAIN=$new
+fi
+cd "$here"
+have=$(blood --version); [[ $have == "blood $new "* ]] || { echo "next-blood: that is $have, not $new" >&2; exit 1; }
+
+! command -v gh >/dev/null || gh release download "v$new" -R anomalyco/blood -p UPGRADE.md -p api-diff.txt -D "$out" --clobber || true
+
+# grouped FILE: each cause among the compiler's errors, how often, and the first place.
+grouped() {
+  awk '/rejected [a-z_]+:/ {
+    c = $0; sub(/.*rejected /, "", c); sub(/:.*/, "", c)
+    m = $0; sub(/.*rejected [a-z_]+: /, "", m); at = m; sub(/.* at /, "", at); sub(/ \(expr [0-9]+\)$/, "", at)
+    sub(/ \(.*/, "", m); gsub(/`[^`]*`/, "`_`", m)
+    k = c ": " m; if (!n[k]++) first[k] = at }
+  END { for (k in n) printf "%6d  %s\n        first at %s\n", n[k], k, first[k] }' "$1" | paste - - | sort -rn | tr '\t' '\n'
+}
+
+broke=0
+blood check --all-errors --format=compact >"$out/check.log" 2>&1 || { broke=1; echo "blood check of the translator:"; grouped "$out/check.log"; }
+if [ $broke = 0 ]; then
+  blood test >"$out/test.log" 2>&1 || { broke=1; echo "blood test:"; grep -E '^(FAIL|fail|blood trap)|rejected' "$out/test.log" | head -40; }
+  LINES_SHOWN=40 KEEP=$out/cases tests/run "${CASES_PATTERN:-.}" >"$out/cases.log" 2>&1 || {
+    broke=1; echo "cases:"; tail -1 "$out/cases.log"; grep '^FAIL' "$out/cases.log" | sed 's/^FAIL [^:]*: //' | sort | uniq -c | sort -rn
+    cat "$out"/cases/*/log 2>/dev/null >"$out/cases.errors" || true; grouped "$out/cases.errors"; }
+fi
+[ ! -f "$out/api-diff.txt" ] || { echo "the release's API changes:"; head -1 "$out/api-diff.txt"; grep '^[-+]' "$out/api-diff.txt" | cut -c1-160 | head -40; }
+echo "logs: $out"
+[ $broke = 0 ] || exit 3

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# The migrator and the writing over of translated packages, on small packages in tests/migrations.
+#
+#     tests/migrate            # run
+#     tests/migrate --expect   # write down what comes out now, to be read before it is committed
+#
+# A case is tests/migrations/NAME, a package as it was; NAME.after is it migrated and NAME.out what
+# the command says.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+. tools/dumps.sh; translator "$tmp/bloodclaat" --dev
+bc=$tmp/bloodclaat; cases=tests/migrations; failed=0
+fail() { echo "FAIL $1"; [ -z "${2:-}" ] || sed 's/^/    /' "$2" | head -30; failed=1; }
+# run STATUS LOG COMMAND...: the command, which has to leave with STATUS.
+run() { local want=$1 log=$2 got=0; shift 2; "$@" >"$log" 2>&1 || got=$?; [ $got = "$want" ] || { fail "exit $got, not $want: ${*#"$tmp/"}" "$log"; return 1; }; }
+
+for d in $cases/*/; do
+  d=${d%/}; n=${d##*/}; [[ $n != *.after ]] || continue
+  cp -r "$d" "$tmp/$n"
+  got=0; (cd "$tmp" && "$bc" migrate "$n" --check) >"$tmp/$n.check" 2>&1 || got=$?
+  [ $got = 3 ] || fail "$n: --check left with $got" "$tmp/$n.check"
+  diff -r "$d" "$tmp/$n" >"$tmp/$n.diff" || fail "$n: --check changed something" "$tmp/$n.diff"
+  got=0; (cd "$tmp" && "$bc" migrate "$n") >"$tmp/$n.out" 2>&1 || got=$?
+  if [ "${1:-}" = --expect ]; then rm -rf "$d.after"; cp -r "$tmp/$n" "$d.after"; cp "$tmp/$n.out" "$d.out"; echo "wrote $n (exit $got)"; continue; fi
+  diff -r "$d.after" "$tmp/$n" >"$tmp/$n.diff" || fail "$n: migrated differently (< expected)" "$tmp/$n.diff"
+  diff "$d.out" "$tmp/$n.out" >"$tmp/$n.diff" || fail "$n: said something else (< expected)" "$tmp/$n.diff"
+  # A second time there is nothing left to do.
+  run 0 "$tmp/$n.again" "$bc" migrate "$tmp/$n" && { grep -q 'nothing to do' "$tmp/$n.again" && diff -r "$d.after" "$tmp/$n" >"$tmp/$n.diff" || fail "$n: not idempotent" "$tmp/$n.again"; }
+done
+
+# Refusals: a way back, an unknown version, no pin, and work that git has not committed.
+cp -r $cases/partly "$tmp/git"
+run 1 "$tmp/log" "$bc" migrate "$tmp/git" --to 0.0.18 || true
+run 1 "$tmp/log" "$bc" migrate "$tmp/git" --to 9.9.9 || true
+mkdir "$tmp/bare"; printf 'Package {\n    name: "bare"\n}\n' > "$tmp/bare/package.blood"
+run 1 "$tmp/log" "$bc" migrate "$tmp/bare" || true
+run 0 "$tmp/log" "$bc" migrate "$tmp/bare" --from 0.0.19 && { grep -q 'toolchain: "0.0.20"' "$tmp/bare/package.blood" || fail "no pin added" "$tmp/bare/package.blood"; }
+if command -v git >/dev/null; then
+  git -C "$tmp/git" init -q
+  run 1 "$tmp/log" "$bc" migrate "$tmp/git" && { diff -r $cases/partly "$tmp/git" -x .git >"$tmp/diff" || fail "refused, yet changed" "$tmp/diff"; }
+  run 3 "$tmp/log" "$bc" migrate "$tmp/git" --force || true
+fi
+
+# A translation put over an earlier one. `place` takes the files a manifest lists.
+made() { rm -rf "$tmp/new"; mkdir -p "$tmp/new/sub"; local files= sep= f
+  for f in "$@"; do printf '%s\n' "${f#*=}" > "$tmp/new/${f%%=*}"; files+="$sep\"${f%%=*}\": \"\""; sep=', '; done
+  printf '{"translator": "0", "commit": "c", "blood": "0.0.19", "rust": "r", "options": [], "crates": [], "files": {%s}}\n' "$files" > "$tmp/new/bloodclaat.json"; }
+o=$tmp/placed
+made 'package.blood=Package { name: "p" toolchain: "0.0.19" }' 'a.blood=namespace p // std.url.UrlView' 'sub/b.blood=pub fn p.b(u: std.url.UrlView) {}' 'old.blood=// one'
+run 0 "$tmp/log" "$bc" place "$tmp/new" "$o" || true
+echo mine > "$o/notes.blood"
+before=$(stat -c %y "$o/a.blood"); sleep 0.01
+made 'package.blood=Package { name: "p" toolchain: "0.0.19" }' 'a.blood=namespace p // std.url.UrlView' 'sub/b.blood=pub fn p.b(u: std.url.UrlView) {}' 'c.blood=// two'
+run 0 "$tmp/log" "$bc" place "$tmp/new" "$o" || true
+[ "$(stat -c %y "$o/a.blood")" = "$before" ] || fail "a file with the same text was written again"
+[ ! -e "$o/old.blood" ] && [ -e "$o/c.blood" ] && [ "$(cat "$o/notes.blood")" = mine ] || fail "stale files, or a person's own, not as they should be"
+# The migrator keeps the manifest true: what only it changed still counts as generated.
+run 0 "$tmp/log" "$bc" migrate "$o" && { grep -q 'nobody has changed it' "$tmp/log" || fail "migrate did not say it was as generated" "$tmp/log"; }
+made 'package.blood=Package { name: "p" toolchain: "0.0.20" }' 'a.blood=namespace p // two' 'sub/b.blood=pub fn p.b(u: std.url.View) {}' 'c.blood=// two'
+run 0 "$tmp/log" "$bc" place "$tmp/new" "$o" || true
+echo edited >> "$o/c.blood"; rm "$o/sub/b.blood"
+made 'package.blood=Package { name: "p" toolchain: "0.0.20" }' 'a.blood=namespace p // three' 'sub/b.blood=pub fn p.b(u: std.url.View) {}' 'c.blood=// three'
+cp -r "$o" "$tmp/kept"
+run 1 "$tmp/log" "$bc" place "$tmp/new" "$o" && { grep -q '^  c.blood$' "$tmp/log" && grep -q '^  sub/b.blood$' "$tmp/log" && ! grep -q '^  a.blood$' "$tmp/log" || fail "did not name the changed files" "$tmp/log"; }
+diff -r "$tmp/kept" "$o" >"$tmp/diff" || fail "refused, yet changed" "$tmp/diff"
+run 0 "$tmp/log" "$bc" place "$tmp/new" "$o" --force && { grep -qx '// three' "$o/c.blood" || fail "--force did not overwrite"; }
+rm "$o/bloodclaat.json"; echo hand > "$o/a.blood"
+run 1 "$tmp/log" "$bc" place "$tmp/new" "$o" || true
+[ "$(cat "$o/a.blood")" = hand ] || fail "wrote over a package it did not make"
+
+[ $failed = 0 ] && echo "migrate: all pass"
+exit $failed

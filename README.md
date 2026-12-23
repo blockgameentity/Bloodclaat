@@ -41,9 +41,28 @@ Needs Blood, clang and lld (`nix develop` gives the last two), and a nightly Rus
 
 Of a dependency only what the program reaches is translated; `--all`, given last to `tools/translate` or
 `tools/whole`, translates the whole of every crate.
+`--force`: see Blood versions below.
 
 The dumps rely on unstable compiler output (`-Zunpretty=thir-flat`, rustdoc JSON), so a different nightly may
-need changes in `thir/`. Last used with 1.102.0-nightly (2026-12-13) and Blood 0.0.19.
+need changes in `thir/`. Last used with 1.102.0-nightly (2026-12-13).
+
+## Blood versions
+
+Bloodclaat is written for Blood 0.0.19, and so are the packages it writes: each is pinned with
+`toolchain` in its `package.blood`. Blood promises nothing between versions, and 0.0.20 refuses a
+package pinned to 0.0.19; `BLOOD_TOOLCHAIN=0.0.19` runs it all the same.
+
+    bloodclaat migrate DIR [--to X.Y.Z] [--check]     # any Blood package, translated or not
+
+moves a package to a later Blood: it renames what was renamed, moves the pin, and lists with file
+and line what it leaves to you. `--check` only says. It works on tokens, so strings and comments
+stay. It writes all files or none, and not over changes git has not committed (`--force` does).
+
+Each translated package also holds `bloodclaat.json`: what made it, from what, and a hash of each
+generated file. Translating again into the same folder leaves files with the same text alone; if
+someone has changed one, it names them and writes nothing unless `--force` is given. A package nobody
+changed is better translated again by a newer Bloodclaat than migrated. `bloodclaat` here is the
+translator: `blood build -o bloodclaat`.
 
 ## Layout
 
@@ -52,9 +71,12 @@ need changes in `thir/`. Last used with 1.102.0-nightly (2026-12-13) and Blood 0
 - `crates.blood`, `names.blood`: several crates into one package, and which item a path names
 - `emit/`: writes Blood
 - `runtime/`: helpers joined into the `rt` namespace of every translated package
+- `migrate/`: the manifest, writing over an earlier translation, and `bloodclaat migrate`
 - `tools/rustc-dump`, `tools/census`: dump every crate of a cargo build, and count which constructs it uses
 - `tools/coverage`: translate every dumped crate, run `blood check` on each and group its errors by kind
+- `tools/next-blood`: what breaks with another Blood version
 - `tests/cases/`: one small Rust crate per feature; `tests/all` runs every check
+- `tests/migrations/`: small Blood packages before and after `migrate` (`tests/migrate`)
 - `docs/design.md`: how each Rust feature maps to Blood
 
 ## License

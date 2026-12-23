@@ -2,32 +2,41 @@
 ///
 ///     bloodclaat CRATE DUMP.thir DOC.json CRATE_DIR RUNTIME.blood OUT_DIR
 ///     bloodclaat CRATES.tsv RUNTIME.blood OUT_DIR
+///     bloodclaat place FROM INTO
+///     bloodclaat migrate DIR [--to X.Y.Z] [--from X.Y.Z] [--check] [--force]
 ///
 /// The second form takes a crate with its dependencies, one per line as `crates.read_list` says.
-/// `tools/translate` makes the dumps and the JSON and runs this.
+/// `tools/translate` makes the dumps and the JSON and runs this. Where OUT_DIR holds a package that
+/// a person changed since it was translated, nothing is written unless `--force` is given.
 namespace bloodclaat
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } { run() }
 }
 
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    // `--all` translates the whole of every crate, not only what the program reaches.
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     let given = std.os.args()
-    let all = given.len() > 0 && given[0] == "--all"
+    if given.len() > 0 && given[0] == "migrate" { return bloodclaat.migrate.migrate(given) }
+    // `--all` translates the whole of every crate, not only what the program reaches; `--force`
+    // writes over a package a person changed.
+    let all = false
+    let force = false
     let args: Vec<str> = []
-    for n in (if all { 1u64 } else { 0u64 })..given.len() { args.push(given[n].clone()) }
+    for a in given { if a == "--all" { all = true } else if a == "--force" { force = true } else { args.push(a.clone()) } }
+    if args.len() == 3 && args[0] == "place" { return bloodclaat.migrate.install(args[1], args[2], force) }
     if args.len() != 6 && args.len() != 3 {
         std.sys.Stdio.eprintln("usage: bloodclaat CRATE DUMP.thir DOC.json CRATE_DIR RUNTIME.blood OUT_DIR")
         std.sys.Stdio.eprintln("       bloodclaat CRATES.tsv RUNTIME.blood OUT_DIR")
+        std.sys.Stdio.eprintln("       bloodclaat place FROM INTO")
+        std.sys.Stdio.eprintln("       bloodclaat migrate DIR [--to X.Y.Z] [--from X.Y.Z] [--check] [--force]")
         return 2
     }
     try {
         if args.len() == 3 {
-            translate(translated(bloodclaat.crates.read_list(read(args[0])?)), args[1], args[2], all)?
+            translate(translated(bloodclaat.crates.read_list(read(args[0])?)), args[1], args[2], all, force)?
         } else {
-            let one = bloodclaat.crates.Crate { id: args[0].clone(), name: args[0].clone(), dump: args[1].clone(), doc: args[2].clone(), root: args[3].clone(), old: true, dependency: false, deps: [], key: "", hash: "" }
-            translate([one], args[4], args[5], all)?
+            let one = bloodclaat.crates.Crate { id: args[0].clone(), name: args[0].clone(), dump: args[1].clone(), doc: args[2].clone(), root: args[3].clone(), old: true, dependency: false, deps: [], key: "", hash: "", version: "" }
+            translate([one], args[4], args[5], all, force)?
         }
     } catch {
         Refused { why } => {
@@ -58,24 +67,17 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Refused } {
     }
 }
 
-priv fn read_doc(c: bloodclaat.crates.Crate, names: bloodclaat.names.Names) -> bloodclaat.krate.Part needs { std.sys.Fs } fails { Refused } {
+priv fn read_doc(c: bloodclaat.crates.Crate, names: bloodclaat.names.Names) -> (bloodclaat.krate.Part, str) needs { std.sys.Fs } fails { Refused } {
     let text = read(c.doc)?
     let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail Refused { why: "${c.doc} is not JSON" } }
-    bloodclaat.krate.Part.read(c.key, root, names)
-}
-
-/// Writes without waiting for the disk: a run that is cut short is run again.
-priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, text)?
+    (bloodclaat.krate.Part.read(c.key, root, names), bloodclaat.migrate.hash(text))
 }
 
 /// How much dump text to hold at once: dumps are by far the largest inputs, and each one is
 /// needed only while its own crate is translated.
 const BATCH: u64 = 768 * 1024 * 1024
 
-priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: str, all: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refused, std.sys.IoError } {
+priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: str, all: bool, force: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refused, std.sys.IoError } {
     if crates.len() == 0 {
         std.sys.Stdio.eprintln("bloodclaat: no crates")
         return 2
@@ -87,7 +89,16 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
     for i in order { bloodclaat.crates.see(crates, i, mut program.names) }
     let parsed = std.tasks.par_map_dynamic(order, 1) { i => try { read_doc(crates[i], program.names)? } }
     let docs: Vec<bloodclaat.krate.Part> = []
-    for doc in move parsed { docs.push(doc?) }
+    // What the manifest says of each crate's input.
+    let doc_hashes: Vec<str> = Vec.filled<str>(crates.len(), "")
+    let inputs: Vec<str> = Vec.filled<str>(crates.len(), "")
+    let read_at: u64 = 0
+    for one in move parsed {
+        let (doc, hash) = one?
+        doc_hashes[order[read_at]] = hash
+        read_at += 1
+        docs.push(doc)
+    }
     // Dependencies first, so that what an alias stands for is known when it is followed.
     for n in 0..docs.len() { docs[n].name_in(mut program.names) }
     std.tasks.par_for_chunks_mut(mut docs, 1) { _, mut doc => doc[0].fix(program.names) }
@@ -127,7 +138,7 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
                 next += 1
             }
             let found = std.tasks.par_map_dynamic(batch, 1) { i => try {
-                let o = open(crates[i], program.krate.files(modules[i].0, modules[i].1), program.krate.type_at, renames)?
+                let (o, _) = open(crates[i], program.krate.files(modules[i].0, modules[i].1), program.krate.type_at, renames)?
                 program.world(o).edges(modules[i].0, modules[i].1)
             } }
             for g in move found { graphs.push(g?) }
@@ -151,7 +162,12 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
         }
         let loaded = std.tasks.par_map_dynamic(batch, 1) { i => try { open(crates[i], program.krate.files(modules[i].0, modules[i].1), program.krate.type_at, renames)? } }
         let opens: Vec<bloodclaat.emit.Open> = []
-        for o in move loaded { opens.push(o?) }
+        for o in move loaded {
+            let (open, hash) = o?
+            let i = batch[opens.len()]
+            inputs[i] = bloodclaat.migrate.hash_pair(hash, doc_hashes[i])
+            opens.push(open)
+        }
         let numbers: Vec<u64> = []
         for n in 0..batch.len() { numbers.push(n) }
         let found: Vec<bloodclaat.emit.Claims> = []
@@ -244,17 +260,26 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
     for c in ["memory.c", "math.c", "process.c"] {
         p.files.push(bloodclaat.emit.File { path: c.clone(), text: read(std.path.join(std.path.parent(runtime) ?? ".", c))? })
     }
-    let dirs: Set<str> = Set.new()
-    for f in p.files {
-        let dir: str = std.path.parent(std.path.join(out, f.path)) ?? out
-        if dirs.insert(dir.clone()) { std.sys.Fs.make_dir_all(dir)? }
-    }
-    let written = std.tasks.par_map_dynamic(p.files, 8) { f => try { write(std.path.join(out, f.path), f.text)? } }
-    for r in move written { r? }
+    let lost = bloodclaat.migrate.place(p.files, described(crates, inputs, all), out, force)?
+    if lost.len() > 0 { return bloodclaat.migrate.complain(out, lost) }
     if whole && p.problems.len() == 0 { 0 } else { 3 }
 }
 
 priv fn announce(c: bloodclaat.crates.Crate) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bloodclaat: translating ${c.id}") }
+
+/// What `bloodclaat.json` says of this run; `place` adds the files.
+priv fn described(crates: Vec<bloodclaat.crates.Crate>, inputs: Vec<str>, all: bool) -> bloodclaat.migrate.Manifest needs { std.sys.Env } {
+    let made: Vec<bloodclaat.migrate.Made> = []
+    for i in 0..crates.len() {
+        let c: view bloodclaat.crates.Crate = crates[i]
+        made.push(bloodclaat.migrate.Made { name: c.name.clone(), key: c.key.clone(), version: c.version.clone(), edition: if c.old { "before 2024" } else { "2024" }, input: inputs[i].clone() })
+    }
+    bloodclaat.migrate.Manifest {
+        translator: bloodclaat.migrate.VERSION, commit: std.sys.Env.var("BLOODCLAAT_COMMIT") ?? "unknown",
+        blood: bloodclaat.migrate.BLOOD_VERSION, rust: std.sys.Env.var("BLOODCLAAT_RUSTC") ?? "unknown",
+        options: if all { ["--all"] } else { [] }, crates: made, files: []
+    }
+}
 
 /// The directory a crate's relative paths start from, left out for the crate asked for.
 priv fn root_of(crates: Vec<bloodclaat.crates.Crate>, i: u64) -> str { if i == 0 { "" } else { crates[i].root.clone() } }
@@ -269,13 +294,15 @@ priv fn head(path: str) -> str needs { std.sys.Fs } fails { Refused, std.sys.IoE
 }
 
 /// Reads what one crate is translated from: its dump, and those of `files` it has.
-priv fn open(c: bloodclaat.crates.Crate, files: Vec<str>, types: Map<str, u64>, renames: Map<str, str>) -> bloodclaat.emit.Open needs { std.sys.Fs } fails { Refused } {
+priv fn open(c: bloodclaat.crates.Crate, files: Vec<str>, types: Map<str, u64>, renames: Map<str, str>) -> (bloodclaat.emit.Open, str) needs { std.sys.Fs } fails { Refused } {
     let sources: Map<str, Vec<str>> = Map.new()
     for f in files { load(c.root, f, mut sources)? }
-    let dump = bloodclaat.thir.Dump.read(bloodclaat.crates.rename(read(c.dump)?, renames)).apart(types)
+    let text = read(c.dump)?
+    let hash = bloodclaat.migrate.hash(text)
+    let dump = bloodclaat.thir.Dump.read(bloodclaat.crates.rename(move text, renames)).apart(types)
     // What a macro of another crate wrote says what trait a hidden type's method is of.
     for path in dump.order { if bloodclaat.thir.block_of(path).is_some() { load(c.root, bloodclaat.emit.body_loc(dump, path).file, mut sources)? } }
-    bloodclaat.emit.Open { at: c.key.clone(), root: c.root.clone(), old: c.old, dump, sources }
+    (bloodclaat.emit.Open { at: c.key.clone(), root: c.root.clone(), old: c.old, dump, sources }, hash)
 }
 
 /// Lists the problems from `from` on.

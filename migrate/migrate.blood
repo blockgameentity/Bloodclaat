@@ -1,0 +1,219 @@
+/// `bloodclaat migrate`: takes a Blood package from one Blood version to a later one.
+namespace bloodclaat.migrate
+
+/// What to do, as the command line says it.
+struct Asked {
+    dir: str = ""
+    to: str = ""
+    from: str = ""
+    check: bool = false
+    force: bool = false
+}
+
+/// A file as it is and as it should be.
+struct Change {
+    path: str
+    old: str
+    new: str
+}
+
+pub fn migrate(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let asked = Asked {}
+    let i: u64 = 1
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--check" {
+            asked.check = true
+        } else if a == "--force" {
+            asked.force = true
+        } else if (a == "--to" || a == "--from") && i + 1 < args.len() {
+            i += 1
+            if a == "--to" { asked.to = args[i].clone() } else { asked.from = args[i].clone() }
+        } else if !a.starts_with("-") && asked.dir.len() == 0 {
+            asked.dir = a.to_owned()
+        } else {
+            return usage()
+        }
+        i += 1
+    }
+    if asked.dir.len() == 0 { return usage() }
+    try { run(asked)? } catch {
+        std.sys.IoError { path, .. } => refuse("cannot use $path"),
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: bloodclaat migrate DIR [--to X.Y.Z] [--from X.Y.Z] [--check] [--force]")
+    2
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodclaat migrate: $why")
+    1
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn run(asked: Asked) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let dir: str = asked.dir.clone()
+    let root = if std.sys.Fs.exists(std.path.join(dir, "workspace.blood"))? { "workspace.blood" } else { "package.blood" }
+    if !std.sys.Fs.exists(std.path.join(dir, root))? { return refuse("$dir has no package.blood or workspace.blood") }
+    if root == "package.blood" && workspace_above(dir)? is .Some(up) { return refuse("$dir is in a workspace, which holds the pin: migrate $up") }
+    let manifest = text_of(std.path.join(dir, root))? ?? ""
+    let pinned = pin(manifest, lex(manifest))
+    let made = of(dir)?
+    let from = if asked.from.len() > 0 {
+        asked.from.clone()
+    } else if pinned is .Some((lo, hi)) {
+        manifest[lo..hi].clone()
+    } else if made is .Some(m) {
+        m.blood.clone()
+    } else {
+        return refuse("$root pins no version: say which the package is written for with --from X.Y.Z")
+    }
+    let to = if asked.to.len() > 0 { asked.to.clone() } else { newest() }
+    let steps = match path(from, to) {
+        .Ok(s) => s,
+        .Err(why) => return refuse(why),
+    }
+    if steps.len() == 0 {
+        say("$dir is at Blood $from: nothing to do")?
+        return 0
+    }
+    if !asked.check && !asked.force && uncommitted(dir) { return refuse("$dir has changes that git has not committed: commit them, or give --force") }
+
+    let files: Vec<str> = []
+    sources(dir, "", mut files)?
+    files.sort()
+    let texts: Vec<str> = []
+    for f in files { texts.push(text_of(std.path.join(dir, f))? ?? "") }
+    // A namespace the package declares itself is its own, whatever Blood calls by the same name.
+    let own: Set<str> = Set.new()
+    for t in texts { namespaces(t, lex(t), mut own) }
+
+    let changed: Vec<str> = []
+    let left: Vec<str> = []
+    let changes: Vec<Change> = []
+    for n in 0..files.len() {
+        let file: str = files[n].clone()
+        let old: view str = texts[n]
+        let text: str = old.to_owned()
+        for s in steps { text = apply(s, file, move text, own, mut changed, mut left) }
+        if file == root { text = repin(file, text, to, mut changed) }
+        if file == "package.blood" || file.ends_with("/package.blood") || file == root { text = retag(file, text, from, to, mut changed, mut left) }
+        if text != old { changes.push(Change { path: file.clone(), old: old.to_owned(), new: text }) }
+    }
+    if (text_of(std.path.join(dir, "package.lock"))? ?? "").contains("v$from") {
+        left.push("package.lock: locks Blood's packages at v$from: run `blood pkg update` with Blood $to")
+    }
+
+    let verb = if asked.check { "would change" } else { "changed" }
+    if made is .Some(m) {
+        let touched = bloodclaat.migrate.changed(dir, m)?
+        if touched.len() == 0 {
+            say("$dir was made by Bloodclaat and nobody has changed it: translating it again with a Bloodclaat for Blood $to is the better way.")?
+        } else {
+            say("$dir was made by Bloodclaat and then changed in: ${std.text.join(touched, ", ")}")?
+        }
+    }
+    if !asked.check {
+        if made is .Some(m) { changes = with_manifest(dir, move changes, m, to)? }
+        write_all(dir, changes)?
+    }
+    say("Blood $from to $to, $verb:")?
+    for line in changed { say("  $line")? }
+    if left.len() > 0 {
+        say("left to you:")?
+        for line in left { say("  $line")? }
+    }
+    say("`blood check` with Blood $to finds what reading the source cannot:")?
+    for s in steps { for note in s.notes { say("  $note")? } }
+    if asked.check || left.len() > 0 { 3 } else { 0 }
+}
+
+/// The manifest goes along: a file only the migrator changed still counts as generated.
+priv fn with_manifest(dir: str, move changes: Vec<Change>, m: Manifest, to: str) -> Vec<Change> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let new: Map<str, u64> = Map.new()
+    for i in 0..changes.len() { new.insert(changes[i].path.clone(), i) }
+    let files: Vec<(str, str)> = []
+    for (p, h) in m.files {
+        let kept = if new.lookup(p) is .Some(i) && hash(changes[i].old) == h { hash(changes[i].new) } else { h.clone() }
+        files.push((p.clone(), kept))
+    }
+    let next = Manifest {
+        translator: m.translator.clone(), commit: m.commit.clone(), blood: to.clone(), rust: m.rust.clone(),
+        options: m.options.clone(), crates: copy_crates(m.crates), files
+    }
+    let text = render(next)
+    changes.push(Change { path: MANIFEST, old: text_of(std.path.join(dir, MANIFEST))? ?? "", new: text })
+    changes
+}
+
+priv fn copy_crates(of: Vec<Made>) -> Vec<Made> {
+    let out: Vec<Made> = []
+    for c in of { out.push(Made { name: c.name.clone(), key: c.key.clone(), version: c.version.clone(), edition: c.edition.clone(), input: c.input.clone() }) }
+    out
+}
+
+/// All or nothing: every file is written beside its place before the first takes its place.
+priv fn write_all(dir: str, changes: Vec<Change>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let beside: Vec<str> = []
+    try {
+        for c in changes {
+            let at: str = std.path.join(dir, c.path)
+            let new = "$at.migrating"
+            beside.push(new.clone())
+            std.sys.write_text(new, c.new)?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            for b in beside { try { std.sys.Fs.remove(b)? } catch { _ => {} } }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    for i in 0..changes.len() { std.sys.Fs.rename(beside[i], std.path.join(dir, changes[i].path))? }
+}
+
+/// The `.blood` files of the package in `dir`, as paths under it. A folder with a pin or a
+/// workspace of its own is another project.
+priv fn sources(dir: str, under: str, mut into: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let here: str = if under.len() == 0 { dir.clone() } else { std.path.join(dir, under) }
+    for e in std.sys.Fs.list(here)? {
+        let p: str = if under.len() == 0 { e.name.clone() } else { "$under/${e.name}" }
+        match e.kind {
+            .Dir => {
+                if e.name.starts_with(".") { continue }
+                let at: str = std.path.join(dir, p)
+                if std.sys.Fs.exists(std.path.join(at, "workspace.blood"))? { continue }
+                let manifest = text_of(std.path.join(at, "package.blood"))? ?? ""
+                if pin(manifest, lex(manifest)).is_some() { continue }
+                sources(dir, p, mut into)?
+            }
+            .File => { if e.name.ends_with(".blood") { into.push(p) } }
+            _ => {}
+        }
+    }
+}
+
+priv fn workspace_above(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = std.sys.Fs.resolve(dir)?
+    loop {
+        let up = try { std.path.parent(at)? } catch { _ => break .None }
+        if up == at || up.len() == 0 { break .None }
+        at = up
+        if std.sys.Fs.exists(std.path.join(at, "workspace.blood"))? { break .Some(at.clone()) }
+    }
+}
+
+/// Whether git knows of work in `dir` that it has not committed. Blood's own cache does not count.
+priv fn uncommitted(dir: str) -> bool needs { std.sys.Process } {
+    let git = std.sys.command("git")
+    for a in ["-C", dir.clone(), "status", "--porcelain", "--", ".", ":(exclude,glob)**/.blood/**"] { std.sys.arg(mut git, a) }
+    try {
+        let out = std.sys.Process.run(git)?
+        out.stdout.trim().len() > 0
+    } catch {
+        // No git, or no repository: there is nothing to compare with.
+        _ => false
+    }
+}

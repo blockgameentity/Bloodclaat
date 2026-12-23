@@ -1,0 +1,138 @@
+/// Reading and rewriting one file of a package.
+namespace bloodclaat.migrate
+
+/// Where the pinned version of a manifest stands, between its quotes.
+pub fn pin(text: str, toks: Vec<Tok>) -> Option<(u64, u64)> {
+    let i: u64 = 0
+    while i + 2 < toks.len() {
+        if word(text, toks[i]) == "toolchain" && word(text, toks[i + 1]) == ":" && word(text, toks[i + 2]) == "\"" { return string_at(text, toks[i + 2].lo) }
+        i += 1
+    }
+    .None
+}
+
+/// The inside of the plain string that opens at `lo`.
+priv fn string_at(text: str, lo: u64) -> Option<(u64, u64)> {
+    let hi = try { text.find_from("\"", lo + 1)? } catch { _ => return .None }
+    .Some((lo + 1, hi))
+}
+
+priv fn word(text: str, t: Tok) -> view str { text[t.lo..t.hi] }
+
+/// Every `namespace` declared in a file.
+pub fn namespaces(text: str, toks: Vec<Tok>, mut into: Set<str>) {
+    for i in 0..toks.len() {
+        if word(text, toks[i]) != "namespace" { continue }
+        let name: str = ""
+        let j = i + 1
+        while j < toks.len() && toks[j].line == toks[i].line {
+            name.push(word(text, toks[j]))
+            j += 1
+        }
+        into.insert(name)
+    }
+}
+
+/// How many tokens the dotted `path` takes where it starts at token `i`, if it does.
+priv fn written(text: str, toks: Vec<Tok>, i: u64, parts: Vec<str>) -> Option<(u64, u64)> {
+    // After a `.` it is a field or a method of something else; `..` is a range.
+    if i > 0 && word(text, toks[i - 1]) == "." && !(i > 1 && word(text, toks[i - 2]) == ".") { return .None }
+    let j = i
+    for n in 0..parts.len() {
+        if n > 0 {
+            if j >= toks.len() || word(text, toks[j]) != "." { return .None }
+            j += 1
+        }
+        if j >= toks.len() || word(text, toks[j]) != parts[n] { return .None }
+        j += 1
+    }
+    .Some((toks[i].lo, toks[j - 1].hi))
+}
+
+/// One step on one file: what it renames, and into `left` what it only reports.
+pub fn apply(s: Step, file: str, move text: str, own: Set<str>, mut changed: Vec<str>, mut left: Vec<str>) -> str {
+    let toks = lex(text)
+    let edits: Vec<(u64, u64, str)> = []
+    for i in 0..toks.len() {
+        for (old, new) in s.moved {
+            let parts = old.split(".")
+            if word(text, toks[i]) != parts[0] { continue }
+            let .Some((lo, hi)) = written(text, toks, i, parts) else { continue }
+            let space: str = std.text.join(parts.slice(0, parts.len() - 1), ".")
+            if own.contains(space) {
+                left.push("$file:${toks[i].line}: $old: this package declares $space itself; if this is Blood's, it is now $new")
+            } else {
+                edits.push((lo, hi, new.clone()))
+                changed.push("$file:${toks[i].line}: $old -> $new")
+            }
+        }
+        for (path, why) in s.watched {
+            let parts = path.split(".")
+            if word(text, toks[i]) != parts[0] { continue }
+            if written(text, toks, i, parts).is_some() { left.push("$file:${toks[i].line}: $path $why") }
+        }
+    }
+    replaced(move text, edits)
+}
+
+/// Puts each new text in its place; the places are in order and apart.
+priv fn replaced(move text: str, edits: Vec<(u64, u64, str)>) -> str {
+    if edits.len() == 0 { return text }
+    let out: str = ""
+    let at: u64 = 0
+    for (lo, hi, new) in edits {
+        out.push(text[at..lo])
+        out.push(new)
+        at = hi
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// Moves the pin to `to`, or writes one into a manifest that has none.
+pub fn repin(file: str, move text: str, to: str, mut changed: Vec<str>) -> str {
+    let toks = lex(text)
+    if pin(text, toks) is .Some((lo, hi)) {
+        let old: str = text[lo..hi].clone()
+        if old == to { return text }
+        changed.push("$file:${line_of(toks, lo)}: toolchain $old -> $to")
+        return replaced(move text, [(lo, hi, to.clone())])
+    }
+    for t in toks {
+        if word(text, t) != "{" { continue }
+        changed.push("$file:${t.line}: toolchain $to added")
+        return replaced(move text, [(t.hi, t.hi, "\n    toolchain: \"$to\"")])
+    }
+    text
+}
+
+priv fn line_of(toks: Vec<Tok>, lo: u64) -> u64 {
+    let line: u64 = 1
+    for t in toks { if t.lo <= lo { line = t.line } }
+    line
+}
+
+/// Dependencies on Blood's own repository by the tag of the old version follow it.
+pub fn retag(file: str, move text: str, from: str, to: str, mut changed: Vec<str>, mut left: Vec<str>) -> str {
+    let toks = lex(text)
+    let edits: Vec<(u64, u64, str)> = []
+    let open: u64 = 0
+    for i in 0..toks.len() {
+        if word(text, toks[i]) == "{" { open = i }
+        let key: view str = word(text, toks[i])
+        if key != "tag" && key != "rev" { continue }
+        if i + 2 >= toks.len() || word(text, toks[i + 2]) != "\"" { continue }
+        let .Some((lo, hi)) = string_at(text, toks[i + 2].lo) else { continue }
+        let end = i
+        while end < toks.len() && word(text, toks[end]) != "}" { end += 1 }
+        let last = if end < toks.len() { toks[end].lo } else { text.len() }
+        if !text[toks[open].lo..last].contains("anomalyco/blood") { continue }
+        if key == "rev" {
+            left.push("$file:${toks[i].line}: a dependency pins a commit of Blood: move it to one of $to")
+        } else if text[lo..hi] == "v$from" {
+            edits.push((lo, hi, "v$to"))
+            changed.push("$file:${toks[i].line}: tag v$from -> v$to")
+        }
+    }
+    replaced(move text, edits)
+}

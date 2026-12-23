@@ -57,6 +57,30 @@ document() (
   printf '%s\t%s\n' "$name" "${a[0]}" > "$d/unit"
 )
 
+# package_version UNIT ROOT: the version in the Cargo.toml above the unit's source, or nothing.
+package_version() {
+  local src d v; src=$(grep -m1 '\.rs$' "$DUMPS/$1.args") || return 0
+  [[ $src == /* ]] || src=$2/$src
+  d=${src%/*}
+  until grep -qs '^\[package\]' "$d/Cargo.toml"; do d=${d%/*}; [ -n "$d" ] || return 0; done
+  v=$(sed -n '/^\[package\]/,/^\[[^p]/ s/^version *= *"\([^"]*\)".*/\1/p' "$d/Cargo.toml" | head -1)
+  # Else the workspace gives it.
+  while [ -z "$v" ] && [ -n "$d" ]; do
+    [ ! -f "$d/Cargo.toml" ] || v=$(sed -n '/^\[workspace\.package\]/,/^\[[^w]/ s/^version *= *"\([^"]*\)".*/\1/p' "$d/Cargo.toml" | head -1)
+    d=${d%/*}
+  done
+  echo "$v"
+}
+
+# provenance: what the translator writes into bloodclaat.json about itself and the dumps.
+provenance() {
+  local here=${RT%/runtime/*}
+  BLOODCLAAT_COMMIT=$(git -C "$here" rev-parse --short=12 HEAD 2>/dev/null) || BLOODCLAAT_COMMIT=unknown
+  [ -z "$(git -C "$here" status --porcelain 2>/dev/null)" ] || [ "$BLOODCLAAT_COMMIT" = unknown ] || BLOODCLAAT_COMMIT+=+changes
+  BLOODCLAAT_RUSTC=$(cat "$DUMPS/rustc-version" 2>/dev/null) || BLOODCLAAT_RUSTC=$(rustc -V 2>/dev/null) || BLOODCLAAT_RUSTC=unknown
+  export BLOODCLAAT_COMMIT BLOODCLAAT_RUSTC
+}
+
 # translate WORK UNIT...: translate the units, the first one asked for, into WORK/out. The
 # report goes to WORK/report and the translator's messages to WORK/errors. A unit that
 # crashes the translator is tried again without its bodies, and named in WORK/crashed;
@@ -65,12 +89,13 @@ document() (
 translate() {
   local work=$1 u name root edition rc tries=0 last threads=${BLOOD_THREADS:-}; shift
   mkdir -p "$work/dumps"; : > "$work/list"; : > "$work/crashed"
+  provenance
   for u in "$@"; do
     [ -f "$OUT/json/$u/unit" ] || continue
     IFS=$'\t' read -r name root < "$OUT/json/$u/unit"
     zstd -dcqf "$DUMPS/$u.thir.zst" > "$work/dumps/$u.thir"
     edition=$(sed -n "s/^--edition=//p" "$DUMPS/$u.args")
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$u" "$name" "$work/dumps/$u.thir" "$OUT/json/$u/$name.json" "$root" "$(externs "$u" | tr "\n" " ")" "${edition:-2015}" >> "$work/list"
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$u" "$name" "$work/dumps/$u.thir" "$OUT/json/$u/$name.json" "$root" "$(externs "$u" | tr "\n" " ")" "${edition:-2015}" "" "$(package_version "$u" "$root")" >> "$work/list"
   done
   while :; do
     rm -rf "$work/out"; rc=0

@@ -523,3 +523,27 @@ The translator works in stages, and each hands the next something that no longer
 
 What an item's translation finds out goes into its own `Output` or `Cx`, never into something another item reads. So the output is the same
 for any number of threads, which `tests/run` checks. `BLOOD_THREADS=1` also names each crate as it is reached, to find a crash.
+
+## Blood versions
+
+Blood is pre-alpha and each release may break the one before. One constant, `BLOOD_VERSION` in
+`migrate/version.blood`, names the release Bloodclaat is written for; `package.blood`, the flake, CI
+and the README repeat it (`tests/versions`), and every translated package is pinned to it.
+
+`bloodclaat.json` in a translated package holds the translator's version and commit, the Blood and
+Rust versions, and for each crate its name, version and the hash of its dump and JSON, then the hash of
+each generated file. Nothing in it depends on the machine or the time, so the same input gives the
+same file. `place` (in `migrate/manifest.blood`) uses the hashes to write over an earlier translation:
+equal files are not touched, files no longer made are removed, and if a person changed or deleted one,
+nothing is written without `--force`. Files nobody listed are never touched.
+
+`bloodclaat migrate` applies the steps of `migrate/steps.blood` in order. A step is a table: full
+paths that moved (renamed wherever written, since Blood has no imports), paths whose meaning changed
+(reported), and what only `blood check` can find (printed). It reads tokens, so comments and strings
+stay, and code in `${..}` is code. It never guesses: a package that declares the namespace of a moved
+name itself is told, not rewritten. A change that a table cannot say gets a function over the tokens
+of `migrate/lex.blood` beside `apply`.
+
+A new Blood version, in one commit: run `tools/next-blood X.Y.Z`, add the step from the release's
+`UPGRADE.md`, `api-diff.txt` and what breaks, with a case in `tests/migrations`, move `BLOOD_VERSION`
+and the places that repeat it, and change the runtime and the emitter to what the new version wants.
