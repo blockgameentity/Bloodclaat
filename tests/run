@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Run the Rust cases in Rust and as translated Blood, and compare what they print.
+#
+#     tests/run [PATTERN]        # cases whose name matches the regex, default all
+#     KEEP=DIR tests/run NAME    # leave dumps, translated package and logs in DIR
+#
+# A case is tests/cases/NAME.rs: a library crate with `pub fn run() -> String`.
+# It must translate with no gaps and print exactly what Rust prints (optimised build).
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+if [ -n "${KEEP:-}" ]; then mkdir -p "$KEEP"; tmp=$(cd "$KEEP" && pwd); else tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT; fi
+export here tmp
+(cd "$here" && blood build -o "$tmp/bloodclaat") >"$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+
+one() {
+  n=$1; d=$tmp/$n; rm -rf "$d"; mkdir -p "$d"; src=tests/cases/$n.rs; cd "$here"
+  no() { echo "FAIL $n: $1"; [ -z "${2:-}" ] || head -${LINES_SHOWN:-15} "$2" | sed 's/^/    /'; return 1; }
+  flags=(--edition 2024 --crate-name "$n" --cap-lints allow)
+  rustc "${flags[@]}" --crate-type rlib -O "$src" --out-dir "$d" >"$d/log" 2>&1 || { no "rustc" "$d/log"; return; }
+  echo "fn main() { print!(\"{}\", $n::run()) }" > "$d/main.rs"
+  rustc --edition 2024 -O "$d/main.rs" --extern "$n=$d/lib$n.rlib" -o "$d/rust" >"$d/log" 2>&1 || { no "rustc" "$d/log"; return; }
+  "$d/rust" > "$d/rust.txt" || { no "the Rust program failed"; return; }
+  [ -s "$d/rust.txt" ] || { no "the Rust program printed nothing"; return; }
+  rustc "${flags[@]}" --crate-type rlib -Zunpretty=thir-flat "$src" -o "$d/dump.thir" >"$d/log" 2>&1 || { no "dump" "$d/log"; return; }
+  rustdoc "${flags[@]}" -Zunstable-options --output-format json --document-private-items --document-hidden-items -o "$d" "$src" >"$d/log" 2>&1 || { no "rustdoc" "$d/log"; return; }
+  "$tmp/bloodclaat" "$n" "$d/dump.thir" "$d/$n.json" "$here" runtime/rt.blood "$d/out" >"$d/report" 2>&1 || { no "not fully translated" "$d/report"; return; }
+  sed -i '/^pub fn main() {}/d' "$d/out/main.blood"
+  printf 'pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(%s.run())? }\n' "$n" >> "$d/out/main.blood"
+  (cd "$d/out" && blood build -o "$d/blood") >"$d/log" 2>&1 || { no "Blood rejects the translation" "$d/log"; return; }
+  timeout 60 "$d/blood" > "$d/blood.txt" 2>"$d/log" || { no "the Blood program failed ($?)" "$d/log"; return; }
+  diff "$d/rust.txt" "$d/blood.txt" > "$d/diff" || { no "different answers (< Rust, > Blood)" "$d/diff"; return; }
+  echo "ok   $n"
+}
+export -f one
+ls "$here/tests/cases" | sed -n 's/\.rs$//p' | { grep -E "${1:-.}" || true; } > "$tmp/names"
+[ -s "$tmp/names" ] || { echo "tests/run: no case matches ${1:-.}" >&2; exit 2; }
+xargs -P "${JOBS:-4}" -I{} bash -c 'one {} || true' < "$tmp/names" | tee "$tmp/results"
+good=$(grep -c '^ok ' "$tmp/results" || true); all=$(wc -l < "$tmp/names")
+echo "$good of $all cases match Rust"; [ "$good" = "$all" ]

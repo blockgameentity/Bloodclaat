@@ -21,6 +21,7 @@ Needs Blood, clang and lld (`nix develop` gives the last two), and a nightly Rus
     tools/translate MANIFEST_DIR OUT_DIR      # one library crate -> one Blood package
     tests/isa_ref/compare PATH_TO_CRATE       # run victory-isa-ref in Rust and Blood, compare
     blood test                                # the translator's own tests
+    tests/run [PATTERN]                       # small Rust cases, run in both languages and compared
 
 The dumps rely on unstable compiler output (`-Zunpretty=thir-flat`, rustdoc JSON), so a different nightly may
 need changes in `thir/`. Last used with 1.102.0-nightly (2026-12-13) and Blood 0.0.19.
@@ -33,3 +34,9 @@ need changes in `thir/`. Last used with 1.102.0-nightly (2026-12-13) and Blood 0
 - `runtime/rt.blood`: helpers copied into every translated package
 - `tools/rustc-dump`, `tools/census`: dump every crate of a cargo build, and count which constructs it uses
 - `tools/coverage`: translate every dumped crate and report how much of each went through
+- `tests/cases/`: one small Rust crate per feature; `tests/all` runs every check
+- `docs/design.md`: how each Rust feature maps to Blood
+
+## License
+
+GPL-3.0, see `LICENSE`. Code translated from another project keeps that project's license.

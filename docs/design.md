@@ -1,0 +1,39 @@
+# Design
+
+Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). Output: one Blood package.
+
+## Rules
+
+1. **Never guess.** Code whose meaning cannot be kept goes through `Cx.problem`, which reports file and line and
+   turns the function into a stub that panics. A gap is fine; a silent wrong answer is a bug.
+2. **Same answers as an optimised Rust build**: integers wrap, casts saturate or truncate as Rust's do,
+   out-of-range indexing stops the program, evaluation order and drop order are kept.
+3. **Fix the construct, not the crate.** No crate, type or function of the translated code is named in the translator.
+   Rust's own `core`, `alloc` and `std` are the exception: calls into them are mapped by table.
+4. **Readable output.** Names, docs, comments and module structure survive. Prefer a Blood idiom or `std` call;
+   put a helper in `runtime/` only when Blood has none.
+5. **Every feature has a case** in `tests/cases` that prints values which would differ if the translation were wrong.
+
+## Mapping
+
+| Rust | Blood |
+|---|---|
+| workspace with its dependencies | one package, one top-level namespace per crate; a second version of a crate gets a suffix |
+| module, struct, enum, `impl` method | namespace, struct, enum, `Type.method` |
+| `usize`, `isize`, `char` | `u64`, `i64`, `u32` |
+| `String`, `&str` | `str` |
+| `&T`, `&mut T` parameter | plain parameter, `mut` parameter |
+| local `&mut` alias | another spelling of the place it borrows (`Cx.alias`) |
+| generics and trait bounds | the same, when Blood can say it; otherwise one copy per set of types |
+| associated type | extra type parameter of the trait |
+| `dyn Trait`, stored closure | enum of all implementers or closures in the program, with a dispatch function |
+| `Drop` | explicit calls at every scope exit |
+| `?` | `match` with an early `return`; Rust errors stay ordinary `Result` values |
+| `panic!` | `rt.panic`, which stops the program |
+| I/O and other effects | `needs` on each function, computed over the call graph |
+| `u128`, `i128` | struct of two halves in `runtime/` |
+| raw pointers, `unsafe` | `std.ffi` pointers |
+| `asm!`, `global_asm!`, `extern "win64"` | generated `.S` and C files next to the package |
+| `static`, `thread_local!` | generated C storage where Blood has none |
+
+Where this table turns out wrong, change it together with the code.
