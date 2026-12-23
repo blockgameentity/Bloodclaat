@@ -138,5 +138,10 @@ fn main() {
     let w = Wrap::default();
     w.inner.n.fetch_add(2, Ordering::Relaxed);
     out += &format!(" {} {}", w.inner.n.load(Ordering::Relaxed), w.inner.seen.load(Ordering::Relaxed));
+    out += &format!(" {}", shared.level.fetch_max(100, Ordering::SeqCst));
+    out += &format!(" {}", shared.level.fetch_min(-9, Ordering::SeqCst));
+    out += &format!(" {:?}", shared.level.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v * 3)));
+    out += &format!(" {:?}", shared.level.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |_| None));
+    out += &format!(" {}", shared.level.load(Ordering::SeqCst));
     println!("{out}");
 }
