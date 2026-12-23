@@ -194,6 +194,14 @@ no view in a constant, and nothing changes what they lead to. Two statics that n
 and its metadata do, meet at the variant. A C callback cannot provide a layer yet, so one that reaches such a
 static fails `blood check`, as one that reaches `Globals` does.
 
+**Decision 7 (agreed, not built yet).** A struct type whose `&'static` is kept as a value, compared, cast or
+put in an `AtomicPtr`, as `tracing`'s `DefaultCallsite` is, is worked out once per type and held another way;
+every other static stays as above. The atomics of such a static lie in C storage in `statics.c` with their
+initial values, and the static's value is a small struct whose `rt.Atom` fields are the addresses of that
+storage: it can be written wherever the static is named, needs no order of initialisation, and every copy of
+it shares state. Its identity (`ptr::eq`, `as *const _`, a list through `AtomicPtr`) is a number per static,
+with one generated table from number to value per type for the way back.
+
 The other forms tried: a layer that returns a view of its field is refused (`view_escapes`), a generic service
 operation is not built yet (`not_built_yet`), and a `const` cannot hold the atomics. Cells in C storage named
 by number would work, but would put every callsite behind a table and an untyped address.
