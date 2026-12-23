@@ -9,6 +9,15 @@ unsafe extern "C" {
 
 struct Counter(u32, i64);
 
+fn elements() -> [i64; 3] {
+    let mut z = [0i64; 3];
+    // SAFETY: one element's own bytes each.
+    unsafe { memset((&mut z[0] as *mut i64).cast(), 1, 8) };
+    // SAFETY: as above.
+    unsafe { memset((&mut z[2] as *mut i64).cast(), 2, 8) };
+    z
+}
+
 fn fill(c: &mut Counter) -> Option<u32> {
     let mut got = std::ptr::null_mut();
     // SAFETY: room for one pointer.
@@ -27,4 +36,5 @@ fn fill(c: &mut Counter) -> Option<u32> {
 fn main() {
     let mut c = Counter(0, 0);
     println!("{:?}", fill(&mut c));
+    println!("{:?}", elements());
 }
