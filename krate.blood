@@ -49,7 +49,7 @@ pub struct TypeDef {
     pub docs: str
     pub public: bool
     pub is_enum: bool
-    pub generic: bool
+    pub generics: Vec<Generic>
     pub repr: Repr
     pub variants: Vec<Variant>
     /// Traits with a derived implementation.
@@ -96,7 +96,11 @@ pub struct FnDef {
     pub name: str
     pub docs: str
     pub public: bool
-    pub generic: bool
+    pub generics: Vec<Generic>
+    /// How many of `generics` are the impl block's, ahead of the function's own.
+    pub outer: u64
+    /// The body names type parameters that no item declares for it.
+    pub unread_generics: bool
     pub has_self: bool
     pub params: Vec<bloodclaat.thir.Ty>
     pub output: bloodclaat.thir.Ty
@@ -117,7 +121,7 @@ pub struct ConstDef {
 struct Index {
     items: Map<str, u64>
     paths: Map<str, str>
-    aliases: Map<str, bloodclaat.thir.Ty>
+    aliases: Map<str, Alias>
 }
 
 pub fn Krate.read(name: str, json: str) -> Krate fails { std.json.Bad } {
@@ -153,8 +157,10 @@ priv fn read_index(root: std.json.Value, list: std.json.Value, mut x: Index) {
             for i in 0..keys.len() {
                 let .Some(inner) = values.get(i).get_view("inner") else { continue }
                 let .Some(alias) = inner.get_view("type_alias") else { continue }
+                let names: Vec<str> = []
+                for g in read_generics(alias, x) { names.push(g.name.clone()) }
                 let ty = ty_under(alias, "type", x)
-                x.aliases.insert(keys.get(i).clone(), ty)
+                x.aliases.insert(keys.get(i).clone(), Alias { params: names, ty })
             }
         }
     }
@@ -205,19 +211,6 @@ priv fn where_of(it: std.json.Value) -> Where {
 priv fn is_public(it: std.json.Value) -> bool {
     let v = text(it, "visibility")
     v != "default" && v != ""  || it.get_view("visibility") is .Some(o) && o.is_object()
-}
-
-priv fn generic(inner: std.json.Value) -> bool {
-    let .Some(g) = inner.get_view("generics") else { return false }
-    let .Some(ps) = g.get_view("params") else { return false }
-    for i in 0..ps.len() {
-        if ps.at_view(i) is .Some(p) {
-            if p.get_view("kind") is .Some(kind) {
-                if kind.get_view("lifetime") is .None { return true }
-            }
-        }
-    }
-    false
 }
 
 /// Visits every item of module `id`, whose path is `path`.
@@ -271,7 +264,7 @@ priv fn walk(list: std.json.Value, id: str, module: str, mut k: Krate, x: Index)
         return
     }
     if inner.get_view("function") is .Some(f) {
-        k.fns.push(read_fn(it, f, module, "", "", [], x))
+        k.fns.push(read_fn(it, f, module, "", "", [], [], x))
         return
     }
     if inner.get_view("constant") is .Some(c) {
@@ -316,7 +309,7 @@ priv fn push_type(list: std.json.Value, items: Map<str, u64>, it: std.json.Value
             read_impl(list, items, entry(list, at), num(it, "id"), path, module, mut derives, mut k, x)
         }
     }
-    k.types.push(TypeDef { path, module: module.clone(), name, docs: text(it, "docs"), public: is_public(it), is_enum, generic: generic(def), repr: repr_of(it), variants, derives, at: where_of(it) })
+    k.types.push(TypeDef { path, module: module.clone(), name, docs: text(it, "docs"), public: is_public(it), is_enum, generics: read_generics(def, x), repr: repr_of(it), variants, derives, at: where_of(it) })
 }
 
 priv fn derived(it: std.json.Value) -> bool {
@@ -351,6 +344,7 @@ priv fn read_impl(list: std.json.Value, items: Map<str, u64>, it: std.json.Value
     let on = self_type(imp)
     if on != type_id && items.lookup(on) is .Some(n) && num(entry(list, n), "crate_id") == "0" && is_type(entry(list, n)) { return }
     if !k.impls.insert(num(it, "id")) { return }
+    let outer = read_generics(imp, x)
     let of_trait = ""
     let trait_args: Vec<bloodclaat.thir.Ty> = []
     if imp.get_view("trait") is .Some(t) && !t.is_null() {
@@ -368,14 +362,14 @@ priv fn read_impl(list: std.json.Value, items: Map<str, u64>, it: std.json.Value
         let m = entry(list, n)
         let .Some(mi) = m.get_view("inner") else { continue }
         if mi.get_view("function") is .Some(f) {
-            k.fns.push(read_fn(m, f, module, owner, of_trait, trait_args.clone(), x))
+            k.fns.push(read_fn(m, f, module, owner, of_trait, trait_args.clone(), outer.clone(), x))
         } else if mi.get_view("assoc_const") is .Some(c) {
             k.consts.push(ConstDef { module: module.clone(), owner: owner.clone(), name: text(m, "name"), docs: text(m, "docs"), public: is_public(m), ty: ty_under(c, "type", x), at: where_of(m) })
         }
     }
 }
 
-priv fn read_fn(it: std.json.Value, f: std.json.Value, module: str, owner: str, of_trait: str, move trait_args: Vec<bloodclaat.thir.Ty>, x: Index) -> FnDef {
+priv fn read_fn(it: std.json.Value, f: std.json.Value, module: str, owner: str, of_trait: str, move trait_args: Vec<bloodclaat.thir.Ty>, move generics: Vec<Generic>, x: Index) -> FnDef {
     let params: Vec<bloodclaat.thir.Ty> = []
     let has_self = false
     let output = bloodclaat.thir.Ty { kind: .Tuple }
@@ -389,9 +383,11 @@ priv fn read_fn(it: std.json.Value, f: std.json.Value, module: str, owner: str, 
         }
         if sig.get_view("output") is .Some(o) && !o.is_null() { output = ty_of(o, x) }
     }
+    let outer = generics.len()
+    for g in read_generics(f, x) { generics.push(g.clone()) }
     FnDef {
         module: module.clone(), owner: owner.clone(), of_trait: of_trait.clone(), trait_args, name: text(it, "name"), docs: text(it, "docs"),
-        public: is_public(it) || of_trait.len() > 0, generic: generic(f), has_self, params, output, at: where_of(it),
+        public: is_public(it) || of_trait.len() > 0, generics, outer, unread_generics: false, has_self, params, output, at: where_of(it),
     }
 }
 
@@ -403,7 +399,6 @@ priv fn ty_under(v: std.json.Value, key: str, x: Index) -> bloodclaat.thir.Ty {
 /// A `{ path, id, args }` object, seen through any alias.
 priv fn named(v: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
     let id = num(v, "id")
-    if x.aliases.lookup(id) is .Some(t) { return t }
     let path = x.paths.lookup(id) ?? text(v, "path")
     let args: Vec<bloodclaat.thir.Ty> = []
     if v.get_view("args") is .Some(a) {
@@ -416,6 +411,7 @@ priv fn named(v: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
             }
         }
     }
+    if x.aliases.get_view(id) is .Some(a) { return substitute(a.ty, a.params, args) }
     if path == "std::Box" && args.len() > 0 { return bloodclaat.thir.unboxed(args[0].clone()) }
     bloodclaat.thir.Ty { kind: .Adt, name: path, args }
 }

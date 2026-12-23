@@ -24,7 +24,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `String`, `&str` | `str` |
 | `&T`, `&mut T` parameter | plain parameter, `mut` parameter |
 | local `&mut` alias | another spelling of the place it borrows (`Cx.alias`) |
-| generics and trait bounds | the same, when Blood can say it; otherwise one copy per set of types |
+| generic functions, types and `impl` blocks | the same; see Generics below |
 | associated type | extra type parameter of the trait |
 | `Box<T>` | `T`; `Box<[T]>` is `Vec<T>` |
 | `Deref` and `DerefMut` that borrow a field | the field, at every use |
@@ -41,3 +41,13 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `static`, `thread_local!` | generated C storage where Blood has none |
 
 Where this table turns out wrong, change it together with the code.
+
+## Generics
+
+Type parameters stay type parameters. Each is bound by `std.Clone`, which every Blood type has, so a
+body can copy out of a borrow wherever Rust moved or copied. `Copy`, `Eq`, `Ord`, `Hash`, `Debug`
+and `Default` bounds become the `std` ones; a `Copy` bound also decides between a copy and a move.
+Other standard bounds are left off, and a call of one of their methods is reported at the call.
+`where` clauses are merged into the parameter list, `impl Trait` arguments become named parameters,
+type aliases are expanded, `PhantomData` is `()`, and a call spells its type arguments only when no
+parameter's type settles them. Const generics are not translated.

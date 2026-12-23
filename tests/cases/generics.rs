@@ -1,0 +1,141 @@
+//! Generic functions and types: copies and moves through parameters, bounds, explicit type
+//! arguments, `impl Trait` arguments and generic aliases.
+use std::marker::PhantomData;
+
+/// Two of a kind.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Pair<T> {
+    pub a: T,
+    pub b: T,
+}
+
+impl<T: Copy + PartialOrd> Pair<T> {
+    pub fn max(&self) -> T {
+        if self.a > self.b { self.a } else { self.b }
+    }
+
+    pub fn swapped(mut self) -> Pair<T> {
+        let first = self.a;
+        self.a = self.b;
+        self.b = first;
+        self
+    }
+}
+
+impl<T: Clone> Pair<T> {
+    pub fn twice(a: T) -> Self {
+        Pair { a: a.clone(), b: a }
+    }
+
+    pub fn first(&self) -> T {
+        self.a.clone()
+    }
+}
+
+pub enum Either<L, R> {
+    Left(L),
+    Right(R),
+}
+
+impl<L: Clone, R> Either<L, R> {
+    pub fn left(&self) -> Option<L> {
+        match self {
+            Either::Left(l) => Some(l.clone()),
+            Either::Right(_) => None,
+        }
+    }
+
+    pub fn is_right(&self) -> bool {
+        matches!(self, Either::Right(_))
+    }
+}
+
+pub struct Id<T> {
+    n: u32,
+    of: PhantomData<T>,
+}
+
+impl<T> Id<T> {
+    pub fn new(n: u32) -> Self {
+        Id { n, of: PhantomData }
+    }
+}
+
+pub struct User;
+
+pub struct Stack<T> {
+    items: Vec<T>,
+}
+
+impl<T: Clone> Stack<T> {
+    pub fn new() -> Stack<T> {
+        Stack { items: Vec::new() }
+    }
+
+    pub fn push(&mut self, item: T) {
+        self.items.push(item);
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn top(&self) -> T {
+        self.items[self.items.len() - 1].clone()
+    }
+}
+
+type Row<T> = Vec<Pair<T>>;
+
+pub struct Table {
+    rows: Row<u32>,
+}
+
+fn id<T>(x: T) -> T {
+    x
+}
+
+fn same<T>(a: &T, b: &T) -> bool
+where
+    T: PartialEq,
+{
+    a == b
+}
+
+fn both<T: Clone>(x: &T) -> (T, T) {
+    (x.clone(), x.clone())
+}
+
+fn count<T>() -> u32 {
+    7
+}
+
+fn pick<T: Copy>(v: &[T], i: usize) -> T {
+    v[i]
+}
+
+pub fn run() -> String {
+    let p = Pair { a: 3u32, b: 9 };
+    let q = p.swapped();
+    let r = p;
+    let mut out = format!("{} {} {} {} {}\n", p.max(), q.a, q.b, r.a, same(&p.a, &q.b));
+
+    let s = Pair::twice(String::from("ab"));
+    let (x, y) = both(&s.first());
+    out.push_str(&format!("{} {} {} {}\n", s.b, x, y, same(&x, &y)));
+
+    let e: Either<u32, String> = Either::Left(5);
+    let f: Either<u32, String> = Either::Right(String::from("no"));
+    out.push_str(&format!("{} {} {} {}\n", e.left().unwrap_or(0), f.left().unwrap_or(1), e.is_right(), f.is_right()));
+
+    let mut st = Stack::new();
+    st.push(id(4u8));
+    st.push(id(250));
+    out.push_str(&format!("{} {} {}\n", st.len(), st.top().wrapping_add(10), count::<String>()));
+
+    let user: Id<User> = Id::new(12);
+    let t = Table { rows: vec![p, q] };
+    out.push_str(&format!("{} {} {}\n", user.n, pick(&[10i64, -20], 1), t.rows[1].a));
+    let _ = user.of;
+    out
+}

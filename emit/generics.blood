@@ -1,0 +1,147 @@
+/// Type parameters: their names, their bounds, and which of them Rust copies.
+///
+/// Every parameter is bound by `std.Clone`, which every Blood type has, so a generic body can
+/// copy out of a borrow wherever Rust moved or copied. A `Copy` bound is also carried into the
+/// body's types, as a `/c` on the parameter's name, for the choices `World.copies` makes.
+namespace bloodclaat.emit
+
+/// The Blood name of the parameter rustc prints as `T/#0`, or `impl Trait/#1`.
+pub fn param_name(name: str) -> str {
+    let cut = name.find("/#") ?? name.len()
+    if !name.starts_with("impl ") { return ident(name[..cut].clone()) }
+    let end = name.find_from("/", cut + 1) ?? name.len()
+    "Impl${name[cut + 2..end]}"
+}
+
+/// The `<T: ..>` of a function's head, naming `impl Trait` parameters from the body's `params`.
+pub fn World.fn_generics(w: World, mut c: Cx, f: bloodclaat.krate.FnDef, params: Vec<bloodclaat.thir.Param>) -> str {
+    if f.unread_generics { return c.problem("generic function inside a function").s }
+    let hidden: Vec<str> = []
+    for p in params { impl_params(p.ty, mut hidden) }
+    let next: u64 = 0
+    let out: Vec<str> = []
+    for g in f.generics {
+        let name = ident(g.name)
+        if g.synthetic {
+            if next >= hidden.len() { return c.problem("`impl Trait` parameter").s }
+            name = param_name(hidden[next])
+            next += 1
+        }
+        if g.is_const { return c.problem("const generic").s }
+        let bounds: Vec<str> = ["std.Clone"]
+        for b in g.bounds {
+            let one = w.bound(mut c, b)
+            if one.len() > 0 && !bounds.contains(one) { bounds.push(one) }
+        }
+        out.push("$name: ${std.text.join(bounds, " + ")}")
+    }
+    if out.len() == 0 { "" } else { "<${std.text.join(out, ", ")}>" }
+}
+
+priv fn impl_params(t: bloodclaat.thir.Ty, mut out: Vec<str>) {
+    if t.kind == .Param && t.name.starts_with("impl ") && !out.contains(t.name) { out.push(t.name.clone()) }
+    for a in t.args { impl_params(a, mut out) }
+}
+
+/// The Blood bound for one Rust bound, or nothing for a marker. A standard trait Blood has no
+/// bound for is left off: a use of one of its methods is reported where the call is.
+priv fn World.bound(w: World, mut c: Cx, b: bloodclaat.thir.Ty) -> str {
+    let _ = w
+    match b.name {
+        "std::Copy" => "std.Copy",
+        "std::PartialEq" | "std::Eq" => "std.Eq",
+        "std::PartialOrd" | "std::Ord" => "std.Ord",
+        "std::Hash" => "std.Hash",
+        "std::Debug" => "std.Show",
+        "std::Default" => "std.Default",
+        "std::Fn" | "std::FnMut" | "std::FnOnce" => c.problem("closure type parameter").s,
+        _ => if b.name.starts_with("std::") { "" } else { c.problem("bound ${b.name}").s },
+    }
+}
+
+/// The type arguments a call of `f` has to spell, because no parameter's type settles them.
+pub fn World.turbofish(w: World, mut c: Cx, f: bloodclaat.krate.FnDef, targs: Vec<bloodclaat.thir.Ty>) -> str {
+    let settled = true
+    for i in 0..f.generics.len() {
+        let name = f.generics[i].name.clone()
+        let found = f.generics[i].synthetic
+        for p in f.params {
+            if mentions(p, name) || i < f.outer && mentions(p, "Self") { found = true }
+        }
+        if !found { settled = false }
+    }
+    if settled { return "" }
+    if targs.len() != f.generics.len() { return c.problem("type arguments").s }
+    let parts: Vec<str> = []
+    for t in targs { parts.push(w.ty(mut c, t)) }
+    "<${std.text.join(parts, ", ")}>"
+}
+
+priv fn mentions(t: bloodclaat.thir.Ty, name: str) -> bool {
+    if t.kind == .Param && t.name == name { return true }
+    for a in t.args { if mentions(a, name) { return true } }
+    false
+}
+
+/// Marks, in every type of `b`, the parameters that the function at `path` bounds by `Copy`.
+pub fn World.mark_copies(w: World, path: str, mut b: bloodclaat.thir.Body) {
+    let owner = path[..path.find("::{closure") ?? path.len()].clone()
+    let .Some(n) = w.fn_at.lookup(owner) else { return }
+    let copied: Vec<str> = []
+    for g in w.krate.fns[n].generics {
+        for bound in g.bounds { if bound.name == "std::Copy" { copied.push(g.name.clone()) } }
+    }
+    if copied.len() == 0 { return }
+    for i in 0..b.params.len() {
+        mark_param(mut b.params[i].ty, copied)
+        mark_pat(mut b.params[i].pat, copied)
+    }
+    for i in 0..b.exprs.len() {
+        mark_param(mut b.exprs[i].ty, copied)
+        if b.exprs[i].kind is .Is { pat, .. } {
+            let marked = pat.clone()
+            mark_pat(mut marked, copied)
+            let .Is { value, .. } = b.exprs[i].kind.clone() else { continue }
+            b.exprs[i].kind = .Is { value, pat: marked }
+        }
+    }
+    for i in 0..b.arms.len() { mark_pat(mut b.arms[i].pat, copied) }
+    for i in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[i].kind.clone() else { continue }
+        mark_pat(mut pat, copied)
+        b.stmts[i].kind = .Let { pat, init, otherwise }
+    }
+}
+
+/// `t` with every parameter in `copied` marked.
+pub fn mark_param(mut t: bloodclaat.thir.Ty, copied: Vec<str>) {
+    if t.kind == .Param {
+        let cut = t.name.find("/#") ?? t.name.len()
+        if copied.contains(t.name[..cut]) && !t.name.ends_with("/c") { t.name.push("/c") }
+    }
+    for i in 0..t.args.len() { mark_param(mut t.args[i], copied) }
+}
+
+priv fn mark_pat(mut p: bloodclaat.thir.Pat, copied: Vec<str>) {
+    mark_param(mut p.ty, copied)
+    p.kind = match p.kind.clone() {
+        .Bind { name, id, by_ref, mutable, sub } => .Bind { name, id, by_ref, mutable, sub: marked(sub, copied) },
+        .Variant { path, index, subs, fields } => .Variant { path, index, subs: marked(subs, copied), fields },
+        .Leaf { subs, fields } => .Leaf { subs: marked(subs, copied), fields },
+        .Or { pats } => .Or { pats: marked(pats, copied) },
+        .Deref { sub } => .Deref { sub: marked(sub, copied) },
+        other => other,
+    }
+}
+
+priv fn marked(move pats: Vec<bloodclaat.thir.Pat>, copied: Vec<str>) -> Vec<bloodclaat.thir.Pat> {
+    for i in 0..pats.len() { mark_pat(mut pats[i], copied) }
+    pats
+}
+
+/// Whether a type parameter stands anywhere in `t`.
+pub fn is_generic(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind == .Param { return true }
+    for a in t.args { if is_generic(a) { return true } }
+    false
+}
