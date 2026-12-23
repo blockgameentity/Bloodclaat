@@ -32,6 +32,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `Box<T>` | `T`; `Box<[T]>` is `Vec<T>` |
 | `Arc<T>`, `Rc<T>` | `T`, a copy per holder, when nothing in `T` changes through a shared reference, has a `Drop` or is a type parameter; otherwise a gap. `ptr_eq`, counts and `Weak` are gaps |
 | `Rc<RefCell<T>>`, `Arc<Mutex<T>>` | `rt.Handle`, a slot in a generated slab of `T` held by the `Cells` service; see Shared cells |
+| `Mutex<T>`, `RwLock<T>`, std's and `lock_api`'s, owned by one value | a slot of their own in the same slab, so what holds one can sit in an `Arc` as a plain value |
 | `Deref` and `DerefMut` that borrow a field | the field, at every use |
 | any other `Deref` | a method, called where Rust calls it; refused if what it lends can change through a borrow. Such a `DerefMut` is a gap |
 | closure passed to a call | inline `{ x => .. }`; one bound to a local or returning early becomes a function taking its captures |
@@ -100,7 +101,9 @@ put back where Rust drops the guard, on every way out; finding the slot empty pa
 copy, counted so that a writer panics. A temporary guard is named by a body pass around the chain that uses
 it (or the whole `match` or `if let`), so it ends there and not at the end of the statement: a second
 conflicting borrow later in that statement goes through here and panics in Rust. A `Mutex` is taken the same
-way; without threads, locking a held one panics where Rust hangs.
+way; without threads, locking a held one panics where Rust hangs. A `RwLock` is read as `RefCell::borrow` is
+and written as a `Mutex` is taken. A lock that one value owns is released, and its value dropped, only where
+the value has drop work; a derived `Default` of what holds one is a reported gap.
 
 A `Weak` of a cell counts apart, and the slot is free once neither count holds it. A value that itself holds
 a `Cell` or an atomic is never copied out of its slot, since the copy would lose what is written to it: a

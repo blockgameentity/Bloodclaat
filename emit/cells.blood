@@ -5,7 +5,12 @@ namespace bloodclaat.emit
 
 const CELLS: str = "Cells"
 
-pub fn is_handle(t: bloodclaat.thir.Ty) -> bool { t.is_std("Handle") }
+/// The index of a value in a slab: what `Rc` and `Arc` hold of a cell, or a lock that one value owns.
+pub fn is_handle(t: bloodclaat.thir.Ty) -> bool { t.is_std("Handle") || is_slot(t) }
+
+/// A `Mutex` or `RwLock` that its holder owns alone. It is released, and its value dropped, only where
+/// the value has drop work.
+pub fn is_slot(t: bloodclaat.thir.Ty) -> bool { t.is_std("Slot") }
 
 pub fn is_guard(t: bloodclaat.thir.Ty) -> bool { t.is_std("Guard") || t.is_std("GuardMut") }
 
@@ -62,15 +67,25 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
         }
         let on = b.exprs[place_of(b, args[0])].ty.peel().to_owned()
         match name {
-            "alloc::rcs::arc::new" | "alloc::rcs::rc::new" => if is_handle(ty) {
+            "std::sync::poison::mutex::new" | "std::sync::poison::rwlock::new" | "lock_api::mutex::new" | "lock_api::rwlock::new" => if is_slot(ty) { call(mut b, e, "share", args.clone()) },
+            "lock_api::mutex::lock" | "lock_api::rwlock::read" | "lock_api::rwlock::write" => if is_handle(on) {
+                let at = add_node(mut b, e, .Borrow { unique: false, of: place_of(b, args[0]) }, b.exprs[args[0]].ty.clone())
+                call(mut b, e, if name == "lock_api::rwlock::read" { "read" } else { "take" }, [at])
+                guards.push(e)
+            },
+            "alloc::rcs::arc::new" | "alloc::rcs::rc::new" => if is_handle(ty) && is_slot(b.exprs[args[0]].ty) {
+                // The lock moves behind the `Arc`, which counts its slot from here.
+                b.exprs[e].kind = .Wrap { of: args[0] }
+            } else if is_handle(ty) {
                 let .Call { path: inner, args: held, .. } = b.exprs[strip(b, args[0])].kind.clone() else { continue }
-                if held.len() == 1 && short(inner) is "core::cell::new" | "std::sync::poison::mutex::new" { call(mut b, e, "share", held.clone()) }
+                if held.len() == 1 && short(inner) is "core::cell::new" { call(mut b, e, "share", held.clone()) }
             },
             "core::clone::Clone::clone" => if is_handle(on) {
                 call(mut b, e, "retain", args.clone())
             } else if is_weak(on) {
                 call(mut b, e, "retain_weak", args.clone())
-            } else if w.holds_handle(on, mut Set.new()) {
+            // Cloning an `Arc` held as its value copies the value, which clones nothing in Rust.
+            } else if !on.shared && w.holds_handle(on, mut Set.new()) {
                 call(mut b, e, "deep_clone", args.clone())
             },
             "core::cell::borrow" | "core::cell::borrow_mut" => if is_handle(on) {
@@ -81,9 +96,10 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
             // A lock is only understood unwrapped: poison cannot happen, since a panic ends the program.
             "core::result::unwrap" | "core::result::expect" => {
                 let .Call { path: inner, args: held, .. } = b.exprs[strip(b, args[0])].kind.clone() else { continue }
-                if short(inner) != "std::sync::poison::mutex::lock" || held.len() != 1 || !is_handle(b.exprs[place_of(b, held[0])].ty.peel()) { continue }
+                let locked = short(inner)
+                if !(locked is "std::sync::poison::mutex::lock" | "std::sync::poison::rwlock::read" | "std::sync::poison::rwlock::write") || held.len() != 1 || !is_handle(b.exprs[place_of(b, held[0])].ty.peel()) { continue }
                 let at = add_node(mut b, e, .Borrow { unique: false, of: place_of(b, held[0]) }, b.exprs[held[0]].ty.clone())
-                call(mut b, e, "take", [at])
+                call(mut b, e, if locked == "std::sync::poison::rwlock::read" { "read" } else { "take" }, [at])
                 guards.push(e)
             }
             "alloc::rcs::arc::strong_count" | "alloc::rcs::rc::strong_count" => if is_handle(on) { call(mut b, e, "count", args.clone()) } else if is_weak(on) { call(mut b, e, "count_weak", args.clone()) },
@@ -202,7 +218,7 @@ pub fn World.cell_op(w: World, mut c: Cx, value: bloodclaat.thir.Ty, op: str) ->
     let text = w.cell_name(mut c, value)
     c.uses.insert("cell:$text")
     if w.holds_interior(value, mut Set.new()) {
-        if op is "read" | "unread" { return c.problem("borrowing a shared RefCell that holds a Cell or an atomic").s }
+        if op is "read" | "unread" { return c.problem("reading a shared cell that holds a Cell or an atomic").s }
         c.uses.insert("inplace:$text")
     }
     "$service.${symbol(text)}_$op"
@@ -320,7 +336,7 @@ priv fn World.cloned_by_field(w: World, i: u64) -> bool {
 
 /// Lines that count the handles in a copy of a `t` just made at `place`, as Rust's `Clone` does.
 pub fn World.retains(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> str {
-    if !w.holds_handle(t, mut Set.new()) { return "" }
+    if t.shared || !w.holds_handle(t, mut Set.new()) { return "" }
     if is_handle(t) { return "let _ = ${w.cell_op(mut c, t.args[0], "retain")}($place)\n" }
     if is_weak(t) { return "let _ = ${w.cell_op(mut c, t.args[0], "retain_weak")}($place)\n" }
     if t.kind == .Array || t.is_std("Vec") || t.is_std("VecDeque") {
