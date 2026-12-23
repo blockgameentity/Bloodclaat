@@ -73,7 +73,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `*p`, `read`, `write` | numbers, `bool`, pointers and `repr(transparent)` wrappers of them only, so a write is never made to a copy; `needs { std.Unsafe }` |
 | `mem::replace`, `swap`, `take`, `zeroed` | `std.mem`, and a value spelled out with every field zero |
 | `std::alloc` | C `malloc` through `rt.Mem` (`memory.c`), which the program's entry point provides |
-| `as_ptr` on a slice or `Vec` | not translated: Blood frees a list at its last use, so the pointer could outlive it |
+| `as_ptr` on a borrowed slice or list | where it goes straight to a C call, which keeps no pointer, or cannot outlive the function; Blood frees a list at its last use, so otherwise a gap |
 | `size_of`, `align_of` | the number Rust gives, only where `repr` or the language fixes it |
 | `asm!` | a C function of GNU extended `asm` per block; the translator picks the registers and writes their names into the template; blocks naming `rsp` or `rbp` are gaps |
 | `global_asm!`, naked functions | generated `.S`; a naked function is called like a foreign one, and calls into the assembly pass the Rust functions it names, so Blood keeps them |
