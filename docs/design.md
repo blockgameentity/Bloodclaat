@@ -156,7 +156,8 @@ The value goes back through `defer` as the block ends. Where the block uses the 
 its last use of the struct and with no `return` or `break` between, it goes back before that statement
 instead. A struct made anywhere else, moved, or held while its owner is used is a gap, as is pointing
 the field at something else. A field whose pointee is text, a slice or a trait object has no value to
-hold, and a struct C reads holds addresses: writing through those remains a gap.
+hold, a struct C reads holds addresses, and one whose pointee is a type parameter is mostly an adapter
+passed by value, which nothing could hand back: writing through those remains a gap.
 
 ## Statics with atomics
 
