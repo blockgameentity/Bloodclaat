@@ -145,6 +145,9 @@ released before the block's `defer`s run, so what is reached through one is put 
 each release instead.
 A `&mut` local that is only ever read through is a shared borrow by another name, and is translated as one.
 
+A function that only answers a `&mut` of a field or element of an argument is not called: its call is
+replaced by the place, so whatever is done with the `&mut` is done to the owner.
+
 ## A struct that holds a `&mut`
 
 Blood has no `&mut` to keep in a field, and a copy would leave the owner unchanged, so the struct

@@ -1,0 +1,121 @@
+/// Functions that only answer a `&mut` of a field or element of an argument. Blood keeps no `&mut`,
+/// so their calls are replaced by the place, and what is done with it reaches the owner.
+namespace bloodclaat.emit
+
+/// One step from a value to a part of it: a field, or an element at a number or an argument.
+pub struct GetterStep {
+    pub field: Option<(u64, u64)>
+    /// The argument that is the index, where it is not a number.
+    pub arg: Option<u64>
+    pub digits: str
+    pub ty: bloodclaat.thir.Ty
+}
+
+/// The place a getter answers: the parts walked from one of its arguments.
+pub struct Getter {
+    pub from: u64
+    pub parts: Vec<GetterStep>
+}
+
+/// What `n`'s body answers, when all it does is borrow a part of an argument.
+pub fn World.getter(w: World, n: u64, path: str) -> Option<Getter> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.output.kind != .RefMut || f.of_trait.len() > 0 || !w.has_body(path) { return .None }
+    let b = w.body(path)
+    if b.exprs.len() == 0 { return .None }
+    let parts: Vec<GetterStep> = []
+    let at = b.exprs.len() - 1
+    let from: u64 = 0
+    loop {
+        let ty: view bloodclaat.thir.Ty = b.exprs[at].ty
+        match b.exprs[at].kind {
+            .Wrap { of } | .Deref { of } | .Coerce { of, .. } | .Borrow { of, .. } => { at = of }
+            .Block { id } => {
+                let blk: view bloodclaat.thir.Block = b.blocks[id]
+                if blk.stmts.len() != 0 || blk.tail == bloodclaat.thir.NONE { return .None }
+                at = blk.tail
+            }
+            .Field { of, variant, index } => {
+                parts.push(GetterStep { field: .Some((variant, index)), arg: .None, digits: "", ty: ty.to_owned() })
+                at = of
+            }
+            .Index { of, at: i } => {
+                parts.push(element_at(b, i, ty.to_owned()) ?? return .None)
+                at = of
+            }
+            // A `Vec`'s `index_mut`, and a part that is a `Vec`, `String` or `Box` behind its `Deref`.
+            .Call { path: callee, args, .. } => {
+                if is_deref(short(callee)) {
+                    at = args[0]
+                } else if short(callee) == "core::ops::index::IndexMut::index_mut" && args.len() == 2 {
+                    parts.push(element_at(b, args[1], ty.peel().to_owned()) ?? return .None)
+                    at = args[0]
+                } else {
+                    return .None
+                }
+            }
+            .Var { id } => {
+                from = argument(b, id) ?? return .None
+                break
+            }
+            _ => return .None,
+        }
+    }
+    if parts.len() == 0 { return .None }
+    parts.reverse()
+    .Some(Getter { from, parts })
+}
+
+priv fn argument(b: bloodclaat.thir.Body, id: u64) -> Option<u64> {
+    for k in 0..b.params.len() {
+        if b.params[k].pat.kind is .Bind { id: bound, .. } && bound == id { return .Some(k) }
+    }
+    .None
+}
+
+priv fn element_at(b: bloodclaat.thir.Body, i: u64, ty: bloodclaat.thir.Ty) -> Option<GetterStep> {
+    match b.exprs[place_of(b, i)].kind {
+        .Int { digits, neg: false } => .Some(GetterStep { field: .None, arg: .None, digits: digits.clone(), ty: ty.clone() }),
+        .Var { id } => .Some(GetterStep { field: .None, arg: .Some(argument(b, id) ?? return .None), digits: "", ty: ty.clone() }),
+        _ => .None,
+    }
+}
+
+/// Makes the call `e` of a getter the `&mut` of the place it answers.
+pub fn World.lower_getter(w: World, mut b: bloodclaat.thir.Body, e: u64, path: str, args: Vec<u64>) {
+    let .Some(n) = w.fn_at.lookup(path) else { return }
+    let .Some(g) = w.getters.lookup(n) else { return }
+    if g.from >= args.len() || b.exprs[args[g.from]].ty.args.len() == 0 { return }
+    // An argument the place does not use would not be run, so it has to be one that does nothing.
+    for k in 0..args.len() {
+        if k != g.from && !indexes(g, k) && !is_quiet(b, args[k]) { return }
+    }
+    let at = push_node(mut b, e, .Deref { of: args[g.from] }, b.exprs[args[g.from]].ty.args[0].clone())
+    for p in g.parts {
+        let kind: bloodclaat.thir.Kind = if p.field is .Some((variant, index)) {
+            .Field { of: at, variant, index }
+        } else {
+            let index = if p.arg is .Some(k) {
+                args[k]
+            } else {
+                push_node(mut b, e, .Int { digits: p.digits.clone(), neg: false }, bloodclaat.thir.Ty { kind: .Prim, name: "usize" })
+            }
+            .Index { of: at, at: index }
+        }
+        at = push_node(mut b, e, kind, p.ty.clone())
+    }
+    b.exprs[e].kind = .Borrow { unique: true, of: at }
+}
+
+priv fn push_node(mut b: bloodclaat.thir.Body, like: u64, kind: bloodclaat.thir.Kind, ty: bloodclaat.thir.Ty) -> u64 {
+    let x = b.exprs[like].clone()
+    x.kind = kind.clone()
+    x.ty = ty.clone()
+    b.exprs.push(move x)
+    b.exprs.len() - 1
+}
+
+priv fn indexes(g: Getter, k: u64) -> bool {
+    for p in g.parts { if p.arg is .Some(a) && a == k { return true } }
+    false
+}
