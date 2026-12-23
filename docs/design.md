@@ -47,6 +47,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | a mutable part of a list: `&mut s[a..b]`, `split_at_mut`, `chunks_mut`, `get_mut(a..b)` | passed to a call as `mut s[a..b]`, which Blood lends; one a local holds is that range of the list at every use (`emit/parts.blood`), since Blood keeps no view in a local. Storing one, or answering with one, is a gap |
 | function item, `fn(..)` pointer | `fn(A) -> B` value, or a closure literal around the call where Blood needs one |
 | `dyn Trait` | enum `DynTrait` of every implementer, with `impl Trait` (and each supertrait) handing calls on; see Traits |
+| `dyn Debug`, `dyn Display` | enum `DynDebug` / `DynDisplay` in the root module with a variant for each type turned into it, written as that type is; `char`, values that change through a borrow or have drop work, and type parameters are gaps |
 | `dyn Fn` outside a parameter | an enum per signature with a variant for each closure or function coerced into it, holding copies of the captures, and `call`; one that changes what it captured is a gap |
 | `Drop` | explicit `T.dispose` calls at every scope exit, `return`, `?`, `break` and reassignment; a value that moves on only some paths is copied out there and guarded by a flag; what cannot be placed exactly is a gap . A `Drop` that only takes its own value apart (no references, cells, statics, raw pointers or calls that could be seen) is not run |
 | atomics, `Cell<T: Copy>` | `std.sync.Atomic`, `std.cell.Cell`: both change through a read borrow, so `&self` stays as it is |
