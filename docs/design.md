@@ -169,7 +169,8 @@ body can copy out of a borrow wherever Rust moved or copied. `Copy`, `Eq`, `Ord`
 and `Default` bounds become the `std` ones; a `Copy` bound also decides between a copy and a move.
 Other standard bounds are left off, and a call of one of their methods is reported at the call.
 A parameter bounded only to be walked (`IntoIterator<Item = X>`, `Iterator`) is a `Vec<X>` or a cursor,
-and one bounded by `Into<Option<X>>` of a `Copy` `X` is an `Option<X>`; each caller makes one of what it has.
+and one bounded by `Into<X>` of a number, a `String` or an `Option` of a `Copy` type is that `X`; each
+caller makes one of what it has.
 `where` clauses are merged into the parameter list, those of a method on its `impl`'s parameters
 and on associated types included, `impl Trait` arguments become named parameters,
 type aliases are expanded, `PhantomData` is `()`, and a call spells its type arguments only when no
