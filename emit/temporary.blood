@@ -1,0 +1,119 @@
+/// Temporaries with drop work. Each is bound by a `let` where Rust's rules end it, and the drop
+/// pass then treats it as any local: just before the statement for one a `let` borrows, which lasts
+/// as long as the block, and else in a block around the statement, condition or arm that made it.
+namespace bloodclaat.emit
+
+/// Rewrites the statements of block `id`, and its last expression.
+pub fn World.name_temporaries(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, id: u64) {
+    let stmts: Vec<u64> = []
+    let held = false
+    let all = b.blocks[id].stmts.clone()
+    for s in all {
+        match b.stmts[s].kind.clone() {
+            .Eval { expr } => w.scope_temporaries(mut b, mut p, expr),
+            .Let { pat, init, .. } => {
+                held = held || w.takes_drop(pat)
+                if init != bloodclaat.thir.NONE && b.exprs[strip(b, init)].kind.clone() is .Borrow { of, .. } && !lasting(b, of) && w.needs_drop(b.exprs[of].ty) {
+                    let (before, inner) = w.hoisted(mut b, mut p, of)
+                    for l in before { stmts.push(l) }
+                    stmts.push(held_in(mut b, mut p, inner))
+                    held = true
+                } else if init != bloodclaat.thir.NONE {
+                    w.scope_temporaries(mut b, mut p, init)
+                }
+            }
+        }
+        stmts.push(s)
+    }
+    b.blocks[id].stmts = stmts
+    // A block's last expression ends its temporaries after its own locals in some editions.
+    let tail = b.blocks[id].tail
+    if tail != bloodclaat.thir.NONE && !held { w.scope_temporaries(mut b, mut p, tail) }
+}
+
+/// Makes `e` a block that holds the temporaries made on the way to its value, where there are any.
+pub fn World.scope_temporaries(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64) {
+    if e >= b.exprs.len() { return }
+    let lets: Vec<u64> = []
+    let ran: Vec<u64> = []
+    let _ = w.hoist(mut b, mut p, e, mut lets, mut ran)
+    if lets.len() == 0 { return }
+    let copy = b.exprs[e].clone()
+    b.exprs.push(move copy)
+    let inner = b.exprs.len() - 1
+    into_block(mut b, e, move lets, inner)
+}
+
+/// The `let`s that have to come before temporary `e`, and `e` as it then is.
+priv fn World.hoisted(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64) -> (Vec<u64>, u64) {
+    let lets: Vec<u64> = []
+    let ran: Vec<u64> = []
+    let _ = w.hoist(mut b, mut p, e, mut lets, mut ran)
+    (lets, e)
+}
+
+/// Turns temporary `e` into a local, answering the `let` that holds it.
+priv fn held_in(mut b: bloodclaat.thir.Body, mut p: Pass, e: u64) -> u64 {
+    let ty = b.exprs[e].ty.clone()
+    let copy = b.exprs[e].clone()
+    b.exprs.push(move copy)
+    let (let_at, id) = binding(mut b, mut p, "held", ty, b.exprs.len() - 1)
+    b.exprs[e].kind = .Var { id }
+    let_at
+}
+
+/// Follows `e` in evaluation order, binding the temporaries it borrows from. `ran` holds the calls
+/// already made whose values are still where they were made: they are bound first, so that nothing
+/// changes order. Answers false once something ran that cannot be bound that way.
+priv fn World.hoist(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, mut lets: Vec<u64>, mut ran: Vec<u64>) -> bool {
+    if e >= b.exprs.len() { return true }
+    match b.exprs[e].kind.clone() {
+        .Var { .. } | .Bool { .. } | .Int { .. } | .Float { .. } | .Text { .. } | .Char { .. } | .Scalar { .. } | .Const { .. } | .Static { .. } | .Zst { .. } => true,
+        .Wrap { of } | .Coerce { of, .. } | .Deref { of } | .Cast { of } => w.hoist(mut b, mut p, of, mut lets, mut ran),
+        .Unary { arg, .. } => w.hoist(mut b, mut p, arg, mut lets, mut ran),
+        .Borrow { of, .. } | .Field { of, .. } => w.hoist_from(mut b, mut p, of, mut lets, mut ran),
+        .Index { of, at } => w.hoist_from(mut b, mut p, of, mut lets, mut ran) && w.hoist(mut b, mut p, at, mut lets, mut ran),
+        .Binary { lhs, rhs, .. } => w.hoist(mut b, mut p, lhs, mut lets, mut ran) && w.hoist(mut b, mut p, rhs, mut lets, mut ran),
+        .Assign { lhs, rhs } | .OpAssign { lhs, rhs, .. } => {
+            let _ = w.hoist(mut b, mut p, rhs, mut lets, mut ran) && w.hoist(mut b, mut p, lhs, mut lets, mut ran)
+            false
+        }
+        .Tuple { items } | .Array { items } => {
+            for i in items { if !w.hoist(mut b, mut p, i, mut lets, mut ran) { return false } }
+            true
+        }
+        .Adt { fields, .. } => {
+            for f in fields { if !w.hoist(mut b, mut p, f.value, mut lets, mut ran) { return false } }
+            true
+        }
+        .Call { args, .. } => {
+            let before = ran.len()
+            for a in args { if !w.hoist(mut b, mut p, a, mut lets, mut ran) { return false } }
+            // The call takes what its arguments made.
+            ran.truncate(before)
+            ran.push(e)
+            true
+        }
+        .Return { value } | .Break { value, .. } => w.hoist(mut b, mut p, value, mut lets, mut ran) && false,
+        // A scrutinee's temporaries last as long as the `match`. One that an arm takes is moved
+        // into it instead.
+        .Match { on, arms, for_loop } => {
+            let taken = for_loop
+            for i in arms { if w.takes_drop(b.arms[i].pat) { taken = true } }
+            if taken { let _ = w.hoist(mut b, mut p, on, mut lets, mut ran) } else { let _ = w.hoist_from(mut b, mut p, on, mut lets, mut ran) }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// `hoist`, for an expression that is only borrowed from.
+priv fn World.hoist_from(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, mut lets: Vec<u64>, mut ran: Vec<u64>) -> bool {
+    if !w.hoist(mut b, mut p, e, mut lets, mut ran) { return false }
+    if lasting(b, e) || !w.needs_drop(b.exprs[e].ty) { return true }
+    if ran.len() > 0 && ran[ran.len() - 1] == e { ran.truncate(ran.len() - 1) }
+    for earlier in ran { lets.push(held_in(mut b, mut p, earlier)) }
+    ran.clear()
+    lets.push(held_in(mut b, mut p, e))
+    true
+}
