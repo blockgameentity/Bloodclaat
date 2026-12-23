@@ -111,7 +111,6 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | a static C reads by address (pointers, integers, arrays, `repr(C)` structs) that is mutable or points in a cycle | C data in `statics.c`; Rust code gets its address and nothing else |
 | a number or a thin raw pointer behind a `&mut` handed straight to C (a `&mut` parameter, a local, a struct field) | Blood hands C a copy of a scalar, so C is given a list of one, read back into the place once it returns |
 | `&mut *<*mut _>::cast::<Base>(x)`, where `x` is `self` or what a `&mut` local refers to, and its struct begins with the fields of `Base`, both `repr(C)` | the local is `x` itself: `base.field` is `x.field`, and `base` made a pointer is the address of `x` |
-| `*const Header`, where structs that begin with `Header` (its fields, or one of it), all `repr(C)`, are cast back from it: a table of handlers of many kinds (`emit/headers.blood`) | `Header` itself, held by value, with the whole it began (`Header_Whole`, an enum of those structs). `Box::into_raw(Box::new(whole)) as *const Header` copies the leading fields and keeps the whole; `&*(p as *const Whole)` reads it where it is, and panics where it is another kind |
 | `&raw` of an immutable `static` that nothing can change, as one that only serves as an identity | a second copy of its value in C, whose address every `&raw` of the static answers; reads are still the `const`, which the copy equals |
 | `OnceLock`, `OnceCell`, in a value or a `static` | a slot of the slab that starts empty; `get_or_init` claims the empty slot and runs the initialiser outside the lock, and the others wait; `LazyLock` statics claim theirs the same way. A panic ends the program, so none is left half made |
 | `static` `Mutex`, `RwLock`, `OnceLock` | its slot, made on the first use; `Globals` holds the number, so the static is the lock itself wherever it is named |
@@ -139,7 +138,6 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | `retain` of a map | a `HashMap`'s values are changed where they lie and the rejected keys removed after; a `BTreeMap`'s are taken out in order and put back |
 | `chain` where a side has no positions, as a mapped one | that side is collected into a list first, when its closures change nothing, cannot panic and run none of the program's code |
 | `x.as_mut()` opened by `if let`, `match`, `let else` or `?` | the same as matching `&mut x` |
-| `if let Some(x) = o.as_mut() && more`, without an `else` | the chain is written as one `if` in another, so the first `let` stores back as a lone one does |
 | `ref mut` into an enum variant | the arm binds copies and stores the variant back through `defer` |
 | `*(if c { &mut a } else { &mut b }) = v` | the assignment goes into each branch |
 | `let x = if c { &mut a } else { &mut b }`, or a `match` of places | the number of the branch is kept; `x` is a copy of the value there, stored back through `defer` |
@@ -216,8 +214,10 @@ every copy of the struct reaches. Rust's atomics are not `Clone`, so each copy i
 same value. A new cell is made only where Rust makes a new atomic: where one is put into its struct (also by a
 derived `Default`, then a function `T.default()` with `needs`). Calls on the field are C's atomics on the address
 (`rt.Mem`, sequentially consistent, which is at least what was asked for); borrowing or moving the field itself is a
-gap. Cells are never freed. A struct that a `static`, a `const` or a `const fn` (what a static inside a function starts from) holds or
-leads to keeps `std.sync.Atomic`, as does one with a `repr`; atomics in a `Vec` or an array, and `Cell`s, are as before. A struct whose only shared state is such
+gap. Cells are never freed. An `Arc` or `Rc` of an atomic alone is such a cell too, with no slot: `clone` copies the address, and
+reaching through it other than to call on it, counting or unwrapping it are gaps. A struct that the
+initializer of a `static` or `const` can lay out, or that a `const fn` makes and that holds a reference (what a
+callsite inside a function starts from), keeps `std.sync.Atomic`, as does one with a `repr`; atomics in a `Vec` or an array, and `Cell`s, are as before. A struct whose only shared state is such
 fields needs no slot behind an `Arc`: each holder has its own copy. Four threads doing ten million `fetch_add` each
 on one `Arc` took 0.45 to 0.61 s, against 0.41 to 0.55 s in Rust.
 
