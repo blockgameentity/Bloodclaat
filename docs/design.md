@@ -56,3 +56,14 @@ Other standard bounds are left off, and a call of one of their methods is report
 `where` clauses are merged into the parameter list, `impl Trait` arguments become named parameters,
 type aliases are expanded, `PhantomData` is `()`, and a call spells its type arguments only when no
 parameter's type settles them. Const generics are not translated.
+
+## Crates
+
+The translator takes a crate with its dependencies and writes one package. Each build of a crate is one
+namespace, its key: the crate's name, or `name_2` for a second build of the same name. Crates are read
+dependencies first, and only one dump is in memory at a time.
+
+An item's identity is its key and definition path, which is what DefIds and rustdoc's `paths` print (the
+crate hash in a DefId tells two builds apart). Types, constructors and patterns in a dump are printed by a
+path the item is reachable at instead; `names.blood` follows those through `use` items and the direct
+dependencies. A path that matches nothing stays as written and becomes a gap.

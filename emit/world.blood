@@ -3,9 +3,13 @@ namespace bloodclaat.emit
 
 /// Everything fixed about the crate being translated.
 pub struct World {
+    /// The items of every crate.
     pub krate: bloodclaat.krate.Krate
+    pub names: bloodclaat.names.Names
+    /// The key and dump of the crate being translated.
+    pub at: str
     pub dump: bloodclaat.thir.Dump
-    /// Source files by the path rustc prints, split into lines.
+    /// Its source files by the path rustc prints, split into lines.
     pub sources: Map<str, Vec<str>>
     /// Body path to its place in `krate.fns`.
     pub fn_at: Map<str, u64>
@@ -13,8 +17,111 @@ pub struct World {
     pub const_at: Map<str, u64>
     /// Enum path to the variant its derived `Default` picks.
     pub defaults: Map<str, u64>
+    /// The reverse of `fn_at` and `const_at`: the body an item is translated from.
+    pub fn_body: Map<u64, str>
+    pub const_body: Map<u64, str>
+    /// Indexes into `krate`, so that nothing has to search all of it.
+    pub fns_named: Map<str, Vec<u64>>
+    pub consts_named: Map<str, Vec<u64>>
+    pub fns_in: Map<str, Vec<u64>>
+    pub consts_in: Map<str, Vec<u64>>
+    pub types_in: Map<str, Vec<u64>>
+    /// Type path to its trait methods.
+    pub trait_fns: Map<str, Vec<u64>>
+    /// The fields each `Deref` method borrows, kept for the crates that come after its own.
+    pub projections: Map<u64, Vec<Step>>
     /// The names of the runtime's functions.
     pub helpers: Set<str>
+}
+
+pub fn World.new(name: str) -> World {
+    World {
+        krate: bloodclaat.krate.Krate.new(name), names: bloodclaat.names.Names.new(), at: name.clone(),
+        dump: bloodclaat.thir.Dump.read(""), sources: Map.new(), fn_at: Map.new(), const_at: Map.new(), defaults: Map.new(),
+        fn_body: Map.new(), const_body: Map.new(), fns_named: Map.new(), consts_named: Map.new(), fns_in: Map.new(),
+        consts_in: Map.new(), types_in: Map.new(), trait_fns: Map.new(), projections: Map.new(), helpers: Set.new(),
+    }
+}
+
+/// Fills the indexes once every crate's items are in.
+pub fn World.index(mut w: World) {
+    for i in 0..w.krate.types.len() { add(mut w.types_in, w.krate.types[i].module, i) }
+    for i in 0..w.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        add(mut w.fns_in, f.module, i)
+        add(mut w.fns_named, f.name, i)
+        if f.of_trait.len() > 0 { add(mut w.trait_fns, f.owner, i) }
+    }
+    for i in 0..w.krate.consts.len() {
+        add(mut w.consts_in, w.krate.consts[i].module, i)
+        add(mut w.consts_named, w.krate.consts[i].name, i)
+    }
+}
+
+pub fn add(mut into: Map<str, Vec<u64>>, key: str, i: u64) {
+    let list = into.remove(key) ?? []
+    list.push(i)
+    into.insert(key.clone(), move list)
+}
+
+/// The typed body at `path`, its types named by identity.
+pub fn World.read_body(w: World, path: str) -> bloodclaat.thir.Body {
+    let b = bloodclaat.thir.Body.read(w.dump, path)
+    for i in 0..b.params.len() {
+        w.names.fix(w.at, mut b.params[i].ty)
+        w.fix_pat(mut b.params[i].pat)
+    }
+    for i in 0..b.exprs.len() {
+        w.names.fix(w.at, mut b.exprs[i].ty)
+        if b.exprs[i].kind is .Call { path: to, targs, fun, args } {
+            b.exprs[i].kind = .Call { path: to.clone(), targs: w.identities(targs), fun, args: args.clone() }
+        } else if b.exprs[i].kind is .Const { path: to, targs } {
+            b.exprs[i].kind = .Const { path: to.clone(), targs: w.identities(targs) }
+        } else if b.exprs[i].kind is .Zst { path: to, targs } {
+            b.exprs[i].kind = .Zst { path: to.clone(), targs: w.identities(targs) }
+        } else if b.exprs[i].kind is .Adt { path: of, variant, fields, base } {
+            b.exprs[i].kind = .Adt { path: w.names.resolve(w.at, of), variant, fields: fields.clone(), base }
+        } else if b.exprs[i].kind is .Is { value, pat } {
+            let fixed = pat.clone()
+            w.fix_pat(mut fixed)
+            b.exprs[i].kind = .Is { value, pat: fixed }
+        }
+    }
+    for i in 0..b.stmts.len() {
+        if b.stmts[i].kind is .Let { pat, init, otherwise } {
+            let fixed = pat.clone()
+            w.fix_pat(mut fixed)
+            b.stmts[i].kind = .Let { pat: fixed, init, otherwise }
+        }
+    }
+    for i in 0..b.arms.len() { w.fix_pat(mut b.arms[i].pat) }
+    b
+}
+
+priv fn World.identities(w: World, types: Vec<bloodclaat.thir.Ty>) -> Vec<bloodclaat.thir.Ty> {
+    let out = types.clone()
+    for i in 0..out.len() { w.names.fix(w.at, mut out[i]) }
+    out
+}
+
+priv fn World.fix_pat(w: World, mut p: bloodclaat.thir.Pat) {
+    w.names.fix(w.at, mut p.ty)
+    let subs: Vec<bloodclaat.thir.Pat> = match p.kind {
+        .Bind { sub, .. } => sub.clone(),
+        .Variant { subs, .. } => subs.clone(),
+        .Leaf { subs, .. } => subs.clone(),
+        .Or { pats } => pats.clone(),
+        .Deref { sub } => sub.clone(),
+        _ => return,
+    }
+    for i in 0..subs.len() { w.fix_pat(mut subs[i]) }
+    p.kind = match p.kind {
+        .Bind { name, id, by_ref, mutable, .. } => .Bind { name: name.clone(), id, by_ref, mutable, sub: move subs },
+        .Variant { path, index, fields, .. } => .Variant { path: w.names.resolve(w.at, path), index, subs: move subs, fields: fields.clone() },
+        .Leaf { fields, .. } => .Leaf { subs: move subs, fields: fields.clone() },
+        .Or { .. } => .Or { pats: move subs },
+        _ => .Deref { sub: move subs },
+    }
 }
 
 /// Something the translator does not handle yet.
@@ -115,9 +222,11 @@ pub fn ident(name: str) -> str {
 }
 
 /// A path from inside `module`: siblings go by their short name, everything else in full.
-pub fn Cx.spell(mut c: Cx, module: str, name: str) -> str {
+pub fn World.spell(w: World, mut c: Cx, module: str, name: str) -> str {
     if module == c.module { return name.clone() }
     c.uses.insert("$module::$name")
+    // Blood looks below the current namespace first.
+    if w.krate.type_at.contains("${c.module}::$module::$name") { let _ = c.problem("$module::$name is hidden by a module of the same name") }
     "${dotted(module)}.$name"
 }
 
@@ -165,11 +274,8 @@ pub fn Cx.keep(mut c: Cx, place: str) {
     }
 }
 
-/// The type `path` names here: rustc prints local paths without the crate.
-pub fn World.type_def(w: World, path: str) -> u64 {
-    if w.krate.type_at.lookup(path) is .Some(i) { return i }
-    w.krate.type_at.lookup("${w.krate.name}::$path") ?? bloodclaat.thir.NONE
-}
+/// The type with identity `path`.
+pub fn World.type_def(w: World, path: str) -> u64 { w.krate.type_at.lookup(path) ?? bloodclaat.thir.NONE }
 
 /// Whether Rust copies `t`.
 pub fn World.rust_copy(w: World, t: bloodclaat.thir.Ty) -> bool {
@@ -276,7 +382,7 @@ pub fn World.ty(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> str {
                     if inner.len() > 0 { return "std.sync.Atomic<$inner>" }
                     let i = w.type_def(t.name)
                     if i == bloodclaat.thir.NONE { return w.untranslated(mut c, "type ${t.name}") }
-                    c.spell(w.krate.types[i].module, w.krate.types[i].name)
+                    w.spell(mut c, w.krate.types[i].module, w.krate.types[i].name)
                 }
             }
             let parts: Vec<str> = []

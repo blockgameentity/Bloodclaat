@@ -1,25 +1,33 @@
-/// Translates a Rust crate into a Blood package.
+/// Translates Rust crates into one Blood package.
 ///
 ///     bloodclaat CRATE DUMP.thir DOC.json CRATE_DIR RUNTIME.blood OUT_DIR
+///     bloodclaat CRATES.tsv RUNTIME.blood OUT_DIR
 ///
-/// `tools/translate` makes the dump and the JSON and runs this.
+/// The second form takes a crate with its dependencies, one per line as `crates.read_list` says.
+/// `tools/translate` makes the dumps and the JSON and runs this.
 namespace bloodclaat
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
-    if args.len() != 6 {
+    if args.len() != 6 && args.len() != 3 {
         std.sys.Stdio.eprintln("usage: bloodclaat CRATE DUMP.thir DOC.json CRATE_DIR RUNTIME.blood OUT_DIR")
+        std.sys.Stdio.eprintln("       bloodclaat CRATES.tsv RUNTIME.blood OUT_DIR")
         return 2
     }
     try {
-        translate(args[0], args[1], args[2], args[3], args[4], args[5])?
+        if args.len() == 3 {
+            translate(bloodclaat.crates.read_list(std.sys.Fs.read_text(args[0])?), args[1], args[2])?
+        } else {
+            let one = bloodclaat.crates.Crate { id: args[0].clone(), name: args[0].clone(), dump: args[1].clone(), doc: args[2].clone(), root: args[3].clone(), deps: [], key: "", hash: "" }
+            translate([one], args[4], args[5])?
+        }
     } catch {
         std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln("bloodclaat: cannot use $path")
             1
         }
         std.json.Bad { .. } => {
-            std.sys.Stdio.eprintln("bloodclaat: ${args[2]} is not rustdoc JSON")
+            std.sys.Stdio.eprintln("bloodclaat: an input is not rustdoc JSON")
             1
         }
         std.Malformed { .. } => {
@@ -29,16 +37,49 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-priv fn translate(name: str, dump: str, doc: str, root: str, runtime: str, out: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
-    let krate = bloodclaat.krate.Krate.read(name, std.sys.Fs.read_text(doc)?)?
-    let bodies = bloodclaat.thir.Dump.read(std.sys.Fs.read_text(dump)?)
-    let sources: Map<str, Vec<str>> = Map.new()
-    for f in krate.fns { load(root, f.at.file, mut sources)? }
-    for k in krate.consts { load(root, k.at.file, mut sources)? }
-    let w = bloodclaat.emit.World.new(move krate, move bodies, move sources)
+priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    if crates.len() == 0 {
+        std.sys.Stdio.eprintln("bloodclaat: no crates")
+        return 2
+    }
+    let order = bloodclaat.crates.order(mut crates)
+    let name = crates[0].key.clone()
+    let w = bloodclaat.emit.World.new(name)
+    let modules: Vec<(u64, u64)> = Vec.filled<(u64, u64)>(crates.len(), (0, 0))
+    // Dependencies first, so that what a crate refers to is known when it is read.
+    for i in order {
+        bloodclaat.crates.see(crates, i, mut w.names)
+        let from = w.krate.modules.len()
+        w.krate.add(crates[i].key, std.sys.Fs.read_text(crates[i].doc)?, mut w.names)?
+        modules[i] = (from, w.krate.modules.len())
+    }
+    w.index()
     let rt = runtime_text(runtime, name)?
     w.helpers = bloodclaat.emit.helper_names(rt)
-    let p = w.package(rt)
+    let p = bloodclaat.emit.Output.new(rt)
+    // One dump at a time: they are by far the largest inputs.
+    let whole = true
+    for i in order {
+        // Says which crate a crash is in.
+        if crates.len() > 1 { std.sys.Stdio.eprintln("bloodclaat: translating ${crates[i].id}") }
+        let done = p.done
+        let total = p.total
+        let problems = p.problems.len()
+        let dump = std.sys.Fs.read_text(crates[i].dump)?
+        crates[i].hash = bloodclaat.crates.crate_hash(dump)
+        let sources: Map<str, Vec<str>> = Map.new()
+        let (from, to) = modules[i]
+        for f in w.krate.files(from, to) { load(crates[i].root, f, mut sources)? }
+        w.open(crates[i].key, bloodclaat.thir.Dump.read(bloodclaat.crates.rename(crates, move dump)), move sources, from, to)
+        w.emit_crate(from, to, crates[i].root, mut p)
+        if p.done - done != p.total - total { whole = false }
+        std.sys.Stdio.write_out("${crates[i].key}: ${p.done - done} of ${p.total - total} items translated\n")?
+        report(p, problems)?
+    }
+    // What only shows once the whole call graph is known.
+    let problems = p.problems.len()
+    w.finish(mut p, rt)
+    report(p, problems)?
     for f in p.files {
         let path = std.path.join(out, f.path)
         std.sys.Fs.make_dir_all(std.path.parent(path) ?? out)?
@@ -46,9 +87,15 @@ priv fn translate(name: str, dump: str, doc: str, root: str, runtime: str, out: 
     }
     std.sys.write_text(std.path.join(out, "rt.blood"), rt)?
     std.sys.write_text(std.path.join(out, "memory.c"), std.sys.Fs.read_text(std.path.join(std.path.parent(runtime) ?? ".", "memory.c"))?)?
-    std.sys.Stdio.write_out("$name: ${p.done} of ${p.total} items translated\n")?
-    for x in p.problems { std.sys.Stdio.write_out("  ${x.file}:${x.line}: ${x.item}: ${x.what}\n")? }
-    if p.done == p.total { 0 } else { 3 }
+    if whole && p.problems.len() == 0 { 0 } else { 3 }
+}
+
+/// Lists the problems from `from` on.
+priv fn report(p: bloodclaat.emit.Output, from: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for n in from..p.problems.len() {
+        let x: view bloodclaat.emit.Problem = p.problems[n]
+        std.sys.Stdio.write_out("  ${x.file}:${x.line}: ${x.item}: ${x.what}\n")?
+    }
 }
 
 /// Every file beside `first` as one `rt` namespace of the translated package.

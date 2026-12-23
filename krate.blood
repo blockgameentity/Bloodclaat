@@ -2,6 +2,7 @@
 namespace bloodclaat.krate
 
 pub struct Krate {
+    /// The key of the crate being asked for.
     pub name: str
     pub modules: Vec<Module>
     pub types: Vec<TypeDef>
@@ -119,21 +120,53 @@ pub struct ConstDef {
 
 /// The JSON's items by id, full paths by id, and what each type alias stands for.
 struct Index {
+    /// The key of the crate the JSON describes.
+    key: str
     items: Map<str, u64>
     paths: Map<str, str>
     aliases: Map<str, Alias>
 }
 
-pub fn Krate.read(name: str, json: str) -> Krate fails { std.json.Bad } {
+pub fn Krate.new(name: str) -> Krate { Krate { name: name.clone(), modules: [], types: [], fns: [], consts: [], type_at: Map.new(), impls: Set.new() } }
+
+/// Adds the items of the crate with key `key`. Its dependencies have to be in already.
+pub fn Krate.add(mut k: Krate, key: str, json: str, mut names: bloodclaat.names.Names) fails { std.json.Bad } {
     let root = std.json.Value.parse(json)?
-    let k = Krate { name: name.clone(), modules: [], types: [], fns: [], consts: [], type_at: Map.new(), impls: Set.new() }
-    let x = Index { items: Map.new(), paths: Map.new(), aliases: Map.new() }
-    let .Some(list) = root.get_view("index") else { return k }
+    let x = Index { key: key.clone(), items: Map.new(), paths: Map.new(), aliases: Map.new() }
+    let .Some(list) = root.get_view("index") else { return }
     read_index(root, list, mut x)
-    walk_module(list, num(root, "root"), name, mut k, x)
-    for i in 0..k.types.len() { k.type_at.insert(k.types[i].path.clone(), i) }
-    k.fns.sort_by { a, b => a.at.line.cmp(b.at.line).then(a.at.id.cmp(b.at.id)) }
-    k
+    let types = k.types.len()
+    let fns = k.fns.len()
+    let consts = k.consts.len()
+    walk_module(list, num(root, "root"), key, mut k, x, mut names)
+    for i in types..k.types.len() {
+        k.type_at.insert(k.types[i].path.clone(), i)
+        names.types.insert(k.types[i].path.clone())
+    }
+    // Every type of this crate is known now, so the paths in its signatures can be followed.
+    for i in types..k.types.len() {
+        for v in 0..k.types[i].variants.len() {
+            for f in 0..k.types[i].variants[v].fields.len() { names.fix(key, mut k.types[i].variants[v].fields[f].ty) }
+        }
+    }
+    for i in fns..k.fns.len() {
+        for p in 0..k.fns[i].params.len() { names.fix(key, mut k.fns[i].params[p]) }
+        for a in 0..k.fns[i].trait_args.len() { names.fix(key, mut k.fns[i].trait_args[a]) }
+        names.fix(key, mut k.fns[i].output)
+    }
+    for i in consts..k.consts.len() { names.fix(key, mut k.consts[i].ty) }
+}
+
+/// The source files the items in modules `from..to` come from.
+pub fn Krate.files(k: Krate, from: u64, to: u64) -> Vec<str> {
+    let here: Set<str> = Set.new()
+    for i in from..to { here.insert(k.modules[i].path.clone()) }
+    let out: Set<str> = Set.new()
+    for f in k.fns { if here.contains(f.module) { out.insert(f.at.file.clone()) } }
+    for c in k.consts { if here.contains(c.module) { out.insert(c.at.file.clone()) } }
+    let list: Vec<str> = []
+    for f in out.items_view() { list.push(f.clone()) }
+    list
 }
 
 priv fn read_index(root: std.json.Value, list: std.json.Value, mut x: Index) {
@@ -214,18 +247,18 @@ priv fn is_public(it: std.json.Value) -> bool {
 }
 
 /// Visits every item of module `id`, whose path is `path`.
-priv fn walk_module(list: std.json.Value, id: str, path: str, mut k: Krate, x: Index) {
+priv fn walk_module(list: std.json.Value, id: str, path: str, mut k: Krate, x: Index, mut names: bloodclaat.names.Names) {
     let .Some(at) = x.items.lookup(id) else { return }
     let it = entry(list, at)
     k.modules.push(Module { path: path.clone(), docs: text(it, "docs") })
     let .Some(inner) = it.get_view("inner") else { return }
     let .Some(m) = inner.get_view("module") else { return }
     let .Some(kids) = m.get_view("items") else { return }
-    for i in 0..kids.len() { walk(list, num_at(kids, i), path, mut k, x) }
+    for i in 0..kids.len() { walk(list, num_at(kids, i), path, mut k, x, mut names) }
 }
 
 /// Visits item `id`, which lives in `module`.
-priv fn walk(list: std.json.Value, id: str, module: str, mut k: Krate, x: Index) {
+priv fn walk(list: std.json.Value, id: str, module: str, mut k: Krate, x: Index, mut names: bloodclaat.names.Names) {
     let items: view Map<str, u64> = x.items
     let .Some(at) = items.lookup(id) else { return }
     let it = entry(list, at)
@@ -233,7 +266,19 @@ priv fn walk(list: std.json.Value, id: str, module: str, mut k: Krate, x: Index)
     let .Some(inner) = it.get_view("inner") else { return }
     let name = text(it, "name")
     if inner.get_view("module") is .Some(_) {
-        walk_module(list, id, "$module::$name", mut k, x)
+        walk_module(list, id, "$module::$name", mut k, x, mut names)
+        return
+    }
+    if inner.get_view("use") is .Some(u) {
+        read_use(u, module, x, mut names)
+        return
+    }
+    if inner.get_view("type_alias") is .Some(alias) {
+        let params: Vec<str> = []
+        for g in read_generics(alias, x) { params.push(g.name.clone()) }
+        let ty = ty_under(alias, "type", x)
+        names.fix(x.key, mut ty)
+        names.aliases.insert("$module::$name", Alias { params, ty })
         return
     }
     if inner.get_view("struct") is .Some(s) {
@@ -270,6 +315,34 @@ priv fn walk(list: std.json.Value, id: str, module: str, mut k: Krate, x: Index)
     if inner.get_view("constant") is .Some(c) {
         k.consts.push(ConstDef { module: module.clone(), owner: "", name, docs: text(it, "docs"), public: is_public(it), ty: ty_under(c, "type", x), at: where_of(it) })
     }
+}
+
+/// Records that `module` imports something, which rustc may print the path to it through.
+priv fn read_use(u: std.json.Value, module: str, x: Index, mut names: bloodclaat.names.Names) {
+    let to = x.paths.lookup(num(u, "id")) ?? absolute(text(u, "source"), module, x.key)
+    if to.starts_with("std::") { return }
+    let target = names.rooted(x.key, to)
+    if u.get_view("is_glob") is .Some(g) && g.as_bool() is .Some(true) {
+        let all = names.globs.remove(module) ?? []
+        all.push(move target)
+        names.globs.insert(module.clone(), move all)
+    } else {
+        let slot = "$module::${text(u, "name")}"
+        if slot != target { names.uses.insert(move slot, move target) }
+    }
+}
+
+/// The path of a `use` as written, without `crate`, `self` and `super`.
+priv fn absolute(source: str, module: str, key: str) -> str {
+    let base = module.clone()
+    let rest = source.clone()
+    if rest.starts_with("crate::") { return "$key${rest[5..]}" }
+    if rest.starts_with("self::") { return "$base${rest[4..]}" }
+    while rest.starts_with("super::") {
+        base = base[..base.rfind("::") ?? base.len()].clone()
+        rest = rest[7..].clone()
+    }
+    if base == module { rest } else { "$base::$rest" }
 }
 
 priv fn read_fields(list: std.json.Value, items: Map<str, u64>, ids: std.json.Value, x: Index) -> Vec<Field> {
@@ -343,7 +416,7 @@ priv fn read_impl(list: std.json.Value, items: Map<str, u64>, it: std.json.Value
     // rustdoc also lists an impl under the types its trait mentions: read it once, under its `Self`.
     let on = self_type(imp)
     if on != type_id && items.lookup(on) is .Some(n) && num(entry(list, n), "crate_id") == "0" && is_type(entry(list, n)) { return }
-    if !k.impls.insert(num(it, "id")) { return }
+    if !k.impls.insert("${x.key}:${num(it, "id")}") { return }
     let outer = read_generics(imp, x)
     let of_trait = ""
     let trait_args: Vec<bloodclaat.thir.Ty> = []
