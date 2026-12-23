@@ -121,7 +121,10 @@ and generic functions reach it as any other implementer. A `&mut self` method ta
 its variant and puts it back, and a borrowed result is cloned. The enum holds its value: a `&T` seen as
 `&dyn Trait` is a copy, refused if `T` can change through a shared borrow, and `&mut T` as `&mut dyn` is
 refused. Also reported: traits with parameters or constants, functions without `self`, `Self` in a
-signature, and methods lending `&mut`. Generic or non-struct, non-enum implementers are left out of the
+signature, and methods lending `&mut`. A primitive, `str` or `String` with a block of its own gets a
+variant when something is turned into the `dyn` from it; `usize` and `u64` are one type to Blood, as are
+`String` and `str`, so only the first block of each pair is written and the other is reported. A blanket
+`impl for &T` that hands every method on is dropped. Generic implementers and other non-struct, non-enum ones are left out of the
 enum, and seeing one as `dyn` is reported.
 
 ### Std traits written by hand
