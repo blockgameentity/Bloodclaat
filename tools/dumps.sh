@@ -74,7 +74,7 @@ translate() {
   done
   while :; do
     rm -rf "$work/out"; rc=0
-    (ulimit -v 24000000; BLOOD_THREADS=$threads timeout "$((${TRANSLATE_TIME:-300} * (threads == 1 ? 4 : 1)))" "$OUT/bloodclaat" "$work/list" "$RT" "$work/out") >"$work/report" 2>"$work/errors" || rc=$?
+    (ulimit -v 24000000; BLOOD_THREADS=$threads timeout "$((${TRANSLATE_TIME:-300} * (threads == 1 ? 4 : 1)))" "$OUT/bloodclaat" ${ALL:-} "$work/list" "$RT" "$work/out") >"$work/report" 2>"$work/errors" || rc=$?
     case $rc in 0|3) break;; esac
     # Only on one thread does it say which crate it was at.
     if [ "$threads" != 1 ]; then threads=1; continue; fi

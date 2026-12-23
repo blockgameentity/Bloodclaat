@@ -1,0 +1,278 @@
+/// Of a dependency, only what the program reaches is translated.
+///
+/// The edges come from the dumps, not from what is written, so that a gap cuts nothing off: every
+/// path a body names, and every word of the types in it. The crates of the program itself are
+/// roots. A function of its own is reached where a reached body names it; an `impl` of a trait
+/// where its trait is named (one of std always counts as named) and its type is. Where this is not
+/// sure, the item is reached; what it leaves out wrongly, `blood check` reports as unbound.
+namespace bloodclaat.emit
+
+/// What one body names.
+pub struct Edges {
+    /// The body's path without its closures and constant blocks.
+    pub owner: str
+    pub paths: Vec<str>
+    pub words: Vec<str>
+}
+
+/// The edges of one crate's bodies, and which of its functions each body is.
+pub struct Graph {
+    pub fn_at: Map<str, u64>
+    pub bodies: Vec<Edges>
+}
+
+/// What the bodies in `o` name, those of the crate whose modules are `from..to`.
+pub fn World.edges(w: World, from: u64, to: u64) -> Graph {
+    let claims = w.claims(from, to)
+    let fn_at: Map<str, u64> = Map.new()
+    for path in claims.fn_at.keys_view() { if claims.fn_at.lookup(path) is .Some(i) { fn_at.insert(path.clone(), i) } }
+    let bodies: Vec<Edges> = []
+    for path in w.dump.order {
+        let .Some(span) = w.dump.bodies.lookup(path) else { continue }
+        bodies.push(edges_of(owner_of(path), w.dump.text[span.from..span.to]))
+    }
+    Graph { fn_at, bodies }
+}
+
+priv fn owner_of(path: str) -> str {
+    let cut = path.find("::{closure") ?? path.len()
+    let other = path.find("::{constant") ?? path.len()
+    path[..std.num.min(cut, other)].clone()
+}
+
+priv fn edges_of(owner: str, text: view str) -> Edges {
+    let paths: Set<str> = Set.new()
+    let words: Set<str> = Set.new()
+    let at = 0u64
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let from = at
+        while from < end && text.byte(from) == ' ' { from += 1 }
+        at = end + 1
+        let line: view str = text[from..end]
+        if line.starts_with("span: ") || line.starts_with("hir_id: ") || line.starts_with("lint_level: ") || line.starts_with("fn_span: ") || line.contains("HirId(") { continue }
+        if line.contains("DefId(") {
+            let path = bloodclaat.thir.def_path(line.to_owned())
+            words_in(path, mut words)
+            let _ = paths.insert(path)
+            continue
+        }
+        if line.starts_with("ty: ") || line.starts_with("self_ty: ") || line.starts_with("adt_def: ") || line.contains("::") || line.contains("<") || (line.ends_with(",") && !line.contains(": ")) { words_in(line, mut words) }
+    }
+    let out = Edges { owner: owner.clone(), paths: [], words: [] }
+    for p in paths.items_view() { out.paths.push(p.clone()) }
+    for x in words.items_view() { out.words.push(x.clone()) }
+    out
+}
+
+/// The identifiers of `s`.
+priv fn words_in(s: str, mut into: Set<str>) {
+    let from = 0u64
+    for i in 0..=s.len() {
+        let inside = i < s.len() && { let b = s.byte(i); b == '_' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b >= 128 }
+        if inside { continue }
+        if i > from && !(s.byte(from) >= '0' && s.byte(from) <= '9') && !into.contains(s[from..i].clone()) { let _ = into.insert(s[from..i].clone()) }
+        from = i + 1
+    }
+}
+
+/// The functions and `impl` blocks that the program does not reach.
+pub struct Unreached {
+    pub fns: Set<u64>
+    pub blocks: Set<u64>
+}
+
+/// A walk over the graph from its roots.
+struct Walk {
+    words: Set<str>
+    fns: Set<u64>
+    blocks: Set<u64>
+    /// Blocks that lack one or two words, by each word.
+    waiting: Map<str, Vec<u64>>
+    missing: Map<u64, u64>
+    /// Blocks and functions reached and not yet followed.
+    new_blocks: Vec<u64>
+    new_fns: Vec<u64>
+}
+
+priv fn Walk.say(mut k: Walk, word: str) {
+    if !k.words.insert(word.clone()) { return }
+    for j in k.waiting.lookup(word) ?? [] {
+        let left = k.missing.lookup(j) ?? continue
+        k.missing.insert(j, left - 1)
+        if left == 1 && k.blocks.insert(j) { k.new_blocks.push(j) }
+    }
+}
+
+priv fn Walk.say_ty(mut k: Walk, t: bloodclaat.thir.Ty) {
+    if t.name.len() > 0 {
+        let words: Set<str> = Set.new()
+        words_in(t.name, mut words)
+        for x in words.items_view() { k.say(x) }
+    }
+    for a in t.args { k.say_ty(a) }
+}
+
+priv fn Walk.say_generics(mut k: Walk, generics: Vec<bloodclaat.krate.Generic>) {
+    for g in generics { for b in g.bounds { k.say_ty(b) } }
+}
+
+priv fn Walk.reach_fn(mut k: Walk, i: u64) { if k.fns.insert(i) { k.new_fns.push(i) } }
+
+/// What nothing reaches from the crates `ranges` marks as the program's own.
+pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, graphs: Vec<Graph>) -> Unreached {
+    let fn_at: Map<str, u64> = Map.new()
+    for g in graphs { for path in g.fn_at.keys_view() { if g.fn_at.lookup(path) is .Some(i) { fn_at.insert(path.clone(), i) } } }
+    let block_at: Map<str, u64> = Map.new()
+    let traits: Map<str, u64> = Map.new()
+    for n in 0..p.krate.traits.len() { traits.insert(p.krate.traits[n].path.clone(), n) }
+    for j in 0..p.krate.trait_impls.len() {
+        let b: view bloodclaat.krate.Impl = p.krate.trait_impls[j]
+        block_at.insert("${b.module} ${b.at.id} ${b.of_trait}", j)
+    }
+    // The block of each function that is in one.
+    let block_of: Map<u64, u64> = Map.new()
+    let methods: Map<u64, Vec<u64>> = Map.new()
+    let called: Set<u64> = Set.new()
+    for i in 0..p.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+        if f.of_trait.len() == 0 { continue }
+        if block_at.lookup("${f.module} ${f.block} ${f.of_trait}") is .Some(j) {
+            block_of.insert(i, j)
+            add_to(mut methods, j, i)
+        }
+    }
+    let own_modules: Set<str> = Set.new()
+    for (from, to, own) in ranges { if own { for m in from..to { own_modules.insert(p.krate.modules[m].path.clone()) } } }
+    let k = Walk { words: Set.new(), fns: Set.new(), blocks: Set.new(), waiting: Map.new(), missing: Map.new(), new_blocks: [], new_fns: [] }
+    // What each block waits for.
+    for j in 0..p.krate.trait_impls.len() {
+        let b: view bloodclaat.krate.Impl = p.krate.trait_impls[j]
+        let needs: Vec<str> = []
+        if traits.lookup(b.of_trait) is .Some(n) { needs.push(p.krate.traits[n].name.clone()) }
+        if b.self_ty.kind == .Adt && b.of_trait != "std::Drop" { needs.push(last_word(b.self_ty.name)) }
+        if needs.len() == 0 || own_modules.contains(b.module) {
+            if k.blocks.insert(j) { k.new_blocks.push(j) }
+            continue
+        }
+        k.missing.insert(j, needs.len())
+        for word in needs { k.waiting.push_entry(word.clone(), j) }
+    }
+    // The body of each function, and of each trait's defaults.
+    let body_of: Map<u64, Vec<(u64, u64)>> = Map.new()
+    let defaults: Map<str, Vec<(u64, u64)>> = Map.new()
+    let roots: Vec<(u64, u64)> = []
+    for g in 0..graphs.len() {
+        let graph: view Graph = graphs[g]
+        for n in 0..graph.bodies.len() {
+            let owner: view str = graph.bodies[n].owner
+            if fn_at.lookup(owner) is .Some(i) {
+                add_to_pairs(mut body_of, i, (g, n))
+                continue
+            }
+            let parent: str = owner[..owner.rfind("::") ?? 0].clone()
+            if traits.contains(parent) { defaults.push_entry(parent, (g, n)) } else { roots.push((g, n)) }
+        }
+    }
+    for i in 0..p.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+        let exported = f.symbol.len() > 0 || f.abi.len() > 0 && f.public && !f.foreign
+        if !block_of.contains(i) && (own_modules.contains(f.module) || exported) { k.reach_fn(i) }
+    }
+    // Which functions go by a name that no body claimed.
+    let unclaimed: Map<str, Vec<u64>> = Map.new()
+    for i in 0..p.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+        if !block_of.contains(i) && !body_of.contains(i) { unclaimed.push_entry(f.name.clone(), i) }
+    }
+    // What a path in an inherent block may mean that no body was claimed for, as where a macro
+    // wrote several of one name.
+    let inherent: Map<str, Vec<u64>> = Map.new()
+    for i in 0..p.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+        if !block_of.contains(i) && f.owner.len() > 0 { inherent.push_entry(f.name.clone(), i) }
+    }
+    let followed: Set<str> = Set.new()
+    let queue: Vec<(u64, u64)> = roots
+    loop {
+        if queue.len() > 0 {
+            let at = queue.pop() ?? (0, 0)
+            let e: view Edges = graphs[at.0].bodies[at.1]
+            for word in e.words {
+                if !k.words.contains(word) {
+                    k.say(word.clone())
+                    for i in unclaimed.lookup(word) ?? [] { k.reach_fn(i) }
+                }
+            }
+            for path in e.paths {
+                if fn_at.lookup(path) is .Some(i) {
+                    if block_of.lookup(i) is .None { k.reach_fn(i) }
+                } else if path.contains("::{impl#") && !(path.starts_with("core::") || path.starts_with("alloc::") || path.starts_with("std::")) {
+                    for i in inherent.lookup(last_word(path.clone())) ?? [] { k.reach_fn(i) }
+                }
+            }
+        } else if k.new_fns.len() > 0 {
+            let i = k.new_fns.pop() ?? 0
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+            k.say_generics(f.generics)
+            for t in f.params { k.say_ty(t) }
+            k.say_ty(f.output)
+            for at in body_of.lookup(i) ?? [] { queue.push(at) }
+        } else if k.new_blocks.len() > 0 {
+            let j = k.new_blocks.pop() ?? 0
+            let b: view bloodclaat.krate.Impl = p.krate.trait_impls[j]
+            k.say_generics(b.generics)
+            for t in b.trait_args { k.say_ty(t) }
+            for name in b.types.keys_view() { if b.types.lookup(name) is .Some(t) { k.say_ty(t) } }
+            for i in methods.lookup(j) ?? [] { k.reach_fn(i) }
+            if traits.lookup(b.of_trait) is .Some(n) {
+                for t in p.krate.traits[n].supers { k.say_ty(t) }
+                if followed.insert(b.of_trait.clone()) {
+                    for at in defaults.lookup(b.of_trait) ?? [] { queue.push(at) }
+                }
+            }
+        } else {
+            break
+        }
+    }
+    let out = Unreached { fns: Set.new(), blocks: Set.new() }
+    for i in 0..p.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+        if f.foreign || k.fns.contains(i) { continue }
+        // A method of a trait of another crate is written by itself, and goes with its block.
+        let left = if block_of.lookup(i) is .Some(j) { !k.blocks.contains(j) && !traits.contains(f.of_trait) } else { f.of_trait.len() == 0 }
+        if left { let _ = out.fns.insert(i) }
+    }
+    for j in 0..p.krate.trait_impls.len() { if !k.blocks.contains(j) { let _ = out.blocks.insert(j) } }
+    out
+}
+
+priv fn add_to(mut into: Map<u64, Vec<u64>>, key: u64, i: u64) { into.push_entry(key, i) }
+
+priv fn add_to_pairs(mut into: Map<u64, Vec<(u64, u64)>>, key: u64, at: (u64, u64)) { into.push_entry(key, at) }
+
+priv fn last_word(path: str) -> str {
+    let at = path.rfind("::") ?? return path.clone()
+    path[at + 2..].clone()
+}
+
+/// How many items of the modules `from..to` were left out as unreached.
+pub fn Program.unreached_in(p: Program, from: u64, to: u64) -> u64 {
+    let n = 0u64
+    for m in from..to {
+        let path: view str = p.krate.modules[m].path
+        for i in p.fns_in.lookup(path) ?? [] {
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+            if p.skipped_fns.contains(i) {
+                n += 1
+                continue
+            }
+            if f.foreign || f.of_trait.len() == 0 { continue }
+            for j in p.impls_of.lookup(f.of_trait) ?? [] {
+                let b: view bloodclaat.krate.Impl = p.krate.trait_impls[j]
+                if b.at.id == f.block && b.module == f.module && p.skipped_blocks.contains(j) { n += 1 }
+            }
+        }
+    }
+    n
+}

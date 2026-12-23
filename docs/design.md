@@ -432,6 +432,24 @@ dependencies. A `use` of an item of `std`, as a crate that offers `Arc` under a 
 standard type, which is then read as it would be under its own path; a glob of a `std` module says nothing, since
 rustdoc does not list what it holds. A path that matches nothing stays as written and becomes a gap.
 
+### What of a dependency is translated
+
+Only what the program reaches (`emit/reach.blood`); `--all` translates the whole of every crate. A
+crate is a dependency where its root is in Cargo's registry or a repository; the crate asked for never
+is, and nor is another crate of the workspace. All of those are roots, and so is what C or the linker
+can call.
+
+The edges are read from the dumps before anything is translated, so that a gap cuts nothing off: every
+path a body names and every word of the types in it. A function of its own is reached where a reached
+body names it. An `impl` of a trait is reached as a whole, where its trait is named (a trait of another
+crate, std's included, always counts) and its type is (every `Drop` is reached). A path into an
+inherent block that no body was claimed for reaches every function of that name. Where this is not
+sure the item is reached, and what it left out wrongly `blood check` reports as an unbound name: there
+is never a stub for it. Types, traits, constants and statics are all written.
+
+What is left out is neither done nor a gap. Each crate has its own line, `NAME: N items the program
+does not reach`, beside the one for items never used with concrete types.
+
 ### Matching bodies to items
 
 The JSON names an impl block by an id and the dump by its place in the source, `{impl#4}`. `emit/join.blood` pairs whole blocks: a block's

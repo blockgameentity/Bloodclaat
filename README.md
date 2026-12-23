@@ -32,12 +32,15 @@ Anything unsupported is listed with its file and line, and that function's body 
 
 Needs Blood, clang and lld (`nix develop` gives the last two), and a nightly Rust toolchain on `PATH`.
 
-    tools/translate MANIFEST_DIR OUT_DIR      # a crate and its dependencies -> one Blood package
+    tools/translate MANIFEST_DIR OUT_DIR      # a crate and what it reaches of its dependencies -> one Blood package
     tools/closure DUMPS TARGET OUT PATTERN    # the same from dumps tools/rustc-dump already made
     tests/isa_ref/compare PATH_TO_CRATE       # run victory-isa-ref in Rust and Blood, compare
     blood test                                # the translator's own tests
     tests/run [PATTERN]                       # small Rust cases, run in both languages and compared
     tools/whole DUMPS TARGET OUT [PATTERN]     # a whole dumped build as one package, with a summary per crate
+
+Of a dependency only what the program reaches is translated; `--all`, given last to `tools/translate` or
+`tools/whole`, translates the whole of every crate.
 
 The dumps rely on unstable compiler output (`-Zunpretty=thir-flat`, rustdoc JSON), so a different nightly may
 need changes in `thir/`. Last used with 1.102.0-nightly (2026-12-13) and Blood 0.0.19.
