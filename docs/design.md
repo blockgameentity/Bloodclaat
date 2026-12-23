@@ -10,6 +10,8 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
    out-of-range indexing stops the program, evaluation order and drop order are kept.
 3. **Fix the construct, not the crate.** No crate, type or function of the translated code is named in the translator.
    Rust's own `core`, `alloc` and `std` are the exception: calls into them are mapped by table.
+   So are the crates of `mapped_crate` (`emit/rayon.blood`), which Blood replaces with its own facilities:
+   none of their items are translated or counted.
 4. **Readable output.** Names, docs, comments and module structure survive. Prefer a Blood idiom or `std` call;
    put a helper in `runtime/` only when Blood has none.
 5. **Every feature has a case** in `tests/cases` that prints values which would differ if the translation were wrong.
@@ -40,6 +42,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | closure passed to a call | inline `{ x => .. }`; one bound to a local or returning early becomes a function taking its captures |
 | function that only returns a closure | a function that takes the closure's parameters after its own; the arguments are held where the closure goes |
 | `F: Fn`, `impl Fn`, `&dyn Fn` parameter | parameter of type `(A) -> B`, which can be called and passed on but not stored |
+| rayon (`rayon`, `rayon_core` are mapped crates) | a parallel chain is its iterator chain, with the items made by `std.tasks` over ranges of positions (`runtime/par.blood`) and then consumed in order: the first error is the one by position, and `try_for_each` and `collect` into a `Result` run every item. `install` and the pool's thread count are kept per thread (`memory.c`). A chain over `par_iter_mut` runs one item after another. Thread names and start handlers are not applied: Blood's workers are shared |
 | function item, `fn(..)` pointer | `fn(A) -> B` value, or a closure literal around the call where Blood needs one |
 | `dyn Trait` | enum `DynTrait` of every implementer, with `impl Trait` (and each supertrait) handing calls on; see Traits |
 | `dyn Fn` outside a parameter | an enum per signature with a variant for each closure or function coerced into it, holding copies of the captures, and `call`; one that changes what it captured is a gap |

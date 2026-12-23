@@ -20,6 +20,9 @@ That is an upper bound for what works. Taken with only its own dependencies, 35 
 build as one package does not load yet (5 errors, and more behind those). A crate counts as finished only when it also behaves as in Rust.
 Sixteen crates have no gap; eight of those hold no code.
 
+`rayon` and `rayon_core` are no longer translated: like `std` they are mapped, onto Blood's parallel loops, so their
+items are not in the count. The table above was measured before that.
+
 The largest gaps: generic code that calls generic trait methods through a bound, shared values that cannot be copied or are seen as `dyn`,
 drop order in temporaries, statics of C types, addresses kept beyond a call, and `async`.
 Anything unsupported is listed with its file and line, and that function's body becomes a stub that panics.

@@ -181,3 +181,13 @@ int32_t bc_symlink(const uint8_t *target, size_t target_len, const uint8_t *link
     free(l);
     return failed;
 }
+// The thread pool this thread is working for, as `par.blood` packs it.
+static _Thread_local uint64_t pool_held;
+
+uint64_t bc_pool(void) { return pool_held; }
+
+uint64_t bc_pool_swap(uint64_t held) {
+    uint64_t before = pool_held;
+    pool_held = held;
+    return before;
+}
