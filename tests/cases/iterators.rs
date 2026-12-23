@@ -136,8 +136,20 @@ fn words(out: &mut String) {
     let n = spaced.filter(|p| p.is_empty()).count();
     out.push_str(&format!("{n}\n"));
 }
+/// Unchecked indexing, read and written.
+fn unchecked(out: &mut String) {
+    let mut v = vec![5u64, 6, 7, 8];
+    let at = 2usize;
+    unsafe {
+        *v.get_unchecked_mut(at) += 100;
+        *v.get_unchecked_mut(0) = *v.get_unchecked(at);
+    }
+    line(out, "unchecked", unsafe { v.get_unchecked(1..) });
+    out.push_str(&format!("{}\n", unsafe { *v.get_unchecked(0) }));
+}
 
-pub fn run() -> String {
+pub fn run()
+ -> String {
     let mut out = String::new();
     let v: Vec<u64> = vec![3, 1, 4, 1, 5, 9, 2, 6];
 
@@ -282,5 +294,6 @@ pub fn run() -> String {
     stored(&mut out);
     stepping(&mut out);
     words(&mut out);
+    unchecked(&mut out);
     out
 }
