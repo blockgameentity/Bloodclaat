@@ -294,10 +294,9 @@ priv fn World.by_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, types: Ve
         // A static has one address, which a copy handed to C would not have.
         if !(b.exprs[reference].ty.kind is .Ref | .RefMut) || b.exprs[reference].kind is .Static { .. } { continue }
         let ty: view bloodclaat.thir.Ty = b.exprs[place].ty
-        if ty.kind == .Prim && w.mutably(b, args[n]) && b.exprs[reference].kind is .Var { id } && (b.params.any { p => p.pat.kind is .Bind { id: own, .. } && own == id }) {
-            let .Some(x) = crossing(ty) else { continue }
+        if w.mutably(b, args[n]) && w.copied_to_c(b, place) && w.in_cell(mut c, ty) is .Some(of) {
             let cell = c.fresh("cell")
-            sig.params[n] = "mut a$n: [${x.blood}]"
+            sig.params[n] = "mut a$n: [$of]"
             sig.decl[n] = "void *a$n, unsigned long a${n}_len"
             sig.names[n] = "(uint64_t)a$n"
             held[n] = place
@@ -319,7 +318,7 @@ priv fn World.by_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, types: Ve
     held
 }
 
-/// Blood hands C a copy of a number, so one behind a `&mut` parameter goes in a list of one,
+/// Blood hands C a copy of a number or pointer, so one that is written through goes in a list of one,
 /// which C is given the address of, and is read back once C has returned.
 priv fn World.written_back(w: World, b: bloodclaat.thir.Body, mut c: Cx, answers: bool, cells: Vec<(u64, str)>, move out: Out) -> Out {
     if cells.len() == 0 { return out }
@@ -327,7 +326,7 @@ priv fn World.written_back(w: World, b: bloodclaat.thir.Body, mut c: Cx, answers
     let post = ""
     for cell in cells {
         let number = w.expr(b, mut c, cell.0, false).flat()
-        let of = if crossing(b.exprs[cell.0].ty) is .Some(x) { x.blood.clone() } else { "UNSUPPORTED" }
+        let of = w.in_cell(mut c, b.exprs[cell.0].ty) ?? "UNSUPPORTED"
         pre.push("let ${cell.1}: Vec<$of> = [$number]\n")
         post.push("$number = ${cell.1}[0]\n")
     }
@@ -337,11 +336,43 @@ priv fn World.written_back(w: World, b: bloodclaat.thir.Body, mut c: Cx, answers
     Out { pre: "${pre}let $answer = ${out.s}\n$post", s: answer, p: ATOM }
 }
 
+/// Whether the place `e`, taken `&mut`, is a local or a field of one, or what a `&mut` parameter
+/// refers to: somewhere a copy can be written back to.
+priv fn World.copied_to_c(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let .Deref { of } = b.exprs[e].kind else { return false }
+    let at = strip(b, of)
+    match b.exprs[at].kind {
+        .Var { id } => b.params.any { p => p.pat.kind is .Bind { id: own, .. } && own == id },
+        .Borrow { of: target, .. } => {
+            let place = strip(b, target)
+            if reached(b, place) { return false }
+            match b.exprs[place].kind {
+                .Var { .. } => true,
+                .Field { of: whole, .. } => w.union_of(b.exprs[whole].ty.peel()).is_none(),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// What a list of one holds for a value of `t` that C writes: a number, or a thin raw pointer.
+priv fn World.in_cell(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> Option<str> {
+    if t.kind == .Ptr && !w.unsized(t.args[0]) {
+        let _ = c.rt(w, "Ptr")
+        return .Some("${w.krate.name}.rt.Ptr")
+    }
+    if t.kind != .Prim || t.name is "u128" | "i128" | "f16" | "f128" { return .None }
+    let x = crossing(t) ?? return .None
+    .Some(x.blood.clone())
+}
+
 /// `e` under the casts that turn one raw pointer into another, which keep its address.
 priv fn raw_of(b: bloodclaat.thir.Body, e: u64) -> u64 {
     let at = strip(b, e)
     match b.exprs[at].kind {
         .Cast { of } => if b.exprs[at].ty.kind == .Ptr && b.exprs[strip(b, of)].ty.kind == .Ptr { raw_of(b, of) } else { at },
+        .Call { path, args, .. } => if args.len() == 1 && short(path) is "core::ptr::const_ptr::cast" | "core::ptr::mut_ptr::cast" | "core::ptr::mut_ptr::cast_const" | "core::ptr::const_ptr::cast_mut" { raw_of(b, args[0]) } else { at },
         _ => at,
     }
 }
