@@ -108,6 +108,61 @@ pub fn counted_stages(mut c: Cx, move p: Pipe) -> Pipe {
     p
 }
 
+/// The items of `p`, the iterator at `of`, collected into a list to be walked.
+priv fn World.listed(w: World, b: bloodclaat.thir.Body, mut c: Cx, move p: Pipe, of: u64, spelled: str) -> Pipe {
+    let listed = c.fresh("listed")
+    let m = p.mark.clone()
+    let (before, l) = w.open_loop(b, mut c, move p)
+    let filled = close_pipe(mut c, l, "$listed.push(${w.kept(l.item, b.exprs[of].ty)})\n", m)
+    over_slice(mut c, "${before}let $listed$spelled = []\n$filled", listed, false, true)
+}
+
+/// The type of the items of the iterator at `e`, where its adapters or its collection say.
+priv fn World.element_of(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<bloodclaat.thir.Ty> {
+    let at = strip(b, e)
+    let .Call { path, args, .. } = b.exprs[at].kind else {
+        let t: view bloodclaat.thir.Ty = b.exprs[at].ty.peel()
+        return if t.args.len() > 0 && (t.is_std("Vec") || t.kind is .Array | .Slice) { .Some(t.args[0].peel().to_owned()) } else { .None }
+    }
+    if args.len() == 0 { return .None }
+    let step = last_name(short(path))
+    if step is "map" | "filter_map" {
+        let closure = closure_at(b, args[1])
+        if closure.len() == 0 { return .None }
+        let body = w.read_body(closure)
+        let t: view bloodclaat.thir.Ty = body.exprs[body.exprs.len() - 1].ty
+        if step == "map" { return .Some(t.peel().to_owned()) }
+        return if t.args.len() == 1 { .Some(t.args[0].peel().to_owned()) } else { .None }
+    }
+    if step is "filter" | "cloned" | "copied" | "iter" | "into_iter" | "deref" { w.element_of(b, args[0]) } else { .None }
+}
+
+/// Whether the closures of `p` can run earlier than Rust runs them, or for items Rust never reaches:
+/// they change nothing, cannot panic and run none of the program's code.
+priv fn World.pure_stages(w: World, b: bloodclaat.thir.Body, p: Pipe) -> bool {
+    if p.pull.len() > 0 || p.item.parts.len() > 0 { return false }
+    for s in p.stages {
+        if !(s.kind is "map" | "filter" | "filter_map" | "cloned" | "copied") { return false }
+        if s.kind is "cloned" | "copied" { continue }
+        let from = if s.inside.len() > 0 { w.read_body(s.inside) } else { b.clone() }
+        let path = closure_at(from, s.arg)
+        if path.len() == 0 { return false }
+        for x in w.read_body(path).exprs {
+            match x.kind {
+                .Index { .. } | .Assign { .. } | .OpAssign { .. } | .Closure { .. } | .Asm { .. } => return false,
+                // Arithmetic can overflow.
+                .Binary { op, .. } => if !is_compare(op) { return false },
+                .Call { path: callee, .. } => {
+                    let name = short(callee)
+                    if !(name is "core::clone::Clone::clone" | "core::ops::deref::Deref::deref" | "alloc::borrow::ToOwned::to_owned" | "alloc::string::ToString::to_string") { return false }
+                }
+                _ => {},
+            }
+        }
+    }
+    true
+}
+
 /// `item` with position `from` replaced by the expression `to`.
 priv fn positioned(p: Pipe) -> bool { p.len.len() > 0 && p.stages.len() == 0 }
 
@@ -322,13 +377,8 @@ pub fn World.adapter(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, ar
                     // The other side is listed first, so closures of its own would run too early.
                     for s in q.stages { if s.kind != "cloned" { return .Some(bad(mut c, "position-based adapter on this iterator")) } }
                     if q.item.parts.len() > 0 { return .Some(bad(mut c, "position-based adapter on this iterator")) }
-                    let listed = c.fresh("paired")
-                    // Blood learns the type of a list from its first use, which may come too late.
                     let spelled = if q.widen.len() > 0 { ": Vec<u32>" } else { "" }
-                    let m = q.mark.clone()
-                    let (before, l) = w.open_loop(b, mut c, move q)
-                    let filled = close_pipe(mut c, l, "$listed.push(${w.kept(l.item, b.exprs[args[1]].ty)})\n", m)
-                    q = over_slice(mut c, "${before}let $listed$spelled = []\n$filled", listed, false, true)
+                    q = w.listed(b, mut c, move q, args[1], spelled)
                 }
                 p.stages.push(Stage { kind: "zip", arg: 0, with: [q] })
                 return .Some(p)
@@ -340,15 +390,32 @@ pub fn World.adapter(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, ar
             return .Some(p)
         }
         "chain" => {
-            let p = counted(mut c, w.pipe(b, mut c, args[0]))
-            let q = counted(mut c, w.pipe(b, mut c, args[1]))
+            let first = placed(w.pipe(b, mut c, args[0]))
+            let second = placed(w.pipe(b, mut c, args[1]))
+            if first.bad { return .Some(first) }
+            if second.bad { return .Some(second) }
+            // A side without positions is listed before the loop, where nothing can tell.
+            // Blood learns the type of a list from its first use, which comes too late here.
+            if !positioned(first) && w.pure_stages(b, first) && w.element_of(b, args[0]) is .Some(t) {
+                let spelled = ": Vec<${w.ty(mut c, t)}>"
+                first = w.listed(b, mut c, move first, args[0], spelled)
+            }
+            if !positioned(second) && w.pure_stages(b, second) && w.element_of(b, args[1]) is .Some(t) {
+                let spelled = ": Vec<${w.ty(mut c, t)}>"
+                second = w.listed(b, mut c, move second, args[1], spelled)
+            }
+            let p = counted(mut c, move first)
+            let q = counted(mut c, move second)
             if p.bad || q.bad { return .Some(p) }
             if p.at.parts.len() > 0 || q.at.parts.len() > 0 { return .Some(bad(mut c, "chain of tuples")) }
             p.pre.push(q.pre)
             let first = hoist(mut c, mut p.pre, "first", "u64", p.len)
             let second = moved_to(q.at, q.mark, "${p.mark} - $first")
             p.len = "$first + ${q.len}"
-            p.at = Item { s: "if ${p.mark} < $first { ${p.at.s} } else { ${second.s} }", value: true }
+            let either = "if ${p.mark} < $first { ${p.at.s} } else { ${second.s} }"
+            // An element of a list is copied where it is kept; what a closure made is already its own.
+            let made = p.at.value && second.value
+            p.at = Item { s: if made { either } else { "($either)" }, value: made }
             return .Some(p)
         }
         _ => return .None,
