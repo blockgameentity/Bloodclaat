@@ -176,6 +176,18 @@ fn distinct(v: &[u32]) -> usize {
     seen.len()
 }
 
+/// Derives on fields Blood has no impl for: an array has no `Default`, a slice no `Show`.
+#[derive(Default, Debug, PartialEq)]
+pub struct Words {
+    inline: [u32; 4],
+    len: u64,
+}
+
+#[derive(Debug)]
+pub struct Held {
+    words: &'static [u8],
+}
+
 pub fn run() -> String {
     let p = Pair { a: 3u32, b: 9 };
     let q = p.swapped();
@@ -204,5 +216,8 @@ pub fn run() -> String {
     let a = total.accept(2).unwrap_or(0);
     let b = total.accept(3).unwrap_or(0);
     out.push_str(&format!("{a} {b} {}\n", distinct(&[4, 4, 5])));
+    let w = Words::default();
+    let held = Held { words: b"ab" };
+    out.push_str(&format!("{w:?} {} {held:?}\n", w == Words::default()));
     out
 }
