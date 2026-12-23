@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -126,3 +127,57 @@ uint64_t bc_parallelism(void) {
 void bc_yield(void) { sched_yield(); }
 /* Without Blood's crash report, which Rust does not write. */
 void bc_abort(void) { signal(SIGABRT, SIG_DFL); abort(); }
+
+int32_t bc_set_len(int32_t fd, uint64_t len) { return ftruncate(fd, (off_t)len) ? errno : 0; }
+
+/* A C string of `len` bytes, or 0 where one of them is a NUL or there is no memory. */
+static char *terminated(const uint8_t *at, size_t len) {
+    char *s = memchr(at, 0, len) ? 0 : malloc(len + 1);
+    if (!s) return 0;
+    memcpy(s, at, len);
+    s[len] = 0;
+    return s;
+}
+
+int32_t bc_setenv(const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len) {
+    char *n = terminated(name, name_len), *v = terminated(value, value_len);
+    int32_t failed = !n || !v || setenv(n, v, 1);
+    free(n);
+    free(v);
+    return failed;
+}
+
+int32_t bc_unsetenv(const uint8_t *name, size_t name_len) {
+    char *n = terminated(name, name_len);
+    int32_t failed = !n || unsetenv(n);
+    free(n);
+    return failed;
+}
+
+/* The two below answer the length of the path written to `out`, or a negated `errno`. */
+int64_t bc_read_link(const uint8_t *path, size_t len, uint8_t *out, size_t room) {
+    char *p = terminated(path, len);
+    if (!p) return -EINVAL;
+    ssize_t n = readlink(p, (char *)out, room);
+    int64_t got = n < 0 ? -errno : (size_t)n < room ? n : -ENAMETOOLONG;
+    free(p);
+    return got;
+}
+
+int64_t bc_canonicalize(const uint8_t *path, size_t len, uint8_t *out, size_t room) {
+    char full[PATH_MAX], *p = terminated(path, len);
+    if (!p) return -EINVAL;
+    int64_t got = -ENAMETOOLONG;
+    if (!realpath(p, full)) got = -errno;
+    else if (strlen(full) <= room) memcpy(out, full, got = strlen(full));
+    free(p);
+    return got;
+}
+
+int32_t bc_symlink(const uint8_t *target, size_t target_len, const uint8_t *link, size_t link_len) {
+    char *t = terminated(target, target_len), *l = terminated(link, link_len);
+    int32_t failed = !t || !l ? EINVAL : symlink(t, l) ? errno : 0;
+    free(t);
+    free(l);
+    return failed;
+}
