@@ -1,5 +1,11 @@
 use std::arch::x86_64::*;
 
+#[derive(Debug)]
+struct Lanes {
+    short: __m128i,
+    long: __m256i,
+}
+
 struct Needle {
     wide: __m256i,
     narrow: __m128i,
@@ -57,6 +63,7 @@ pub fn run() -> String {
         out.push_str(&format!("{has}\n"));
         std::alloc::dealloc(p, layout);
     }
+    out.push_str(&format!("{:?}\n", unsafe { Lanes { short: _mm_set_epi64x(-1, 2), long: _mm256_set1_epi8(3) } }));
     out.push_str(&format!("{:?}\n", shuffled(160, 320, 480, 640)));
     out
 }
