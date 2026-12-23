@@ -21,7 +21,7 @@ one package does not load yet (106 errors, and more behind those). A crate count
 Fourteen crates have no gap; eight of those hold no code.
 
 The largest gaps: generic methods in traits and const generics, shared values that change (`Rc<RefCell<_>>`, `Arc<Mutex<_>>`),
-stored capturing closures, drop order in temporaries, statics of C types, and `async`.
+stored closures that change what they captured, drop order in temporaries, statics of C types, and `async`.
 Anything unsupported is listed with its file and line, and that function's body becomes a stub that panics.
 
 ## Use
