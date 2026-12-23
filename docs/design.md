@@ -21,7 +21,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | workspace with its dependencies | one package, one top-level namespace per crate; a second version of a crate gets a suffix |
 | module, struct, enum, `impl` method | namespace, struct, enum, `Type.method` |
 | `usize`, `isize`, `char` | `u64`, `i64`, `u32` |
-| `String`, `&str` | `str` |
+| `String`, `&str`, `OsStr`, `OsString`, `Path` | `str`; what could make one that is not UTF-8 is a gap |
 | `str` and `String` methods | `runtime/str.blood`; an iterator such as `split` is the list of its pieces, made at once; parse and UTF-8 errors print as Rust's |
 | `Cow<T>` | `T`; matching on `Borrowed` or `Owned` is a gap |
 | `&CStr`, `CString`, `c"..."` | `rt.CStr`, the bytes before the NUL, usable in a constant; `as_ptr` is a permanent copy in C memory, one for each content (`memory.c`); `from_ptr` copies the bytes; `into_raw` and `from_raw` are gaps |
