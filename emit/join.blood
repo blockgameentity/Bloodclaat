@@ -1,0 +1,303 @@
+/// Which item each method body in a dump belongs to.
+///
+/// The dump calls an impl block `{impl#3}` and the JSON gives it an id, and neither knows the
+/// other's. For code no macro made, the lines settle it. A macro's bodies point at its definition
+/// and its items at its use, so there whole blocks are matched by the names and signatures of what
+/// they hold. A block that two bodies fit stays a gap: a body under the wrong item would be a
+/// program that runs and answers wrongly.
+namespace bloodclaat.emit
+
+/// An impl block on either side.
+struct Block {
+    names: Vec<str>
+    is_const: Vec<bool>
+    /// A function as an `FnPtr`, or a constant's type.
+    types: Vec<bloodclaat.thir.Ty>
+    /// The bodies' paths and places, for a block of the dump.
+    paths: Vec<str>
+    at: Vec<bloodclaat.thir.Loc>
+    /// The items, for a block of the JSON.
+    items: Vec<u64>
+    /// The JSON's blocks this one may be, or how many of the dump's this one may be.
+    fits: Vec<u64>
+    /// The JSON's id.
+    order: u64
+}
+
+priv fn Block.new(order: u64) -> Block {
+    Block { names: [], is_const: [], types: [], paths: [], at: [], items: [], fits: [], order }
+}
+
+/// The signature or type that heads the body at `path`.
+priv fn World.body_type(w: World, path: str) -> Option<bloodclaat.thir.Ty> {
+    let span = w.dump.bodies.lookup(path) ?? return .None
+    let text: view str = w.dump.text[span.from..span.to]
+    let head = text.find("body_type: ") ?? return .None
+    let from = text.find_from("\n", head) ?? return .None
+    let to = text.find_from("\n    ),", from) ?? return .None
+    let ty = bloodclaat.thir.Ty.parse(text[from + 1..to].trim())
+    w.names.fix(w.at, mut ty)
+    .Some(ty)
+}
+
+/// Whether an item's type `want`, as the JSON has it, can be the type `got` of a body in an impl for `on`.
+priv fn World.agrees(w: World, want: bloodclaat.thir.Ty, got: bloodclaat.thir.Ty, on: bloodclaat.thir.Ty) -> bool {
+    if want.kind is .Other | .Callable | .Dyn | .FnPtr || got.kind is .Other | .Closure | .Dyn { return true }
+    if want.kind == .Param {
+        if want.name == "Self" {
+            if on.kind == .Param && on.name == "Self" { return true }
+            return w.agrees(on, got, on)
+        }
+        if want.name.contains("::") || want.name.contains(" ") { return true }
+        return got.kind == .Param && (got.name.contains("::") || got.name.contains(" ") || got.name[..got.name.find("/") ?? got.name.len()] == want.name)
+    }
+    if got.kind == .Param { return got.name.contains("::") || got.name.contains(" ") }
+    if want.kind == .Adt && w.type_def(want.name) == bloodclaat.thir.NONE && !want.name.starts_with("std::") { return true }
+    // The dump's parser has made `OsStr` and `Path` a `str`, and `Infallible` a `!`.
+    if got.kind is .Str | .Never && want.kind == .Adt { return want.name is "std::OsStr" | "std::Path" | "std::CStr" | "std::Infallible" }
+    if want.kind != got.kind { return false }
+    match want.kind {
+        .Prim => return want.name == got.name && want.full == got.full,
+        .Adt => {
+            let i = w.type_def(want.name)
+            if i != w.type_def(got.name) { return false }
+            if i == bloodclaat.thir.NONE && last_name(want.name) != last_name(got.name) && !(got.name == "std::Atomic" && want.name.starts_with("std::Atomic")) { return false }
+        }
+        .Array => {
+            let a = std.text.parse_u64(want.name) ?? 0
+            let b = std.text.parse_u64(got.name) ?? 0
+            if a != b && a > 0 && b > 0 { return false }
+        }
+        .Tuple => if want.args.len() != got.args.len() { return false },
+        _ => {}
+    }
+    for i in 0..std.num.min(want.args.len(), got.args.len()) { if !w.agrees(want.args[i], got.args[i], on) { return false } }
+    true
+}
+
+/// Whether the constant at `path` can be the one rustdoc prints as `text`: `false` only for two literals that differ.
+priv fn World.same_value(w: World, text: str, path: str) -> bool {
+    if text.len() == 0 || text.byte(0) < '0' || text.byte(0) > '9' { return true }
+    let b = w.read_body(path)
+    if b.exprs.len() == 0 { return true }
+    if b.exprs[strip(b, b.exprs.len() - 1)].kind is .Int { digits, neg } {
+        let end = 0u64
+        while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+        let plain = end == text.len() || text.byte(end) is 'u' | 'i' | '_'
+        return neg || !plain || digits == text[..end]
+    }
+    true
+}
+
+/// Whether the dump's block `b` has a body for each function of the JSON's block `k`, of its type.
+priv fn World.block_fits(w: World, b: Block, k: Block, on: bloodclaat.thir.Ty, mut on_lines: bool) -> bool {
+    let spare: i64 = 0
+    for c in k.is_const { if !c { spare += 1 } }
+    on_lines = true
+    for i in 0..b.names.len() {
+        if !b.is_const[i] { spare -= 1 }
+        let found = false
+        for j in 0..k.names.len() {
+            if k.names[j] != b.names[i] || k.is_const[j] != b.is_const[i] { continue }
+            if k.is_const[j] {
+                if !w.agrees(k.types[j], b.types[i], on) { return false }
+                if !covers(w.krate.consts[k.items[j]].at, b.at[i], true) {
+                    if !b.at[i].expanded { return false }
+                    if !w.same_value(w.krate.consts[k.items[j]].value, b.paths[i]) { return false }
+                    on_lines = false
+                }
+            } else {
+                if k.types[j].args.len() != b.types[i].args.len() { return false }
+                for n in 0..k.types[j].args.len() { if !w.agrees(k.types[j].args[n], b.types[i].args[n], on) { return false } }
+                if !covers(w.krate.fns[k.items[j]].at, b.at[i], true) {
+                    if !b.at[i].expanded { return false }
+                    on_lines = false
+                }
+            }
+            found = true
+        }
+        // A trait impl's constants are kept with its trait.
+        if !found && !b.is_const[i] { return false }
+    }
+    spare == 0
+}
+
+/// The blocks of the dump, the ones in `path::{impl#N}` alone.
+priv fn World.dumped(w: World) -> Vec<Block> {
+    let all: Vec<Block> = []
+    let at: Map<str, u64> = Map.new()
+    for i in 0..w.dump.order.len() {
+        let path = w.dump.order[i].clone()
+        let cut = path.rfind("::") ?? continue
+        if !path[..cut].ends_with("}") || !path[(path[..cut].rfind("::") ?? 0)..cut].contains("{impl#") { continue }
+        let ty = w.body_type(path) ?? continue
+        let n = at.lookup(path[..cut]) ?? all.len()
+        if n == all.len() {
+            at.insert(path[..cut].clone(), n)
+            all.push(Block.new(n))
+        }
+        all[n].names.push(path[cut + 2..].clone())
+        all[n].is_const.push(!w.is_function(path))
+        all[n].types.push(ty)
+        all[n].at.push(body_loc(w.dump, path))
+        all[n].paths.push(path)
+    }
+    all
+}
+
+priv fn World.is_function(w: World, path: str) -> bool {
+    let span = w.dump.bodies.lookup(path) ?? return false
+    w.dump.text[span.from..span.to].starts_with("Thir {\n    body_type: Fn(")
+}
+
+/// Whether `b` was written by a built-in `derive`, whose code points at the trait's name in the attribute.
+priv fn World.is_derived(w: World, b: Block) -> bool {
+    for i in 0..b.at.len() {
+        let line = w.line(b.at[i].file, b.at[i].line)
+        let at = b.at[i].col
+        if b.is_const[i] || at == 0 || at > line.len() || !line.is_char_boundary(at - 1) { continue }
+        let rest: view str = line[at - 1..]
+        for name in ["Debug", "Clone", "Copy", "PartialEq", "PartialOrd", "Eq", "Ord", "Hash", "Default"] {
+            if rest.starts_with(name) && (rest.len() == name.len() || rest.byte(name.len()) is ',' | ')' | ' ') { return true }
+        }
+    }
+    false
+}
+
+/// Joins the methods and constants of the impl blocks in the crate whose modules are `from..to`.
+pub fn World.join_blocks(mut w: World, from: u64, to: u64) {
+    let items: Vec<Block> = []
+    let block_at: Map<str, u64> = Map.new()
+    let owners: Vec<bloodclaat.thir.Ty> = []
+    // By a function's name and the type it is a method of, if it has a `self`.
+    let named: Map<str, Vec<u64>> = Map.new()
+    for m in from..to {
+        let module = w.krate.modules[m].path.clone()
+        for i in w.fns_in.lookup(module) ?? [] {
+            let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+            if f.owner.len() == 0 || f.block == 0 { continue }
+            // In an operator on `&T`, `Self` was made the `T`: see `krate.blood`.
+            let on: view bloodclaat.thir.Ty = if is_op_trait(f.of_trait) { f.on.peel() } else { f.on }
+            let n = open_block("${f.block}", on, mut items, mut owners, mut block_at)
+            let args = f.params.clone()
+            args.push(f.output.clone())
+            items[n].names.push(f.name.clone())
+            items[n].is_const.push(false)
+            items[n].types.push(bloodclaat.thir.Ty { kind: .FnPtr, args })
+            items[n].items.push(i)
+            add(mut named, "${f.name}|${if f.has_self { f.owner.clone() } else { "" }}", n)
+        }
+        for i in w.consts_in.lookup(module) ?? [] {
+            let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+            if k.owner.len() == 0 || k.block == 0 { continue }
+            let n = open_block("${k.block}", k.on, mut items, mut owners, mut block_at)
+            items[n].names.push(k.name.clone())
+            items[n].is_const.push(true)
+            items[n].types.push(k.ty.clone())
+            items[n].items.push(i)
+            add(mut named, "${k.name}|", n)
+        }
+    }
+    let bodies = w.dumped()
+    for i in 0..bodies.len() {
+        let lead = 0u64
+        while lead + 1 < bodies[i].names.len() && bodies[i].is_const[lead] { lead += 1 }
+        let name = bodies[i].names[lead].clone()
+        let keys: Vec<str> = ["$name|"]
+        if !bodies[i].is_const[lead] && bodies[i].types[lead].args.len() > 1 {
+            let first: view bloodclaat.thir.Ty = bodies[i].types[lead].args[0].peel()
+            keys.push("$name|${first.name}")
+            // `Pin<&mut Self>`, `Rc<Self>` and their kin.
+            if first.args.len() > 0 { keys.push("$name|${first.args[0].peel().name}") }
+        }
+        let exact: Vec<u64> = []
+        let loose: Vec<u64> = []
+        for key in keys {
+            for n in named.lookup(key) ?? [] {
+                let on_lines = false
+                if exact.contains(n) || loose.contains(n) || !w.block_fits(bodies[i], items[n], owners[n], mut on_lines) { continue }
+                if on_lines { exact.push(n) } else { loose.push(n) }
+            }
+        }
+        if w.is_derived(bodies[i]) { continue }
+        bodies[i].fits = if exact.len() > 0 { exact } else { loose }
+        for n in bodies[i].fits { items[n].fits.push(i) }
+    }
+    // An item's own body is always among those that fit it, so a block only one body fits is that body's.
+    let next: Vec<u64> = []
+    for n in 0..items.len() { if items[n].fits.len() == 1 { next.push(n) } }
+    let done: Set<u64> = Set.new()
+    while next.len() > 0 {
+        let n = next[next.len() - 1]
+        next.truncate(next.len() - 1)
+        if items[n].fits.len() != 1 { continue }
+        let i = items[n].fits[0]
+        if !done.insert(i) { continue }
+        w.pair(bodies[i], items[n])
+        for other in bodies[i].fits {
+            if other == n { continue }
+            let rest: Vec<u64> = []
+            for x in items[other].fits { if x != i { rest.push(x) } }
+            items[other].fits = rest
+            if items[other].fits.len() == 1 { next.push(other) }
+        }
+        items[n].fits = []
+    }
+    w.pair_formats(bodies, items)
+}
+
+priv fn open_block(id: str, on: bloodclaat.thir.Ty, mut items: Vec<Block>, mut owners: Vec<bloodclaat.thir.Ty>, mut at: Map<str, u64>) -> u64 {
+    if at.lookup(id) is .Some(n) { return n }
+    at.insert(id.clone(), items.len())
+    items.push(Block.new(std.text.parse_u64(id) ?? 0))
+    owners.push(on.clone())
+    items.len() - 1
+}
+
+/// Notes that the bodies of `b` are those of the items of `k`.
+priv fn World.pair(mut w: World, b: Block, k: Block) {
+    for i in 0..b.names.len() {
+        for j in 0..k.names.len() {
+            if k.names[j] != b.names[i] || k.is_const[j] != b.is_const[i] { continue }
+            if b.is_const[i] {
+                w.const_at.insert(b.paths[i].clone(), k.items[j])
+                w.const_body.insert(k.items[j], b.paths[i].clone())
+            } else {
+                w.fn_at.insert(b.paths[i].clone(), k.items[j])
+                w.fn_body.insert(k.items[j], b.paths[i].clone())
+            }
+        }
+    }
+}
+
+/// `Binary`, `Octal` and `LowerHex` for one type hold a `fmt` of one signature. Both sides number
+/// such blocks in the order the source has them (of 8,828 neighbours matched by other means two
+/// are out of order, neither a `fmt`), so as many bodies as blocks pair off in that order.
+priv fn World.pair_formats(mut w: World, bodies: Vec<Block>, items: Vec<Block>) {
+    let sets: Map<str, Vec<u64>> = Map.new()
+    for n in 0..items.len() {
+        if items[n].fits.len() < 2 || items[n].names.len() != 1 || items[n].names[0] != "fmt" { continue }
+        let key = ""
+        for i in items[n].fits { key.push("$i ") }
+        add(mut sets, key, n)
+    }
+    for key in sets.keys_view() {
+        let blocks = sets.lookup(key) ?? continue
+        let fits = items[blocks[0]].fits.clone()
+        if fits.len() != blocks.len() { continue }
+        let (parent, _) = impl_at(bodies[fits[0]].paths[0])
+        let together = true
+        for i in fits { if impl_at(bodies[i].paths[0]).0 != parent { together = false } }
+        if !together { continue }
+        std.slice.sort_by(mut blocks) { a, b => items[a].order.cmp(items[b].order) }
+        std.slice.sort_by(mut fits) { a, b => impl_at(bodies[a].paths[0]).1.cmp(impl_at(bodies[b].paths[0]).1) }
+        for i in 0..fits.len() { w.pair(bodies[fits[i]], items[blocks[i]]) }
+    }
+}
+
+/// The module of `module::{impl#4}::name`, and the 4.
+priv fn impl_at(path: str) -> (str, u64) {
+    let at = path.rfind("::{impl#") ?? return (path.clone(), 0)
+    let end = path.find_from("}", at) ?? path.len()
+    (path[..at].clone(), std.text.parse_u64(path[at + 8..end]) ?? 0)
+}

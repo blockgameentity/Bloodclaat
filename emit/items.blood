@@ -68,20 +68,20 @@ pub fn World.open(mut w: World, key: str, move dump: bloodclaat.thir.Dump, move 
     w.sources = sources
     let here: Set<str> = Set.new()
     for i in from..to { here.insert(w.krate.modules[i].path.clone()) }
-    let taken: Set<str> = Set.new()
+    w.join_blocks(from, to)
     let left: Vec<str> = []
     for i in 0..w.dump.order.len() {
         let path = w.dump.order[i].clone()
         if path.contains("{closure") || path.contains("{constant") { continue }
-        if !claim(mut w, here, mut taken, path, true) { left.push(path) }
+        if w.fn_at.contains(path) || w.const_at.contains(path) { continue }
+        if !claim(mut w, here, path, true) { left.push(path) }
     }
     // A macro's bodies point at its definition, not at its use, so only the file can match.
     for path in left {
-        if claim(mut w, here, mut taken, path, false) { continue }
+        if claim(mut w, here, path, false) || claim_path(mut w, path) { continue }
         if w.nested(path) { continue }
         if last_name(path) == "default" { note_default(mut w, path) }
     }
-    by_receiver(mut w, here, left, mut taken)
     w.find_natives(here)
     for m in from..to {
         let all = w.fns_in.lookup(w.krate.modules[m].path) ?? []
@@ -113,18 +113,40 @@ pub fn World.name_apart(mut w: World) {
     }
 }
 
+/// Finds the constant or function a macro of another file made at `path`, outside any impl.
+priv fn claim_path(mut w: World, path: str) -> bool {
+    if path.contains("{") { return false }
+    let cut = path.rfind("::") ?? return false
+    for n in w.fns_in.lookup(path[..cut]) ?? [] {
+        if w.krate.fns[n].owner.len() > 0 || w.krate.fns[n].name != path[cut + 2..] || w.fn_body.contains(n) { continue }
+        w.fn_at.insert(path.clone(), n)
+        w.fn_body.insert(n, path.clone())
+        return true
+    }
+    for n in w.consts_in.lookup(path[..cut]) ?? [] {
+        // `globals.blood` and `statics.blood` read a `thread_local!` by its initialiser instead.
+        if w.krate.consts[n].ty.is_std("LocalKey") { continue }
+        if w.krate.consts[n].owner.len() > 0 || w.krate.consts[n].name != path[cut + 2..] || w.const_body.contains(n) { continue }
+        w.const_at.insert(path.clone(), n)
+        w.const_body.insert(n, path.clone())
+        return true
+    }
+    false
+}
+
 /// Finds the item `path` is the body of. `strict` wants its lines to agree as well.
-priv fn claim(mut w: World, here: Set<str>, mut taken: Set<str>, path: str, strict: bool) -> bool {
+priv fn claim(mut w: World, here: Set<str>, path: str, strict: bool) -> bool {
     let at = body_loc(w.dump, path)
     let name = last_name(path)
     let method = path.contains("{impl#")
+    // A block `join_blocks` could not place: its lines are only its own where no macro made it.
+    if method && (!strict || at.expanded) { return false }
     if w.fns_named.get_view(name) is .Some(all) {
         for j in 0..all.len() {
             let n = all[j]
             let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
             if (f.owner.len() > 0) != method || !covers(f.at, at, strict) || !here.contains(f.module) { continue }
-            if !method && "${f.module}::$name" != path || taken.contains("f$n") { continue }
-            taken.insert("f$n")
+            if !method && "${f.module}::$name" != path || w.fn_body.contains(n) { continue }
             w.fn_at.insert(path.clone(), n)
             w.fn_body.insert(n, path.clone())
             return true
@@ -135,46 +157,13 @@ priv fn claim(mut w: World, here: Set<str>, mut taken: Set<str>, path: str, stri
             let n = all[j]
             let k: view bloodclaat.krate.ConstDef = w.krate.consts[n]
             if (k.owner.len() > 0) != method || !covers(k.at, at, strict) || !here.contains(k.module) { continue }
-            if !method && "${k.module}::$name" != path || taken.contains("c$n") { continue }
-            taken.insert("c$n")
+            if !method && "${k.module}::$name" != path || w.const_body.contains(n) { continue }
             w.const_at.insert(path.clone(), n)
             w.const_body.insert(n, path.clone())
             return true
         }
     }
     false
-}
-
-/// A method a macro writes from another file has a body that points there. It is the method
-/// of that name on its `self` type, when only one item and one body answer to that.
-priv fn by_receiver(mut w: World, here: Set<str>, left: Vec<str>, mut taken: Set<str>) {
-    let bodies: Map<str, str> = Map.new()
-    let shared: Set<str> = Set.new()
-    for path in left {
-        if !path.contains("{impl#") || w.fn_at.contains(path) { continue }
-        let b = w.body(path)
-        if b.params.len() == 0 || !(b.params[0].pat.kind is .Bind { name: "self", .. }) { continue }
-        let key = "${b.params[0].ty.peel().name}::${last_name(path)}/${b.params.len()}"
-        if bodies.contains(key) { shared.insert(key.clone()) }
-        bodies.insert(move key, path.clone())
-    }
-    for key in bodies.keys_view() {
-        if shared.contains(key) { continue }
-        let cut = key.rfind("/") ?? continue
-        let split = key[..cut].rfind("::") ?? continue
-        let .Some(all) = w.fns_named.get_view(key[split + 2..cut]) else { continue }
-        let found: Vec<u64> = []
-        for j in 0..all.len() {
-            let n = all[j]
-            let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
-            if f.has_self && f.owner == key[..split] && here.contains(f.module) && !taken.contains("f$n") && "${f.params.len()}" == key[cut + 1..] { found.push(n) }
-        }
-        if found.len() != 1 { continue }
-        let path = bodies.lookup(key) ?? continue
-        taken.insert("f${found[0]}")
-        w.fn_at.insert(path.clone(), found[0])
-        w.fn_body.insert(found[0], path.clone())
-    }
 }
 
 priv fn covers(item: bloodclaat.krate.Where, body: bloodclaat.thir.Loc, strict: bool) -> bool {
