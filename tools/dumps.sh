@@ -1,6 +1,13 @@
-# Shared by tools/closure and tools/coverage: the units of a dump directory and what each needs.
+# Shared by the tools here: the units of a dump directory and what each needs.
 # A unit is one NAME-HASH there, one build of one crate. Source this with DUMPS, TARGET, OUT
 # and RT exported and $OUT/bloodclaat built.
+
+# translator FILE: the translator of this checkout, built as FILE, or a copy of $BLOODCLAAT if
+# that is set: two builds of one checkout at a time stop each other.
+translator() {
+  if [ -n "${BLOODCLAAT:-}" ]; then cp "$BLOODCLAAT" "$1"; return; fi
+  local log; log=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && blood build -o "$1" 2>&1) || { echo "$log" >&2; exit 1; }
+}
 
 # externs UNIT: "name=unit" for every dependency that was dumped. Procedural macros run at
 # compile time and std is mapped by table, so neither has a dump.
