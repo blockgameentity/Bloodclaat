@@ -69,6 +69,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `repr(transparent)` struct, `Option` of a C function pointer at the boundary | what it holds, `None` as null; both `transmute` to and from an address |
 | `IoSlice` | the bytes it borrows, as a `Vec<u8>` of its own |
 | `fn` declared in a function | an item of the module, its C signature read off its body |
+| struct declared in a body or `const _`, as `bitflags!` writes | a tuple struct of the module: fields read off what builds and reads it, methods off their bodies, their trait off the `impl` line |
 | `std::ffi::c_int` and kin | the x86-64 Linux integer |
 | immutable `static` | `const` |
 | `static mut` and atomic statics of integers and `bool`, arrays of them, `thread_local!` `Cell`s | C storage in `statics.c`, reached through one `extern service Statics`, so their users declare `needs`; initial values are worked out in the translator; values cross, references do not |
