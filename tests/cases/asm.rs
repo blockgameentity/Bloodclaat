@@ -27,9 +27,13 @@ global_asm!(
     options(att_syntax),
 );
 
+global_asm!(".globl asm_case_labels", "asm_case_labels:", ".quad 0, 0", ".globl asm_case_after", "asm_case_after:", "ret");
+
 unsafe extern "C" {
     fn asm_case_step(x: u32) -> u32;
     fn asm_case_tripled(x: u64) -> u64;
+    static asm_case_labels: u8;
+    static asm_case_after: u8;
 }
 
 #[unsafe(naked)]
@@ -143,5 +147,9 @@ pub fn run() -> String {
         out.push_str(&format!("{} {}\n", asm_case_step(5), asm_case_tripled(13)));
     }
     out.push_str(&format!("{} {}\n", naked_sum(2, 3), naked_first(1, 2)));
+    let from = &raw const asm_case_labels as usize;
+    let to = &raw const asm_case_after as usize;
+    let code = minus as *const () as usize;
+    out.push_str(&format!("{} {}\n", to - from, code != 0 && code == minus as *const () as usize));
     out
 }
