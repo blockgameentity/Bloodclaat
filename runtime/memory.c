@@ -225,3 +225,6 @@ int32_t bc_hard_link(const uint8_t *from, size_t from_len, const uint8_t *to, si
 }
 
 int32_t bc_sync(int32_t fd, _Bool data) { return (data ? fdatasync(fd) : fsync(fd)) ? errno : 0; }
+
+/* Where the compiler must have its memory accesses in order. */
+void bc_volatile_point(void) { __asm__ __volatile__("" ::: "memory"); }
