@@ -29,7 +29,7 @@ struct Interface {
     c_ptr: Option<&'static Raw>,
 }
 
-static FIRST: Interface = Interface { name: "First", other: Some(&SECOND), c_ptr: Some(&first_c) };
+static FIRST: Interface = Interface { name: "First", other: Some(&SECOND), c_ptr: Some(unsafe { &first_c }) };
 static SECOND: Interface = Interface { name: "Second", other: Some(&FIRST), c_ptr: Some(&second_c) };
 static NEITHER: Interface = Interface { name: "Neither", other: None, c_ptr: None };
 
