@@ -46,7 +46,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `?` | `match` with an early `return`; Rust errors stay ordinary `Result` values |
 | `Option` and `Result` methods | `match`, closure bodies spliced in; a closure that returns early stays a function |
 | `panic!` | `rt.panic`, which stops the program. It writes the message with `dbg`, which only a `blood build --dev` keeps: a release build stops without it |
-| I/O and other effects | `needs` on each function, computed over the call graph (`emit/effects.blood`); runtime helpers declare their own; trait methods must stay pure |
+| I/O and other effects | `needs` on each function, computed over the call graph (`emit/effects.blood`); runtime helpers declare their own; trait methods that need effects leave their trait |
 | `std::time`, `env`, `fs`, `path`, `io` | runtime helpers named after type and method (`emit/system.blood`); `Path` is `str`; files go through the same system calls as Rust, so errors carry its `errno` |
 | `OwnedFd`, `File` | a number in a `rt` struct, closed where Rust drops it by the same pass as `Drop`; `BorrowedFd` is the bare number; `AsFd` bounds are the runtime's trait |
 | binary crate, `fn main` | `rust_main`, run by a generated `main` that provides every service and answers Rust's exit status |
@@ -146,12 +146,17 @@ own trait implemented for such a type, and such a function passed as a value.
   implementer chooses, returned by value, is owned: a body that reads it out of `self` clones it.
 - A value of an implementer's type passed by value is `move`d, or cloned where Rust copies it.
 
+A method that needs effects is left out too, since Blood keeps traits pure (`emit/effectful.blood`): when
+any implementation needs a service, each type has the method as a plain `Type.method` with `needs`, a call
+on a known type goes there and a call on `dyn` to `DynTrait.method`. A call on a type parameter is a gap.
+Which methods move shows only with the whole call graph, so calls and methods are written both ways.
+
 A trait method with type parameters of its own is left out of the trait, which Blood allows no such
 method. Each implementation has it as a generic function of its type, `Type.method<W>`, defaults
 included; a call that knows the type reaches it there. Such a call on a type parameter is a gap.
 
 Reported, not translated: blanket impls, impls for references, two
-impls of one generic trait for one type (also `usize` beside `u64`), and trait methods with effects.
+impls of one generic trait for one type (also `usize` beside `u64`).
 Blood itself refuses a generic `impl` whose method stores a type parameter into `Self`.
 
 `dyn Trait` is `DynTrait`, declared beside the trait with a variant for each implementing type, so calls

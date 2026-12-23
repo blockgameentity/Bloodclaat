@@ -3,7 +3,7 @@
 namespace bloodclaat.emit
 
 /// The enum that stands for `dyn path`, and its module.
-priv fn dyn_name(path: str) -> (str, str) {
+fn dyn_name(path: str) -> (str, str) {
     let cut = path.rfind("::") ?? 0
     (path[..cut].clone(), "Dyn${last_name(path)}")
 }
@@ -72,7 +72,7 @@ priv fn World.variant_of(w: World, path: str, i: u64) -> str {
 }
 
 /// Trait `path` and the traits of the program it requires.
-priv fn World.with_supers(w: World, path: str, mut all: Vec<u64>) {
+fn World.with_supers(w: World, path: str, mut all: Vec<u64>) {
     let i = w.trait_at(path) ?? return
     if all.contains(i) { return }
     all.push(i)
@@ -158,18 +158,18 @@ pub fn World.dyn_dispose(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str)
 }
 
 /// The enum and `impl` blocks of each trait that something sees as `dyn`, by module.
-pub fn World.dyn_decls(w: World, mut out: Output) -> Map<str, str> {
+pub fn World.dyn_decls(w: World, moved: Set<str>, mut out: Output) -> Map<str, str> {
     let decls: Map<str, str> = Map.new()
     for t in w.krate.traits {
         if !out.uses.contains("dyn ${t.path}") { continue }
         let text = decls.remove(t.module) ?? ""
-        text.push(w.dyn_decl(t.path, mut out))
+        text.push(w.dyn_decl(t.path, moved, mut out))
         decls.insert(t.module.clone(), move text)
     }
     decls
 }
 
-priv fn World.dyn_decl(w: World, path: str, mut out: Output) -> str {
+priv fn World.dyn_decl(w: World, path: str, moved: Set<str>, mut out: Output) -> str {
     let (module, name) = dyn_name(path)
     let c = Cx.new(module, name)
     let held: Vec<str> = []
@@ -191,8 +191,25 @@ priv fn World.dyn_decl(w: World, path: str, mut out: Output) -> str {
     for i in traits {
         let t: view bloodclaat.krate.Trait = w.krate.traits[i]
         let methods = ""
-        for m in t.methods { if m.generics.len() == 0 { methods.push(w.dispatch(mut c, t, m, name, held)) } }
-        text.push("\nimpl ${w.spell(mut c, t.module, t.name)} for $name {\n$methods}\n")
+        let plain = ""
+        for m in t.methods {
+            if m.generics.len() > 0 { continue }
+            if !moved.contains("${t.path}::${m.name}") {
+                methods.push(w.dispatch(mut c, t, m, name, held, []))
+                continue
+            }
+            let calls: Vec<str> = []
+            for (_, self_ty) in w.dyn_held(path, out) {
+                if w.method_home(i, m.name, [self_ty.clone()]) is .Some((home, method)) {
+                    calls.push(w.spell(mut c, home, method))
+                } else {
+                    let _ = c.problem("a trait method with effects behind dyn ${last_name(path)}")
+                    calls.push("")
+                }
+            }
+            plain.push("\npub ${w.dispatch(mut c, t, m, name, held, calls)}")
+        }
+        text.push("\nimpl ${w.spell(mut c, t.module, t.name)} for $name {\n$methods}\n$plain")
     }
     if w.dyn_droppy(path, mut Set.new()) { text.push(w.dyn_glue(path, mut out)) }
     for u in c.uses.items_view() { out.uses.insert(u.clone()) }
@@ -201,7 +218,7 @@ priv fn World.dyn_decl(w: World, path: str, mut out: Output) -> str {
 }
 
 /// Method `m` of trait `t` for the enum `name`.
-priv fn World.dispatch(w: World, mut c: Cx, t: bloodclaat.krate.Trait, m: bloodclaat.krate.FnDef, name: str, held: Vec<str>) -> str {
+priv fn World.dispatch(w: World, mut c: Cx, t: bloodclaat.krate.Trait, m: bloodclaat.krate.FnDef, name: str, held: Vec<str>, calls: Vec<str>) -> str {
     let mode = w.trait_param(mut c, m.params[0]).0
     let params: Vec<str> = ["${mode}this: $name"]
     let args: Vec<str> = [if mode == "mut " { "mut inner" } else if mode == "move " { "move v" } else { "v" }]
@@ -212,10 +229,13 @@ priv fn World.dispatch(w: World, mut c: Cx, t: bloodclaat.krate.Trait, m: bloodc
     }
     let unit = m.output.is_unit()
     let ret = if unit { "" } else { " -> ${w.ty(mut c, m.output)}" }
-    let call = "${w.spell(mut c, t.module, t.name)}.${ident(m.name)}(${std.text.join(args, ", ")})"
-    let answer = if m.output.kind == .Ref && !w.copies(m.output) { "$call.clone()" } else { call.clone() }
+    let list = std.text.join(args, ", ")
+    let through = "${w.spell(mut c, t.module, t.name)}.${ident(m.name)}"
     let arms = ""
-    for variant in held {
+    for i in 0..held.len() {
+        let variant: view str = held[i]
+        let call = "${if i < calls.len() { calls[i].clone() } else { through.clone() }}($list)"
+        let answer = if m.output.kind == .Ref && !w.copies(m.output) { "$call.clone()" } else { call.clone() }
         arms.push(if mode != "mut " {
             ".$variant(v) => $answer,\n"
         } else if unit {
@@ -224,7 +244,9 @@ priv fn World.dispatch(w: World, mut c: Cx, t: bloodclaat.krate.Trait, m: bloodc
             ".$variant(v) => {\nlet inner = v\nlet result = $answer\nthis = .$variant(move inner)\nresult\n},\n"
         })
     }
-    "fn ${ident(m.name)}(${std.text.join(params, ", ")})$ret {\nmatch ${if mode == "" { "" } else { "move " }}this {\n$arms}\n}\n"
+    let head = if calls.len() == 0 { ident(m.name) } else { "$name.${ident(m.name)}" }
+    let clause = if calls.len() == 0 { "" } else { slot("${dyn_name(t.path).0}::$head") }
+    "fn $head(${std.text.join(params, ", ")})$ret$clause {\nmatch ${if mode == "" { "" } else { "move " }}this {\n$arms}\n}\n"
 }
 
 /// The function that drops whichever value the enum of `path` holds.
@@ -255,4 +277,21 @@ pub fn World.same_dyn(w: World, a: bloodclaat.thir.Ty, b: bloodclaat.thir.Ty) ->
     let x: view bloodclaat.thir.Ty = a.peel()
     let y: view bloodclaat.thir.Ty = b.peel()
     x.kind == .Dyn && y.kind == .Dyn && x.name == y.name
+}
+
+/// The variants of the enum of `path` with the type each holds, in the order it declares them.
+fn World.dyn_held(w: World, path: str, out: Output) -> Vec<(str, bloodclaat.thir.Ty)> {
+    let all: Vec<(str, bloodclaat.thir.Ty)> = []
+    for i in w.implementers(path) {
+        for n in w.blocks_of(path) {
+            let block: view bloodclaat.krate.Impl = w.krate.trait_impls[n]
+            if block.self_ty.kind != .Adt || w.type_def(block.self_ty.name) != i { continue }
+            all.push((w.variant_of(path, i), block.self_ty.clone()))
+            break
+        }
+    }
+    for (variant, ty) in w.std_implementers(path) {
+        if out.uses.contains("dyn $path $variant") || w.implementers(path).len() == 0 { all.push((variant.clone(), ty.clone())) }
+    }
+    all
 }

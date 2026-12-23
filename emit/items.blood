@@ -20,6 +20,8 @@ struct Piece {
 struct Stub {
     refs: Vec<str>
     in_trait: bool
+    /// The crate's trait method this implements, as `trait::name`.
+    method: str = ""
     /// A constant has no body to stub: it goes, and what refers to it follows.
     drops: bool
     was: str
@@ -389,7 +391,7 @@ fn World.fn_piece(w: World, f: bloodclaat.krate.FnDef, path: str, move b: bloodc
         let panic = s.rt(w, "panic")
         let stub = "// Not translated: \u{5}\n$panic(\"$name is not translated\")\n"
         for u in s.uses.items_view() { uses.insert(u.clone()) }
-        piece.stubs.push(Stub { refs, in_trait: in_trait || std_how.len() > 0, drops: false, was: piece.text.clone(), text: "$docs${w.defined(mut c, f, parts, "", stub)}", lifted: if in_trait { lifted.clone() } else { "" }, effect: s.effect.clone(), key, name: name.clone(), file: f.at.file.clone(), line: f.at.line })
+        piece.stubs.push(Stub { refs, in_trait: in_trait || std_how.len() > 0, method: if in_trait { "${f.of_trait}::${f.name}" } else { "" }, drops: false, was: piece.text.clone(), text: "$docs${w.defined(mut c, f, parts, "", stub)}", lifted: if in_trait { lifted.clone() } else { "" }, effect: s.effect.clone(), key, name: name.clone(), file: f.at.file.clone(), line: f.at.line })
     }
     piece
 }
@@ -406,20 +408,20 @@ priv fn World.defined(w: World, mut c: Cx, f: bloodclaat.krate.FnDef, parts: Hea
 
 /// Replaces each function of the modules `from..to` that refers to something without a
 /// definition, or a trait's method that needs effects, by a stub, and answers how many there were.
-pub fn World.stub_dependents(w: World, from: u64, to: u64, root: str, needs: Map<str, Set<str>>, mut out: Output) -> u64 {
+pub fn World.stub_dependents(w: World, from: u64, to: u64, root: str, needs: Map<str, Set<str>>, moved: Set<str>, mut out: Output) -> u64 {
     let stubbed = 0u64
     // Constants first, until no more go, so that functions see every one that has.
     loop {
-        let gone = w.stub_pass(from, to, root, needs, true, mut out)
+        let gone = w.stub_pass(from, to, root, needs, moved, true, mut out)
         if gone == 0 { break }
         stubbed += gone
     }
-    stubbed += w.stub_pass(from, to, root, needs, false, mut out)
+    stubbed += w.stub_pass(from, to, root, needs, moved, false, mut out)
     out.done -= stubbed
     stubbed
 }
 
-priv fn World.stub_pass(w: World, from: u64, to: u64, root: str, needs: Map<str, Set<str>>, constants: bool, mut out: Output) -> u64 {
+priv fn World.stub_pass(w: World, from: u64, to: u64, root: str, needs: Map<str, Set<str>>, moved: Set<str>, constants: bool, mut out: Output) -> u64 {
     let stubbed = 0u64
     for n in 0..out.pieces.len() {
         let m = out.pieces[n].0
@@ -434,10 +436,17 @@ priv fn World.stub_pass(w: World, from: u64, to: u64, root: str, needs: Map<str,
                 let stub = out.pieces[n].1[i].stubs[j].clone()
                 if stub.drops != constants || stub.drops && out.absent.contains(stub.key) { continue }
                 // `Default` is a trait's method too.
-                let impure = (stub.in_trait || stub.was.contains("impl std.Default for ")) && needs.lookup(stub.key.clone()) is .Some(set) && set.len() > 0
+                let impure = (stub.in_trait && !moved.contains(stub.method.clone()) || stub.was.contains("impl std.Default for ")) && needs.lookup(stub.key.clone()) is .Some(set) && set.len() > 0
                 if gone.len() == 0 && !impure { continue }
-                let why = if gone.len() > 0 { "use of $gone, which is not translated" } else { "effects in a trait method, which Blood keeps pure" }
-                let note = if gone.len() > 0 { "uses $gone" } else { why.clone() }
+                let unbound = gone.starts_with("trait ")
+                let why = if unbound {
+                    "call on a type parameter of a trait method that needs effects"
+                } else if gone.len() > 0 {
+                    "use of $gone, which is not translated"
+                } else {
+                    "effects in a trait method, which Blood keeps pure"
+                }
+                let note = if gone.len() > 0 && !unbound { "uses $gone" } else { why.clone() }
                 let text = bloodclaat.layout.swap(out.pieces[n].1[i].text, stub.was, bloodclaat.layout.swap(stub.text, "\u{5}", note))
                 out.pieces[n].1[i].text = text
                 if stub.lifted.len() > 0 {
@@ -826,11 +835,11 @@ pub fn Output.take_copy(mut out: Output, move part: Output, module: u64, of: str
 
 /// Writes the files, now that it is known what every crate uses of the others and what each
 /// function needs.
-pub fn World.finish(w: World, mut out: Output, runtime: str) {
+pub fn World.finish(w: World, mut out: Output, runtime: str, moved: Set<str>) {
     let name: view str = w.krate.name
-    let dyns = w.dyn_decls(mut out)
+    let dyns = w.dyn_decls(moved, mut out)
     let boxes = w.boxed_decls(mut out)
-    let needs = close(out.effects)
+    let needs = close(out.effects, moved)
     let callbacks = ""
     let exported: Set<u64> = Set.new()
     for i in out.machine.exports.clone() {
@@ -841,7 +850,7 @@ pub fn World.finish(w: World, mut out: Output, runtime: str) {
         out.uses.insert(key)
     }
     for f in w.krate.fns {
-        if (f.of_trait == "std::Default" || w.trait_at(f.of_trait).is_some() && !is_generic_method(f)) && needs.lookup("${f.module}::${w.fn_name(f)}") is .Some(set) && set.len() > 0 {
+        if (f.of_trait == "std::Default" || w.trait_at(f.of_trait).is_some() && !is_generic_method(f) && !moved.contains("${f.of_trait}::${f.name}")) && needs.lookup("${f.module}::${w.fn_name(f)}") is .Some(set) && set.len() > 0 {
             out.problems.push(Problem { what: "effects in a trait method, which Blood keeps pure", file: f.at.file.clone(), line: f.at.line, item: w.fn_name(f) })
         }
     }
@@ -851,7 +860,7 @@ pub fn World.finish(w: World, mut out: Output, runtime: str) {
         for p in out.pieces[n].1 {
             if p.text.len() == 0 { continue }
             let vis = if p.public || out.uses.contains("${m.path}::${p.name}") { "pub " } else { "priv " }
-            text.push("\n${p.lifted}${bloodclaat.layout.swap(p.text, HOLE, vis)}")
+            text.push("\n${p.lifted}${set_apart(bloodclaat.layout.swap(p.text, HOLE, vis), moved)}")
         }
         text.push(dyns.lookup(m.path) ?? "")
         if m.path == name { text.push(boxes) }
@@ -871,7 +880,7 @@ pub fn World.finish(w: World, mut out: Output, runtime: str) {
         } else {
             "extern-crates/${bloodclaat.layout.swap(m.path, "::", "/")}"
         }
-        out.files.push(File { path: "$rel.blood", text: bloodclaat.layout.indent(declare_needs(text, needs)) })
+        out.files.push(File { path: "$rel.blood", text: bloodclaat.layout.indent(declare_needs(resolve(text, moved), needs)) })
     }
     out.helpers = bloodclaat.layout.indent(num_helpers(out.uses))
     out.total += w.natives.len()
