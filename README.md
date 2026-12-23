@@ -8,20 +8,20 @@ The goal is whole codebases with all their external crates, as readable Blood wi
 One crate goes through completely: `victory-isa-ref` from Bloody (no dependencies, no `unsafe`), 199 of 199 items.
 The result type-checks and gives Rust's answers on every opcode, apart from the sign and payload of NaNs.
 
-The test build is Bloody with all its external crates: 212 crates, 238,197 items. Measured at c7a020e (2026-12-23):
+The test build is Bloody with all its external crates: 210 crates, 228,204 items. Measured at 1513af7 (2026-12-23):
 
 | | Items without a reported gap |
 |---|---|
-| Bloody's own 19 crates | 19,068 of 27,083 (70.4%) |
-| 193 external crates | 164,834 of 211,114 (78.1%) |
-| All | 183,902 of 238,197 (77.2%) |
+| Bloody's own 19 crates | 19,549 of 27,090 (72.2%) |
+| 191 external crates | 162,962 of 201,114 (81.0%) |
+| All | 182,511 of 228,204 (80.0%) |
 
 That is an upper bound for what works. Taken with only its own dependencies, 35 of the 212 crates passed `blood check` at 1cc3dc1; the
-build as one package does not load yet (5 errors, and more behind those). A crate counts as finished only when it also behaves as in Rust.
-Sixteen crates have no gap; eight of those hold no code.
+build as one package does not load yet (1 error, and more behind it). A crate counts as finished only when it also behaves as in Rust.
+Eighteen crates have no gap; eight of those hold no code.
 
-`rayon` and `rayon_core` are no longer translated: like `std` they are mapped, onto Blood's parallel loops, so their
-items are not in the count. The table above was measured before that.
+`rayon` and `rayon_core` are not translated: like `std` they are mapped, onto Blood's parallel loops, so their
+items are not in the count.
 
 The largest gaps: generic code that calls generic trait methods through a bound, shared values that cannot be copied or are seen as `dyn`,
 drop order in temporaries, statics of C types, addresses kept beyond a call, and `async`.
