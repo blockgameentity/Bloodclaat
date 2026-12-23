@@ -34,7 +34,8 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | generic functions, types and `impl` blocks | the same; see Generics below |
 | trait, `impl Trait for`, associated type and constant | trait, `impl`, extra trait parameter, function; see Generics below |
 | `Box<T>` | `T`; `Box<[T]>` is `Vec<T>` |
-| `Arc<T>`, `Rc<T>` | `T`, a copy per holder, when nothing in `T` changes through a shared reference, has a `Drop` or is a type parameter; otherwise a gap. `ptr_eq`, counts and `Weak` are gaps |
+| `Arc<T>`, `Rc<T>` | `T`, a copy per holder, when nothing in `T` changes through a shared reference or has a `Drop`; a type parameter is a gap |
+| any other `Arc<T>`, `Rc<T>`, and their `Weak` | a handle to a slot of `T`'s slab, as a shared cell's: clones and drops are counted there, and reaching through it reads a copy of the value, which is a gap where the value holds an atomic or a cell. The type is rewritten as the program is read. One made and at once seen as `dyn` or a slice is made as that; seeing one so later, or putting one inside another, is a gap |
 | `Rc<RefCell<T>>`, `Arc<Mutex<T>>` | `rt.Handle`, a slot in a generated slab of `T` held by the `Cells` service; see Shared cells |
 | `Mutex<T>`, `RwLock<T>`, std's and `lock_api`'s, owned by one value | a slot of their own in the same slab, so what holds one can sit in an `Arc` as a plain value |
 | `Deref` and `DerefMut` that borrow a field | the field, at every use |
