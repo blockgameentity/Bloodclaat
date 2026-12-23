@@ -334,6 +334,9 @@ with drop work moves out of its value where no other part of the value has drop 
 copy where another way drops the local, and lowers the flag only in the arm that took it. With a guarded arm that
 takes, over an enum other than `Option`, that is a gap: Blood lends what such an arm binds.
 
+**Let chains.** `if a && let p = x` without an `else`, where `p` takes a value with drop work, is written as one
+`if` inside the other, so that each `let` follows the rules of a lone `if let`.
+
 ### Traits
 
 - Methods are called through the trait, `Shape.area(x)`; a dot call is ambiguous when names are shared.
