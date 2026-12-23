@@ -10,12 +10,16 @@ pub struct Crossing {
     pub c: str
     /// A raw pointer, which crosses as its address.
     pub pointer: bool
+    /// An `Option` of a function pointer, whose `None` is the null C sees.
+    pub optional: bool
+    /// The `repr(transparent)` structs around the value, outermost first: C sees only what they hold.
+    pub around: Vec<u64>
 }
 
 pub fn crossing(t: bloodclaat.thir.Ty) -> Option<Crossing> {
-    if t.kind == .FnPtr && t.name.len() > 0 { return .Some(Crossing { blood: "u64", c: "uint64_t", pointer: false }) }
-    if t.kind == .Ptr && t.args.len() == 1 && !(t.args[0].kind is .Slice | .Str | .Dyn) { return .Some(Crossing { blood: "u64", c: "uint64_t", pointer: true }) }
-    if t.is_unit() || t.kind == .Never { return .Some(Crossing { blood: "", c: "void", pointer: false }) }
+    if t.kind == .FnPtr && t.name.len() > 0 { return .Some(Crossing { blood: "u64", c: "uint64_t", pointer: false, optional: false, around: [] }) }
+    if t.kind == .Ptr && t.args.len() == 1 && !(t.args[0].kind is .Slice | .Str | .Dyn) { return .Some(Crossing { blood: "u64", c: "uint64_t", pointer: true, optional: false, around: [] }) }
+    if t.is_unit() || t.kind == .Never { return .Some(Crossing { blood: "", c: "void", pointer: false, optional: false, around: [] }) }
     if t.kind != .Prim { return .None }
     let (blood, c) = match t.name {
         "bool" => ("bool", "bool"),
@@ -31,7 +35,54 @@ pub fn crossing(t: bloodclaat.thir.Ty) -> Option<Crossing> {
         "f64" => ("f64", "double"),
         _ => return .None,
     }
-    .Some(Crossing { blood: blood.clone(), c: c.clone(), pointer: false })
+    .Some(Crossing { blood: blood.clone(), c: c.clone(), pointer: false, optional: false, around: [] })
+}
+
+/// How `t` crosses: as `crossing` says, or as what a transparent struct or an `Option` of a
+/// function pointer holds.
+pub fn World.boundary(w: World, t: bloodclaat.thir.Ty) -> Option<Crossing> {
+    if crossing(t) is .Some(x) { return .Some(x) }
+    if t.is_std("Option") && t.args.len() == 1 && t.args[0].kind == .FnPtr && t.args[0].name.len() > 0 {
+        return .Some(Crossing { blood: "u64", c: "uint64_t", pointer: false, optional: true, around: [] })
+    }
+    let around: Vec<u64> = []
+    let inner = t.clone()
+    while around.len() < 8 {
+        let i = if inner.kind == .Adt { w.type_def(inner.name) } else { bloodclaat.thir.NONE }
+        if i == bloodclaat.thir.NONE || !w.transparent(i) { return .None }
+        around.push(i)
+        inner = w.krate.types[i].variants[0].fields[0].ty.clone()
+        if crossing(inner) is .Some(x) && x.blood.len() > 0 {
+            return .Some(Crossing { blood: x.blood.clone(), c: x.c.clone(), pointer: x.pointer, optional: false, around: around.clone() })
+        }
+    }
+    .None
+}
+
+/// A struct C sees as its only field.
+pub fn World.transparent(w: World, i: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    !d.is_enum && d.repr.kind == "transparent" && d.generics.len() == 0 && d.variants.len() == 1 && d.variants[0].fields.len() == 1
+}
+
+/// The bits C takes of the Blood value `value`.
+pub fn World.lowered(w: World, x: Crossing, value: str) -> str {
+    let out = value.clone()
+    for i in x.around { out.push(".${field_name(w.krate.types[i].variants[0], 0)}") }
+    if x.pointer { out.push(".addr") }
+    if x.optional { return "(match $out { .Some(f) => f, .None => 0 })" }
+    out
+}
+
+/// The Blood value of what C gave; `names` spells each struct around it.
+pub fn World.raised(w: World, x: Crossing, value: str, names: Vec<str>) -> str {
+    if x.optional { return "{\nlet option: Option<u64> = match $value { 0 => .None, f => .Some(f) }\noption\n}" }
+    let out = if x.pointer { "${w.krate.name}.rt.Ptr { addr: $value }" } else { value.clone() }
+    for n in 0..x.around.len() {
+        let at = x.around.len() - 1 - n
+        out = "${names[at]} { ${field_name(w.krate.types[x.around[at]].variants[0], 0)}: $out }"
+    }
+    out
 }
 
 /// The C attribute for an ABI on x86-64 Linux, or `?` for one with no C spelling.
@@ -65,10 +116,9 @@ struct Signature {
 }
 
 priv fn World.c_signature(w: World, mut c: Cx, types: Vec<bloodclaat.thir.Ty>, ret: bloodclaat.thir.Ty) -> Option<Signature> {
-    let _ = w
-    let out = Signature { params: [], decl: [], names: [], ret: Crossing { blood: "", c: "void", pointer: false } }
+    let out = Signature { params: [], decl: [], names: [], ret: Crossing { blood: "", c: "void", pointer: false, optional: false, around: [] } }
     for i in 0..types.len() {
-        let .Some(x) = crossing(types[i]) else {
+        let .Some(x) = w.boundary(types[i]) else {
             let _ = c.problem("${describe(types[i])} passed to C")
             return .None
         }
@@ -76,7 +126,7 @@ priv fn World.c_signature(w: World, mut c: Cx, types: Vec<bloodclaat.thir.Ty>, r
         out.decl.push("${x.c} a$i")
         out.names.push("a$i")
     }
-    let .Some(r) = crossing(ret) else {
+    let .Some(r) = w.boundary(ret) else {
         let _ = c.problem("${describe(ret)} returned by C")
         return .None
     }
@@ -139,14 +189,20 @@ pub fn World.call_foreign(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64, 
 
 /// What C answered, as Blood holds it.
 priv fn World.answered(w: World, mut c: Cx, ret: Crossing, call: str) -> Out {
-    atom(if ret.pointer { "${c.rt(w, "Ptr")} { addr: $call }" } else { call.clone() })
+    if ret.pointer { let _ = c.rt(w, "Ptr") }
+    let names: Vec<str> = []
+    for i in ret.around {
+        let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+        names.push(w.spell(mut c, d.module, d.name))
+    }
+    atom(w.raised(ret, call, names))
 }
 
 priv fn World.passed(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> str {
     let parts: Vec<str> = []
     for a in args {
         let v = w.expr(b, mut c, a, true)
-        parts.push(if b.exprs[a].ty.kind == .Ptr { "${v.under(ATOM)}.addr" } else { v.flat() })
+        parts.push(if w.boundary(b.exprs[a].ty) is .Some(x) && (x.pointer || x.optional || x.around.len() > 0) { w.lowered(x, v.under(ATOM)) } else { v.flat() })
     }
     std.text.join(parts, ", ")
 }
@@ -245,8 +301,8 @@ pub fn World.callback(w: World, mut c: Cx, i: u64) -> str {
 pub fn World.callback_type(w: World, i: u64) -> str {
     let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
     let params: Vec<str> = []
-    for p in f.params { if crossing(p) is .Some(x) { params.push(x.blood.clone()) } }
-    let ret = if crossing(f.output) is .Some(r) && r.blood.len() > 0 { " -> ${r.blood}" } else { "" }
+    for p in f.params { if w.boundary(p) is .Some(x) { params.push(x.blood.clone()) } }
+    let ret = if w.boundary(f.output) is .Some(r) && r.blood.len() > 0 { " -> ${r.blood}" } else { "" }
     "std.ffi.CFn<fn(${std.text.join(params, ", ")})$ret>"
 }
 
@@ -254,9 +310,18 @@ pub fn World.callback_type(w: World, i: u64) -> str {
 pub fn World.export_of(w: World, i: u64) -> str {
     let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
     if abi_attribute(f.abi) == "?" || f.generics.len() > 0 || f.variadic || f.owner.len() > 0 { return "" }
-    for p in f.params { if crossing(p) is .None { return "" } }
-    if crossing(f.output) is .None { return "" }
+    for p in f.params { if w.boundary(p) is .None { return "" } }
+    if w.boundary(f.output) is .None { return "" }
     w.c_symbol(i)
+}
+
+priv fn World.full_names(w: World, x: Crossing) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in x.around {
+        let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+        names.push("${dotted(d.module)}.${d.name}")
+    }
+    names
 }
 
 /// What `export_of` promised: the C function, and in `callbacks` the Blood function behind it.
@@ -271,15 +336,15 @@ pub fn World.export(w: World, i: u64, needs: Set<str>, mut machine: Machine, mut
     let names: Vec<str> = []
     let passed: Vec<str> = []
     for n in 0..f.params.len() {
-        let .Some(x) = crossing(f.params[n]) else { return }
+        let .Some(x) = w.boundary(f.params[n]) else { return }
         params.push("a$n: ${x.blood}")
         types.push(x.c.clone())
         decl.push("${x.c} a$n")
         names.push("a$n")
-        passed.push(if x.pointer { "${w.krate.name}.rt.Ptr { addr: a$n }" } else { "a$n" })
+        passed.push(w.raised(x, "a$n", w.full_names(x)))
     }
-    let .Some(r) = crossing(f.output) else { return }
-    let call = "${dotted(f.module)}.${w.fn_name(f)}(${std.text.join(passed, ", ")})${if r.pointer { ".addr" } else { "" }}"
+    let .Some(r) = w.boundary(f.output) else { return }
+    let call = w.lowered(r, "${dotted(f.module)}.${w.fn_name(f)}(${std.text.join(passed, ", ")})")
     let provided: Vec<str> = []
     for e in needs.items_view() { provided.push(e.clone()) }
     let body = if provided.len() > 0 { "provide { ${std.text.join(provided, ", ")} } {\n$call\n}\n" } else { "$call\n" }

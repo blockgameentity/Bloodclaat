@@ -64,6 +64,8 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `extern` blocks, C-ABI calls, variadics | a generated C shim per callee, declared in the `bc_native` service |
 | C function pointer | its address, `u64`; calls through it go to a C shim |
 | C function pointer to a Rust function | C definition in front of an `@c_fn`, which Blood keeps only while something names it |
+| `repr(transparent)` struct, `Option` of a C function pointer at the boundary | what it holds, `None` as null; both `transmute` to and from an address |
+| `fn` declared in a function | an item of the module, its C signature read off its body |
 | `std::ffi::c_int` and kin | the x86-64 Linux integer |
 | immutable `static` | `const` |
 | `static mut` and atomic statics of integers and `bool`, arrays of them, `thread_local!` `Cell`s | C storage in `statics.c`, reached through one `extern service Statics`, so their users declare `needs`; initial values are worked out in the translator; values cross, references do not |
