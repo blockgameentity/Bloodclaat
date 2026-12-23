@@ -26,7 +26,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `String`, `&str`, `OsStr`, `OsString`, `Path` | `str`; what could make one that is not UTF-8 is a gap |
 | `str` and `String` methods | `runtime/str.blood`; an iterator such as `split` is the list of its pieces, made at once; parse and UTF-8 errors print as Rust's |
 | `slice::Iter`, `vec::IntoIter`, also counted by `enumerate` | `rt.Cursor<T>`, a list and a position; items that can change while shared are a gap |
-| `BTreeMap::range`, `BTreeSet::range` | a window on a copy of the entries, for integer keys; it costs the size of the map |
+| `BTreeMap::range`, `BTreeSet::range` | `range_cloned`, a copy of the entries in the window; `next` and `next_back` on it still copy the whole window |
 | `Cow<T>` | `T`; matching on `Borrowed` or `Owned` is a gap |
 | `&CStr`, `CString`, `c"..."` | `rt.CStr`, the bytes before the NUL, usable in a constant; `as_ptr` is a permanent copy in C memory, one for each content (`memory.c`); `from_ptr` copies the bytes; `into_raw` and `from_raw` are gaps |
 | `&T`, `&mut T` parameter | plain parameter, `mut` parameter |
