@@ -1,0 +1,144 @@
+/// Addresses of the elements of lists.
+///
+/// A list's buffer stays where it is when the list moves, and Blood frees it after the list's
+/// last use. So a list whose address is taken is used again where Rust drops it, by a `defer`.
+/// A borrowed list is its caller's to keep, so its address is given only where it cannot
+/// outlive the call.
+namespace bloodclaat.emit
+
+/// The method paths that answer the address of a list's elements.
+pub fn takes_address(home: str, name: str) -> bool { name is "as_ptr" | "as_mut_ptr" && home is "core::slice" | "alloc::vec" }
+
+/// The locals of `b` that have to be kept to where Rust drops them, and those whose elements'
+/// address may be taken at all.
+pub fn World.addressed(w: World, b: bloodclaat.thir.Body, mut kept: Set<u64>, mut allowed: Set<str>) {
+    for n in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[n].kind else { continue }
+        let how = short(path)
+        let name = last_name(how)
+        if args.len() != 1 || !takes_address(how[..how.len() - std.num.min(how.len(), name.len() + 2)], name) { continue }
+        let id = root(b, args[0]) ?? continue
+        let param = false
+        for p in b.params {
+            if !(p.pat.kind is .Bind { id: own, .. } && own == id) { continue }
+            param = true
+            if p.ty.kind is .Ref | .RefMut {
+                if !w.escapes(b) { allowed.insert("${b.path} $id") }
+            } else if !w.moved(b, id) {
+                kept.insert(id)
+                allowed.insert("${b.path} $id")
+            }
+        }
+        if param { continue }
+        for s in b.stmts {
+            if s.kind is .Let { pat, init, .. } && pat.kind is .Bind { id: own, .. } && own == id {
+                if !(pat.ty.kind is .Ref | .RefMut) && init != bloodclaat.thir.NONE && !w.moved(b, id) {
+                    kept.insert(id)
+                    allowed.insert("${b.path} $id")
+                }
+            }
+        }
+    }
+}
+
+/// Whether local `id`, or a part of it that Rust does not copy, is given away anywhere.
+priv fn World.moved(w: World, b: bloodclaat.thir.Body, id: u64) -> bool {
+    let given: Vec<u64> = []
+    for n in 0..b.exprs.len() {
+        match b.exprs[n].kind {
+            .Call { args, .. } => for a in args { given.push(a) },
+            .Adt { fields, base, .. } => {
+                for f in fields { given.push(f.value) }
+                given.push(base)
+            }
+            .Tuple { items } | .Array { items } => for i in items { given.push(i) },
+            .Return { value } | .Break { value, .. } => given.push(value),
+            .Assign { rhs, .. } => given.push(rhs),
+            _ => {}
+        }
+    }
+    for s in b.stmts { if s.kind is .Let { init, .. } { given.push(init) } }
+    for blk in b.blocks { given.push(blk.tail) }
+    for e in given {
+        if e >= b.exprs.len() { continue }
+        let at = strip(b, e)
+        if !(b.exprs[at].kind is .Var { .. } | .Field { .. }) || w.rust_copy(b.exprs[at].ty) || b.exprs[at].ty.kind is .Ref | .RefMut { continue }
+        if root_of_value(b, at) is .Some(of) && of == id { return true }
+    }
+    false
+}
+
+/// [`root`] for a value: a dereference reads through a borrow, which gives nothing away.
+priv fn root_of_value(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    match b.exprs[strip(b, e)].kind {
+        .Var { id } => .Some(id),
+        .Field { of, .. } => root_of_value(b, of),
+        _ => .None,
+    }
+}
+
+/// Whether a pointer made in `b` may be held once `b` has returned.
+priv fn World.escapes(w: World, b: bloodclaat.thir.Body) -> bool {
+    if b.exprs.len() == 0 || holds_pointer(b.exprs[b.exprs.len() - 1].ty) { return true }
+    for n in 0..b.exprs.len() {
+        match b.exprs[n].kind {
+            .Closure { .. } | .Asm { .. } => return true,
+            .Return { value } => if value < b.exprs.len() && holds_pointer(b.exprs[value].ty) { return true },
+            .Adt { fields, .. } => for f in fields { if holds_pointer(b.exprs[f.value].ty) { return true } },
+            .Assign { lhs, rhs } => if !(b.exprs[strip(b, lhs)].kind is .Var { .. }) && holds_pointer(b.exprs[rhs].ty) { return true },
+            .Call { path, args, .. } => {
+                let pointer = false
+                for a in args { pointer = pointer || holds_pointer(b.exprs[a].ty) }
+                if !pointer { continue }
+                // A function of the build may store what it is given, and so may a `&mut` receiver.
+                if w.fn_at.lookup(path) is .Some(i) && !w.krate.fns[i].foreign { return true }
+                if args.len() > 1 && b.exprs[args[0]].ty.kind == .RefMut { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a value of `t` may have a raw pointer in it.
+priv fn holds_pointer(t: bloodclaat.thir.Ty) -> bool {
+    match t.kind {
+        .Prim | .Str | .Never => false,
+        .Ref | .RefMut | .Slice | .Array | .Tuple => {
+            for a in t.args { if holds_pointer(a) { return true } }
+            false
+        }
+        .Adt => {
+            if !(t.name is "std::Option" | "std::Result" | "std::Vec" | "std::String") { return true }
+            for a in t.args { if holds_pointer(a) { return true } }
+            false
+        }
+        _ => true,
+    }
+}
+
+/// `list.as_ptr()` and `as_mut_ptr()`: C is handed the list and answers where it was given it.
+pub fn World.address_of_elements(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, arg: u64) -> Out {
+    let lost = "address of a list's elements"
+    let on: view bloodclaat.thir.Ty = b.exprs[place_of(b, arg)].ty.peel()
+    if !(on.kind == .Slice || on.is_std("Vec")) || on.args.len() == 0 { return c.problem("$lost: of ${if on.kind == .Array { "an array" } else { on.name.clone() }}") }
+    let of: view bloodclaat.thir.Ty = on.args[0]
+    // Only these lie in a Blood list as Rust lays them out.
+    if !(of.kind == .Prim && !(of.name is "u128" | "i128" | "f16" | "f128")) { return c.problem("$lost: which are not numbers") }
+    let id = root(b, arg) ?? return c.problem("$lost: of a value nothing keeps")
+    if !c.addressed.contains("${b.path} $id") { return c.problem("$lost: the pointer could outlive the list") }
+    let ty = w.ty(mut c, of)
+    let unique = name == "as_mut_ptr"
+    let shim = w.shim_name("address_of_${if unique { "mut_" } else { "" }}$ty")
+    let code = "uint64_t $shim(const void *elements, unsigned long count) { (void)count; return (uint64_t)elements; }\n"
+    let call = w.shim(mut c, shim, ["${if unique { "mut " } else { "" }}elements: [$ty]"], "u64", code)
+    let list = w.expr(b, mut c, place_of(b, arg), false)
+    Out { pre: list.pre.clone(), s: "${c.rt(w, "Ptr")} { addr: $call(${if unique { "mut " } else { "" }}${list.s}) }", p: ATOM }
+}
+
+/// The `defer` that keeps local `id` to where Rust drops it, when its elements' address is taken.
+pub fn World.keeping(w: World, mut c: Cx, id: u64) -> str {
+    if !c.kept.contains(id) { return "" }
+    let .Some(name) = c.names.lookup(id) else { return "" }
+    "defer ${c.rt(w, "keep")}($name)\n"
+}

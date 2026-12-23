@@ -51,6 +51,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | transcendental float methods | glibc's libm through `rt.Libm` (`math.c`), which Rust calls too; `cbrt`, which Rust links itself, is rounded correctly there |
 | `NonZero<T>` | `T`, marked so that `new` answers `None`, `try_from` errors and `MIN` is one |
 | raw pointer, `NonNull` | `rt.Ptr`, the address alone; arithmetic takes Rust's element size |
+| `as_ptr`, `as_mut_ptr` on a list of numbers | the buffer's address, taken by a C shim; `defer rt.keep(list)` holds it to Rust's drop point. A borrowed list's only where the pointer cannot outlive the call (C is taken to keep none); a moved list, a `str` and an array are gaps |
 | `MaybeUninit<T>` | `Option<T>`: empty until written; reading it empty panics. Its address and its bytes are gaps |
 | `*p`, `read`, `write` | numbers, `bool`, pointers and `repr(transparent)` wrappers of them only, so a write is never made to a copy; `needs { std.Unsafe }` |
 | `mem::replace`, `swap`, `take`, `zeroed` | `std.mem`, and a value spelled out with every field zero |
