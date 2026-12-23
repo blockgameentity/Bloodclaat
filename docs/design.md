@@ -24,6 +24,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `String`, `&str` | `str` |
 | `str` and `String` methods | `runtime/str.blood`; an iterator such as `split` is the list of its pieces, made at once; parse and UTF-8 errors print as Rust's |
 | `Cow<T>` | `T`; matching on `Borrowed` or `Owned` is a gap |
+| `&CStr`, `CString`, `c"..."` | `rt.CStr`, the bytes before the NUL, usable in a constant; `as_ptr` is a permanent copy in C memory, one for each content (`memory.c`); `from_ptr` copies the bytes; `into_raw` and `from_raw` are gaps |
 | `&T`, `&mut T` parameter | plain parameter, `mut` parameter |
 | local `&mut` alias | another spelling of the place it borrows (`Cx.alias`) |
 | generic functions, types and `impl` blocks | the same; see Generics below |
