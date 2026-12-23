@@ -84,6 +84,20 @@ impl DoubleEndedIterator for Countdown {
     }
 }
 
+/// Taken from both ends, stored or not.
+fn ends(out: &mut String) {
+    let mut left = numbers(5);
+    out.push_str(&format!("{:?} {:?}\n", left.next_back(), left.next()));
+    for x in &mut left {
+        out.push_str(&format!("middle {x}\n"));
+    }
+    out.push_str(&format!("{:?}\n", left.next_back()));
+    let v = vec![1u64, 2, 3];
+    out.push_str(&format!("{:?}\n", v.iter().next_back()));
+    let path = String::from("a/b/c");
+    out.push_str(&format!("{:?}\n", path.split('/').next_back()));
+}
+
 pub fn run() -> String {
     let mut out = String::new();
     let mut c = Countdown { at: 4 };
@@ -122,5 +136,6 @@ pub fn run() -> String {
     }
     let mut back = Countdown { at: 3 };
     out.push_str(&format!("{:?} {:?}\n", back.next_back(), back.next()));
+    ends(&mut out);
     out
 }
