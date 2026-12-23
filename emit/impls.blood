@@ -203,3 +203,83 @@ priv fn World.hashable(w: World, t: bloodclaat.thir.Ty) -> bool {
         _ => false,
     }
 }
+
+/// Whether a hand-written `clone` only rebuilds `self` from clones of its parts, which is what
+/// Blood's own `clone` does.
+pub fn World.clones_only(w: World, b: bloodclaat.thir.Body) -> bool {
+    if b.params.len() != 1 || b.exprs.len() == 0 { return false }
+    let .Bind { id, .. } = b.params[0].pat.kind else { return false }
+    let from: Set<u64> = Set.new()
+    from.insert(id)
+    w.copy_of_value(b, b.exprs.len() - 1, .Whole, from)
+}
+
+/// The part of the value being cloned that an expression has to be a copy of.
+enum Copied { Whole, Field(u64) }
+
+/// Whether `e` is `part` of one of the locals in `from`, cloned or copied.
+priv fn World.copy_of_value(w: World, b: bloodclaat.thir.Body, e: u64, part: Copied, from: Set<u64>) -> bool {
+    let at = value_of(b, e)
+    match b.exprs[at].kind {
+        .Var { id } => part is .Whole && from.contains(id),
+        .Field { of, index, .. } => part is .Field(want) && want == index && w.copy_of_value(b, of, .Whole, from),
+        .Call { path, args, .. } => args.len() == 1 && short(path) == "core::clone::Clone::clone" && w.copy_of_value(b, args[0], part, from),
+        .Zst { .. } => true,
+        .Adt { fields, base, .. } => {
+            if base != bloodclaat.thir.NONE { return false }
+            // `PhantomData` has nothing to copy.
+            if b.exprs[at].ty.is_std("PhantomData") { return true }
+            if !(part is .Whole) { return false }
+            for f in fields { if !w.copy_of_value(b, f.value, .Field(f.field), from) { return false } }
+            true
+        }
+        .Match { on, arms, .. } => {
+            if !(part is .Whole) || !w.copy_of_value(b, on, .Whole, from) { return false }
+            for a in arms { if !w.copies_arm(b, b.arms[a]) { return false } }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether an arm rebuilds the variant it matched from what it bound.
+priv fn World.copies_arm(w: World, b: bloodclaat.thir.Body, arm: bloodclaat.thir.Arm) -> bool {
+    if arm.guard != bloodclaat.thir.NONE { return false }
+    let pat: view bloodclaat.thir.Pat = through_deref(arm.pat)
+    let .Variant { index, subs, fields, .. } = pat.kind else { return false }
+    let .Adt { variant, fields: made, base, .. } = b.exprs[value_of(b, arm.body)].kind else { return false }
+    if variant != index || base != bloodclaat.thir.NONE { return false }
+    for f in made {
+        let bound: u64 = bloodclaat.thir.NONE
+        for n in 0..subs.len() { if fields[n] == f.field && through_deref(subs[n]).kind is .Bind { id, .. } { bound = id } }
+        if bound == bloodclaat.thir.NONE { return false }
+        let only: Set<u64> = Set.new()
+        only.insert(bound)
+        if !w.copy_of_value(b, f.value, .Whole, only) { return false }
+    }
+    true
+}
+
+priv fn through_deref(p: bloodclaat.thir.Pat) -> bloodclaat.thir.Pat {
+    if p.kind is .Deref { sub } && sub.len() == 1 { return through_deref(sub[0]) }
+    p.clone()
+}
+
+/// `e` without the references, dereferences and blocks around its value.
+priv fn value_of(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => value_of(b, of),
+        .Block { id } => if b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE && !b.blocks[id].labelled { value_of(b, b.blocks[id].tail) } else { e },
+        _ => e,
+    }
+}
+
+/// `to.clone_from(&from)`: an assignment.
+pub fn World.clone_from(w: World, b: bloodclaat.thir.Body, mut c: Cx, to: u64, from: u64) -> Out {
+    if !is_place(b, to) || w.part_behind_pointer(b, to) || w.through_pointer(b, to) is .Some(_) || chosen(b, to) is .Some(_) { return c.problem("clone_from into this place") }
+    let l = w.expr(b, mut c, to, true)
+    let r = w.expr(b, mut c, from, true)
+    if computed(l.s) { return c.problem("assignment through a returned reference") }
+    let value = if w.copies(b.exprs[from].ty.peel()) { r.s.clone() } else { "${r.under(ATOM)}.clone()" }
+    Out { pre: "${r.pre}${l.pre}", s: "${l.s} = $value", p: 0 }
+}
