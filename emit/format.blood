@@ -1,60 +1,134 @@
 /// `format!`, `panic!` and friends, back from the byte template rustc compiles them to.
 namespace bloodclaat.emit
 
-/// The string literal for format arguments `e`, or an empty string after reporting a problem.
-pub fn World.format(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Out {
+/// One piece of a format string: literal text (already escaped for Blood), or an argument.
+struct Part {
+    text: str
+    /// The argument's place in the list; `NONE` for literal text.
+    arg: u64
+    /// Rust's flag word, holding the fill character, the alignment and the flags.
+    flags: u64
+    width: u64
+    precision: u64
+    width_from_arg: bool
+    precision_from_arg: bool
+}
+
+/// The flag word of a plain `{}`: fill with spaces, no alignment.
+const PLAIN: u64 = 0x6000_0020
+
+/// An argument, ready to be formatted: how it is spelled, what Rust type it has, and which trait asks.
+pub struct Arg {
+    pub value: str
+    pub ty: bloodclaat.thir.Ty
+    pub how: str
+}
+
+struct Template {
+    parts: Vec<bloodclaat.emit.Part>
+    args: Vec<bloodclaat.emit.Arg>
+    /// Lines that bind arguments before anything is formatted.
+    pre: str
+}
+
+priv fn literal_part(text: str) -> bloodclaat.emit.Part {
+    Part { text: text.clone(), arg: bloodclaat.thir.NONE, flags: PLAIN, width: 0, precision: 0, width_from_arg: false, precision_from_arg: false }
+}
+
+/// Reads the `fmt::Arguments` expression `e`.
+priv fn World.template(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Template {
+    let out = Template { parts: [], args: [], pre: "" }
     let lets: Map<u64, u64> = Map.new()
     let at = open_args(b, e, mut lets)
-    if b.exprs[at].kind is .Text { escaped } { return atom("\"${blood_escapes(escaped)}\"") }
-    let .Call { path, args, .. } = b.exprs[at].kind else { return c.problem("format arguments") }
-    let name = short(path)
-    if name == "core::fmt::from_str" || name == "core::fmt::from_str_nonconst" || name == "core::fmt::new_const" {
-        let s = place_of(b, args[0])
-        if b.exprs[s].kind is .Text { escaped } { return atom("\"${blood_escapes(escaped)}\"") }
-        return c.problem("format arguments")
+    if b.exprs[at].kind is .Text { escaped } {
+        out.parts.push(literal_part(blood_escapes(escaped)))
+        return out
     }
-    if name != "core::fmt::new" { return c.problem("format arguments from $name") }
-    let .Bytes { bytes } = b.exprs[place_of(b, args[0])].kind else { return c.problem("format template") }
-    let list = args_list(b, args[1], lets)
-    let out = "\""
+    let .Call { path, args, .. } = b.exprs[at].kind else {
+        let _ = c.problem("format arguments")
+        return out
+    }
+    let name = short(path)
+    if name is "core::fmt::from_str" | "core::fmt::from_str_nonconst" | "core::fmt::new_const" {
+        let s = place_of(b, args[0])
+        if b.exprs[s].kind is .Text { escaped } { out.parts.push(literal_part(blood_escapes(escaped))) } else { let _ = c.problem("format arguments") }
+        return out
+    }
+    if name != "core::fmt::new" {
+        let _ = c.problem("format arguments from $name")
+        return out
+    }
+    let .Bytes { bytes } = b.exprs[place_of(b, args[0])].kind else {
+        let _ = c.problem("format template")
+        return out
+    }
+    out.parts = read_template(mut c, bytes)
+    w.read_args(b, mut c, args_list(b, args[1], lets), lets, mut out)
+    out
+}
+
+/// Decodes the byte template; the encoding is described in `core::fmt::Arguments`.
+priv fn read_template(mut c: Cx, bytes: Vec<u8>) -> Vec<bloodclaat.emit.Part> {
+    let out: Vec<bloodclaat.emit.Part> = []
     let i: u64 = 0
     let next: u64 = 0
     while i < bytes.len() && bytes[i] != 0 {
         let op = bytes[i]
         i += 1
         if op < 128 {
-            out.push(literal(bytes, i, op.to_u64()))
+            out.push(literal_part(literal(bytes, i, op.to_u64())))
             i += op.to_u64()
             continue
         }
         if op == 128 {
-            let n = bytes[i].to_u64() | bytes[i + 1].to_u64() << 8
-            out.push(literal(bytes, i + 2, n))
+            let n = word(bytes, i, 2)
+            out.push(literal_part(literal(bytes, i + 2, n)))
             i += 2 + n
             continue
         }
-        if op < 192 || op >= 208 { return c.problem("format spec") }
-        let flags: u64 = 0
-        let width: u64 = 0
+        if op < 192 {
+            let _ = c.problem("format template")
+            return out
+        }
+        let p = literal_part("")
         if op & 1 != 0 {
-            for n in 0u64..4 { flags |= bytes[i + n].to_u64() << (n * 8) }
+            p.flags = word(bytes, i, 4)
             i += 4
         }
         if op & 2 != 0 {
-            width = bytes[i].to_u64() | bytes[i + 1].to_u64() << 8
+            p.width = word(bytes, i, 2)
             i += 2
         }
-        if op & 4 != 0 { return c.problem("format precision") }
+        if op & 4 != 0 {
+            p.precision = word(bytes, i, 2)
+            i += 2
+        }
         if op & 8 != 0 {
-            next = bytes[i].to_u64() | bytes[i + 1].to_u64() << 8
+            next = word(bytes, i, 2)
             i += 2
         }
-        if next >= list.len() { return c.problem("format argument") }
-        out.push(w.one_arg(b, mut c, list[next], lets, flags, width))
+        p.width_from_arg = op & 16 != 0
+        p.precision_from_arg = op & 32 != 0
+        p.arg = next
         next += 1
+        out.push(p)
     }
-    out.push("\"")
-    atom(out)
+    out
+}
+
+priv fn word(bytes: Vec<u8>, from: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..n { v |= bytes[from + k].to_u64() << (k * 8) }
+    v
+}
+
+priv fn literal(bytes: Vec<u8>, from: u64, n: u64) -> str {
+    let raw = std.text.from_utf8_lossy(bytes.view_of()[from..from + n])
+    let out = ""
+    for ch in raw.chars() {
+        if ch == '"' { out.push("\\\"") } else if ch == '\\' { out.push("\\\\") } else if ch == '\n' { out.push("\\n") } else if ch == '\t' { out.push("\\t") } else if ch == '\r' { out.push("\\r") } else if ch == '$' { out.push("$$") } else { out.push(std.text.from_scalar(ch)) }
+    }
+    out
 }
 
 /// Walks through the blocks and `let`s around the arguments.
@@ -69,15 +143,6 @@ priv fn open_args(b: bloodclaat.thir.Body, e: u64, mut lets: Map<u64, u64>) -> u
     at
 }
 
-priv fn literal(bytes: Vec<u8>, from: u64, n: u64) -> str {
-    let raw = std.text.from_utf8_lossy(bytes.view_of()[from..from + n])
-    let out = ""
-    for ch in raw.chars() {
-        if ch == '"' { out.push("\\\"") } else if ch == '\\' { out.push("\\\\") } else if ch == '\n' { out.push("\\n") } else if ch == '\t' { out.push("\\t") } else if ch == '$' { out.push("$$") } else { out.push(std.text.from_scalar(ch)) }
-    }
-    out
-}
-
 /// The `Argument::new_*` calls behind the argument slice.
 priv fn args_list(b: bloodclaat.thir.Body, e: u64, lets: Map<u64, u64>) -> Vec<u64> {
     let at = place_of(b, e)
@@ -88,30 +153,212 @@ priv fn args_list(b: bloodclaat.thir.Body, e: u64, lets: Map<u64, u64>) -> Vec<u
     }
 }
 
-pub fn World.one_arg(w: World, b: bloodclaat.thir.Body, mut c: Cx, call: u64, lets: Map<u64, u64>, flags: u64, width: u64) -> str {
-    let .Call { path, args, .. } = b.exprs[place_of(b, call)].kind else { return c.problem("format argument").s }
-    let how = short(path)
-    let at = place_of(b, args[0])
-    if b.exprs[at].kind is .Field { of, index, .. } {
-        if b.exprs[place_of(b, of)].kind is .Var { id } && lets.lookup(id) is .Some(init) {
-            if b.exprs[place_of(b, init)].kind is .Tuple { items } { at = place_of(b, items[index]) }
+/// The expression each `Argument::new_*` call formats, and the trait it asks for.
+priv fn World.read_args(w: World, b: bloodclaat.thir.Body, mut c: Cx, list: Vec<u64>, lets: Map<u64, u64>, mut out: Template) {
+    let _ = w
+    let hows: Vec<str> = []
+    let values: Vec<u64> = []
+    for call in list {
+        let .Call { path, args, .. } = b.exprs[place_of(b, call)].kind else {
+            let _ = c.problem("format argument")
+            return
         }
+        let name = last_name(short(path))
+        let at = place_of(b, args[0])
+        if b.exprs[at].kind is .Field { of, index, .. } {
+            if b.exprs[place_of(b, of)].kind is .Var { id } && lets.lookup(id) is .Some(init) {
+                if b.exprs[place_of(b, init)].kind is .Tuple { items } { at = place_of(b, items[index]) }
+            }
+        }
+        hows.push(if name == "from_usize" { "count" } else if name.starts_with("new_") { name[4..].clone() } else { c.problem("format argument $name").s.clone() })
+        values.push(at)
     }
-    let ty: view bloodclaat.thir.Ty = b.exprs[at].ty.peel()
-    let v = w.expr(b, mut c, at, false)
-    if how == "core::fmt::rt::new_display" && ty.is_std("IoError") && flags == 0 && width == 0 { return "$${${c.rt(w, "io_error_to_string")}(${v.flat()})}" }
-    if how == "core::fmt::rt::new_lower_hex" || how == "core::fmt::rt::new_upper_hex" {
-        if !ty.is_int() || ty.bits() > 64 { return c.problem("hex format of ${ty.name}").s }
-        let same = if ty.is_signed() { w.cast(mut c, v, ty, bloodclaat.thir.Ty.prim("u${ty.bits()}")) } else { v }
-        let wide = if ty.bits() == 64 { same } else { atom("${same.under(ATOM)}.to_u64()") }
-        let zero = flags >> 24 & 1 == 1
-        return "$${${c.rt(w, "hex")}(${wide.s}, $width, ${flags >> 23 & 1 == 1}, $zero, ${how.ends_with("upper_hex")})}"
+    // Rust evaluates every argument once, in order, before it formats any.
+    let bind_first = false
+    let last: u64 = 0
+    let used = Vec.filled<u64>(values.len(), 0)
+    for p in out.parts {
+        if p.arg >= values.len() { continue }
+        used[p.arg] = used[p.arg] + 1
+        if p.arg < last { bind_first = true }
+        last = p.arg
     }
-    if flags != 0 || width != 0 { return c.problem("format spec").s }
-    if how == "core::fmt::rt::new_display" && (ty.kind == .Str || ty.is_std("String") || ty.is_int() && ty.bits() <= 64 || ty.is_prim("bool")) || how == "core::fmt::rt::new_debug" && (ty.is_int() && ty.bits() <= 64 || ty.is_prim("bool")) {
-        return "$${${v.flat()}}"
+    for i in 0..values.len() { if used[i] > 1 { bind_first = true } }
+    let effects = false
+    for v in values { if !is_still(b, v) { effects = true } }
+    let lifted = false
+    for i in 0..values.len() { if needs_lines(b.exprs[values[i]].ty, hows[i]) { lifted = true } }
+    for i in 0..values.len() {
+        let at = values[i]
+        let ty = b.exprs[at].ty.clone()
+        let o = w.expr(b, mut c, at, false)
+        let value = o.flat()
+        if effects && (bind_first || lifted) && !is_still(b, at) {
+            let name = c.fresh("arg")
+            out.pre.push("let $name = $value\n")
+            value = name
+        }
+        out.args.push(Arg { value, ty, how: hows[i].clone() })
     }
-    c.problem("format of ${ty.name}").s
+}
+
+/// Whether evaluating `e` again, or later, gives the same value and does nothing else.
+priv fn is_still(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[place_of(b, e)].kind {
+        .Var { .. } | .Bool { .. } | .Int { .. } | .Float { .. } | .Text { .. } | .Char { .. } | .Const { .. } => true,
+        .Field { of, .. } => is_still(b, of),
+        _ => false,
+    }
+}
+
+/// Whether formatting `ty` takes statements of its own rather than one expression.
+priv fn needs_lines(ty: bloodclaat.thir.Ty, how: str) -> bool {
+    how != "count" && !has_trait(ty)
+}
+
+/// Whether the runtime or the crate gives `ty` an impl of the formatting traits.
+pub fn has_trait(ty: bloodclaat.thir.Ty) -> bool {
+    let t: view bloodclaat.thir.Ty = unwrapped(ty)
+    match t.kind {
+        .Prim => t.name != "char",
+        .Str | .Param => true,
+        .Adt => {
+            if t.is_std("Vec") || t.is_std("Option") || t.is_std("Result") {
+                for a in t.args { if a.name != "std::Global" && !has_trait(a) { return false } }
+                return true
+            }
+            for a in t.args { if a.name != "std::Global" && !has_trait(a) { return false } }
+            !(t.name is "std::HashMap" | "std::BTreeMap" | "std::HashSet" | "std::BTreeSet" | "std::VecDeque")
+        }
+        _ => false,
+    }
+}
+
+/// The type behind references and boxes, which format as what they hold.
+pub fn unwrapped(t: bloodclaat.thir.Ty) -> view bloodclaat.thir.Ty {
+    let p: view bloodclaat.thir.Ty = t.peel()
+    if (p.is_std("Box") || p.is_std("Cow") || p.is_std("Rc") || p.is_std("Arc")) && p.args.len() > 0 { unwrapped(p.args[0]) } else { p }
+}
+
+/// The type a closure or a `let` gives a value of `t` that is about to be formatted.
+priv fn World.formatted_ty(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> str {
+    let p: view bloodclaat.thir.Ty = unwrapped(t)
+    if p.is_std("Vec") || p.kind == .Slice { return "[${w.formatted_ty(mut c, p.args[0])}]" }
+    w.ty(mut c, p)
+}
+
+/// An expression of type `Result<(), FmtError>` that writes `value`, a Rust `ty`, into `f`.
+pub fn World.write_value(w: World, mut c: Cx, ty: bloodclaat.thir.Ty, value: str, how: str, f: str) -> str {
+    let t: view bloodclaat.thir.Ty = unwrapped(ty)
+    if t.is_prim("char") {
+        if how is "display" | "debug" { return "${c.rt(w, "char_$how")}(mut $f, $value)" }
+        return c.problem("$how of a char").s
+    }
+    if has_trait(t) {
+        if t.kind == .Adt && w.type_def(t.name) != bloodclaat.thir.NONE && !w.formats(w.type_def(t.name), how) { return c.problem("$how of ${t.name}").s }
+        if t.kind == .Adt && w.type_def(t.name) == bloodclaat.thir.NONE && !(t.name is "std::Vec" | "std::Option" | "std::Result" | "std::String" | "std::FmtError" | "std::IoError") { return c.problem("format of ${t.name}").s }
+        return "$value.fmt_$how(mut $f)"
+    }
+    if how != "debug" { return c.problem("$how of ${t.name}").s }
+    let result = "Result<(), ${c.rt(w, "FmtError")}>"
+    let head = "(mut $f: ${c.rt(w, "Formatter")}, "
+    if t.kind == .Array || t.kind == .Slice || t.is_std("Vec") {
+        let elem = t.args[0].clone()
+        if has_trait(elem) { return "${c.rt(w, "debug_slice")}(mut $f, $value)" }
+        let x = c.fresh("x")
+        let each = w.write_value(mut c, elem, x, how, f)
+        return "${c.rt(w, "debug_slice_by")}(mut $f, $value) { $head$x: ${w.formatted_ty(mut c, elem)}) -> $result => $each }"
+    }
+    if t.is_std("Option") {
+        let x = c.fresh("x")
+        let each = w.write_value(mut c, t.args[0], x, how, f)
+        return "${c.rt(w, "debug_option_by")}(mut $f, $value) { $head$x: ${w.formatted_ty(mut c, t.args[0])}) -> $result => $each }"
+    }
+    if t.kind == .Tuple {
+        if t.args.len() == 0 { return "$f.pad(\"()\")" }
+        let d = c.fresh("tuple")
+        let out = "{\nlet $d = ${c.rt(w, "debug_tuple")}(mut $f, \"\")\n"
+        for i in 0..t.args.len() { out.push(w.entry_lines(mut c, "$d.entry(mut $f)", d, t.args[i], "$value.$i", f)) }
+        out.push("$d.finish(mut $f)\n}")
+        return out
+    }
+    c.problem("format of ${if t.name.len() > 0 { t.name.clone() } else { "this type" }}").s
+}
+
+/// One entry of a Debug builder: `start` opens it, then the value is written and closed.
+pub fn World.entry_lines(w: World, mut c: Cx, start: str, d: str, ty: bloodclaat.thir.Ty, value: str, f: str) -> str {
+    let r = c.fresh("done")
+    "if $start {\nlet $r = ${w.write_value(mut c, ty, value, "debug", f)}\n$d.end(mut $f, $r)\n}\n"
+}
+
+/// The `Spec` literal for a placeholder.
+priv fn World.spec(w: World, mut c: Cx, p: bloodclaat.emit.Part, t: Template) -> str {
+    let fields: Vec<str> = []
+    let fill = p.flags & 0x1f_ffff
+    if fill != 32 { fields.push("fill: $fill") }
+    let align = p.flags >> 29 & 3
+    if align != 3 { fields.push("align: .${if align == 0 { "Left" } else if align == 1 { "Right" } else { "Center" }}") }
+    for (bit, name) in [(21u64, "plus"), (22u64, "minus"), (23u64, "alternate"), (24u64, "zero")] { if p.flags >> bit & 1 == 1 { fields.push("$name: true") } }
+    if p.flags >> 25 & 1 == 1 { fields.push("debug_hex: 1") }
+    if p.flags >> 26 & 1 == 1 { fields.push("debug_hex: 2") }
+    if p.flags >> 27 & 1 == 1 { fields.push("width: .Some(${count(mut c, p.width, p.width_from_arg, t)})") }
+    if p.flags >> 28 & 1 == 1 { fields.push("precision: .Some(${count(mut c, p.precision, p.precision_from_arg, t)})") }
+    if fields.len() == 0 { return "${c.rt(w, "Spec")} {}" }
+    "${c.rt(w, "Spec")} { ${std.text.join(fields, ", ")} }"
+}
+
+/// A width or precision: written in the string, or taken from a `usize` argument.
+priv fn count(mut c: Cx, n: u64, from_arg: bool, t: Template) -> str {
+    if !from_arg { return "$n" }
+    if n >= t.args.len() { return c.problem("format argument").s }
+    t.args[n].value.clone()
+}
+
+/// The text one placeholder contributes to an interpolated string.
+priv fn World.placeholder(w: World, mut c: Cx, p: bloodclaat.emit.Part, t: Template, mut pre: str) -> str {
+    if p.arg >= t.args.len() { return c.problem("format argument").s }
+    let a: view bloodclaat.emit.Arg = t.args[p.arg]
+    let bare = p.flags == PLAIN
+    let ty: view bloodclaat.thir.Ty = unwrapped(a.ty)
+    // Blood's interpolation prints these as Rust does.
+    let text = ty.kind == .Str || ty.is_std("String")
+    let whole = ty.is_int() && ty.bits() <= 64 || ty.is_prim("bool")
+    if bare && (a.how == "display" && (text || whole) || a.how == "debug" && whole) { return "$${${a.value}}" }
+    let spec = w.spec(mut c, p, t)
+    if has_trait(ty) {
+        // Checks the type has the impl asked for.
+        let _ = w.write_value(mut c, a.ty, a.value, a.how, "f")
+        return "$${${c.rt(w, a.how)}(${a.value}, $spec)}"
+    }
+    let f = c.fresh("fmt")
+    let done = c.fresh("done")
+    let call = w.write_value(mut c, a.ty, a.value, a.how, f)
+    pre.push("let $f = ${c.rt(w, "Formatter")}.new($spec)\nlet $done = $call\n")
+    "$${${c.rt(w, "rendered")}(move $f, $done)}"
+}
+
+/// The string `format!` makes of argument expression `e`.
+pub fn World.format(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Out {
+    let t = w.template(b, mut c, e)
+    let pre = t.pre.clone()
+    let out = "\""
+    for p in t.parts { out.push(if p.arg == bloodclaat.thir.NONE { p.text.clone() } else { w.placeholder(mut c, p, t, mut pre) }) }
+    out.push("\"")
+    atom(Out { pre, s: out, p: ATOM }.flat())
+}
+
+/// `write!` to a `fmt::Write` of the crate's own: one `write_str` for each piece, as Rust makes.
+pub fn World.write_pieces(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, to: str) -> Out {
+    let t = w.template(b, mut c, e)
+    let pre = t.pre.clone()
+    let out = "{\n"
+    for p in t.parts {
+        let text = if p.arg == bloodclaat.thir.NONE { p.text.clone() } else { w.placeholder(mut c, p, t, mut pre) }
+        let r = c.fresh("wrote")
+        out.push("let $r = $to.write_str(\"$text\")\nif $r.is_err() { return $r }\n")
+    }
+    out.push(".Ok(())\n}")
+    Out { pre, s: out, p: ATOM }
 }
 
 /// `core::num::{impl#8}::wrapping_add` to `core::num::wrapping_add`.
