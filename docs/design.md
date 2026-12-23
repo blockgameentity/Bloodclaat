@@ -232,8 +232,12 @@ trait method is copied as a plain function of its type. An item counts once, whe
 translate; one that nothing gives types counts neither way. Growth without end stops at a limit of
 rounds and is a gap.
 
-Reported: a call that gives such a parameter a closure, or a type that itself has a parameter (from a
-generic impl, which is not yet copied).
+Where the type given has its head but not its arguments (`Wrap<O>`, in a generic impl or its default
+methods), the head says which implementations the calls reach, and the copy is generic over the
+arguments, with the bounds the caller has on them.
+
+Reported: a call that gives such a parameter a closure, or a bare parameter from a generic impl, which
+is not yet copied.
 
 A value of a generic type that is dropped from outside has a drop function for its arguments, written
 where they are known (`Guard.dispose_u64`): what its fields hold depends on them. Inside generic code
