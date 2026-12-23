@@ -1,38 +1,89 @@
 #!/usr/bin/env bash
-# Translate every crate that tools/rustc-dump recorded; one result line each.
+# Translate every crate that tools/rustc-dump recorded, and type-check the results.
 #
 #     tools/coverage DUMP_DIR TARGET_DIR OUT_DIR [NAME_PATTERN]
 #
 # DUMP_DIR holds the *.thir.zst and *.args files, TARGET_DIR is the cargo target
-# directory of that build. "N of M items translated" means no gap was reported;
-# it does not mean the result passes `blood check`. JOBS (default 6) run at once.
+# directory of that build. Three numbers come out: items translated without a
+# reported gap, crates with no gap, and crates whose Blood passes `blood check`.
+# `blood check` errors are grouped by kind across crates (OUT_DIR/errors.txt).
+# It stops at the first stage that fails, so a crate can show new errors once
+# the earlier ones are fixed. JOBS (default 6) run at once.
 set -euo pipefail
-[ $# -ge 3 ] || { sed -n '2,8s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,11s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$3"; DUMPS=$(cd "$1" && pwd) TARGET=$(cd "$2" && pwd) OUT=$(cd "$3" && pwd) RT=$here/runtime/rt.blood
 export DUMPS TARGET OUT RT
 (cd "$here" && blood build -o "$OUT/bloodclaat" >"$OUT/build.log" 2>&1) || { cat "$OUT/build.log" >&2; exit 1; }
 
 one() {
-  k=$1; d=$OUT/$k; mkdir -p "$d"; mapfile -t a < "$DUMPS/$k.args"; cd "${a[0]}" || return 0
-  name=; args=()
+  k=$1; d=$OUT/$k; rm -rf "$d"; mkdir -p "$d"; mapfile -t a < "$DUMPS/$k.args"; cd "${a[0]}" || return 0
+  name=; hash=; args=()
   for ((i = 1; i < ${#a[@]}; i++)); do
     case "${a[i]}" in
       --crate-name) name=${a[i+1]};;
       --force-warn=*) continue;;
-      -C) case "${a[i+1]}" in link-arg*|extra-filename*|metadata*|debuginfo*|embed*|opt-level*|incremental*|linker*|split*|strip*|lto*) i=$((i + 1)); continue;; esac;;
+      -l) i=$((i + 1)); continue;;
+      -C)
+        case "${a[i+1]}" in extra-filename=*) hash=${a[i+1]#*=-};; esac
+        case "${a[i+1]}" in link-arg*|extra-filename*|metadata*|debuginfo*|embed*|opt-level*|incremental*|linker*|split*|strip*|lto*) i=$((i + 1)); continue;; esac;;
     esac
     args+=("${a[i]}")
   done
-  gen=$(ls -d "$TARGET"/{debug,release}/build/*/out 2>/dev/null | grep "/${name//_/[-_]}-" | head -1)
-  OUT_DIR=$gen CARGO_PKG_VERSION=0.0.0 CARGO_PKG_NAME=$name CARGO_CRATE_NAME=$name CARGO_MANIFEST_DIR=${a[0]} \
+  # The compile-time environment (OUT_DIR, a build script's variables) is in the
+  # unit's dep-info, in either of cargo's two layouts.
+  envs=()
+  dep=$(ls "$TARGET"/*/build/*/"$hash"/out/*.d "$TARGET"/*/deps/*-"$hash".d 2>/dev/null | head -1) || true
+  [ -z "$dep" ] || mapfile -t envs < <(sed -n 's/^# env-dep:\([^=]*=\)/\1/p' "$dep")
+  env CARGO_PKG_VERSION=0.0.0 CARGO_PKG_NAME="$name" CARGO_CRATE_NAME="$name" CARGO_MANIFEST_DIR="${a[0]}" "${envs[@]}" \
     rustdoc "${args[@]}" -Zunstable-options --output-format json --document-private-items --document-hidden-items \
     -o "$d" >"$d/rustdoc.log" 2>&1 || { echo "$k: no rustdoc JSON"; return 0; }
   zstd -dcqf "$DUMPS/$k.thir.zst" > "$d/dump.thir"
   rc=0; (ulimit -v 9000000; timeout 100 "$OUT/bloodclaat" "$name" "$d/dump.thir" "$d/$name.json" "${a[0]}" "$RT" "$d/out") >"$d/report" 2>"$d/errors" || rc=$?
-  rm -f "$d/dump.thir"
-  case $rc in 0|3) head -1 "$d/report";; *) echo "$k: translator failed ($rc): $(head -1 "$d/errors")";; esac
+  rm -f "$d/dump.thir" "$d/$name.json"
+  case $rc in 0|3) ;; *) echo "$k: translator failed ($rc): $(head -1 "$d/errors")"; return 0;; esac
+  checked=0; (cd "$d/out" && ulimit -v 9000000 && timeout 300 blood check --all-errors --format=compact) >"$d/check" 2>&1 || checked=$?
+  case $checked in
+    0) verdict="passes blood check";;
+    124) verdict="blood check timed out"; echo "[check] timed_out" >>"$d/check";;
+    *) verdict="fails blood check";;
+  esac
+  echo "$k: $(head -1 "$d/report" | sed 's/^[^:]*: //'); $([ $rc = 0 ] && echo "no gap, " )$verdict"
 }
 export -f one
 ls -S "$DUMPS"/*.args | xargs -n1 basename -s .args | { grep -E "${4:-.}" || true; } | nice xargs -P "${JOBS:-6}" -I{} bash -c 'one {}' | tee "$OUT/summary"
-awk '/items translated/{a+=$2;b+=$4;n++} END{if(b)printf "%d crates: %d of %d items translated (%.1f%%)\n",n,a,b,100*a/b}' "$OUT/summary"
+
+# A kind is the stage, the code and the message with the names taken out.
+while read -r k; do
+  [ ! -f "$OUT/$k/check" ] || awk -v crate="$k" '/^\[[a-z_]+\] /{print crate "\t" $0}' "$OUT/$k/check"
+done < <(sed 's/:.*//' "$OUT/summary") | awk -F'\t' '
+  {
+    msg = $2; at = ""
+    if (match(msg, / at [^ ]+:[0-9]+:[0-9]+$/)) { at = substr(msg, RSTART + 4); msg = substr(msg, 1, RSTART - 1) }
+    sub(/ \([^ ()]+\.blood\)$/, "", msg)
+    sub(/; did you mean .*/, "", msg)
+    code = ""
+    if (match(msg, /^\[[a-z_]+\] [a-z_]+( [a-z_]+:)?/)) { code = substr(msg, 1, RLENGTH); msg = substr(msg, RLENGTH + 1) }
+    sub(/^\[load\] rejected /, "", code)
+    gsub(/`[^`]*`/, "`_`", msg)
+    if (msg !~ /UNSUPPORTED/) gsub(/[A-Za-z0-9_]*[A-Z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*|[a-z0-9_]+(\.[A-Za-z0-9_]+)+|[0-9]+/, "_", msg)
+    msg = code msg
+    n[msg]++
+    if (!((msg, $1) in seen)) { seen[msg, $1] = 1; crates[msg]++ }
+    if (!(msg in ex)) ex[msg] = $1 " " at "  " $2
+  }
+  END { for (m in n) printf "%d\t%d\t%s\t%s\n", crates[m], n[m], m, ex[m] }
+' | sort -t$'\t' -k1,1nr -k2,2nr |
+  awk -F'\t' '{printf "%4d crates %6d errors  %s\n      e.g. %s\n", $1, $2, $3, $4}' >"$OUT/errors.txt"
+[ ! -s "$OUT/errors.txt" ] || { echo "most common blood check errors (all in $OUT/errors.txt):"; head -30 "$OUT/errors.txt"; }
+awk '
+  {n++} /no rustdoc JSON$/{doc++} /translator failed/{died++}
+  /items translated/{a+=$2; b+=$4}
+  /; no gap, /{clean++; if (/passes blood check$/) both++}
+  /passes blood check$/{ok++}
+  END {
+    printf "items translated:        %d of %d (%.1f%%)\n", a, b, b ? 100 * a / b : 0
+    printf "crates with no gap:      %d of %d\n", clean, n
+    printf "crates passing check:    %d of %d (%d of them with no gap)\n", ok, n, both
+    if (doc + died) printf "not translated at all:   %d without rustdoc JSON, %d translator failures\n", doc, died
+  }' "$OUT/summary"
