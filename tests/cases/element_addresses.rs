@@ -64,4 +64,31 @@ fn main() {
         total += unsafe { *at + *at.add(1) };
     }
     println!("{}", total);
+
+    let mut bytes = [1u8, 2, 3, 4];
+    let b = bytes.as_mut_ptr();
+    println!("{}", churn());
+    unsafe { *b = 50 };
+    bytes[1] = 60;
+    println!("{} {}", bytes[0], unsafe { *b.add(1) });
+    poke(&mut bytes);
+    println!("{}", bytes[3]);
+    let mut copy = bytes;
+    copy[0] = 1;
+    println!("{} {}", unsafe { *b }, copy[0]);
+    let mut block = Block { words: [5; 4] };
+    let w = block.words.as_mut_ptr();
+    unsafe { *w.add(2) = 8 };
+    block.words[0] = 4;
+    println!("{} {}", block.words[2], unsafe { *w });
+}
+
+#[allow(dead_code)]
+struct Block {
+    words: [u32; 4],
+}
+
+fn poke(out: &mut [u8; 4]) {
+    let p = out.as_mut_ptr();
+    unsafe { *p.add(3) = 9 };
 }
