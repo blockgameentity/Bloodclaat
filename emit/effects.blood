@@ -36,58 +36,116 @@ pub fn declared(runtime: str, mut into: Map<str, Effect>) {
     }
 }
 
-/// Every function's full set of services: its own and those of all it reaches.
-pub fn close(all: Map<str, Effect>, moved: Set<str>) -> Map<str, Set<str>> {
-    let keys: Vec<str> = []
-    all.for_each { k, _ => keys.push(k.clone()) }
-    let needs: Map<str, Set<str>> = Map.new()
-    let callers: Map<str, Vec<str>> = Map.new()
-    for k in keys {
-        let .Some(e) = all.get_view(k) else { continue }
-        let own: Set<str> = Set.new()
-        for s in e.needs.items_view() { own.insert(s.clone()) }
-        needs.insert(k.clone(), own)
+/// Every function's full set of services: its own and those of all it reaches. Functions and
+/// services are numbered, for there are hundreds of thousands of functions.
+pub struct Needs {
+    priv at: Map<str, u64>
+    priv services: Vec<str>
+    /// The services of function `n` are the bits of the `words` numbers from `n * words` on.
+    priv words: u64
+    priv bits: Vec<u64>
+    priv callers: Vec<Vec<u64>>
+    /// Calls of a trait method, as caller and plain function: they count once the method moves.
+    priv waiting: Map<str, Vec<(u64, str)>>
+}
+
+pub fn close(all: Map<str, Effect>, moved: Set<str>) -> Needs {
+    let at: Map<str, u64> = Map.new()
+    let number: Map<str, u64> = Map.new()
+    let services: Vec<str> = []
+    all.for_each { k, e =>
+        at.insert(k.clone(), at.len())
+        for s in e.needs.items_view() {
+            if !number.contains(s) {
+                number.insert(s.clone(), services.len())
+                services.push(s.clone())
+            }
+        }
+    }
+    let words = (services.len() + 63) / 64
+    let n = Needs { at, services, words, bits: Vec.filled(all.len() * words, 0u64), callers: Vec.filled<Vec<u64>>(all.len(), []), waiting: Map.new() }
+    let work: Vec<u64> = []
+    all.for_each { k, e =>
+        let i = n.at.lookup(k) ?? 0
+        for s in e.needs.items_view() {
+            let b = number.lookup(s) ?? 0
+            n.bits[i * words + b / 64] |= 1u64 << (b % 64)
+        }
+        if e.needs.len() > 0 { work.push(i) }
         for call in e.calls.items_view() {
             // A call of a trait method is one of the plain function only once the method moves.
-            let callee = call.clone()
             if call.starts_with("\u{14}") {
                 let halves = std.text.split_views(call, "\u{15}")
-                if !moved.contains(halves[0][1..halves[0].len()].clone()) { continue }
-                callee = halves[1].to_owned()
-            }
-            let list: Vec<str> = callers.lookup(callee.clone()) ?? []
-            list.push(k.clone())
-            callers.insert(callee, list)
+                let method: str = halves[0][1..].clone()
+                let list = n.waiting.remove(method) ?? []
+                list.push((i, halves[1].to_owned()))
+                n.waiting.insert(method, move list)
+            } else if n.at.lookup(call) is .Some(callee) { n.callers[callee].push(i) }
         }
     }
-    let work: Vec<str> = keys.clone()
+    n.flow(move work)
+    n.follow(moved)
+    n
+}
+
+/// Counts the calls of the trait methods in `moved` too.
+pub fn Needs.follow(mut n: Needs, moved: Set<str>) {
+    let work: Vec<u64> = []
+    for m in moved.items_view() {
+        for (caller, plain) in n.waiting.remove(m) ?? [] {
+            if n.at.lookup(plain) is .Some(callee) {
+                n.callers[callee].push(caller)
+                work.push(callee)
+            }
+        }
+    }
+    n.flow(move work)
+}
+
+/// Hands what the functions in `work` need on to their callers, and to theirs.
+priv fn Needs.flow(mut n: Needs, move work: Vec<u64>) {
     while work.len() > 0 {
-        let callee = work[work.len() - 1].clone()
-        work.truncate(work.len() - 1)
-        let .Some(more) = needs.lookup(callee.clone()) else { continue }
-        for k in callers.lookup(callee) ?? [] {
-            let .Some(have) = needs.lookup(k.clone()) else { continue }
+        let callee = work.pop() ?? break
+        for c in 0..n.callers[callee].len() {
+            let caller = n.callers[callee][c]
             let grew = false
-            for s in more.items_view() { if have.insert(s.clone()) { grew = true } }
-            if grew {
-                needs.insert(k.clone(), have)
-                work.push(k.clone())
+            for w in 0..n.words {
+                let more = n.bits[callee * n.words + w] & ~n.bits[caller * n.words + w]
+                if more != 0 {
+                    n.bits[caller * n.words + w] |= more
+                    grew = true
+                }
             }
+            if grew { work.push(caller) }
         }
     }
-    needs
+}
+
+/// Whether the function `key` needs anything.
+pub fn Needs.any(n: Needs, key: str) -> bool {
+    let i = n.at.lookup(key) ?? return false
+    for w in 0..n.words { if n.bits[i * n.words + w] != 0 { return true } }
+    false
+}
+
+pub fn Needs.set(n: Needs, key: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let i = n.at.lookup(key) ?? return out
+    for s in 0..n.services.len() { if n.bits[i * n.words + s / 64] >> (s % 64) & 1 == 1 { let _ = out.insert(n.services[s].clone()) } }
+    out
 }
 
 /// `text` with each slot replaced by its function's `needs` clause.
-pub fn declare_needs(text: str, needs: Map<str, Set<str>>) -> str {
+pub fn declare_needs(text: str, needs: Needs) -> str {
     let out = std.text.Builder.new()
     let parts = std.text.split_views(text, "\u{4}")
     for i in 0..parts.len() {
         if i % 2 == 0 {
             out.push_str(parts[i])
-        } else if needs.lookup(parts[i].clone()) is .Some(set) && set.len() > 0 {
+        } else {
             let list: Vec<str> = []
-            for s in set.items_view() { list.push(s.clone()) }
+            for s in needs.set(parts[i].to_owned()).items_view() { list.push(s.clone()) }
+            if list.len() == 0 { continue }
             list.sort()
             out.push_str(" needs { ${std.text.join(list, ", ")} }")
         }
@@ -107,4 +165,24 @@ test "needs flow up the call graph, through recursion" {
     all.insert("a", a)
     all.insert("b", b)
     assert declare_needs("fn a()\u{4}a\u{4} {}", close(all, Set.new())) == "fn a() needs { std.Unsafe, std.sys.Stdio } {}"
+}
+
+test "a trait method that moves later counts as if it had from the start" {
+    let all: Map<str, Effect> = Map.new()
+    let a = Effect.new()
+    a.calls.insert("\u{14}Shape.draw\u{15}Dot.draw")
+    let b = Effect.new()
+    b.needs.insert("std.sys.Stdio")
+    let c = Effect.new()
+    c.calls.insert("a")
+    all.insert("a", a)
+    all.insert("Dot.draw", b)
+    all.insert("c", c)
+    let needs = close(all, Set.new())
+    assert needs.any("Dot.draw") && !needs.any("a") && !needs.any("c")
+    let moved: Set<str> = Set.new()
+    moved.insert("Shape.draw")
+    needs.follow(moved)
+    assert needs.any("a") && needs.set("c").contains("std.sys.Stdio")
+    assert close(all, moved).any("c")
 }
