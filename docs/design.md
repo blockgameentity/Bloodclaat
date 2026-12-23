@@ -377,6 +377,11 @@ child gets and ignoring `SIGPIPE` here as a Rust program does, so a child that s
 `output` reads both pipes as either has something. `Child` and its pipes close their descriptors where Rust drops them. `envs`,
 `arg0`, `pre_exec`, `uid`, `Stdio::from` and reading a `Command` back are gaps.
 
+`BufReader` and `BufWriter` are runtime structs over a descriptor (`runtime/buffered.blood`), made from a `File`, a standard stream
+or a child's pipe, with Rust's buffer size and flush points; over anything else (a slice, a `Cursor`, `&File`, the program's own
+reader) they are a gap. A `for` over `lines()` closes the descriptor at the end of the enclosing scope, not of the loop. `bytes`,
+`split`, `fill_buf`, `consume`, `with_capacity`, `get_ref` and `into_inner` are gaps.
+
 ## Threads
 
 The translator works in stages, and each hands the next something that no longer changes:
