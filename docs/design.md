@@ -155,6 +155,10 @@ Which methods move shows only with the whole call graph, so calls and methods ar
 A trait method with type parameters of its own is left out of the trait, which Blood allows no such
 method. Each implementation has it as a generic function of its type, `Type.method<W>`, defaults
 included; a call that knows the type reaches it there. Such a call on a type parameter is a gap.
+Where more than one block could give a type a function of that name, the trait goes into it
+(`Type.Trait_method`), then what sets the blocks' types apart (`Type.Trait_method_array_u8_2`). A
+primitive's is the plain function `u8_method` in the module of the `impl`: `u8.method` would be one
+name for the whole package.
 
 Reported, not translated: blanket impls, impls for references, two
 impls of one generic trait for one type (also `usize` beside `u64`).
