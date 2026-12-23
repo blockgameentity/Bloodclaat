@@ -82,6 +82,14 @@ impl PartialOrd for Level {
     }
 }
 
+/// Arithmetic inside a method of a trait.
+struct Sum(u8, u8);
+impl PartialEq for Sum {
+    fn eq(&self, other: &Sum) -> bool {
+        self.0 + self.1 == other.0 + other.1
+    }
+}
+
 struct Name(u32);
 impl PartialEq<u32> for Name {
     fn eq(&self, other: &u32) -> bool {
@@ -142,5 +150,6 @@ pub fn run() -> String {
     let one = Holder { item: key(7, 1), seen: 1 };
     let two = Holder { item: key(7, 2), seen: 2 };
     out.push_str(&format!("{} {}\n", one == two, one.seen + two.seen));
+    out.push_str(&format!("{}\n", Sum(200, 100) == Sum(44, 0)));
     out
 }
