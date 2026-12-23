@@ -136,9 +136,46 @@ pub fn World.address_of_lent(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u
     .Some(Out { pre: value.pre.clone(), s: "${c.rt(w, "Ptr")} { addr: $call($mutably${value.s}) }", p: ATOM })
 }
 
+/// The local that `e`, under `&raw`, is the whole of.
+priv fn whole_local(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Var { id } => .Some(id),
+        .Deref { of } => match b.exprs[strip(b, of)].kind {
+            .Borrow { of: target, .. } => whole_local(b, target),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// `&raw` of a local struct that `lend` keeps.
+pub fn World.address_of_local(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Option<Out> {
+    let id = whole_local(b, of) ?? return .None
+    if !c.addressed.contains("raw ${b.path} $id") { return .None }
+    let ty: view bloodclaat.thir.Ty = b.exprs[strip(b, of)].ty
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[w.type_def(ty.name)]
+    let of_type = "${dotted(d.module)}.${d.name}"
+    let shim = w.shim_name("address_of_mut_${of_type.replace(".", "_")}")
+    let code = "uint64_t $shim(void *value) { return (uint64_t)value; }\n"
+    let call = w.shim(mut c, shim, ["mut value: $of_type"], "u64", code)
+    let name = c.names.lookup(id) ?? return .None
+    .Some(atom("${c.rt(w, "Ptr")} { addr: $call(mut $name) }"))
+}
+
 /// The callers' side: what `b` lends is kept to the end of its scope. `check_lent` reports what
 /// cannot be where the call is written, so a body that is not walked here lends nothing.
 pub fn World.lend(w: World, b: bloodclaat.thir.Body, mut c: Cx) {
+    // `&raw` of a local struct, which may be stored: the struct stays where it is.
+    for x in b.exprs {
+        let .RawBorrow { of } = x.kind else { continue }
+        let .Some(id) = whole_local(b, of) else { continue }
+        let ty: view bloodclaat.thir.Ty = b.exprs[strip(b, of)].ty
+        if ty.kind != .Adt || w.type_def(ty.name) == bloodclaat.thir.NONE || !w.c_laid(w.type_def(ty.name)) || w.unkept(b, c, of).len() > 0 { continue }
+        if (b.params.any { p => p.pat.kind is .Bind { id: own, .. } && own == id && p.ty.kind is .Ref | .RefMut }) { continue }
+        c.kept.insert(id)
+        c.addressed.insert("raw ${b.path} $id")
+    }
     for x in b.exprs {
         let .Call { path, args, .. } = x.kind else { continue }
         let .Some(i) = w.fn_at.lookup(path) else { continue }
@@ -191,7 +228,13 @@ priv fn World.holder(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
 priv fn World.unkept(w: World, b: bloodclaat.thir.Body, c: Cx, arg: u64) -> str {
     let .Some(id) = w.holder(b, arg) else { return "that no local holds" }
     // Blood frees what a local held at its last use, which a new value would end.
-    for x in b.exprs { if x.kind is .Assign { lhs, .. } && root(b, lhs) is .Some(to) && to == id { return "and then assigned to" } }
+    for x in b.exprs {
+        let .Assign { lhs, .. } = x.kind else { continue }
+        // Writing an element, or a field that holds nothing of its own, moves nothing.
+        let at = strip(b, lhs)
+        if b.exprs[at].kind is .Index { .. } || b.exprs[at].kind is .Field { .. } && w.rust_copy(b.exprs[at].ty) { continue }
+        if root(b, lhs) is .Some(to) && to == id { return "and then assigned to" }
+    }
     for p in b.params {
         if !(p.pat.kind is .Bind { id: own, .. } && own == id) { continue }
         if !(p.ty.kind is .Ref | .RefMut) { return if w.moved(b, id) { "and then given away" } else { "" } }
