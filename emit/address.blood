@@ -14,11 +14,8 @@ pub fn takes_address(home: str, name: str) -> bool { name is "as_ptr" | "as_mut_
 /// address may be taken at all.
 pub fn World.addressed(w: World, b: bloodclaat.thir.Body, mut kept: Set<u64>, mut allowed: Set<str>) {
     for n in 0..b.exprs.len() {
-        let .Call { path, args, .. } = b.exprs[n].kind else { continue }
-        let how = short(path)
-        let name = last_name(how)
-        if args.len() != 1 || !takes_address(how[..how.len() - std.num.min(how.len(), name.len() + 2)], name) { continue }
-        let id = root(b, args[0]) ?? continue
+        let list = list_taken(b, n) ?? continue
+        let id = root(b, list) ?? continue
         let param = false
         for p in b.params {
             if !(p.pat.kind is .Bind { id: own, .. } && own == id) { continue }
@@ -48,9 +45,8 @@ pub fn World.addressed(w: World, b: bloodclaat.thir.Body, mut kept: Set<u64>, mu
 priv fn World.reborrowed(w: World, b: bloodclaat.thir.Body, mut kept: Set<u64>, mut allowed: Set<str>) {
     // Only what has its address taken, and what that borrows from.
     let wanted: Set<u64> = Set.new()
-    for x in b.exprs {
-        let .Call { path, args, .. } = x.kind else { continue }
-        if args.len() == 1 && last_name(short(path)) is "as_ptr" | "as_mut_ptr" && root(b, args[0]) is .Some(id) { let _ = wanted.insert(id) }
+    for n in 0..b.exprs.len() {
+        if list_taken(b, n) is .Some(list) && root(b, list) is .Some(id) { let _ = wanted.insert(id) }
     }
     for n in 0..b.stmts.len() {
         let .Let { pat, init, .. } = b.stmts[b.stmts.len() - 1 - n].kind else { continue }
@@ -385,4 +381,59 @@ pub fn World.pinned_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: blood
     let out = "${pre}let $own = ${c.rt(w, "alloc")}($layout)\ndefer ${c.rt(w, "dealloc")}($own, $layout)\n"
     if written.len() > 0 { out.push("${c.rt(w, "write")}<${w.ty(mut c, of)}>($own, $written)\n") }
     out
+}
+
+/// The list and index of `a[k]`, and whether it is borrowed to be written, where `e` is that
+/// place or what a borrow of it leads to.
+pub fn element_of_borrow(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64, bool)> {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Index { of, at: index } => .Some((of, index, false)),
+        .Deref { of } => {
+            let x = strip(b, of)
+            match b.exprs[x].kind {
+                .Borrow { of: target, unique } => {
+                    let (list, index, _) = element_of_borrow(b, target) ?? return .None
+                    .Some((list, index, unique))
+                }
+                // A `Vec` is indexed by a call.
+                .Call { path, args, .. } => if args.len() == 2 && last_name(short(path)) is "index" | "index_mut" && b.exprs[args[1]].ty.is_int() {
+                    .Some((args[0], args[1], last_name(short(path)) == "index_mut"))
+                } else {
+                    .None
+                },
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// The expression whose elements' address expression `n` takes, if it does.
+priv fn list_taken(b: bloodclaat.thir.Body, n: u64) -> Option<u64> {
+    match b.exprs[n].kind {
+        .Call { path, args, .. } => if args.len() == 1 && takes_address(method_home(short(path)), last_name(short(path))) { .Some(args[0]) } else { .None },
+        .RawBorrow { of } => {
+            if reached(b, of) { return .None }
+            let (list, _, _) = element_of_borrow(b, of) ?? return .None
+            .Some(list)
+        }
+        _ => .None,
+    }
+}
+
+priv fn method_home(how: str) -> str { how[..how.len() - std.num.min(how.len(), last_name(how).len() + 2)].clone() }
+
+/// `&raw` of an element of a list or array: the address of that element where it lies, from which
+/// C may go on to the ones after it.
+pub fn World.element_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, mutably: bool) -> Option<Out> {
+    if reached(b, of) { return .None }
+    let (list, index, unique) = element_of_borrow(b, of) ?? return .None
+    let on: view bloodclaat.thir.Ty = b.exprs[place_of(b, list)].ty.peel()
+    if !(on.kind is .Slice | .Array || on.is_std("Vec")) || on.args.len() == 0 { return .None }
+    let start = w.address_of_elements(b, mut c, if unique || mutably { "as_mut_ptr" } else { "as_ptr" }, list)
+    let .Some((size, _)) = w.layout(on.args[0]) else { return .Some(c.problem("address of an element of ${on.args[0].name}, whose layout Rust does not fix")) }
+    let i = w.expr(b, mut c, index, true)
+    let len = if on.kind == .Array { on.name.clone() } else { "${w.expr(b, mut c, place_of(b, list), false).under(ATOM)}.len()" }
+    .Some(Out { pre: "${start.pre}${i.pre}", s: "${start.s}.add(${c.rt(w, "index_in")}(${i.s}, $len), $size)", p: ATOM })
 }

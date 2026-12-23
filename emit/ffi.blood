@@ -289,12 +289,19 @@ priv fn World.by_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, types: Ve
         if n >= types.len() || types[n].kind != .Ptr { continue }
         let .RawBorrow { of } = b.exprs[raw_of(b, args[n])].kind else { continue }
         let place = strip(b, of)
+        // An element is given by its own address, in the list: C may go on past it.
+        if element_of_borrow(b, place) is .Some((list, _, _)) && b.exprs[place_of(b, list)].ty.peel().kind is .Slice | .Array { continue }
+        if element_of_borrow(b, place) is .Some((list, _, _)) && b.exprs[place_of(b, list)].ty.peel().is_std("Vec") { continue }
         let .Deref { of: from } = b.exprs[place].kind else { continue }
         let reference = strip(b, from)
         // A static has one address, which a copy handed to C would not have.
         if !(b.exprs[reference].ty.kind is .Ref | .RefMut) || b.exprs[reference].kind is .Static { .. } { continue }
         let ty: view bloodclaat.thir.Ty = b.exprs[place].ty
         if w.mutably(b, args[n]) && w.copied_to_c(b, place) && w.in_cell(mut c, ty) is .Some(of) {
+            if w.reaches_past(b, types, args, n, ty) {
+                let _ = c.problem("a pointer to one value, where C is given more than that")
+                continue
+            }
             let cell = c.fresh("cell")
             sig.params[n] = "mut a$n: [$of]"
             sig.decl[n] = "void *a$n, unsigned long a${n}_len"
@@ -336,6 +343,34 @@ priv fn World.written_back(w: World, b: bloodclaat.thir.Body, mut c: Cx, answers
     Out { pre: "${pre}let $answer = ${out.s}\n$post", s: answer, p: ATOM }
 }
 
+/// Whether the call with arguments `args` visibly gives C more than the one value of type `ty`
+/// that argument `n` points to: by the pointer's type, or by a `usize` that is a known number.
+priv fn World.reaches_past(w: World, b: bloodclaat.thir.Body, types: Vec<bloodclaat.thir.Ty>, args: Vec<u64>, n: u64, ty: bloodclaat.thir.Ty) -> bool {
+    let .Some((size, _)) = w.layout(ty) else { return false }
+    // Every pointer type the address passes through on its way to C.
+    let at = strip(b, args[n])
+    loop {
+        let pointer: view bloodclaat.thir.Ty = b.exprs[at].ty
+        if pointer.kind == .Ptr && w.layout(pointer.args[0]) is .Some((seen, _)) && seen > size { return true }
+        at = match b.exprs[at].kind {
+            .Cast { of } => strip(b, of),
+            .Call { path, args: inner, .. } => if inner.len() == 1 && last_name(short(path)) == "cast" { strip(b, inner[0]) } else { break },
+            _ => break,
+        }
+    }
+    // A length goes with memory handed as bytes or `void`; beside a typed pointer a `usize` may
+    // be anything, as `posix_memalign`'s are.
+    if types[n].kind != .Ptr { return false }
+    let formal: view bloodclaat.thir.Ty = types[n].args[0]
+    if !(formal.name.ends_with("c_void") || formal.is_prim("u8") || formal.is_prim("i8")) { return false }
+    for m in 0..std.num.min(args.len(), types.len()) {
+        if m == n || !types[m].is_prim("usize") { continue }
+        let known: Vec<u64> = []
+        if w.evaluate(b, args[m], mut known, 0) && known.len() == 1 && known[0] > size { return true }
+    }
+    false
+}
+
 /// Whether the place `e`, taken `&mut`, is a local or a field of one, or what a `&mut` parameter
 /// refers to: somewhere a copy can be written back to.
 priv fn World.copied_to_c(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
@@ -349,8 +384,6 @@ priv fn World.copied_to_c(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
             match b.exprs[place].kind {
                 .Var { .. } => true,
                 .Field { of: whole, .. } => w.union_of(b.exprs[whole].ty.peel()).is_none(),
-                // Read before the call and written after it, so the index must not change.
-                .Index { of: whole, at: index } => b.exprs[strip(b, whole)].kind is .Var { .. } && b.exprs[strip(b, index)].kind is .Int { .. },
                 _ => false,
             }
         }
