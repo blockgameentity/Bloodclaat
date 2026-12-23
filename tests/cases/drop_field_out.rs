@@ -33,6 +33,21 @@ fn deep(o: Outer) -> Noisy {
     o.held.inner
 }
 
+// Out of what a call answers, which nothing holds.
+fn of_a_call(name: &str, log: &Log) -> Noisy {
+    make(name, log).inner
+}
+
+fn of_a_pair(name: &str, log: &Log) -> Result<u32, u32> {
+    let got = pair(name, log).1;
+    log.borrow_mut().push(format!("pair {}", got.0));
+    Err(got.0.len() as u32)
+}
+
+fn pair(name: &str, log: &Log) -> (u32, Noisy) {
+    (2, Noisy(name.to_string(), log.clone()))
+}
+
 fn maybe(name: &str, log: &Log, pick: bool) -> u32 {
     let h = make(name, log);
     let n = h.n;
@@ -75,6 +90,12 @@ fn main() {
     log.borrow_mut().push(format!("{yes}"));
     let no = maybe("no", &log, false);
     log.borrow_mut().push(format!("{no}"));
+    {
+        let c = of_a_call("called", &log);
+        log.borrow_mut().push(format!("has {}", c.0));
+    }
+    let p = of_a_pair("second", &log);
+    log.borrow_mut().push(format!("{p:?}"));
     let out = around(&log);
     log.borrow_mut().push(format!("{out:?}"));
     for line in log.borrow().iter() {
