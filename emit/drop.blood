@@ -179,11 +179,14 @@ struct Local {
     id: u64
     name: str
     ty: bloodclaat.thir.Ty
-    /// The block and statement that bound it, or `NONE` for a parameter.
+    /// The block and statement that bound it, or `NONE` for a parameter. For what a match arm or
+    /// `if let` binds, `NONE` and the body it is bound for.
     block: u64
     stmt: u64
-    /// Bound by a match arm, where there is nowhere to start a flag.
+    /// Bound by a match arm or `if let`.
     in_arm: bool
+    /// Taken whole by a `match` or `if let`, which is itself the move: no flag can stand in for that.
+    taken: bool
     moves: Vec<u64>
     drops: Vec<u64>
     revivals: Vec<u64>
@@ -297,7 +300,7 @@ pub fn Pass.close(mut p: Pass, b: bloodclaat.thir.Body, e: u64) { let _ = p.clos
 priv fn Pass.track(mut p: Pass, id: u64, name: str, ty: bloodclaat.thir.Ty, block: u64, stmt: u64, in_arm: bool) {
     let n = p.locals.len()
     p.at.insert(id, n)
-    p.locals.push(Local { id, name: name.clone(), ty: ty.clone(), block, stmt, in_arm, moves: [], drops: [], revivals: [], flagged: false })
+    p.locals.push(Local { id, name: name.clone(), ty: ty.clone(), block, stmt, in_arm, taken: false, moves: [], drops: [], revivals: [], flagged: false })
     p.scopes[p.scopes.len() - 1].locals.push(n)
     let _ = p.flow.gone.remove(id)
 }
@@ -773,13 +776,13 @@ priv fn World.walk_if(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, cond: 
     }
     if from is .Some(id) {
         p.flow.gone.insert(id, 1)
-        if p.at.lookup(id) is .Some(n) { p.locals[n].in_arm = true }
+        if p.at.lookup(id) is .Some(n) { p.locals[n].taken = true }
     }
     let before = p.flow.fork()
     p.scopes.push(Scope { locals: [], loop_of: bloodclaat.thir.NONE, exits: [] })
     if bound is .Some(pat) {
         let own = pat.clone()
-        w.declare_pat(mut b, mut p, mut own, bloodclaat.thir.NONE, bloodclaat.thir.NONE, true)
+        w.declare_pat(mut b, mut p, mut own, bloodclaat.thir.NONE, yes, true)
         let on = if b.exprs[asked].kind is .Is { value: v, .. } { v } else { asked }
         b.exprs[asked].kind = .Is { value: on, pat: own }
     }
@@ -811,7 +814,7 @@ priv fn World.walk_match(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on:
             if b.exprs[scrutinee].kind is .Var { id } && !w.leaves(arm.pat) {
                 p.flow.gone.insert(id, 1)
                 // The `match` itself takes the value, so no flag can stand in for that.
-                if p.at.lookup(id) is .Some(n) { p.locals[n].in_arm = true }
+                if p.at.lookup(id) is .Some(n) { p.locals[n].taken = true }
             } else {
                 p.give_up(on, "a pattern moving part of a value with drop work")
             }
@@ -819,7 +822,7 @@ priv fn World.walk_match(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on:
         // A temporary that no arm takes over lasts to the end of the `match`.
         if !place && !for_loop && w.leaves(arm.pat) { p.give_up(on, "a temporary with drop work") }
         let pat = arm.pat.clone()
-        w.declare_pat(mut b, mut p, mut pat, bloodclaat.thir.NONE, bloodclaat.thir.NONE, true)
+        w.declare_pat(mut b, mut p, mut pat, bloodclaat.thir.NONE, arm.body, true)
         b.arms[i].pat = pat
         p.close(b, arm.body)
         w.scope_temporaries(mut b, mut p, arm.body)
@@ -977,11 +980,18 @@ priv fn World.start_flags(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, ro
     let bool = bloodclaat.thir.Ty.prim("bool")
     for n in 0..p.locals.len() {
         if !p.locals[n].flagged { continue }
-        if p.locals[n].in_arm { return p.give_up(root, "a value with drop work that a pattern takes on only some paths") }
+        if p.locals[n].taken { return p.give_up(root, "a value with drop work that a pattern takes on only some paths") }
         let name = "${p.locals[n].name}_owned"
         let yes = push(mut b, .Bool { yes: true }, bool, root)
         let (let_at, flag) = binding(mut b, mut p, name, bool, yes)
-        if p.locals[n].block == bloodclaat.thir.NONE {
+        if p.locals[n].in_arm {
+            // The flag starts with the body the value is bound for.
+            let body = p.locals[n].stmt
+            let copy = b.exprs[body].clone()
+            b.exprs.push(move copy)
+            let inner = b.exprs.len() - 1
+            into_block(mut b, body, [let_at], inner)
+        } else if p.locals[n].block == bloodclaat.thir.NONE {
             params.push(let_at)
         } else {
             let block = p.locals[n].block
