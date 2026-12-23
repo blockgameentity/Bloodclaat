@@ -112,6 +112,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | a number or a thin raw pointer behind a `&mut` handed straight to C (a `&mut` parameter, a local, a struct field) | Blood hands C a copy of a scalar, so C is given a list of one, read back into the place once it returns |
 | `&mut *<*mut _>::cast::<Base>(x)`, where `x` is `self` or what a `&mut` local refers to, and its struct begins with the fields of `Base`, both `repr(C)` | the local is `x` itself: `base.field` is `x.field`, and `base` made a pointer is the address of `x` |
 | a reference made from a raw pointer only to reach fields, `(&*p).refs` or `let fence = &*p.cast::<Fence>()` | the fields of `*p`, read and written where they are; one passed on whole stays a gap |
+| a struct that is boxed and made raw (`Box::into_raw(Box::new(T { .. }))`) | its address in C memory, the one representation of `&T`, `&mut T` and pointers to it in the whole program (`emit/resident.blood`); see "Structs at their C address" |
 | `&raw` of an immutable `static` that nothing can change, as one that only serves as an identity | a second copy of its value in C, whose address every `&raw` of the static answers; reads are still the `const`, which the copy equals |
 | `OnceLock`, `OnceCell`, in a value or a `static` | a slot of the slab that starts empty; `get_or_init` claims the empty slot and runs the initialiser outside the lock, and the others wait; `LazyLock` statics claim theirs the same way. A panic ends the program, so none is left half made |
 | `static` `Mutex`, `RwLock`, `OnceLock` | its slot, made on the first use; `Globals` holds the number, so the static is the lock itself wherever it is named |
@@ -555,3 +556,29 @@ of `migrate/lex.blood` beside `apply`.
 A new Blood version, in one commit: run `tools/next-blood X.Y.Z`, add the step from the release's
 `UPGRADE.md`, `api-diff.txt` and what breaks, with a case in `tests/migrations`, move `BLOOD_VERSION`
 and the places that repeat it, and change the runtime and the emitter to what the new version wants.
+## Structs at their C address
+
+A struct that is boxed and made raw, and then read and written through pointers (a COM object, a
+block C is handed), is one place in memory that every pointer and reference to it names. Such a
+struct has its C layout and its address as its only representation: `&T`, `&mut T`, `*const T`
+and `*mut T` are `rt.Ptr`. The choice is made once per struct, over the typed bodies, before
+anything of its crate is written, and counts only items the program reaches. Where a use does not
+fit, nothing changes, and the gap at `into_raw` names the first such use.
+
+Uses that fit now:
+
+- the struct is `repr(C)`, not `pub`, without parameters, derives or trait impls (`Send` and `Sync`
+  aside), with fields that are numbers, thin pointers and atomics;
+- it is made only as `Box::into_raw(Box::new(T { .. }))`, each atomic field by its `new`, and ended
+  only as `drop(Box::from_raw(p))`, which frees the memory;
+- its fields are read, written and borrowed through a reference or pointer; a pointer to it is
+  stored, passed, returned, cast and asked whether it is null;
+- it appears nowhere by value: not as a local, parameter, pattern, field, constant or generic
+  argument.
+
+What each field becomes: a number or pointer is that at its `repr(C)` offset; an atomic is the
+number at its offset, read and changed atomically by `rt.Mem` on the address, so threads and C see
+the same memory.
+
+Not yet: fields that C cannot hold (`Vec`, `Arc`, locks), which are to be slab numbers released
+once when the box is dropped; `Drop`; structs nested by value; generic functions given the struct.
