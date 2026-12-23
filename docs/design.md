@@ -87,6 +87,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `static mut` and atomic statics of integers and `bool`, arrays of them, `thread_local!` `Cell`s | C storage in `statics.c`, reached through one `extern service Statics`, so their users declare `needs`; initial values are worked out in the translator; values cross, references do not |
 | a static C reads by address (pointers, integers, arrays, `repr(C)` structs) that is mutable or points in a cycle | C data in `statics.c`; Rust code gets its address and nothing else |
 | `OnceLock`, `OnceCell`, `LazyLock` statics and lazy `thread_local!` values | a `Globals` service holding each value; reads are copies, so the value may hold nothing that changes through a shared reference or has `Drop`. A lazy one is made by a generated `NAME_force` |
+| `static` `Mutex` or `RwLock` | its slot, made on the first use; `Globals` holds the number, so the static is the lock itself wherever it is named |
 | `static` `Once` | how far it has got, held by `Globals`; `call_once` runs its closure the first time, and re-entering it panics where Rust hangs |
 | `thread_local!` `RefCell` | held by `Globals` with a borrow count; `with_borrow` and `with_borrow_mut` work on a copy, a mutable one put back, and a conflicting borrow panics |
 | C and assembly files | every `.c` and `.S` file in the output is built by `package.blood`; C symbols start with `bc_` |
