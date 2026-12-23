@@ -9,9 +9,23 @@ pub fn is_handle(t: bloodclaat.thir.Ty) -> bool { t.is_std("Handle") }
 
 pub fn is_guard(t: bloodclaat.thir.Ty) -> bool { t.is_std("Guard") || t.is_std("GuardMut") }
 
+pub fn is_weak(t: bloodclaat.thir.Ty) -> bool { t.is_std("WeakHandle") }
+
+/// Whether `t` itself holds a `Cell`, an atomic or the like, which Blood does not clone: a copy read
+/// from a slot would lose what is written to it. What a handle leads to is not part of the value.
+pub fn World.holds_interior(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    if is_handle(t) || is_weak(t) || is_guard(t) || !(t.kind is .Adt | .Array | .Tuple) { return false }
+    if interior(t) || t.kind == .Adt && (t.name.ends_with("Cell") || t.name.ends_with("Mutex") || t.name.ends_with("Lock") || t.name.ends_with("::Once") || t.name.ends_with("::Condvar")) { return true }
+    for a in t.args { if w.holds_interior(a, mut seen) { return true } }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !seen.insert(w.krate.types[i].path.clone()) { return false }
+    for v in w.krate.types[i].variants { for f in v.fields { if w.holds_interior(f.ty, mut seen) { return true } } }
+    false
+}
+
 /// Whether `t` owns a handle somewhere inside.
 pub fn World.holds_handle(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
-    if is_handle(t) { return true }
+    if is_handle(t) || is_weak(t) { return true }
     if !(t.kind is .Adt | .Array | .Tuple) { return false }
     for a in t.args { if w.holds_handle(a, mut seen) { return true } }
     let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
@@ -42,7 +56,10 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
         let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
         let name = short(path)
         let ty = b.exprs[e].ty.clone()
-        if args.len() == 0 { continue }
+        if args.len() == 0 {
+            if is_weak(ty) && name is "alloc::rcs::arc::new" | "alloc::rcs::rc::new" { call(mut b, e, "dangling", []) }
+            continue
+        }
         let on = b.exprs[place_of(b, args[0])].ty.peel().to_owned()
         match name {
             "alloc::rcs::arc::new" | "alloc::rcs::rc::new" => if is_handle(ty) {
@@ -51,6 +68,8 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
             },
             "core::clone::Clone::clone" => if is_handle(on) {
                 call(mut b, e, "retain", args.clone())
+            } else if is_weak(on) {
+                call(mut b, e, "retain_weak", args.clone())
             } else if w.holds_handle(on, mut Set.new()) {
                 call(mut b, e, "deep_clone", args.clone())
             },
@@ -67,11 +86,33 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
                 call(mut b, e, "take", [at])
                 guards.push(e)
             }
-            "alloc::rcs::arc::strong_count" | "alloc::rcs::rc::strong_count" => if is_handle(on) { call(mut b, e, "count", args.clone()) },
-            "alloc::rcs::arc::ptr_eq" | "alloc::rcs::rc::ptr_eq" => if is_handle(on) { call(mut b, e, "same", args.clone()) },
+            "alloc::rcs::arc::strong_count" | "alloc::rcs::rc::strong_count" => if is_handle(on) { call(mut b, e, "count", args.clone()) } else if is_weak(on) { call(mut b, e, "count_weak", args.clone()) },
+            "alloc::rcs::arc::weak_count" | "alloc::rcs::rc::weak_count" => if is_handle(on) { call(mut b, e, "weak_count", args.clone()) },
+            "alloc::rcs::arc::downgrade" | "alloc::rcs::rc::downgrade" => if is_handle(on) { call(mut b, e, "downgrade", args.clone()) },
+            "alloc::rcs::arc::upgrade" | "alloc::rcs::rc::upgrade" => if is_weak(on) { call(mut b, e, "upgrade", args.clone()) },
+            "alloc::rcs::arc::try_unwrap" | "alloc::rcs::rc::try_unwrap" => if is_handle(on) { call(mut b, e, "try_unwrap", args.clone()) },
+            "alloc::rcs::arc::into_inner" | "alloc::rcs::rc::into_inner" => if is_handle(on) { call(mut b, e, "into_inner", args.clone()) },
+            "core::cell::into_inner" => if on.is_std("RefCell") { call(mut b, e, "owned", args.clone()) },
+            "core::cell::replace" => if is_handle(on) { call(mut b, e, "replace", args.clone()) },
+            // These answer the cell itself only to its one owner, and `make_mut` copies it otherwise.
+            "alloc::rcs::arc::make_mut" | "alloc::rcs::rc::make_mut" | "alloc::rcs::arc::get_mut" | "alloc::rcs::rc::get_mut" => if is_handle(on) { call(mut b, e, "exclusive", args.clone()) },
+            "alloc::rcs::arc::ptr_eq" | "alloc::rcs::rc::ptr_eq" => if is_handle(on) || is_weak(on) { call(mut b, e, "same", args.clone()) },
             "alloc::slice::to_vec" | "alloc::borrow::to_owned" | "core::iter::traits::iterator::cloned" | "core::option::cloned" | "alloc::vec::extend_from_slice" | "alloc::vec::from_elem" | "core::slice::clone_from_slice" => if w.holds_handle(ty, mut Set.new()) || w.holds_handle(on, mut Set.new()) { call(mut b, e, "bulk_clone", args.clone()) },
             _ => if is_deref(name) && is_guard(on) { call(mut b, e, "held", args.clone()) },
         }
+    }
+    // A handle made only to be used is a temporary too, and outlasts the guard taken through it.
+    for e in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        let used = match short(path) {
+            "bc::read" | "bc::take" | "bc::count" => is_handle(b.exprs[place_of(b, args[0])].ty),
+            "core::option::is_some" | "core::option::is_none" => true,
+            _ => false,
+        }
+        if !used { continue }
+        let x = place_of(b, args[0])
+        let .Call { path: made, .. } = b.exprs[x].kind.clone() else { continue }
+        if path.starts_with("bc::") && is_handle(b.exprs[x].ty) && made != "bc::held" || made == "bc::upgrade" { guards.push(x) }
     }
     if guards.len() > 0 { name_temporaries(mut b, guards) }
     if b.exprs.len() > root + 1 {
@@ -160,6 +201,10 @@ pub fn World.cell_op(w: World, mut c: Cx, value: bloodclaat.thir.Ty, op: str) ->
     c.need(service)
     let text = w.cell_name(mut c, value)
     c.uses.insert("cell:$text")
+    if w.holds_interior(value, mut Set.new()) {
+        if op is "read" | "unread" { return c.problem("borrowing a shared RefCell that holds a Cell or an atomic").s }
+        c.uses.insert("inplace:$text")
+    }
     "$service.${symbol(text)}_$op"
 }
 
@@ -172,6 +217,8 @@ pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op
         return atom("{\nlet $made = $v.clone()\n${w.retains(mut c, of, made)}$made\n}")
     }
     if op == "bulk_clone" { return c.problem("copying several shared handles at once") }
+    if op == "exclusive" { return c.problem("get_mut or make_mut on a shared cell") }
+    if op == "dangling" { return atom("${c.rt(w, "WeakHandle")}.dangling()") }
     let ty = b.exprs[e].ty.clone()
     let first = w.expr(b, mut c, args[0], true)
     let pre = first.pre.clone()
@@ -181,7 +228,9 @@ pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op
         "share" => "${w.cell_op(mut c, ty.args[0], "put")}(${w.value(b, mut c, args[0], true).flat()})",
         "held" => "$a.value",
         "same" => "$a.at == ${w.expr(b, mut c, args[1], true).flat()}.at",
-        _ => if is_handle(on) { "${w.cell_op(mut c, on.args[0], op)}($a)" } else { return c.problem("$op on a shared cell of this shape") },
+        "owned" => "$a.value",
+        "replace" => if is_handle(on) { "${w.cell_op(mut c, on.args[0], op)}($a, ${w.value(b, mut c, args[1], true).flat()})" } else { return c.problem("call to std::Cell::replace") },
+        _ => if is_handle(on) || is_weak(on) { "${w.cell_op(mut c, on.args[0], op)}($a)" } else { return c.problem("$op on a shared cell of this shape") },
     }
     if op == "share" { return atom(text) }
     Out { pre, s: text, p: if op == "same" { 10 } else { ATOM } }
@@ -191,6 +240,7 @@ pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op
 pub fn World.dispose_cell(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> str {
     if t.is_std("GuardMut") { return "${w.cell_op(mut c, t.args[0], "back")}(move $place)\n" }
     if t.is_std("Guard") { return "${w.cell_op(mut c, t.args[0], "unread")}(move $place)\n" }
+    if is_weak(t) { return "${w.cell_op(mut c, t.args[0], "release_weak")}(move $place)\n" }
     let release = "${w.cell_op(mut c, t.args[0], "release")}(move $place)"
     if !w.needs_drop(t.args[0]) { return "let _ = $release\n" }
     let held = c.fresh("last")
@@ -223,28 +273,42 @@ pub fn World.cell_service(w: World, uses: Set<str>) -> str {
         let s = symbol(t)
         let held = "held_$s"
         fields.push("let $held: std.sync.Shared<std.sync.Mutex<$rt.Slab<$t>>> = std.sync.Shared.new_mutex<$rt.Slab<$t>>($rt.Slab.empty<$t>());\n")
-        for (op, head, result, body) in slab_ops(rt, t) {
+        for (op, head, result, body, given) in slab_ops(rt, t) {
+            // Reading copies the value, which Blood does not do to one that changes in place.
+            if op is "read" | "unread" && uses.contains("inplace:$t") { continue }
             decls.push("fn ${s}_$op($head) -> $result\n")
-            ops.push("fn ${s}_$op($head) -> $result {\n${lock_slab(held, "$rt.Slab<$t>", result, body)}}\n")
+            ops.push("fn ${s}_$op($head) -> $result {\n$given${lock_slab(held, "$rt.Slab<$t>", result, body)}}\n")
         }
     }
     if decls.len() == 0 { return "" }
     "\n/// The shared values that change.\npub service $CELLS {\n$decls}\n\npub layer $CELLS.Store: $CELLS {\n$fields$ops}\n"
 }
 
-/// Each operation on a slab of `t`: name, parameter, result and body.
-priv fn slab_ops(rt: str, t: str) -> Vec<(str, str, str, str)> {
+/// Each operation on a slab of `t`: name, parameter, result, body and what runs before the lock is taken.
+priv fn slab_ops(rt: str, t: str) -> Vec<(str, str, str, str, str)> {
     let lease = "$rt.Lease<$t>"
     let handle = "$rt.Handle"
+    let weak = "$rt.WeakHandle"
     [
-        ("put", "move v: $t", handle.clone(), "$handle { at: slab.put(v.clone()) }"),
-        ("take", "h: $handle", lease.clone(), "match slab.take(h.at) {\n.Some(value) => $lease { at: h.at, value },\n.None => $rt.panic<$lease>(\"already borrowed\"),\n}"),
-        ("read", "h: $handle", lease.clone(), "match slab.read(h.at) {\n.Some(value) => $lease { at: h.at, value },\n.None => $rt.panic<$lease>(\"already mutably borrowed\"),\n}"),
-        ("back", "move g: $lease", "()", "slab.slots[g.at].value = .Some(g.value.clone())"),
-        ("unread", "move g: $lease", "()", "slab.slots[g.at].readers -= 1"),
-        ("retain", "h: $handle", handle.clone(), "slab.slots[h.at].strong += 1\n$handle { at: h.at }"),
-        ("release", "move h: $handle", "Option<$t>", "slab.release(h.at)"),
-        ("count", "h: $handle", "u64", "slab.slots[h.at].strong"),
+        // A value moves into the lock through an `Option`: a closure cannot move what it captures.
+        ("put", "move v: $t", handle.clone(), "$handle { at: slab.put(std.mem.replace(mut given, .None) ?? $rt.panic<$t>(\"put twice\")) }", "let given: Option<$t> = .Some(v)\n"),
+        ("take", "h: $handle", lease.clone(), "match slab.take(h.at) {\n.Some(value) => $lease { at: h.at, value },\n.None => $rt.panic<$lease>(\"already borrowed\"),\n}", ""),
+        ("read", "h: $handle", lease.clone(), "match slab.read(h.at) {\n.Some(value) => $lease { at: h.at, value },\n.None => $rt.panic<$lease>(\"already mutably borrowed\"),\n}", ""),
+        ("back", "move g: $lease", "()", "let back = std.mem.replace(mut given, .None) ?? $rt.panic<$lease>(\"put back twice\")\nslab.slots[back.at].value = .Some(back.value)", "let given: Option<$lease> = .Some(g)\n"),
+        ("unread", "move g: $lease", "()", "slab.slots[g.at].readers -= 1", ""),
+        ("retain", "h: $handle", handle.clone(), "slab.slots[h.at].strong += 1\n$handle { at: h.at }", ""),
+        ("release", "move h: $handle", "Option<$t>", "slab.release(h.at)", ""),
+        ("count", "h: $handle", "u64", "slab.slots[h.at].strong", ""),
+        ("weak_count", "h: $handle", "u64", "slab.weak_of(h.at)", ""),
+        ("downgrade", "h: $handle", weak.clone(), "slab.slots[h.at].weak += 1\n$weak { at: h.at }", ""),
+        ("upgrade", "w: $weak", "Option<$handle>", "slab.upgrade(w.at)", ""),
+        ("count_weak", "w: $weak", "u64", "slab.strong_of(w.at)", ""),
+        ("retain_weak", "w: $weak", weak.clone(), "if w.at < slab.slots.len() { slab.slots[w.at].weak += 1 }\n$weak { at: w.at }", ""),
+        ("release_weak", "move w: $weak", "()", "slab.release_weak(w.at)", ""),
+        ("try_unwrap", "move h: $handle", "Result<$rt.Owned<$t>, $handle>", "match slab.unwrap(h.at) {\n.Some(v) => .Ok(v),\n.None => .Err($handle { at: h.at }),\n}", ""),
+        ("replace", "h: $handle, move v: $t", t.clone(), "let next = std.mem.replace(mut given, .None) ?? $rt.panic<$t>(\"replaced twice\")\nmatch slab.take(h.at) {\n.Some(old) => {\nslab.slots[h.at].value = .Some(next)\nold\n},\n.None => $rt.panic<$t>(\"already borrowed\"),\n}", "let given: Option<$t> = .Some(v)\n"),
+        // The handle is dropped either way, and another owner keeps the value.
+        ("into_inner", "move h: $handle", "Option<$rt.Owned<$t>>", "match slab.unwrap(h.at) {\n.Some(v) => .Some(v),\n.None => {\nlet _ = slab.release(h.at)\n.None\n}\n}", ""),
     ]
 }
 
@@ -258,6 +322,7 @@ priv fn World.cloned_by_field(w: World, i: u64) -> bool {
 pub fn World.retains(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> str {
     if !w.holds_handle(t, mut Set.new()) { return "" }
     if is_handle(t) { return "let _ = ${w.cell_op(mut c, t.args[0], "retain")}($place)\n" }
+    if is_weak(t) { return "let _ = ${w.cell_op(mut c, t.args[0], "retain_weak")}($place)\n" }
     if t.kind == .Array || t.is_std("Vec") || t.is_std("VecDeque") {
         let item = c.fresh("item")
         return "for $item in $place {\n${w.retains(mut c, t.args[0], item)}}\n"

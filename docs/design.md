@@ -99,6 +99,11 @@ it (or the whole `match` or `if let`), so it ends there and not at the end of th
 conflicting borrow later in that statement goes through here and panics in Rust. A `Mutex` is taken the same
 way; without threads, locking a held one panics where Rust hangs.
 
+A `Weak` of a cell counts apart, and the slot is free once neither count holds it. A value that itself holds
+a `Cell` or an atomic is never copied out of its slot, since the copy would lose what is written to it: a
+`Mutex` of one works, its value taken and put back, and `RefCell::borrow` of one is a reported gap. So are
+comparing values that hold handles (Rust compares what they lead to), and `get_mut` and `make_mut`.
+
 ## Generics
 
 Type parameters stay type parameters. Each is bound by `std.Clone`, which every Blood type has, so a
