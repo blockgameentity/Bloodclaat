@@ -89,6 +89,10 @@ fn past(n: u32, mut is_match: impl FnMut(u32) -> bool) -> bool {
     any(n, shifted)
 }
 
+fn count(values: &[u32], keep: impl Fn(u32) -> bool) -> u32 {
+    values.iter().copied().map(keep).filter(|k| *k).count() as u32
+}
+
 pub fn run() -> String {
     let mut out = String::new();
     let mut t = Table { keys: vec![5, 6, 7], log: Vec::new() };
@@ -113,5 +117,15 @@ pub fn run() -> String {
         i == 3
     });
     out.push_str(&format!("{hit} {seen}\n"));
+    let limit = 4;
+    let below = |v: u32| v + limit;
+    let shifted: Vec<u32> = [1u32, 2, 3].iter().copied().map(below).collect();
+    let some: Vec<Option<u32>> = [5u32, 6].iter().copied().map(Some).collect();
+    let words = vec![String::from(" a "), String::from("bb")];
+    let trimmed: Vec<&str> = words.iter().map(String::as_str).map(str::trim).collect();
+    let owned: Vec<String> = trimmed.iter().copied().map(str::to_owned).collect();
+    let rows = vec![vec![1u32, 2], vec![3]];
+    let lengths: Vec<usize> = rows.iter().map(Vec::len).collect();
+    out.push_str(&format!("{shifted:?} {some:?} {trimmed:?} {owned:?} {lengths:?} {}\n", count(&[1, 2, 3], |v| v > 1)));
     out
 }
