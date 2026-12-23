@@ -83,7 +83,8 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | a `bool` constant of a trait declared in a function, whose initialiser asserts its own value | `true`: rustc has evaluated it wherever it is used |
 | C function pointer to a copy made for const values | named for the function and the values; the copy is exported once made |
 | `repr(transparent)` struct, `Option` of a C function pointer at the boundary | what it holds, `None` as null; both `transmute` to and from an address |
-| enum without fields with an integer or C `repr`, passed to C or returned by it | that integer; a value from C that no variant has panics |
+| enum without fields with an integer or C `repr`, between Rust and C, callbacks too | that integer; a value from C that no variant has panics |
+| `repr(C)` struct or union of one integer or pointer, passed by value | what it holds |
 | `x as *mut S` of a reference, passed to C, where `S` is a public `repr(C)` or `transparent` struct that copies and C can lay out | `S` itself, `mut` where the reference is unique, so C is given its address; such structs are written `@repr(C)`, without their `PhantomData` fields |
 | `IoSlice` | the bytes it borrows, as a `Vec<u8>` of its own |
 | `fn` declared in a function | an item of the module, its C signature read off its body |
