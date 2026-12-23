@@ -63,13 +63,14 @@ document() (
 # what it said is in WORK/errors.1, .2 and so on.
 # Answers the translator's exit code. TRANSLATE_TIME bounds each try, in seconds (300).
 translate() {
-  local work=$1 u name root rc tries=0 last threads=${BLOOD_THREADS:-}; shift
+  local work=$1 u name root edition rc tries=0 last threads=${BLOOD_THREADS:-}; shift
   mkdir -p "$work/dumps"; : > "$work/list"; : > "$work/crashed"
   for u in "$@"; do
     [ -f "$OUT/json/$u/unit" ] || continue
     IFS=$'\t' read -r name root < "$OUT/json/$u/unit"
     zstd -dcqf "$DUMPS/$u.thir.zst" > "$work/dumps/$u.thir"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$u" "$name" "$work/dumps/$u.thir" "$OUT/json/$u/$name.json" "$root" "$(externs "$u" | tr '\n' ' ')" >> "$work/list"
+    edition=$(sed -n "s/^--edition=//p" "$DUMPS/$u.args")
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$u" "$name" "$work/dumps/$u.thir" "$OUT/json/$u/$name.json" "$root" "$(externs "$u" | tr "\n" " ")" "${edition:-2015}" >> "$work/list"
   done
   while :; do
     rm -rf "$work/out"; rc=0
