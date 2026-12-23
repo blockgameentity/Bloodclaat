@@ -8,20 +8,21 @@ The goal is whole codebases with all their external crates, as readable Blood wi
 One crate goes through completely: `victory-isa-ref` from Bloody (no dependencies, no `unsafe`), 199 of 199 items.
 The result type-checks and gives Rust's answers on every opcode, apart from the sign and payload of NaNs.
 
-The test build is Bloody with all its external crates: 209 crates, 227,840 items. Measured at fa8fabf (2026-12-23):
+The test build is the whole workspace of Bloody with all its external crates: 239 crates with 247,218 items. Measured at 2241558
+(2026-12-23; figures before that day's evening were of a smaller build of 209 crates):
 
 | | Items without a reported gap |
 |---|---|
-| Bloody's own 19 crates | 23,756 of 27,067 (87.8%) |
-| 190 external crates | 178,431 of 200,773 (88.9%) |
-| All | 202,187 of 227,840 (88.7%) |
+| Bloody's own 26 crates | 27,452 of 30,907 (88.8%) |
+| 213 external crates | 195,346 of 216,311 (90.3%) |
+| All | 222,798 of 247,218 (90.1%) |
 
 That is an upper bound for what works. Taken with only its own dependencies, 35 of the 212 crates passed `blood check` at 1cc3dc1; the
-build as one package loads, and its type check has not been through yet. A crate counts as finished only when it also behaves as in Rust.
-Twenty-two crates have no gap; eight of those hold no code.
+build as one package still has 38 errors in names and syntax, so its types have not been checked yet. A crate counts as finished only when it also behaves as in Rust.
+Twenty-seven crates have no gap; nine of those hold no code.
 
 `rayon`, `rayon_core` and `crossbeam_channel` are not translated: like `std` they are mapped, onto Blood's parallel loops and
-channels, so their items are not in the count. Neither are about 3,400 generic items that nothing in the build uses.
+channels, so their items are not in the count. Neither are about 9,900 generic items that nothing in the build uses.
 
 The largest gaps: generic code over values with drop work, closures and unnamed types in copies made per type, reading a shared
 value that holds an atomic, and `ash`'s methods that reinterpret a generic type through raw pointers.
