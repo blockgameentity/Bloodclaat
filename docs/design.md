@@ -226,7 +226,9 @@ Blood itself refuses a generic `impl` whose method stores a type parameter into 
 and generic functions reach it as any other implementer. A `&mut self` method takes the value out of
 its variant and puts it back, and a borrowed result is cloned. The enum holds its value: a `&T` seen as
 `&dyn Trait` is a copy, refused if `T` can change through a shared borrow, and `&mut T` as `&mut dyn` is
-refused. Also reported: traits with parameters or constants, functions without `self`, `Self` in a
+refused except as an argument of the program's own function, where the enum takes the value for the call
+and hands it back after. A `Vec` or an `Option` of one of the program's types and `()` with a block of
+their own get a variant like a primitive. Also reported: traits with parameters or constants, functions without `self`, `Self` in a
 signature, and methods lending `&mut`. A primitive, `str` or `String` with a block of its own gets a
 variant when something is turned into the `dyn` from it; `usize` and `u64` are one type to Blood, as are
 `String` and `str`, so only the first block of each pair is written and the other is reported. A blanket

@@ -43,6 +43,12 @@ priv fn held_variant(t: bloodclaat.thir.Ty) -> Option<str> {
     if t.kind == .Prim { return .Some("Std_${t.name}") }
     if t.kind == .Adt && t.name == "std::String" { return .Some("Std_String") }
     if t.kind == .Adt && t.name == "std::Arguments" { return .Some("Std_Arguments") }
+    if t.kind == .Tuple && t.args.len() == 0 { return .Some("Std_unit") }
+    // A list or an option of one of the program's types, which is named after it.
+    if t.kind == .Adt && t.name is "std::Vec" | "std::Option" && t.args.len() > 0 {
+        let of: view bloodclaat.thir.Ty = t.args[0]
+        if of.kind == .Adt && of.args.len() == 0 && !of.name.starts_with("std::") { return .Some("Std_${last_name(t.name)}_${of.name.replace("::", "_")}") }
+    }
     .None
 }
 
@@ -494,4 +500,41 @@ fn World.dyn_held(w: World, path: str, out: Output) -> Vec<(str, bloodclaat.thir
         if out.uses.contains("dyn $path $variant") || w.implementers(path).len() == 0 { all.push((variant.clone(), ty.clone())) }
     }
     all
+}
+
+/// The `unsize` behind an argument that lends a value of its own to a `&mut dyn`: what is lent.
+pub fn lent_to_dyn(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, bloodclaat.thir.Ty)> {
+    let x: view bloodclaat.thir.Expr = b.exprs[e]
+    match x.kind {
+        .Wrap { of } => lent_to_dyn(b, of),
+        .Borrow { of, .. } => lent_to_dyn(b, of),
+        .Deref { of } => if b.exprs[of].ty.kind == .Ptr { .None } else { lent_to_dyn(b, of) },
+        .Coerce { of, how } => {
+            if how != "Unsize" || x.ty.peel().kind != .Dyn || b.exprs[of].ty.kind != .RefMut || b.exprs[of].ty.peel().kind == .Dyn { return .None }
+            .Some((of, x.ty.peel().to_owned()))
+        }
+        _ => .None,
+    }
+}
+
+/// `&mut value` passed as `&mut dyn`. The enum takes the value for the call and hands it back after,
+/// which the borrow makes the same as lending it: nothing else can reach the value meanwhile.
+pub fn World.lend_dyn(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, target: bloodclaat.thir.Ty, mut pre: str, mut after: str) -> str {
+    let from: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
+    if !is_place(b, of) { return c.problem("a `&mut` of a value as `&mut dyn`").s.clone() }
+    let i = if from.kind == .Adt { w.type_def(from.name) } else { bloodclaat.thir.NONE }
+    let own = i != bloodclaat.thir.NONE && w.implementers(target.name).contains(i)
+    let variant = if own { w.variant_of(target.name, i) } else { w.std_held(target.name, from) ?? w.generic_held(mut c, target.name, from) ?? "" }
+    if variant.len() == 0 || w.droppy(from, mut Set.new()) || own && w.site_type(i) { return c.problem("a `&mut` of a value as `&mut dyn`").s.clone() }
+    if !own && variant.starts_with("Std_") { c.uses.insert("dyn ${target.name} $variant") }
+    let spelled = w.dyn_type(mut c, target)
+    let place = w.expr(b, mut c, of, false)
+    let at = place.under(ATOM)
+    let lent = c.fresh("lent")
+    let back = c.fresh("back")
+    // A list or an option leaves an empty one behind, so nothing is copied.
+    let taken = if from.is_std("Vec") { "std.mem.replace(mut $at, [])" } else if from.is_std("Option") { "std.mem.replace(mut $at, .None)" } else { "$at.clone()" }
+    pre.push("${place.pre}let $lent = $spelled.$variant($taken)\n")
+    after.push("if move $lent is .$variant($back) { $at = $back }\n")
+    "mut $lent"
 }
