@@ -40,6 +40,7 @@ fn twice(x: u32, flag: bool) -> u32 {
 
 pub fn run() -> String {
     let mut out = String::new();
+    out.push_str(&format!("{}\n", Op(2).run(3)));
     let y = Yield(4);
     let Lit::Int(n) = Lit(5);
     out.push_str(&format!("{} {} {}\n", y.at, n, Marker.ghost));
@@ -72,4 +73,11 @@ pub fn run() -> String {
     }
     out.push_str(&format!("{}\n", seen.len()));
     out
+}
+
+pub struct Op(pub u32);
+impl Op {
+    pub fn run(&self, this: u32) -> u32 {
+        self.0 + this
+    }
 }
