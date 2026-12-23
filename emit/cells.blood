@@ -94,6 +94,7 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
             "std::sync::poison::condvar::notify_one" | "parking_lot::condvar::notify_one" => if is_handle(on) { call(mut b, e, "cv_one", args.clone()) },
             "std::sync::poison::condvar::notify_all" | "parking_lot::condvar::notify_all" => if is_handle(on) { call(mut b, e, "cv_all", args.clone()) },
             "parking_lot::condvar::wait" => if is_handle(on) && args.len() == 2 { call(mut b, e, "cv_wait_lent", args.clone()) },
+            "parking_lot::condvar::wait_while" => if is_handle(on) && args.len() == 3 { call(mut b, e, "cv_while_lent", args.clone()) },
             "parking_lot::condvar::wait_for" => if is_handle(on) && args.len() == 3 { call(mut b, e, "cv_wait_for", args.clone()) },
             "parking_lot::condvar::wait_until" => if is_handle(on) && args.len() == 3 { call(mut b, e, "cv_wait_until", args.clone()) },
             "parking_lot::condvar::timed_out" | "std::sync::timed_out" => b.exprs[e].kind = .Wrap { of: args[0] },
@@ -144,9 +145,13 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
                     call(mut b, e, if held.len() == 3 { "cv_wait_timeout" } else { "cv_wait" }, held.clone())
                     continue
                 }
+                if locked == "std::sync::poison::condvar::wait_while" && held.len() == 3 && is_handle(b.exprs[place_of(b, held[0])].ty.peel()) {
+                    call(mut b, e, "cv_while", held.clone())
+                    continue
+                }
 
-
-                if !(locked is "std::sync::poison::mutex::lock" | "std::sync::poison::rwlock::read" | "std::sync::poison::rwlock::write") || held.len() != 1 || !is_handle(b.exprs[place_of(b, held[0])].ty.peel()) { continue }
+                if !(locked
+ is "std::sync::poison::mutex::lock" | "std::sync::poison::rwlock::read" | "std::sync::poison::rwlock::write") || held.len() != 1 || !is_handle(b.exprs[place_of(b, held[0])].ty.peel()) { continue }
                 let at = add_node(mut b, e, .Borrow { unique: false, of: place_of(b, held[0]) }, b.exprs[held[0]].ty.clone())
                 call(mut b, e, if locked == "std::sync::poison::rwlock::read" { "lock_read" } else { "lock" }, [at])
 
@@ -308,7 +313,9 @@ pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op
     let ty = b.exprs[e].ty.clone()
     if op == "vacant" { return atom("${w.cell_op(mut c, ty.args[0], "put")}(.None)") }
     if op == "cv_new" { return atom("${w.cell_op(mut c, ty.args[0], "put")}(${c.rt(w, "Waiters")}.none())") }
-    if op.starts_with("cv_wait") { return w.wait(b, mut c, args, op) }
+    if op.starts_with("cv_while") { return w.wait_while(b, mut c, args, op) }
+    if op.starts_with("cv_wait") 
+{ return w.wait(b, mut c, args, op) }
 
     if op is "cv_one" | "cv_all" {
         let waiters = b.exprs[place_of(b, args[0])].ty.peel().args[0].clone()
@@ -362,6 +369,27 @@ pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op
     Out { pre, s: text, p: if op == "same" { 10 } else { ATOM } }
 }
 
+/// `Condvar::wait_while`: the plain wait, again for as long as the closure says so of the value
+/// the guard holds.
+priv fn World.wait_while(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>, op: str) -> Out {
+    let lent = op == "cv_while_lent"
+    let guard = b.exprs[place_of(b, args[1])].ty.peel().to_owned()
+    if !guard.is_std("GuardMut") { return c.problem("waiting on a guard of this shape") }
+    let held = if lent { w.expr(b, mut c, args[1], true).flat() } else { c.fresh("held") }
+    let given = if lent { "" } else { "let $held = ${w.value(b, mut c, args[1], true).flat()}\n" }
+    let still = w.apply(b, mut c, args[2], [guard.args[0].clone()], true)
+    if still.binds.len() != 1 { return c.problem("function value") }
+    let waiters = b.exprs[place_of(b, args[0])].ty.peel().args[0].clone()
+    let value = guard.args[0].clone()
+    let cv = w.expr(b, mut c, args[0], true).flat()
+    let once = w.waiting(mut c, waiters, value, guard, cv, held, "", "cv_wait_lent")
+    let back = if lent { "" } else { "$held\n" }
+    // Blood has no `&mut`: the closure works on the value taken out, which goes back after it.
+    let v = still.binds[0].clone()
+    let more = c.fresh("more")
+    atom("{\n${given}while {\nlet $v = $held.value\nlet $more: bool = ${still.body}\n$held.value = $v\n$more\n} $once\n$back}")
+}
+
 /// `Condvar::wait` and its timed kin: draws a ticket while the lock is held, lets the lock go, waits
 /// to be woken and takes the lock again. All but std's `wait` and `wait_timeout` are `parking_lot`'s,
 /// which are lent the guard; the timed ones answer whether the time ran out.
@@ -375,7 +403,16 @@ priv fn World.wait(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>,
     let value = guard.args[0].clone()
     let cv = w.expr(b, mut c, args[0], true).flat()
     let held = if lent { w.expr(b, mut c, args[1], true).flat() } else { w.value(b, mut c, args[1], true).flat() }
-    let enroll = w.cell_op(mut c, waiters, "cv_enroll")
+    let limit = if timed { w.value(b, mut c, args[2], true).flat() } else { "" }
+    atom(w.waiting(mut c, waiters, value, guard, cv, held, limit, op))
+}
+
+/// The text of one wait on `cv` with the guard `held`, timed by `limit`.
+priv fn World.waiting(w: World, mut c: Cx, waiters: bloodclaat.thir.Ty, value: bloodclaat.thir.Ty, guard: bloodclaat.thir.Ty, cv: str, held: str, limit: str, op: str) -> str {
+    let lent = !(op is "cv_wait" | "cv_wait_timeout")
+    let timed = op != "cv_wait" && op != "cv_wait_lent"
+    let enroll
+ = w.cell_op(mut c, waiters, "cv_enroll")
     let waiting = w.cell_op(mut c, waiters, "cv_waiting")
     let back = w.cell_op(mut c, value, "back")
     let lock = w.cell_op(mut c, value, "try_lock")
@@ -389,8 +426,8 @@ priv fn World.wait(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>,
     let until = ""
     let expired = c.fresh("expired")
     if timed {
-        let limit = w.value(b, mut c, args[2], true).flat()
-        let deadline = c.fresh("deadline")
+        let deadline
+ = c.fresh("deadline")
         let now = c.rt(w, "instant_now")
         text.push(if op == "cv_wait_until" { "let $deadline = $limit\n" } else { "let $deadline = ${c.rt(w, "instant_add")}($now(), $limit)\n" })
         until = " && $now() < $deadline"
@@ -405,8 +442,9 @@ priv fn World.wait(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>,
         (true, false) => "}",
         (true, true) => "$expired\n}",
     })
-    atom(text)
+    text
 }
+
 
 
 /// Lines that end the handle or guard of type `t` held at `place`.
