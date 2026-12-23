@@ -31,6 +31,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | trait, `impl Trait for`, associated type and constant | trait, `impl`, extra trait parameter, function; see Generics below |
 | `Box<T>` | `T`; `Box<[T]>` is `Vec<T>` |
 | `Arc<T>`, `Rc<T>` | `T`, a copy per holder, when nothing in `T` changes through a shared reference, has a `Drop` or is a type parameter; otherwise a gap. `ptr_eq`, counts and `Weak` are gaps |
+| `Rc<RefCell<T>>`, `Arc<Mutex<T>>` | `rt.Handle`, a slot in a generated slab of `T` held by the `Cells` service; see Shared cells |
 | `Deref` and `DerefMut` that borrow a field | the field, at every use |
 | any other `Deref` | a method, called where Rust calls it; refused if what it lends can change through a borrow. Such a `DerefMut` is a gap |
 | closure passed to a call | inline `{ x => .. }`; one bound to a local or returning early becomes a function taking its captures |
@@ -83,6 +84,17 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | C and assembly files | every `.c` and `.S` file in the output is built by `package.blood`; C symbols start with `bc_` |
 
 Where this table turns out wrong, change it together with the code.
+
+## Shared cells
+
+A value that changes while shared has one slot in the slab of its type. A handle is the slot's index, and
+Blood copies it freely: only Rust's own `clone` of an `Rc` or `Arc` counts up, and only where Rust drops an
+owner (the `Drop` rewrite) counts down. A writing guard is `rt.Lease` with the value taken out of the slot,
+put back where Rust drops the guard, on every way out; finding the slot empty panics. A reading guard is a
+copy, counted so that a writer panics. A temporary guard is named by a body pass around the chain that uses
+it (or the whole `match` or `if let`), so it ends there and not at the end of the statement: a second
+conflicting borrow later in that statement goes through here and panics in Rust. A `Mutex` is taken the same
+way; without threads, locking a held one panics where Rust hangs.
 
 ## Generics
 
