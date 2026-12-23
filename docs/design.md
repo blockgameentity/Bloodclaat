@@ -53,6 +53,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | transcendental float methods | glibc's libm through `rt.Libm` (`math.c`), which Rust calls too; `cbrt`, which Rust links itself, is rounded correctly there |
 | `NonZero<T>` | `T`, marked so that `new` answers `None`, `try_from` errors and `MIN` is one |
 | raw pointer, `NonNull` | `rt.Ptr`, the address alone; arithmetic takes Rust's element size |
+| an atomic method on a place behind a raw pointer, or on `from_ptr` | `rt.Mem.atomic_*` on the address, C's atomics, always sequentially consistent |
 | `slice::from_raw_parts` of numbers or pointers | a copy of the memory, where the function cannot answer with it; `_mut` is a gap |
 | `(*p).field`, `(*p).array[i]`, `*p` of a struct | the address is `p` plus an offset: Rust's layout for `repr(C)` and `transparent`, fields by falling alignment for the rest. Read and written part by part; `&mut` of one, and `ref mut` into one, are gaps |
 | `as_ptr`, `as_mut_ptr` on a list or local array of numbers | the buffer's address, taken by a C shim; `defer rt.keep(list)` holds it to Rust's drop point. A borrowed list's only where the pointer cannot outlive the call (C is taken to keep none); a moved list and a `str` are gaps |
