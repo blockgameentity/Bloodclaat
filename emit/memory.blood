@@ -300,6 +300,7 @@ priv fn World.zero(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> Option<str> {
     }
     if t.is_std("Option") && t.args[0].kind is .Ref | .RefMut | .FnPtr { return .Some(".None") }
     if t.is_std("Option") && t.args[0].is_std("NonNull") { return .Some(".None") }
+    if t.is_std("MaybeUninit") { return .Some(".Some(${w.zero(mut c, t.args[0]) ?? return .None})") }
     if t.kind != .Adt { return .None }
     let i = w.type_def(t.name)
     if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || w.krate.types[i].generics.len() > 0 { return .None }
@@ -391,4 +392,83 @@ pub fn World.call_alloc(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str,
         "alloc" | "alloc_zeroed" | "realloc" | "dealloc" => atom("${c.rt(w, name)}($list)"),
         _ => c.problem("call to Layout::$name"),
     }
+}
+
+/// `MaybeUninit`, which is an `Option`: empty until something is written. Reading it empty is
+/// undefined in Rust and panics here.
+pub fn World.call_uninit(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, name: str, ty: bloodclaat.thir.Ty, args: Vec<u64>, typed: bool) -> Out {
+    match name {
+        "uninit" => {
+            if args.len() == 0 && ty.is_std("MaybeUninit") {
+                if ty.args[0].kind == .Array && w.uninit_value(mut c, ty.args[0]) is .Some(inner) { return atom(".Some($inner)") }
+                return atom(".None")
+            }
+        }
+        "new" => return atom(".Some(${w.arg(b, mut c, args[0])})"),
+        "zeroed" => {
+            let .Some(zero) = w.zero(mut c, ty) else { return c.problem("zeroed MaybeUninit of ${ty.args[0].name}") }
+            return atom(zero)
+        }
+        "assume_init" => {
+            // The array of empty slots Rust makes by assuming an uninitialized one is initialized.
+            if b.exprs[strip(b, args[0])].kind is .Call { path, args: none, .. } && none.len() == 0 && short(path) == "core::mem::maybe_uninit::uninit" {
+                if w.uninit_value(mut c, ty) is .Some(empty) { return atom(empty) }
+            }
+            return atom("${c.rt(w, "unwrap")}(${w.arg(b, mut c, args[0])})")
+        }
+        "assume_init_ref" | "assume_init_read" => {
+            let of: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+            if !(of.is_std("MaybeUninit")) { return c.problem("$name through a raw pointer") }
+            let held = w.expr(b, mut c, args[0], false)
+            let s = if w.copies(of) { held.s.clone() } else { "${held.under(ATOM)}.clone()" }
+            return Out { pre: held.pre.clone(), s: "${c.rt(w, "unwrap")}($s)", p: ATOM }
+        }
+        "write" => return w.write_uninit(b, mut c, e, args),
+        "as_ptr" | "as_mut_ptr" => return c.problem("address of a MaybeUninit's value"),
+        _ => {}
+    }
+    c.problem("call to MaybeUninit::$name")
+}
+
+/// `slot.write(value)` as a statement: Rust finds the slot before it works out the value.
+priv fn World.write_uninit(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, args: Vec<u64>) -> Out {
+    if c.discards != e { return c.problem("the reference MaybeUninit::write returns") }
+    let slot = place_of(b, args[0])
+    // `unsafe { slice.get_unchecked_mut(i) }` is a block around the call.
+    while b.exprs[slot].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { slot = place_of(b, b.blocks[id].tail) }
+    if w.through_pointer(b, slot) is .Some(_) || w.part_behind_pointer(b, slot) { return c.problem("MaybeUninit::write through a raw pointer") }
+    let pre = ""
+    let place = if b.exprs[slot].kind is .Call { path, args: at, .. } && short(path).ends_with("::get_unchecked_mut") && b.exprs[at[1]].ty.is_prim("usize") {
+        let list = w.frozen(b, mut c, place_of(b, at[0]), mut pre)
+        let i = w.expr(b, mut c, at[1], true)
+        let held = c.fresh("at")
+        pre.push("${i.pre}let $held: u64 = ${i.s}\n")
+        "$list[$held]"
+    } else if is_place(b, slot) {
+        w.frozen(b, mut c, slot, mut pre)
+    } else {
+        return c.problem("MaybeUninit::write on a computed slot")
+    }
+    let value = w.value(b, mut c, args[1], true)
+    pre.push(value.pre)
+    Out { pre, s: "$place = .Some(${value.s})", p: 0 }
+}
+
+/// The empty value of `t`, when it is a `MaybeUninit` or an array of them.
+priv fn World.uninit_value(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> Option<str> {
+    if t.is_std("MaybeUninit") { return .Some(".None") }
+    if t.kind != .Array { return .None }
+    let item = w.uninit_value(mut c, t.args[0]) ?? return .None
+    .Some(w.repeated(mut c, item, t.args[0], t.name).s)
+}
+
+/// `[item; count]`. Blood only repeats what it copies, so anything else is written out, which is
+/// the same: Rust repeats only copies and constants.
+pub fn World.repeated(w: World, mut c: Cx, item: str, of: bloodclaat.thir.Ty, count: str) -> Out {
+    if w.copies(of) { return atom("[$item; $count]") }
+    let n = std.text.parse_u64(count) ?? return c.problem("array repeating a value that cannot be copied")
+    if n > 256 { return c.problem("array repeating a value that cannot be copied") }
+    let items: Vec<str> = []
+    for _ in 0..n { items.push(item.clone()) }
+    atom("[${std.text.join(items, ", ")}]")
 }
