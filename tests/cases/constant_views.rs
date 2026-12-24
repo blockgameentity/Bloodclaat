@@ -8,12 +8,21 @@ struct Row {
 
 const ROWS: [Row; 2] = [Row { name: "x", bytes: b"xy" }, Row { name: "z", bytes: &[] }];
 
+const VQ: [&[[i8; 2]]; 2] = [&[[1, 2], [3, 4]], &[[5, 6]]];
+const ICDF: [&[u8]; 2] = [&[9, 8], &[7]];
+
 fn total(b: &[u8]) -> u32 {
     b.iter().map(|&x| x as u32).sum()
 }
 
 
 fn main() {
+    for k in 0..2 {
+        let p = ICDF[k];
+        let row = &VQ[k][0];
+        let q = VQ[k];
+        println!("{} {} {} {}", total(p), p[0], row[1], q.len());
+    }
     for e in PAIRS {
         println!("{} {}", e.0, total(e.1));
     }
