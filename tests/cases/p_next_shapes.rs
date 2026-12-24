@@ -1,5 +1,5 @@
 // Addresses of C structs kept in pointer fields and variables, in the shapes ash code has: a tail
-// pointer built up under conditions, a struct assigned after its `let`, locals bound together, and one first assigned
+// pointer built up under conditions, a struct assigned after its `let`, locals bound together or in a closure, and one first assigned
 // where it is linked.
 use std::ffi::c_void;
 
@@ -91,7 +91,19 @@ fn paired() -> u32 {
     unsafe { call(&head) }
 }
 
+fn closed() -> u32 {
+    let ask = |kind: u32| {
+        let call: unsafe extern "C" fn(*const Head) -> u32 = walk;
+        let link = Link::new(kind);
+        let mut head = Head { kind: 1, p_next: std::ptr::null() };
+        head.p_next = std::ptr::from_ref(&link).cast();
+        unsafe { call(&head) }
+    };
+    ask(4) + ask(5)
+}
+
 fn main() {
+    println!("{}", closed());
     println!("{}", paired());
     println!("{} {} {}", chain(true, true), chain(true, false), chain(false, false));
     println!("{} {}", assigned(true), assigned(false));
