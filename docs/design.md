@@ -227,6 +227,8 @@ and stopping early runs no more of them. Nothing proves a closure pure to list a
 
 - A capture by value or by shared reference is copied into the struct only where a copy cannot be told apart: nothing writes it while
   the iterator lives, and it holds no cell and has no drop work. A captured `&mut` is a gap.
+- A function that is stubbed asks for no copy that names one of its structs, and one stubbed after its copies were made keeps the
+  struct, with a `next` that stops.
 - Passed by `&mut`, it is the struct as `mut`. A function taking `impl Iterator` or `I: Iterator` is copied for each such struct, by
   the copier of free functions (`emit/type_copies.blood`).
 - So far (`emit/iter_object.blood`): a chain held in a local, stepped with `next` there or in a closure, or walked by `for` over
