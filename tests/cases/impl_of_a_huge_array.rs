@@ -1,4 +1,4 @@
-//@ gap: an array longer than Blood has
+// An impl for an array longer than a Blood type can be, as hex writes them: nothing reaches it.
 trait Tag {
     fn tag() -> u32;
 }
