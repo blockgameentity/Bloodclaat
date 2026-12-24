@@ -39,9 +39,28 @@ fn many() -> usize {
     guard.as_ref().map_or(0, |m| m.len())
 }
 
+fn ended_inside(slot: u64) -> u64 {
+    let mut seen = 0;
+    {
+        let mut guard = SHARD.lock().unwrap();
+        let shard = guard.get_or_insert_with(|| BTreeMap::new());
+        shard.insert(slot, 1);
+        seen += shard.len() as u64;
+    }
+    let last = {
+        let mut guard = SHARD.lock().unwrap();
+        let shard = guard.get_or_insert_with(|| BTreeMap::new());
+        shard.insert(slot + 1, 1);
+        *shard.keys().next_back().unwrap()
+    };
+    seen += last;
+    seen
+}
+
 pub fn run() -> String {
     let steps = [note(1, 0), note(1, 5), note(1, 5), note(2, 6), note(3, 7), note(1, 0), note(1, 0)];
     let n = many();
+    let inside = ended_inside(400);
     let held = SHARD.lock().unwrap();
-    format!("{steps:?} {n} {:?}", held.as_ref().unwrap())
+    format!("{steps:?} {n} {inside} {:?}", held.as_ref().unwrap())
 }
