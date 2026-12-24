@@ -408,3 +408,127 @@ priv fn is_list_owner(b: bloodclaat.thir.Body, e: u64) -> bool {
     if b.exprs[at].kind is .Call { path, args, .. } && args.len() == 1 && last_name(path) is "as_slice" | "deref" { return is_list_owner(b, args[0]) }
     false
 }
+
+// `bytes`: its `Bytes` is the runtime's `SharedBytes` (`runtime/collections.blood`), its `BytesMut` the
+// `ByteBuf` (`runtime/io.blood`). Their own methods and the calls of `std`'s traits on them are
+// written here. `Buf`'s and `BufMut`'s methods on them are not handled.
+
+pub fn is_bytes(t: bloodclaat.thir.Ty) -> bool {
+    let p = t.peel()
+    p.kind == .Adt && p.name is "std::SharedBytes" | "std::ByteBuf"
+}
+
+/// A call that a `Bytes` or `BytesMut` is made by or asked, if `path` is one.
+pub fn World.call_bytes(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
+    let on = args.len() > 0 && is_bytes(b.exprs[args[0]].ty)
+    let name = last_name(short(path))
+    if path.starts_with("sbytes::") { return .Some(w.own_bytes(b, mut c, name, args)) }
+    if path.starts_with("bytebuf::") { return .Some(w.own_byte_buf(b, mut c, name, args)) }
+    if args.len() == 1 && name is "from" | "into" && is_bytes(b.exprs[e].ty) {
+        let from = w.byte_view(b, mut c, args[0])
+        let made = if b.exprs[e].ty.peel().is_std("ByteBuf") { "bytebuf_copy_of" } else { "sharedbytes_copy_from_slice" }
+        return .Some(Out { pre: from.pre, s: "${c.rt(w, made)}(${from.s})", p: ATOM })
+    }
+    if args.len() == 1 && on && name is "deref" | "as_ref" | "borrow" { return .Some(w.byte_view(b, mut c, args[0])) }
+    if args.len() == 1 && on && name is "deref_mut" | "as_mut" {
+        let buf = w.expr(b, mut c, args[0], false)
+        let window = c.fresh("window")
+        let pre = buf.pre.clone()
+        pre.push("let $window = ${buf.s}.list.slice_mut(${buf.s}.start, ${buf.s}.list.len())\n")
+        return .Some(Out { pre, s: "$window[0..]", p: ATOM })
+    }
+    if on && args.len() > 0 && name is "cmp" | "partial_cmp" | "lt" | "le" | "gt" | "ge" | "max" | "min" | "hash" { return .Some(c.problem("$name of a Bytes")) }
+    if args.len() == 2 && name is "eq" | "ne" && (on || is_bytes(b.exprs[args[1]].ty)) {
+        let left = w.byte_view(b, mut c, args[0])
+        let right = w.byte_view(b, mut c, args[1])
+        let same = if name == "eq" { "==" } else { "!=" }
+        let pre = left.pre.clone()
+        pre.push(right.pre.clone())
+        return .Some(Out { pre, s: "${c.rt(w, "sharedbytes_compare")}(${left.s}, ${right.s}) $same 0", p: 0 })
+    }
+    .None
+}
+
+/// The bytes of `e`, a `Bytes` or `BytesMut`, text or a list or slice of bytes.
+priv fn World.byte_view(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Out {
+    let made = w.expr(b, mut c, e, true)
+    let pre = made.pre.clone()
+    let t: view bloodclaat.thir.Ty = b.exprs[e].ty.peel()
+    if t.is_std("SharedBytes") { return Out { pre, s: "${c.rt(w, "sharedbytes_view")}(${made.s})", p: ATOM } }
+    if t.is_std("ByteBuf") { return Out { pre, s: "${c.rt(w, "bytebuf_view")}(${made.s})", p: ATOM } }
+    if t.kind == .Str || t.is_std("String") { return Out { pre, s: "std.bytes.of_str(${made.s})", p: ATOM } }
+    Out { pre, s: made.s.clone(), p: made.p }
+}
+
+/// A method of `Bytes` itself.
+priv fn World.own_bytes(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Out {
+    if name == "new" && args.len() == 0 { return atom("${c.rt(w, "SharedBytes")}.new()") }
+    if args.len() == 0 { return c.problem("Bytes::$name") }
+    if name is "copy_from_slice" | "from_static" {
+        let from = w.byte_view(b, mut c, args[0])
+        return Out { pre: from.pre, s: "${c.rt(w, "sharedbytes_copy_from_slice")}(${from.s})", p: ATOM }
+    }
+    let on = w.expr(b, mut c, args[0], false)
+    let pre = on.pre.clone()
+    let helper = "sharedbytes_$name"
+    if args.len() == 1 && name is "len" | "is_empty" | "is_unique" { return Out { pre, s: "${c.rt(w, helper)}(${on.s})", p: ATOM } }
+    if args.len() == 1 && name == "clear" { return Out { pre, s: "${c.rt(w, helper)}(mut ${on.s})", p: ATOM } }
+    if args.len() == 2 && name is "split_to" | "split_off" | "truncate" {
+        let at = w.expr(b, mut c, args[1], true)
+        pre.push(at.pre.clone())
+        return Out { pre, s: "${c.rt(w, helper)}(mut ${on.s}, ${at.flat()})", p: ATOM }
+    }
+    if args.len() == 2 && name == "slice" {
+        let range = b.exprs[args[1]].ty.clone()
+        let r = c.fresh("range")
+        let all = "${c.rt(w, "sharedbytes_len")}(${on.s})"
+        let bounds = if range.is_std("Range") { "$r.start, $r.end" }
+            else if range.is_std("RangeFrom") { "$r.start, $all" }
+            else if range.is_std("RangeTo") { "0, $r.end" }
+            else if range.is_std("RangeFull") { "0, $all" }
+            else { return c.problem("Bytes::slice of ${range.name}") }
+        let given = w.expr(b, mut c, args[1], true)
+        pre.push(given.pre.clone())
+        if !range.is_std("RangeFull") { pre.push("let $r: ${w.ty(mut c, range)} = ${given.flat()}\n") }
+        return Out { pre, s: "${c.rt(w, helper)}(${on.s}, $bounds)", p: ATOM }
+    }
+    c.problem("Bytes::$name")
+}
+
+/// A method of `BytesMut` itself. What room it has cannot be asked, so asking for room does nothing.
+priv fn World.own_byte_buf(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Out {
+    if name == "new" && args.len() == 0 { return atom("${c.rt(w, "ByteBuf")}.new()") }
+    if name == "with_capacity" && args.len() == 1 {
+        let room = w.expr(b, mut c, args[0], true)
+        let pre = room.pre.clone()
+        pre.push("let _: u64 = ${room.flat()}\n")
+        return Out { pre, s: "${c.rt(w, "ByteBuf")}.new()", p: ATOM }
+    }
+    if args.len() == 0 { return c.problem("BytesMut::$name") }
+    let on = w.expr(b, mut c, args[0], false)
+    let pre = on.pre.clone()
+    if args.len() == 1 {
+        if name is "len" | "is_empty" { return Out { pre, s: "${c.rt(w, "bytebuf_$name")}(${on.s})", p: ATOM } }
+        if name is "clear" | "split" { return Out { pre, s: "${c.rt(w, "bytebuf_$name")}(mut ${on.s})", p: ATOM } }
+        if name == "freeze" { return Out { pre, s: "${c.rt(w, "sharedbytes_copy_from_slice")}(${c.rt(w, "bytebuf_view")}(${on.s}))", p: ATOM } }
+        return c.problem("BytesMut::$name")
+    }
+    if args.len() == 2 && name == "extend_from_slice" {
+        let more = w.byte_view(b, mut c, args[1])
+        pre.push(more.pre.clone())
+        return Out { pre, s: "${c.rt(w, "bytebuf_$name")}(mut ${on.s}, ${more.s})", p: ATOM }
+    }
+    let first = w.expr(b, mut c, args[1], true)
+    pre.push(first.pre.clone())
+    if args.len() == 2 && name == "reserve" {
+        pre.push("let _: u64 = ${first.flat()}\n")
+        return Out { pre, s: "()", p: ATOM }
+    }
+    if args.len() == 2 && name is "split_to" | "split_off" | "truncate" { return Out { pre, s: "${c.rt(w, "bytebuf_$name")}(mut ${on.s}, ${first.flat()})", p: ATOM } }
+    if args.len() == 3 && name == "resize" {
+        let fill = w.expr(b, mut c, args[2], true)
+        pre.push(fill.pre.clone())
+        return Out { pre, s: "${c.rt(w, "bytebuf_$name")}(mut ${on.s}, ${first.flat()}, ${fill.flat()})", p: ATOM }
+    }
+    c.problem("BytesMut::$name")
+}

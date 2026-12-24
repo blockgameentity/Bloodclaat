@@ -1,7 +1,7 @@
 // `Bytes` shares one block: clones and parts copy nothing and each ends on its own.
 // Buf, which the translator does not finish, leaves gaps in the crate itself.
 //@ gaps-in: bytes
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 struct Frame {
     head: Bytes,
@@ -33,6 +33,8 @@ fn main() {
     let seven = Bytes::from_static(b"\x07\x08");
     println!("{} {}", frame.head == seven, frame.body == frame.head);
     println!("{}", many());
+    written();
+    println!("{}", streamed());
     let none = Bytes::new();
     let sum: u32 = frame.body.iter().map(|&b| b as u32).sum();
     println!("{} {sum} {:?}", none.len(), Bytes::from(String::from("a\"b\\\n\x01")));
@@ -52,6 +54,51 @@ fn many() -> u64 {
         let mut part = big.slice(i..i + 10);
         let head = part.split_to(4);
         sum += (whole.len() + head.len() + part.len()) as u64;
+    }
+    sum
+}
+
+// A `BytesMut` is its own: what is cut off is written without the rest changing.
+fn written() {
+    let mut buf = BytesMut::with_capacity(32);
+    buf.extend_from_slice(b"hello world");
+    let mut head = buf.split_to(5);
+    head[0] = b'j';
+    buf[0] = b'_';
+    head.extend_from_slice(b"!");
+    println!("{:?} {:?}", head, buf);
+    let tail = buf.split_off(3);
+    buf.resize(5, b'.');
+    println!("{:?} {:?} {}", buf, tail, buf.len());
+    let mut copy = buf.clone();
+    copy[1] = b'W';
+    copy.truncate(2);
+    println!("{:?} {:?}", buf, copy);
+    buf.reserve(100);
+    let all = buf.split();
+    println!("{} {} {}", buf.is_empty(), all.len(), &all[..] == b"_wo..");
+    let frozen: Bytes = all.freeze();
+    let shared = frozen.clone();
+    println!("{:?} {}", shared, BytesMut::from(&b"ab"[..]).len());
+    let mut none = BytesMut::new();
+    none.clear();
+    println!("{}", none.len());
+}
+
+// 64 MiB cut off 16 KiB at a time, from each kind: were what is left copied each time, the case
+// would not end.
+fn streamed() -> u64 {
+    let mut left = BytesMut::new();
+    let block = [3u8; 1 << 16];
+    for _ in 0..1024 {
+        left.extend_from_slice(&block);
+    }
+    let mut all = left.clone().freeze();
+    let mut sum = 0;
+    while !left.is_empty() {
+        let head = left.split_to(16 << 10);
+        let same = all.split_to(16 << 10);
+        sum += (head.len() + same.len()) as u64 + head[0] as u64;
     }
     sum
 }
