@@ -94,7 +94,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `std::time`, `env`, `fs`, `path`, `io` | runtime helpers named after type and method (`emit/system.blood`); `Path` is `str`; files go through the same system calls as Rust, so errors carry its `errno` |
 | `OwnedFd`, `File` | a number in a `rt` struct, closed where Rust drops it by the same pass as `Drop`; `BorrowedFd` is the bare number; `AsFd` bounds are the runtime's trait, which a type of the program implements where it implements `AsFd` |
 | `Metadata`, `FileType`, `DirEntry` | runtime structs filled by the same system calls; `read_dir` lists the whole directory at once, as a `Vec` |
-| binary crate, `fn main` | `rust_main`, run by a generated `main` that provides every service and answers Rust's exit status |
+| binary crate, `fn main` | `rust_main`, as every `fn main` of the program is named: Blood takes each `main` for an entry. A crate of the list with a `fn main` that no other needs is a program, and the `main` of the package provides every service, calls its `rust_main` and answers Rust's exit status, wherever in the list it stands. Of several, `--program NAME` picks one; else each has a `main` of its own (`blood build CRATE.main`), the manifest names no `entry` (only it could be handed `std.Unsafe`), and the root's says which there are and fails. A package of libraries alone says it holds no program and fails |
 | `u128`, `i128` | struct of two halves in `runtime/` |
 | transcendental float methods | glibc's libm through `rt.Libm` (`memory.c`), which Rust calls too; `cbrt`, which Rust links itself, is rounded correctly there |
 | `NonZero<T>` | `T`, marked so that `new` answers `None`, `try_from` errors and `MIN` is one |

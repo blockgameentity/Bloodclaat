@@ -181,7 +181,7 @@ pub fn Output.take_copy(mut out: Output, move part: Output, module: u64, of: str
 
 /// Writes the files, now that it is known what every crate uses of the others and what each
 /// function needs.
-pub fn World.finish(w: World, mut out: Output, runtime: str, moved: Set<str>, move pointers: Pointers, mut clock: bloodclaat.times.Times) {
+pub fn World.finish(w: World, mut out: Output, runtime: str, moved: Set<str>, programs: Vec<Main>, move pointers: Pointers, mut clock: bloodclaat.times.Times) {
     let name: view str = w.krate.name
     let dyns = w.dyn_decls(moved, mut out)
     let boxes = w.boxed_decls(mut out)
@@ -241,7 +241,7 @@ pub fn World.finish(w: World, mut out: Output, runtime: str, moved: Set<str>, mo
         }
         text.push(w.discriminant_functions(m.path, out.uses))
         text.push(w.from_discriminant_functions(m.path, out.uses))
-        if m.path == name { text.push(w.entry(mut out)) }
+        text.push(w.run_programs(mut out, m.path, programs))
         if m.path == name { text.push(pointers.callers(name.to_owned())) }
         // A module cannot have a `-` in its name, so none of the crate's own collides with these.
         let rel = if m.path == name { "main" } else if m.path.starts_with("$name::") {
@@ -260,11 +260,13 @@ pub fn World.finish(w: World, mut out: Output, runtime: str, moved: Set<str>, mo
     let c = w.native_c(out.uses)
     if c.len() > 0 { out.files.push(File { path: STATICS_C, text: c }) }
     for f in w.machine_files(out.machine, callbacks) { out.files.push(File { path: f.path.clone(), text: f.text.clone() }) }
-    out.files.push(File { path: "package.blood", text: w.manifest(out.files, out.machine.libs) })
+    out.files.push(File { path: "package.blood", text: w.manifest(out.files, out.machine.libs, programs.len() > 1) })
 }
 
 /// `package.blood`, which builds the runtime's C and whatever C and assembly the files hold.
-priv fn World.manifest(w: World, files: Vec<File>, libs: Vec<str>) -> str {
+/// Blood lets only the `entry` of a package be handed `std.Unsafe` where one is named, so a
+/// package of several programs names none.
+priv fn World.manifest(w: World, files: Vec<File>, libs: Vec<str>, several: bool) -> str {
     let sources: Vec<str> = ["\"memory.c\"", "\"system.c\""]
     for f in files { if f.path.ends_with(".c") || f.path.ends_with(".S") { sources.push("\"${f.path}\"") } }
     let name: view str = w.krate.name
@@ -273,7 +275,8 @@ priv fn World.manifest(w: World, files: Vec<File>, libs: Vec<str>) -> str {
     let seen: Set<str> = Set.new()
     for l in libs { if seen.insert(l.clone()) { named.push("\"$l\"") } }
     if named.len() > 0 { link.push(", libs: [${std.text.join(named, ", ")}]") }
-    "Package {\n    name: \"$name\"\n    version: \"0.1.0\"\n    entry: \"$name.main\"\n    toolchain: \"${bloodclaat.migrate.BLOOD_VERSION}\"\n    ffi: .Some { value: Ffi { symbols: [\"bc_*\", \"@indirect\"], common: Link { $link } } }\n}\n"
+    let entry = if several { "" } else { "    entry: \"$name.main\"\n" }
+    "Package {\n    name: \"$name\"\n    version: \"0.1.0\"\n$entry    toolchain: \"${bloodclaat.migrate.BLOOD_VERSION}\"\n    ffi: .Some { value: Ffi { symbols: [\"bc_*\", \"@indirect\"], common: Link { $link } } }\n}\n"
 }
 
 /// Whether constant `i` is a static or thread-local that is no `const`: held in C, or not translated.
@@ -311,51 +314,99 @@ pub fn World.plain_fields(w: World, i: u64, v: bloodclaat.krate.Variant) -> bool
 /// method has no effects. A call whose type is known goes to the function.
 fn through_bound(stub: str) -> str { "\n${bloodclaat.layout.swap(stub, "\u{5}", "called through a bound")}" }
 
-// Binary crates: the Blood `main` that runs the Rust one.
+// Binary crates: the Blood `main` that runs a Rust one.
 
-/// Whether `f` is the crate's `fn main`.
-pub fn World.is_main(w: World, f: bloodclaat.krate.FnDef) -> bool { f.name == "main" && f.owner.len() == 0 && f.module == w.krate.name }
+/// The program of a crate that no other of the list needs, and what its `fn main` answers, or
+/// `None` where its body was not read.
+pub struct Main {
+    pub key: str
+    pub file: str
+    pub line: u64
+    pub answer: Option<bloodclaat.thir.Ty>
+}
 
-/// The root module's `main`. It is the one place services are provided, and it leaves with the
-/// status Rust's would: 0, an `ExitCode`, or 1 after printing the error `main` returned.
-pub fn World.entry(w: World, mut out: Output) -> str {
+/// The `fn main` of the crate `key` among the functions.
+pub fn World.main_of(w: World, key: str) -> Option<u64> {
     for i in 0..w.krate.fns.len() {
-        if !w.is_main(w.krate.fns[i]) { continue }
-        let .Some(path) = w.fn_body.lookup(i) else { break }
-        let b = w.thir(path)
-        if b.exprs.len() == 0 {
-            let at = w.krate.fns[i].at.clone()
-            out.problems.push(Problem { what: "main whose body was not read", file: at.file.clone(), line: at.line, item: "main" })
-            break
-        }
-        let ty: view bloodclaat.thir.Ty = b.exprs[b.exprs.len() - 1].ty
-        let run: str = if ty.is_unit() || ty.kind == .Never {
-            "rust_main()\n0"
-        } else if ty.is_prim("u8") {
-            "rust_main()"
-        } else if ty.is_std("Result") && ty.args[0].is_unit() && is_anyhow(ty.args[1]) {
-            "match rust_main() {\n.Ok(_) => 0,\n.Err(e) => ${w.krate.name}.rt.main_failed(e.report()),\n}"
-        } else if ty.is_std("Result") && ty.args[0].is_unit() && ty.args[1].is_std("IoError") {
-            "match rust_main() {\n.Ok(_) => 0,\n.Err(e) => ${w.krate.name}.rt.main_failed(${w.krate.name}.rt.io_error_debug(e)),\n}"
-        } else {
-            let at = w.krate.fns[i].at.clone()
-            out.problems.push(Problem { what: "main returning this type", file: at.file.clone(), line: at.line, item: "main" })
-            "1"
-        }
-        // Rust ends `main`'s thread-local values as the process ends, after what `main` prints.
-        if w.has_ending() { run = "let ended: u8 = {\n$run\n}\nlocals_end()\nended" }
-        let statics = if w.native_service(out.uses).len() > 0 { ", ${w.krate.name}.Statics" } else { "" }
-        let spawner = if spawns(out.uses) { ", ${w.krate.name}.Spawner.Store" } else { "" }
-        if spawns(out.uses) {
-            run = "scope {\nlet starter = fork { ${w.krate.name}.Spawner.serve() }\nlet status: u8 = {\n$run\n}\nstd.sys.Process.exit(status)\nstd.tasks.Task.join_ok(move starter)\n}\n0"
-        }
-        let store = if w.uses_global(out.uses) { ", ${w.krate.name}.Globals.Store" } else { "" }
-        let native = if out.machine.ops.len() > 0 { ", ${w.service()}" } else { "" }
-        let cells = if w.uses_cells(out.uses) { ", ${w.krate.name}.Cells.Store" } else { "" }
-        let sites = if w.site_service(out.uses, out.absent).len() > 0 { ", ${w.krate.name}.Sites.Store" } else { "" }
-        return "\npub fn main() -> u8 {\nprovide { std.sys.Host, std.os.Libc, std.os.FdAtSys, std.Unsafe, std.tasks.PoolTasks, ${w.krate.name}.rt.Mem, ${w.krate.name}.rt.Libm, ${w.krate.name}.rt.Procs, ${w.krate.name}.rt.Threads.Store, ${w.krate.name}.rt.Chans.Store, ${w.krate.name}.rt.Rings.Store$statics$store$cells$sites$spawner$native } {\n$run\n}\n}\n"
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if f.name == "main" && f.owner.len() == 0 && f.module == key { return .Some(i) }
     }
-    "\npub fn main() {}\n"
+    .None
+}
+
+/// The program of the crate `key`, if it has one. Asked of the world its bodies are open in.
+pub fn World.program_of(w: World, key: str) -> Option<Main> {
+    let i = w.main_of(key.clone())?
+    let at = w.krate.fns[i].at.clone()
+    let answer: Option<bloodclaat.thir.Ty> = .None
+    if w.fn_body.lookup(i) is .Some(path) {
+        let b = w.thir(path)
+        if b.exprs.len() > 0 { answer = .Some(b.exprs[b.exprs.len() - 1].ty.clone()) }
+    }
+    .Some(Main { key: key.clone(), file: at.file.clone(), line: at.line, answer })
+}
+
+/// What the file of the module `at` ends in. The root module has `main`, which runs the one
+/// program there is; of several each has a `main` of its own, for `blood build NAME.main`. A
+/// package with no program to run says so and fails.
+pub fn World.run_programs(w: World, mut out: Output, at: str, programs: Vec<Main>) -> str {
+    let root: view str = w.krate.name
+    let own: Option<u64> = .None
+    let of_root: Option<u64> = .None
+    for n in 0..programs.len() {
+        if programs[n].key == at { own = .Some(n) }
+        if programs[n].key == root { of_root = .Some(n) }
+    }
+    if at != root {
+        if programs.len() > 1 && own is .Some(n) { return w.entry(mut out, programs[n]) }
+        return ""
+    }
+    if programs.len() == 1 { return w.entry(mut out, programs[0]) }
+    if of_root is .Some(n) { return w.entry(mut out, programs[n]) }
+    if programs.len() == 0 { return refusal("this package holds no program") }
+    let names: Vec<str> = []
+    for n in 0..programs.len() { names.push("${programs[n].key}.main") }
+    refusal("this package holds several programs, build one of ${std.text.join(names, ", ")}")
+}
+
+/// A `main` that runs no program, and does not look as if it had.
+priv fn refusal(why: str) -> str {
+    "\npub fn main() -> u8 { provide { std.sys.Host } { let _ = std.sys.Stdio.eprintln(\"$why\"); 1 } }\n"
+}
+
+/// The `main` that runs `p`. It is the one place services are provided, and it leaves with the
+/// status Rust's would: 0, an `ExitCode`, or 1 after printing the error `main` returned.
+pub fn World.entry(w: World, mut out: Output, p: Main) -> str {
+    let run_it: str = if p.key == w.krate.name { "rust_main()" } else { "${p.key}.rust_main()" }
+    if p.answer.is_none() {
+    out.problems.push(Problem { what: "main whose body was not read", file: p.file.clone(), line: p.line, item: "main" })
+    return refusal("main was not translated")
+    }
+    let .Some(ty) = p.answer.clone() else { return "" }
+    let run: str = if ty.is_unit() || ty.kind == .Never {
+        "$run_it\n0"
+    } else if ty.is_prim("u8") {
+        run_it.clone()
+    } else if ty.is_std("Result") && ty.args[0].is_unit() && is_anyhow(ty.args[1]) {
+        "match $run_it {\n.Ok(_) => 0,\n.Err(e) => ${w.krate.name}.rt.main_failed(e.report()),\n}"
+    } else if ty.is_std("Result") && ty.args[0].is_unit() && ty.args[1].is_std("IoError") {
+        "match $run_it {\n.Ok(_) => 0,\n.Err(e) => ${w.krate.name}.rt.main_failed(${w.krate.name}.rt.io_error_debug(e)),\n}"
+    } else {
+        out.problems.push(Problem { what: "main returning this type", file: p.file.clone(), line: p.line, item: "main" })
+        "1"
+    }
+    // Rust ends `main`'s thread-local values as the process ends, after what `main` prints.
+    if w.has_ending() { run = "let ended: u8 = {\n$run\n}\n${w.krate.name}.locals_end()\nended" }
+    let statics = if w.native_service(out.uses).len() > 0 { ", ${w.krate.name}.Statics" } else { "" }
+    let spawner = if spawns(out.uses) { ", ${w.krate.name}.Spawner.Store" } else { "" }
+    if spawns(out.uses) {
+        run = "scope {\nlet starter = fork { ${w.krate.name}.Spawner.serve() }\nlet status: u8 = {\n$run\n}\nstd.sys.Process.exit(status)\nstd.tasks.Task.join_ok(move starter)\n}\n0"
+    }
+    let store = if w.uses_global(out.uses) { ", ${w.krate.name}.Globals.Store" } else { "" }
+    let native = if out.machine.ops.len() > 0 { ", ${w.service()}" } else { "" }
+    let cells = if w.uses_cells(out.uses) { ", ${w.krate.name}.Cells.Store" } else { "" }
+    let sites = if w.site_service(out.uses, out.absent).len() > 0 { ", ${w.krate.name}.Sites.Store" } else { "" }
+    "\npub fn main() -> u8 {\nprovide { std.sys.Host, std.os.Libc, std.os.FdAtSys, std.Unsafe, std.tasks.PoolTasks, ${w.krate.name}.rt.Mem, ${w.krate.name}.rt.Libm, ${w.krate.name}.rt.Procs, ${w.krate.name}.rt.Threads.Store, ${w.krate.name}.rt.Chans.Store, ${w.krate.name}.rt.Rings.Store$statics$store$cells$sites$spawner$native } {\n$run\n}\n}\n"
 }
 
 // Which trait methods of the program may need effects, guessed before anything is translated.

@@ -18,6 +18,8 @@
 # must then panic, having printed just the start of what Rust prints.
 # A directory with a `Cargo.toml` is a cargo package of that name, for a case that needs a real crate:
 # cargo builds its program for Rust's answers, and tools/translate translates it.
+# A directory with a `programs` file names the programs among its crates: they are listed after what
+# they need, and each is built and compared with what rustc makes of it.
 # CASES=DIR runs the cases of another directory.
 # RUST_CACHE=DIR keeps what rustc makes of a case there, for as long as the case, this script and the
 # compiler stay the same. The Rust program itself runs every time.
@@ -44,8 +46,9 @@ one() {
   fi
   input=/dev/null; status=0
   [ ! -f "$cases/$n.stdin" ] || input=$here/$cases/$n.stdin
+  many=; [ ! -f "$cases/$n/programs" ] || many=1
   key=
-  if [ -n "${RUST_CACHE:-}" ]; then
+  if [ -n "${RUST_CACHE:-}" ] && [ -z "$many" ]; then
     key=$({ echo "$cases/$n $toolchain"; cat tests/run; find "$cases/$n"* -type f | sort | grep -E "^$cases/$n(\.rs$|/)" | xargs sha256sum; } | sha256sum | cut -c1-40)
   fi
   : > "$d/list"; mkdir -p "$d/lib"
@@ -65,15 +68,18 @@ one() {
     flags=(--edition $edition --crate-name "$crate" --crate-type $kind --cap-lints allow -C "metadata=$id" -L "$d/lib")
     linking=(); for l in $libs; do linking+=(-l "$l"); done
     for dep in $deps; do flags+=(--extern "${dep%%=*}=$d/lib/lib${dep#*=}.rlib"); done
-    out=$d/lib/lib$id.rlib; [ $kind = rlib ] || out=$d/rust
+    out=$d/lib/lib$id.rlib; [ $kind = rlib ] || out=$d/rust${many:+-$id}
     [ -n "$made" ] || rustc "${flags[@]}" "${linking[@]}" -O "$src" -o "$out" >"$d/log" 2>&1 || { no "rustc" "$d/log"; return; }
     [ -n "$made" ] || rustc "${flags[@]}" -C debug-assertions=off -Zunpretty=thir-flat "$src" -o "$c/dump.thir" >"$d/log" 2>&1 || { no "dump" "$d/log"; return; }
     [ -n "$made" ] || rustdoc "${flags[@]}" -Zunstable-options --output-format json --document-private-items --document-hidden-items -o "$c" "$src" >"$d/log" 2>&1 || { no "rustdoc" "$d/log"; return; }
     # The list the translator takes starts with the crate asked for.
     links=; [ -z "$libs" ] || { wanted="$libs"; links=$'\t\t'"${libs# }"; dependency=${dependency:-$'\t'}; }
     { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s%s%s\n' "$id" "$crate" "$c/dump.thir" "$c/$crate.json" "$here" "$deps" "$edition" "$dependency" "$links"; cat "$d/list"; } > "$d/list.new"
+    # Of a case with programs the list is in the order of the file, the programs last.
+    [ -z "$many" ] || { { tail -n +2 "$d/list.new"; head -1 "$d/list.new"; } > "$d/list.in-order"; mv "$d/list.in-order" "$d/list.new"; }
     mv "$d/list.new" "$d/list"
   done
+  if [ -n "$many" ]; then several; return; fi
   if [ $kind = rlib ] && [ -z "$made" ]; then
     echo "fn main() { print!(\"{}\", $crate::run()) }" > "$d/main.rs"
     rustc --edition 2024 -O "$d/main.rs" -L "$d/lib" --extern "$crate=$d/lib/lib$id.rlib" -o "$d/rust" >"$d/log" 2>&1 || { no "rustc" "$d/log"; return; }
@@ -101,7 +107,9 @@ one() {
   # Threads must not show in what comes out.
   BLOOD_THREADS=1 "$tmp/bloodclaat" "$d/list" runtime/rt.blood "$d/out1" >"$d/report1" 2>/dev/null && diff -r "$d/out" "$d/out1" >"$d/log" && diff "$d/report" "$d/report1" >>"$d/log" || { no "one thread writes something else" "$d/log"; return; }
   if [ $kind = rlib ]; then
-    sed -i '/^pub fn main() {}/d' "$d/out/main.blood"
+    # A package of libraries alone does not run as if it had done something.
+    grep -q "^pub fn main() .*this package holds no program" "$d/out/main.blood" || { no "a library package has a main of its own" "$d/out/main.blood"; return; }
+    sed -i '/^pub fn main() .*this package holds no program/d' "$d/out/main.blood"
     # A program with statics or C shims is given the services behind them.
     provided="std.sys.Host, std.os.Libc, std.os.FdAtSys, std.Unsafe, std.tasks.PoolTasks, $crate.rt.Mem, $crate.rt.Libm"
     if grep -q '^pub shareable extern service Statics' "$d/out/main.blood"; then provided="$provided, $crate.Statics"; fi
@@ -154,7 +162,24 @@ package() {
   diff "$d/rust.txt" "$d/blood.txt" > "$d/diff" || { no "different answers (< Rust, > Blood)" "$d/diff"; return; }
   echo "ok   $1"
 }
-export -f one package
+# several: a case whose `programs` file names them, inside `one`, whose `no`, `d`, `n` and `cases` it uses.
+several() {
+  "$tmp/bloodclaat" "$d/list" runtime/rt.blood "$d/out" >"$d/report" 2>"$d/log" || { cat "$d/log" >>"$d/report"; no "not fully translated" "$d/report"; return; }
+  read -r -a programs < "$cases/$n/programs"
+  for p in "${programs[@]}"; do
+    status=0; (cd "$d" && timeout 60 "./rust-$p" < /dev/null > "rust-$p.txt" 2> "rust-$p.err") || status=$?
+    [ -s "$d/rust-$p.txt" ] || { no "$p: the Rust program printed nothing"; return; }
+    # One program is what the package builds; of several each is named.
+    entry=; [ ${#programs[@]} = 1 ] || entry=$p.main
+    (cd "$d/out" && blood build $entry -o "$d/blood-$p") >"$d/log" 2>&1 || { no "$p: Blood rejects the translation" "$d/log"; return; }
+    got=0; (cd "$d" && timeout 60 "./blood-$p" < /dev/null > "blood-$p.txt" 2> "blood-$p.err") || got=$?
+    [ $got = $status ] || { no "$p: exit status $got, Rust's $status" "$d/blood-$p.err"; return; }
+    [ $status = 101 ] || diff "$d/rust-$p.err" "$d/blood-$p.err" > "$d/diff" || { no "$p: different stderr (< Rust, > Blood)" "$d/diff"; return; }
+    diff "$d/rust-$p.txt" "$d/blood-$p.txt" > "$d/diff" || { no "$p: different answers (< Rust, > Blood)" "$d/diff"; return; }
+  done
+  echo "ok   $n"
+}
+export -f one package several
 (cd "$here" && ls "${CASES:-tests/cases}") | sed '/\.stdin$/d; s/\.rs$//' | { grep -E "${1:-.}" || true; } > "$tmp/names"
 [ -s "$tmp/names" ] || { echo "tests/run: no case matches ${1:-.}" >&2; exit 2; }
 # What a case leaves, some hundred megabytes, goes as soon as it is judged.
