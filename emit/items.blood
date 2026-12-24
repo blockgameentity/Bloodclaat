@@ -876,11 +876,22 @@ priv fn World.shows_fields(w: World, i: u64, mut seen: Set<u64>) -> bool {
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     if !d.derives.contains("std::Debug") || w.headers.contains(d.path) { return false }
     if !seen.insert(i) { return true }
+    if w.views_field(i) { return false }
     for v in d.variants { for f in v.fields { if !w.shows(f.ty, mut seen) { return false } } }
     true
 }
 
+/// Whether struct or enum `i` keeps a view in a field, over which Blood derives nothing.
+priv fn World.views_field(w: World, i: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let c = Cx.new(d.module, d.name)
+    for v in d.variants { for f in v.fields { if f.ty.kind == .Ref && w.ty(mut c, f.ty).starts_with("view ") { return true } } }
+    false
+}
+
 priv fn World.shows(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> bool {
+    // An associated type no parameter stands for is written as what shows nothing.
+    if t.peel().kind == .Param && projects(t.peel()) { return false }
     if t.peel().kind == .Slice || t.peel().is_std("VecDeque") || t.peel().is_std("SharedAtomic") || t.peel().is_std("ArcAtomic") || atomic_of(t.peel()).len() > 0 || t.peel().name is "std::slice::Iter" | "std::slice::IterMut" { return false }
     // An array shows as a field, not as what a generic type holds.
     for a in t.peel().args { if t.peel().kind == .Adt && a.peel().kind == .Array || !w.shows(a, mut seen) { return false } }
@@ -900,6 +911,15 @@ priv fn World.default_by_hand(w: World, t: bloodclaat.thir.Ty, depth: u64) -> bo
     for n in w.trait_fns.lookup(t.name) ?? [] { if w.krate.fns[n].of_trait == "std::Default" { return true } }
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     !d.is_enum && d.derives.contains("std::Default") && (d.variants[0].fields.any { f => w.holds_handle(f.ty, mut Set.new()) || w.default_by_hand(f.ty, depth + 1) })
+}
+
+/// Whether `t` is a generic struct of the program with a derived `Default` that neither `@derive`
+/// nor this translator writes.
+priv fn World.lacks_default(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE { return false }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    !d.is_enum && d.generics.len() > 0 && d.derives.contains("std::Default") && (d.variants[0].fields.any { f => f.ty.kind == .Array }) && !w.empty_fields(i, d.variants[0])
 }
 
 priv fn World.field_by_hand(w: World, i: u64, trait_name: str, method: str) -> bool {
@@ -944,9 +964,11 @@ priv fn World.type_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) 
     let hash_by_hand = d.derives.contains("std::Hash") && w.field_by_hand(i, "std::Hash", "hash")
     let ord_by_hand = d.derives.contains("std::PartialOrd") && w.field_by_hand(i, "std::Ord", "cmp")
     if (eq_by_hand || hash_by_hand) && (d.is_enum || d.generics.len() > 0) || ord_by_hand { let _ = c.problem("derive over a generic impl written by hand") }
+    let viewed = w.views_field(i)
+    if viewed && d.is_enum && d.derives.contains("std::PartialEq") { let _ = c.problem("derived PartialEq of an enum that keeps a view") }
     let cut = !d.is_enum && w.has_cut(i)
     if cut && (d.derives.contains("std::PartialEq") || d.derives.contains("std::Hash") || d.derives.contains("std::Default")) { let _ = c.problem("a derive over a circle of statics") }
-    for (rust, blood) in [("std::PartialEq", "Eq"), ("std::PartialOrd", "Ord"), ("std::Hash", "Hash")] { if !shared && !(if blood == "Eq" { compared } else { counted }) && d.derives.contains(rust) && !(blood == "Ord" && (ord_by_hand || w.has_method(i, "std::Ord", "cmp"))) && !(blood == "Eq" && eq_by_hand) && !(blood == "Hash" && hash_by_hand) { derives.push(blood.clone()) } }
+    for (rust, blood) in [("std::PartialEq", "Eq"), ("std::PartialOrd", "Ord"), ("std::Hash", "Hash")] { if !shared && !(if blood == "Eq" { compared } else { counted }) && d.derives.contains(rust) && !(blood == "Ord" && (ord_by_hand || w.has_method(i, "std::Ord", "cmp"))) && !(blood == "Eq" && (eq_by_hand || viewed)) && !(blood == "Hash" && hash_by_hand) { derives.push(blood.clone()) } }
     let headed = w.headers.contains(d.path)
     if !shared && !counted && !headed && w.shows_fields(i, mut Set.new()) { derives.push("Show") }
     // Blood has no `Default` for an array, so such an impl is written out.
@@ -960,7 +982,9 @@ priv fn World.type_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) 
         if !written {
             let inner_atomics = false
             for f in d.variants[0].fields { inner_atomics = inner_atomics || f.ty.is_std("SharedAtomic") || f.ty.is_std("ArcAtomic") || w.holds_atomics(f.ty, mut Set.new()) }
-            if !counted && !inner_atomics { derives.push("Default") }
+            // A generic struct whose `Default` would have to be written out has none.
+            let without = d.variants[0].fields.any({ f => w.lacks_default(f.ty) })
+            if !counted && !inner_atomics && !without { derives.push("Default") }
             // A default makes new atomics, which takes `rt.Mem`: a function of its own can ask for it.
             // A field whose struct keeps plain atomics has no `default` to call.
             let plain = d.variants[0].fields.any({ f => w.keeps_plain_atomics(f.ty) })
@@ -1037,7 +1061,9 @@ priv fn World.type_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) 
         out.effects.insert(key, c.effect.clone())
         }
     }
-    if !d.is_enum && d.generics.len() == 0 && !shared {
+    // Where a view is kept, `Eq` is written out, of a generic struct too.
+    let viewed_eq = viewed && !compared && d.derives.contains("std::PartialEq") && !eq_by_hand
+    if !d.is_enum && (d.generics.len() == 0 || viewed_eq) && !shared {
         let equal: Vec<str> = []
         let hashed = "    let h = 0u64\n"
         for n in 0..d.variants[0].fields.len() {
@@ -1047,7 +1073,8 @@ priv fn World.type_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) 
             // A field with nothing in it, as padding is, has no `hash` to call.
             if w.ty(mut c, d.variants[0].fields[n].ty) != "()" { hashed.push("    let h = std.Hash.hash((h, this.$name.hash()))\n") }
         }
-        if eq_by_hand { text.push("\nimpl std.Eq for ${d.name} {\nfn eq(this: ${d.name}, other: ${d.name}) -> bool {\n    ${std.text.join(equal, " && ")}\n}\n}\n") }
+        let bounded = if d.generics.len() == 0 { "" } else { "<${std.text.join((d.generics.map { g => "${ident(g.name)}: std.Clone + std.Eq" }), ", ")}>" }
+        if eq_by_hand || viewed_eq { text.push("\nimpl$bounded std.Eq for ${d.name}$generics {\nfn eq(this: ${d.name}$generics, other: ${d.name}$generics) -> bool {\n    ${std.text.join(equal, " && ")}\n}\n}\n") }
         if hash_by_hand { text.push("\nimpl std.Hash for ${d.name} {\nfn hash(this: ${d.name}) -> u64 {\n$hashed    h\n}\n}\n") }
     }
     if d.derives.contains("std::Debug") {
