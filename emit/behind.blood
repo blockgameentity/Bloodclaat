@@ -175,6 +175,74 @@ pub fn World.used_at_once(w: World, b: bloodclaat.thir.Body, id: u64, mut once: 
     calls.len() > 0
 }
 
+/// The expression that the reference `e` borrows again, through blocks and coercions.
+priv fn reborrowed(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = under(b, e)
+    match b.exprs[at].kind {
+        .Borrow { of, .. } | .Deref { of } | .Coerce { of, .. } => reborrowed(b, of),
+        _ => at,
+    }
+}
+
+/// Whether `n` is inside a loop.
+priv fn looped(b: bloodclaat.thir.Body, above: Map<u64, u64>, n: u64) -> bool {
+    let u = n
+    while above.get_cloned(u) is .Some(p) {
+        if b.exprs[p].kind is .Loop { .. } { return true }
+        u = p
+    }
+    false
+}
+
+/// A list whose address is taken and that is then forgotten, or leaked and used for its address
+/// alone: what is at the address is never freed and nothing reads the list again, so it is a copy
+/// in C memory that stays (`lasting` in `allowed`). `Box::leak` of one answers it unchanged.
+pub fn World.left_for_good(w: World, b: bloodclaat.thir.Body, id: u64, init: u64, mut allowed: Set<str>) -> bool {
+    let above = bloodclaat.emit.expr_parents(b)
+    let leak = reborrowed(b, init)
+    let leaked = b.exprs[leak].kind is .Call { path, args, .. } && args.len() == 1 && short(path) == "alloc::boxed::leak"
+    let taken: Vec<u64> = []
+    let covered: Set<u64> = Set.new()
+    for n in 0..b.exprs.len() {
+        let list = list_taken(b, n) ?? continue
+        if root(b, list) is .Some(of) && of == id { taken.push(n) }
+        // In a loop the list could grow after its address was taken in an earlier round.
+        if root(b, list) is .Some(of) && of == id && looped(b, above, n) { return false }
+    }
+    if taken.len() == 0 { return false }
+    let forgotten = false
+    for e in 0..b.exprs.len() {
+        let .Var { id: v } = b.exprs[e].kind else { continue }
+        if v != id { continue }
+        let u = e
+        let found = false
+        loop {
+            if taken.contains(u) {
+                found = true
+                break
+            }
+            let .Some(p) = above.get_cloned(u) else { break }
+            if b.exprs[p].kind is .Call { path, .. } && short(path) == "core::mem::forget" {
+                forgotten = true
+                found = true
+                break
+            }
+            if !(b.exprs[p].kind is .Wrap { .. } | .Borrow { .. } | .Deref { .. } | .Coerce { .. } | .Call { .. }) { break }
+            u = p
+        }
+        if found { continue }
+        // What fills the list comes before its address is taken.
+        if leaked { return false }
+        let at = b.exprs[e].loc.clone()
+        if !(taken.all { n => at.line < b.exprs[n].loc.line }) { return false }
+    }
+    if !leaked && !forgotten { return false }
+    let _ = allowed.insert("${b.path} $id")
+    let _ = allowed.insert("lasting ${b.path} $id")
+    if leaked { let _ = allowed.insert("leak ${b.path} $leak") }
+    true
+}
+
 /// Whether list `id` has its address put in a field of a C struct of this function, and stays as
 /// long as that is used: it is neither grown nor handed away but as what the function answers, and
 /// the struct is only read, written and lent to calls. Blood frees a list after the last use it
