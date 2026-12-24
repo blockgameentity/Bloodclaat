@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Run a crate's own `#[test]` functions in Rust and as translated Blood, and compare.
+#
+#     tools/crate-tests MANIFEST_DIR
+#
+# The crate is a library of a Cargo workspace whose lock file is current; its tree is only read. A
+# copy of the workspace has the library made into a program that runs the one test it is named, so
+# that each runs in a process of its own in both languages. A test gives the same in both when it
+# passes in both or fails in both. The tests in `src` are run; those in `tests/` and ignored ones are
+# not. CHECK_BLOOD names the compiler the translated package is built with.
+# The last line is `CRATE: N of M tests give in Blood what they give in Rust`. Exit code: 0 all do,
+# 3 some do not, 1 nothing could be compared. KEEP=DIR leaves the copy, the package and logs in DIR.
+set -euo pipefail
+[ $# = 1 ] || { echo "usage: tools/crate-tests MANIFEST_DIR" >&2; exit 2; }
+here=$(cd "$(dirname "$0")/.." && pwd)
+crate=$(cd "$1" && pwd)
+root=$(dirname "$(cd "$crate" && cargo locate-project --workspace --message-format plain)")
+name=$(cd "$crate" && cargo read-manifest | sed -n 's/^{"name":"\([^"]*\)".*/\1/p')
+if [ -n "${KEEP:-}" ]; then mkdir -p "$KEEP"; tmp=$(cd "$KEEP" && pwd); rm -rf "$tmp/ws" "$tmp/out"; else tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT; fi
+mkdir "$tmp/ws"
+(cd "$root" && tar -cf - --exclude=./target --exclude=.git .) | (cd "$tmp/ws" && tar -xf -)
+copy=$tmp/ws${crate#"$root"}
+cd "$copy"
+[ -f src/lib.rs ] || { echo "crate-tests: $name has no src/lib.rs" >&2; exit 1; }
+
+# A program has no dev-dependencies, so they become dependencies.
+awk '
+  /^\[/ { dev = ($0 == "[dev-dependencies]") }
+  dev { if ($0 !~ /^\[/) more = more $0 "\n"; next }
+  { text = text $0 "\n" }
+  END {
+    if (more != "") {
+      if (!sub(/\n\[dependencies\]\n/, "\n[dependencies]\n" more, text)) text = text "[dependencies]\n" more
+    }
+    printf "%s", text
+  }' Cargo.toml > "$tmp/Cargo.toml"
+cp "$tmp/Cargo.toml" Cargo.toml
+
+# Every test and the modules on the way to it are made visible to the crate, and listed. The nesting
+# of modules is read from the indentation, as rustfmt leaves it.
+find src -depth -name "*tests.rs" -execdir sh -c 'mv "$1" "${1%tests.rs}checks.rs"' sh {} \;
+find src -depth -type d -name "*tests" -execdir sh -c 'mv "$1" "${1%tests}checks"' sh {} \;
+: > "$tmp/tests"
+for file in $(find src -name '*.rs' | sort); do
+  path=${file#src/}; path=${path%.rs}; path=${path%/mod}
+  [ "$path" = lib ] && path=
+  awk -v path="${path//\//::}" -v list="$tmp/tests" '
+    BEGIN { depth = 0 }
+    { indent = match($0, /[^ ]/) - 1 }
+    /^ *#\[cfg\(test\)\] *$/ { next }
+    /^ *#\[test\] *$/ { test = 1; next }
+    test && /^ *#\[ignore/ { ignored = 1; next }
+    # Blood leaves files called `tests` or `*_tests` out of a build, so no module keeps such a name.
+    /mod [a-z0-9_]*tests *[;{]/ { sub(/tests/, "checks") }
+    /^ *(pub(\([a-z]+\))? )?mod [A-Za-z0-9_]+ *\{ *$/ {
+      match($0, /mod [A-Za-z0-9_]+/); depth++; at[depth] = indent; mod[depth] = substr($0, RSTART + 4, RLENGTH - 4)
+    }
+    /^ *mod [A-Za-z0-9_]+ *[;{]/ { sub(/mod /, "pub(crate) mod ") }
+    depth > 0 && /^ *\} *$/ && indent == at[depth] { depth-- }
+    test && /fn [A-Za-z0-9_]+/ {
+      match($0, /fn [A-Za-z0-9_]+/); fn = substr($0, RSTART + 3, RLENGTH - 3)
+      full = path
+      for (i = 1; i <= depth; i++) full = (full == "" ? "" : full "::") mod[i]
+      full = (full == "" ? "" : full "::") fn
+      if (!ignored) print full, (/->/ ? "result" : "unit") >> list
+      sub(/(pub(\([a-z]+\))? )?fn /, "pub(crate) fn ")
+      test = 0; ignored = 0
+    }
+    { print }
+  ' "$file" > "$tmp/file"
+  cp "$tmp/file" "$file"
+done
+count=$(wc -l < "$tmp/tests")
+[ "$count" -gt 0 ] || { echo "$name: 0 of 0 tests give in Blood what they give in Rust"; exit 0; }
+
+{
+  printf '\nfn main() {\n    match std::env::var("CRATE_TEST").unwrap_or_default().as_str() {\n'
+  while read -r test kind; do
+    if [ "$kind" = result ]; then printf '        "%s" => crate::%s().unwrap(),\n' "$test" "$test"
+    else printf '        "%s" => crate::%s(),\n' "$test" "$test"; fi
+  done < "$tmp/tests"
+  printf '        _ => std::process::exit(2),\n    }\n}\n'
+} >> src/lib.rs
+mv src/lib.rs src/main.rs
+
+export CARGO_TARGET_DIR=$tmp/target
+cargo build -q --release --locked -p "$name" --bins --config 'build.rustflags=["--cap-lints=allow"]' >"$tmp/log" 2>&1 ||
+  { cat "$tmp/log" >&2; echo "crate-tests: the tests of $name do not build in Rust" >&2; exit 1; }
+rust=$(find "$tmp/target/release" -maxdepth 1 -type f -executable | head -1)
+
+rc=0; CARGO_TARGET_DIR=$tmp/dumped "$here/tools/translate" "$copy" "$tmp/out" >"$tmp/log" 2>&1 || rc=$?
+case $rc in 0|3) ;; *) cat "$tmp/log" >&2; echo "crate-tests: $name does not translate" >&2; exit 1;; esac
+(cd "$tmp/out" && "${CHECK_BLOOD:-blood}" build --dev -o "$tmp/blood" >"$tmp/log" 2>&1) || {
+  grep -A8 '^\[' "$tmp/log" | head -30 >&2
+  echo "$name: the translated tests do not build, 0 of $count tests give in Blood what they give in Rust"; exit 3; }
+
+same=0
+while read -r test _; do
+  r=0; CRATE_TEST=$test timeout 300 "$rust" >/dev/null 2>&1 </dev/null || r=$?
+  b=0; CRATE_TEST=$test timeout 300 "$tmp/blood" >/dev/null 2>"$tmp/err" </dev/null || b=$?
+  if { [ $r = 0 ] && [ $b = 0 ]; } || { [ $r != 0 ] && [ $b != 0 ]; }; then
+    echo "ok   $test"; same=$((same + 1))
+  else
+    echo "FAIL $test: Rust leaves with $r, Blood with $b: $(grep -v '^ *#\|^backtrace' "$tmp/err" | head -1)"
+  fi
+done < "$tmp/tests"
+echo "$name: $same of $count tests give in Blood what they give in Rust"
+[ $same = "$count" ] || exit 3
