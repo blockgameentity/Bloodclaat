@@ -2,10 +2,16 @@
 // neither is a gap.
 
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 struct Node<T> {
     value: T,
     next: Option<NonNull<Node<T>>>,
+}
+
+struct Shared<T> {
+    value: T,
+    next: AtomicPtr<Shared<T>>,
 }
 
 struct Step<T> {
@@ -24,6 +30,8 @@ fn double(s: &Step<u32>) -> u32 {
 fn main() {
     let n = Node { value: 7u32, next: None };
     println!("{} {}", n.value, is_last(&n));
+    let shared = Shared { value: 9u32, next: AtomicPtr::new(std::ptr::null_mut()) };
+    println!("{} {}", shared.value, shared.next.load(Ordering::Relaxed).is_null());
     let s = Step { value: 21u32, by: double };
     println!("{}", (s.by)(&s));
 }
