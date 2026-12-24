@@ -23,6 +23,9 @@ pub struct Lending {
     pub k: u64
     /// The body the call is in.
     pub caller: str
+    /// The argument in that body.
+    pub value: u64
+    /// Empty until [`Program.place_lent`] has looked: most are of parameters nothing asks about.
     pub lies: Lies
 }
 
@@ -74,7 +77,7 @@ pub fn World.lend_uses(w: World, named: Map<str, u64>) -> LendUses {
                 let i = w.type_def(of)
                 for f in fields {
                     if !w.krate.types[i].is_enum && f.field < w.krate.types[i].variants[0].fields.len() && is_span(w.krate.types[i].variants[0].fields[f.field].ty) {
-                        uses.sites.push(Lending { of: SPANS + i, k: f.field, caller: path.clone(), lies: w.lies(named, b, f.value) })
+                        uses.sites.push(Lending { of: SPANS + i, k: f.field, caller: path.clone(), value: f.value, lies: .Not("") })
                     }
                 }
             }
@@ -84,7 +87,7 @@ pub fn World.lend_uses(w: World, named: Map<str, u64>) -> LendUses {
                 let lent: view bloodclaat.thir.Ty = b.exprs[args[k]].ty
                 if !(lent.kind is .Ref | .RefMut) || lent.args.len() == 0 { continue }
                 if !(lent.args[0].kind is .Slice | .Array | .Adt) { continue }
-                uses.sites.push(Lending { of: i, k, caller: path.clone(), lies: w.lies(named, b, args[k]) })
+                uses.sites.push(Lending { of: i, k, caller: path.clone(), value: args[k], lies: .Not("") })
             }
         }
     }
@@ -182,6 +185,65 @@ priv fn is_list(t: view bloodclaat.thir.Ty) -> bool { t.kind is .Slice | .Array 
 
 /// Follows each wanted parameter to the locals that in the end hold what is lent to it. Where
 /// every way there is one Blood keeps, those locals are kept and the parameter is lent as it lies.
+/// Says where each argument lies that `settle_lent` comes to: what is lent to a parameter of
+/// `wanted`, and to those it is passed on from. A body is read once a round, on any thread.
+pub fn Program.place_lent(p: Program, wanted: Vec<(u64, u64)>, mut uses: Vec<LendUses>, opens: Vec<Open>, named: Map<str, u64>) needs { std.tasks.Tasks } {
+    let at: Map<str, Vec<(u64, u64)>> = Map.new()
+    for c in 0..uses.len() {
+        for n in 0..uses[c].sites.len() {
+            let key = "${uses[c].sites[n].of} ${uses[c].sites[n].k}"
+            let all = at.lookup(key) ?? []
+            all.push((c, n))
+            at.insert(key, all)
+        }
+    }
+    let asked: Set<str> = Set.new()
+    let front = wanted.clone()
+    while front.len() > 0 {
+        // The sites in one body are one job: its crate, and the sites by their place in it.
+        let job_at: Map<str, u64> = Map.new()
+        let crate_of: Vec<u64> = []
+        let jobs: Vec<Vec<u64>> = []
+        for (i, k) in front {
+            let key = "$i $k"
+            if !asked.insert(key.clone()) { continue }
+            for (c, n) in at.lookup(key) ?? [] {
+                let body = "$c ${uses[c].sites[n].caller}"
+                if !job_at.contains(body) {
+                    job_at.insert(body.clone(), jobs.len())
+                    crate_of.push(c)
+                    jobs.push([])
+                }
+                let j = job_at.lookup(body) ?? continue
+                jobs[j].push(n)
+            }
+        }
+        let numbers: Vec<u64> = []
+        for j in 0..jobs.len() { numbers.push(j) }
+        let answered = std.tasks.par_map_dynamic(numbers, 1) { j => {
+            let c = crate_of[j]
+            let w = p.world(opens[c])
+            let b = w.read_body(uses[c].sites[jobs[j][0]].caller)
+            let out: Vec<Lies> = []
+            for n in jobs[j] { out.push(w.lies(named, b, uses[c].sites[n].value)) }
+            out
+        } }
+        let next: Vec<(u64, u64)> = []
+        let j = 0u64
+        for found in move answered {
+            let c = crate_of[j]
+            let m = 0u64
+            for lies in move found {
+                if lies is .Passed(from, their) { next.push((from, their)) }
+                uses[c].sites[jobs[j][m]].lies = lies
+                m += 1
+            }
+            j += 1
+        }
+        front = next
+    }
+}
+
 pub fn Program.settle_lent(mut p: Program, wanted: Vec<(u64, u64)>, uses: Vec<LendUses>) {
     if wanted.len() == 0 { return }
     let at: Map<str, u64> = Map.new()
