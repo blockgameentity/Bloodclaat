@@ -242,6 +242,8 @@ Chains over `as_mut` that a pattern opens are first made the nested patterns the
 them in an `if let` without `else`, `.filter(f)`, and in a `let else` `.and_then(Option::as_mut)` or
 `.and_then` of a closure that captures nothing. A `&mut` taken apart into parts is taken apart where
 it lies, never a copy of it: where there is no such place, a gap.
+A `let` that reaches on past `get_or_insert_with` or its kin (`x.get_or_insert_default().entry(k).or_default()`)
+is read as two: what is filled gets a name of its own, held as such a `let` holds it.
 A `&mut` local that is only ever read through is a shared borrow by another name, and is translated as one. Pointing a `&mut` local again at the place it already names does nothing.
 
 A function whose body only looks an element up in a list or map of its `&mut` first argument and hands
