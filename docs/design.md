@@ -767,21 +767,24 @@ those values, or a kept crate goes stale without anyone seeing it.
 
 ## The span pool (`sharded_slab`)
 
-Decided, not built yet. `sharded_slab` is **mapped, not translated**, as `arc_swap` is: it is a lock-free
-allocator on raw pointers, and `tracing_subscriber`'s `Registry` keeps its spans in one.
+`sharded_slab` is **mapped, not translated**, as `arc_swap` is: it is a lock-free allocator on raw pointers, and
+`tracing_subscriber`'s `Registry` keeps its spans in one.
 
-- `Pool<T>` is a slot of its own, as a `Mutex` is, holding a slab of the runtime: the entries, a generation for
-  each, how many guards each has, which are waiting to be cleared, and the free ones. Every holder of the handle
-  sees one pool. `Slab<T>` follows the same way if something reaches it.
-- What `Registry` uses: `new`, `create_with` (`T::default()`, or a freed value as `Clear` left it, then the
+- `Pool<T>` is a slot of its own, as a `Mutex` is, holding a pool of the runtime (`runtime/span_pool.blood`): the
+  entries, a generation for each, how many guards each has, which are waiting to be cleared, and the free ones.
+  Every holder of the handle sees one pool.
+- Translated: `new`, `default`, `create_with` (`T::default()`, or a freed value as `Clear` left it, then the
   closure, outside the lock), `get`, `clear`, and the guard's `key` and deref. The type parameter for the
-  configuration is dropped.
+  configuration is dropped. The program's `impl Clear` is written as a plain function.
 - A key holds the index and its generation, so a key used again does not answer for the old value.
 - A guard (`Ref`) has drop work. `clear` with guards held only marks the entry: `get` then answers `None`, and the
   last guard to end runs `Clear::clear`, outside the lock, since clearing a span closes its parent in the same pool.
-  The case for it closes a span while a guard is held.
 - A guard reads a copy of the value. That is only right where all that changes through a shared reference is shared
-  by copies (atomics of a struct's fields, locks); anything else in the value is a gap.
+  by copies: an atomic field of a struct that a pool holds is made such a cell, and `get` of a value that holds a
+  `Cell` or an atomic otherwise is a gap.
+
+Not translated, so each is a gap: `Slab`, the other methods of `Pool`, a pool of values with drop work, and a pool
+of a type that is not a struct or an enum without type parameters.
 
 `Registry` also keeps its span stack in the `thread_local` crate's `ThreadLocal`, which is raw pointers as well and
 needs the same treatment: one value per instance and thread.

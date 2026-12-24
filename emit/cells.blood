@@ -82,6 +82,7 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
         let name = short(path)
         let ty = b.exprs[e].ty.clone()
         if args.len() == 0 {
+            if pool_op(name, bloodclaat.thir.Ty { kind: .Never }, ty) == "pool_new" { call(mut b, e, "pool_new", []) }
             if is_weak(ty) && name is "alloc::rcs::arc::new" | "alloc::rcs::rc::new" { call(mut b, e, "dangling", []) }
             if is_slot(ty) && name is "std::sync::once_lock::new" | "core::cell::once::new" { call(mut b, e, "vacant", []) }
             if is_slot(ty) && name is "std::sync::poison::condvar::new" | "parking_lot::condvar::new" { call(mut b, e, "cv_new", []) }
@@ -90,6 +91,11 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
             continue
         }
         let on = b.exprs[place_of(b, args[0])].ty.peel().to_owned()
+        let pooled = pool_op(name, on, ty)
+        if pooled.len() > 0 {
+            call(mut b, e, pooled, args.clone())
+            continue
+        }
         if on.is_std("ArcAtomic") {
             let op = if name == "core::clone::Clone::clone" { "atom_copy" } else if is_deref(name) { "atom_deref" } else if name.starts_with("alloc::rcs::arc::") || name.starts_with("alloc::rcs::rc::") { "atom_no" } else { "" }
             if op.len() > 0 {
@@ -339,7 +345,7 @@ pub fn World.cell_op(w: World, mut c: Cx, value: bloodclaat.thir.Ty, op: str) ->
     let text = w.cell_name(mut c, value)
     c.uses.insert("cell:$text")
     // Reading copies the value, which Blood does not do to one that changes in place.
-    if op is "read" | "lend" | "unread" | "try_lock_read" | "peek" | "claim" | "fill" && w.holds_interior(value, mut Set.new()) { return c.problem("reading a shared cell that holds a Cell or an atomic").s }
+    if op is "pool_get" | "read" | "lend" | "unread" | "try_lock_read" | "peek" | "claim" | "fill" && w.holds_interior(value, mut Set.new()) { return c.problem("reading a shared cell that holds a Cell or an atomic").s }
     // Only what is asked for here is written.
     c.uses.insert("op:$text:$op")
     "$service.${symbol(text)}_$op"
@@ -358,6 +364,7 @@ pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op
         let v = w.expr(b, mut c, args[0], true).flat()
         return atom("{\nlet $made = $v\n${w.retains(mut c, b.exprs[e].ty.clone(), made)}$made\n}")
     }
+    if op.starts_with("pool_") { return w.call_pool(b, mut c, e, op, args) }
     if op == "bulk_clone" {return c.problem("copying several shared handles at once") }
     if op == "atom_new" {
         let made = w.value(b, mut c, args[0], true).flat()
@@ -557,7 +564,8 @@ pub fn World.cell_service(w: World, uses: Set<str>) -> str {
             // A value to move in goes into an `Option`, which the closure may take from.
             let given = ""
             let passed = args.clone()
-            for (name, held_as) in [("v", t.clone()), ("g", "$rt.Lease<$t>")] {
+            let inner: str = if t.contains("<") { t[(t.find("<") ?? 0) + 1..t.len() - 1].clone() } else { "" }
+            for (name, held_as) in [("v", t.clone()), ("g", "$rt.Lease<$t>"), ("x", inner)] {
                 if !head.contains("move $name: ") { continue }
                 given = "let given: Option<$held_as> = .Some($name)\n"
                 passed = bloodclaat.layout.swap(passed, "move $name", "mut given")
@@ -577,6 +585,8 @@ priv fn slab_ops(rt: str, t: str) -> Vec<(str, str, str, str)> {
     let lease = "$rt.Lease<$t>"
     let handle = "$rt.Handle"
     let weak = "$rt.WeakHandle"
+    // What a pool holds.
+    let held: str = if t.contains("<") { t[(t.find("<") ?? 0) + 1..t.len() - 1].clone() } else { "" }
     [
         ("put", "move v: $t", handle.clone(), "move v"),
         ("take", "h: $handle", lease.clone(), "h"),
@@ -608,6 +618,12 @@ priv fn slab_ops(rt: str, t: str) -> Vec<(str, str, str, str)> {
         ("try_unwrap", "move h: $handle", "Result<$rt.Owned<$t>, $handle>", "move h"),
         ("replace", "h: $handle, move v: $t", t.clone(), "h, move v"),
         ("into_inner", "move h: $handle", "Option<$rt.Owned<$t>>", "move h"),
+        ("pool_vacant", "h: $handle", "$rt.PoolVacant<$held>", "h"),
+        ("pool_fill", "h: $handle, at: u64, move x: $held", "u64", "h, at, move x"),
+        ("pool_get", "h: $handle, key: u64", "Option<$rt.PoolRef<$held>>", "h, key"),
+        ("pool_release", "h: $handle, key: u64", "Option<$held>", "h, key"),
+        ("pool_mark", "h: $handle, key: u64", "$rt.PoolCleared<$held>", "h, key"),
+        ("pool_vacate", "h: $handle, key: u64, move x: $held", "()", "h, key, move x"),
     ]
 }
 
