@@ -560,3 +560,126 @@ priv fn passed(b: bloodclaat.thir.Body, e: u64) -> u64 {
     let at = strip(b, e)
     if b.exprs[at].kind is .Borrow { of, .. } && b.exprs[strip(b, of)].kind is .Deref { of: x } { strip(b, x) } else { at }
 }
+
+/// Chains over `x.as_mut()` where a pattern opens what they answer, made the nested patterns they
+/// mean, each of which `open_as_mut` reads: a tuple of them, `.filter(f)` and `.and_then(f)`.
+pub fn World.open_option_chains(w: World, mut b: bloodclaat.thir.Body) {
+    let whole = b.exprs.len()
+    for e in 0..whole {
+        let .If { cond, yes, no } = b.exprs[e].kind.clone() else { continue }
+        let .Is { value, pat } = b.exprs[strip(b, cond)].kind.clone() else { continue }
+        if !open_tuple(mut b, e, value, pat.clone(), yes, no) { open_filtered(mut b, e, strip(b, cond), value, pat, yes, no) }
+    }
+    for k in 0..b.blocks.len() { w.open_and_then(mut b, k) }
+    // The body's value stays the last expression.
+    if b.exprs.len() > whole {
+        let value = b.exprs[whole - 1].clone()
+        b.exprs.push(value)
+    }
+}
+
+/// `if let (Some(p), Some(n)) = (a.as_mut(), b.as_ref())` without an `else`: one `if let` in another.
+/// Neither call does anything, so it may wait for the pattern before it.
+priv fn open_tuple(mut b: bloodclaat.thir.Body, e: u64, value: u64, pat: bloodclaat.thir.Pat, yes: u64, no: u64) -> bool {
+    if no != bloodclaat.thir.NONE { return false }
+    let .Tuple { items } = b.exprs[strip(b, value)].kind.clone() else { return false }
+    let .Leaf { subs, fields } = pat.kind.clone() else { return false }
+    if subs.len() != items.len() || !(items.any { i => opened(b, i) is .Some(_) }) { return false }
+    for i in 0..items.len() {
+        let asked = b.exprs[strip(b, items[i])].kind is .Call { path, .. } && short(path) is "core::option::as_mut" | "core::option::as_ref"
+        if fields[i] != i || !(asked || inert(b, items[i])) { return false }
+    }
+    let inner = yes
+    let k = items.len()
+    while k > 1 {
+        k -= 1
+        let asked = push_node(mut b, value, .Is { value: items[k], pat: subs[k].clone() }, bloodclaat.thir.Ty { kind: .Prim, name: "bool" })
+        inner = push_node(mut b, e, .If { cond: asked, yes: inner, no: bloodclaat.thir.NONE }, b.exprs[e].ty.clone())
+        // It stands where the statements it holds do: the tuple above is no mention within them.
+        b.exprs[inner].loc = b.exprs[yes].loc.clone()
+    }
+    let asked = push_node(mut b, value, .Is { value: items[0], pat: subs[0].clone() }, bloodclaat.thir.Ty { kind: .Prim, name: "bool" })
+    b.exprs[e].kind = .If { cond: asked, yes: inner, no: bloodclaat.thir.NONE }
+    true
+}
+
+/// `if let Some(p) = x.as_mut().filter(f) { .. } else { .. }`: whether `f` holds is asked of the
+/// value first, and `x` opened where it does.
+priv fn open_filtered(mut b: bloodclaat.thir.Body, e: u64, cond: u64, value: u64, pat: bloodclaat.thir.Pat, yes: u64, no: u64) {
+    let .Call { path, args, .. } = b.exprs[strip(b, value)].kind.clone() else { return }
+    if short(path) != "core::option::filter" || args.len() != 2 || b.exprs[strip(b, args[1])].kind is .Zst { .. } { return }
+    let of = opened(b, args[0]) ?? return
+    if !is_place(b, of) || !inert(b, of) { return }
+    let held: bloodclaat.thir.Ty = b.exprs[of].ty.peel().to_owned()
+    let found: bloodclaat.thir.Ty = b.exprs[args[0]].ty.clone()
+    if held.args.len() != 1 || found.args.len() != 1 { return }
+    let lent = push_node(mut b, of, .Borrow { unique: false, of: place_of(b, of) }, bloodclaat.thir.Ty { kind: .Ref, args: [held.clone()] })
+    let shared = bloodclaat.thir.Ty { kind: .Adt, name: found.name.clone(), args: [bloodclaat.thir.Ty { kind: .Ref, args: [held.args[0].clone()] }] }
+    let seen = push_node(mut b, of, .Call { path: "core::option::as_ref", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }, shared)
+    let holds = push_node(mut b, value, .Call { path: "core::option::is_some_and", targs: [], fun: bloodclaat.thir.NONE, args: [seen, args[1]] }, bloodclaat.thir.Ty { kind: .Prim, name: "bool" })
+    let asked = push_node(mut b, cond, .Is { value: args[0], pat: pat.clone() }, bloodclaat.thir.Ty { kind: .Prim, name: "bool" })
+    let unit: bloodclaat.thir.Ty = b.exprs[e].ty.clone()
+    if !unit.is_unit() { return }
+    let inner = push_node(mut b, e, .If { cond: asked, yes, no: bloodclaat.thir.NONE }, unit)
+    b.exprs[e].kind = .If { cond: holds, yes: inner, no }
+}
+
+/// `let Some(p) = x.as_mut().and_then(f) else { .. }`, where `f` is `Option::as_mut` or a closure
+/// that captures nothing: the `let else` of what `x` holds, then that of what `f` answers of it.
+priv fn World.open_and_then(w: World, mut b: bloodclaat.thir.Body, k: u64) {
+    let stmts: Vec<u64> = b.blocks[k].stmts.clone()
+    let out: Vec<u64> = []
+    let changed = false
+    for s in stmts {
+        let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { out.push(s); continue }
+        if otherwise == bloodclaat.thir.NONE || init == bloodclaat.thir.NONE { out.push(s); continue }
+        let .Call { path, args, .. } = b.exprs[strip(b, init)].kind.clone() else { out.push(s); continue }
+        if short(path) != "core::option::and_then" || args.len() != 2 || b.exprs[args[0]].ty.args.len() != 1 || b.exprs[args[0]].ty.args[0].kind != .RefMut { out.push(s); continue }
+        let .Variant { path: of, index, fields, .. } = pat.kind.clone() else { out.push(s); continue }
+        let held: bloodclaat.thir.Ty = b.exprs[args[0]].ty.args[0].clone()
+        let id = (11u64 << 44) + b.stmts.len()
+        let name = bloodclaat.thir.Pat { kind: .Bind { name: "held", id, by_ref: false, mutable: false, sub: [] }, ty: held.clone(), loc: pat.loc.clone() }
+        let var = push_node(mut b, args[0], .Var { id }, held)
+        let next = w.answered_of(mut b, strip(b, args[1]), var, b.exprs[init].ty.clone())
+        let .Some(second) = next else { out.push(s); continue }
+        let first = bloodclaat.thir.Pat { kind: .Variant { path: of.clone(), index, subs: [name], fields: fields.clone() }, ty: b.exprs[args[0]].ty.clone(), loc: pat.loc.clone() }
+        b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat: first, init: args[0], otherwise }, loc: b.stmts[s].loc.clone() })
+        out.push(b.stmts.len() - 1)
+        b.stmts[s].kind = .Let { pat, init: second, otherwise }
+        out.push(s)
+        changed = true
+    }
+    if changed { b.blocks[k].stmts = out }
+}
+
+/// What the function `f` answers when given `var`, written here.
+priv fn World.answered_of(w: World, mut b: bloodclaat.thir.Body, f: u64, var: u64, ty: bloodclaat.thir.Ty) -> Option<u64> {
+    match b.exprs[f].kind.clone() {
+        .Zst { path, .. } => {
+            if short(path) != "core::option::as_mut" { return .None }
+            .Some(push_node(mut b, f, .Call { path: path.clone(), targs: [], fun: bloodclaat.thir.NONE, args: [var] }, ty))
+        }
+        .Closure { path, upvars } => {
+            if upvars.len() > 0 || !w.has_body(path) { return .None }
+            let from: view bloodclaat.thir.Body = w.body(path)
+            if from.exprs.len() == 0 || from.params.len() == 0 || !(from.params[from.params.len() - 1].pat.kind is .Bind { sub, by_ref, .. } && sub.len() == 0 && !by_ref) { return .None }
+            let at = from.exprs.len() - 1
+            loop {
+                match from.exprs[at].kind {
+                    .Wrap { of } | .Coerce { of, .. } => at = of,
+                    .Block { id } => {
+                        if from.blocks[id].stmts.len() > 0 || from.blocks[id].tail == bloodclaat.thir.NONE { return .None }
+                        at = from.blocks[id].tail
+                    }
+                    _ => break,
+                }
+            }
+            // The closure's own value comes first among its parameters.
+            let given: Vec<u64> = []
+            for _ in 0..from.params.len() - 1 { given.push(var) }
+            given.push(var)
+            .Some(copied(mut b, f, from, at, given))
+        }
+        _ => .None,
+    }
+}

@@ -238,6 +238,10 @@ A copy that is stored back is allowed only where nothing in the rest of the bloc
 place it came from, other fields of the same value aside, and no `&mut` leaves it. A lock guard is
 released before the block's `defer`s run, so what is reached through one is put back by lines before
 each release instead.
+Chains over `as_mut` that a pattern opens are first made the nested patterns they mean: a tuple of
+them in an `if let` without `else`, `.filter(f)`, and in a `let else` `.and_then(Option::as_mut)` or
+`.and_then` of a closure that captures nothing. A `&mut` taken apart into parts is taken apart where
+it lies, never a copy of it: where there is no such place, a gap.
 A `&mut` local that is only ever read through is a shared borrow by another name, and is translated as one. Pointing a `&mut` local again at the place it already names does nothing.
 
 A function whose body only looks an element up in a list or map of its `&mut` first argument and hands
