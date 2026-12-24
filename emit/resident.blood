@@ -29,7 +29,8 @@ pub fn Program.find_resident(mut p: Program, o: Open) {
     }
     for name in found {
         if p.resident.contains(name) || p.rejected.contains(name) { continue }
-        match p.world(o).unfit(name, skipped) {
+        let w = p.world(o)
+        match if w.laid_out(name) { w.unfit(name, skipped) } else { w.unfit_handle(name, skipped) } {
             .Some(why) => p.rejected.insert(name.clone(), why),
             .None => { let _ = p.resident.insert(name.clone()) }
         }
@@ -105,7 +106,7 @@ priv fn World.unfit(w: World, name: str, skipped: Set<str>) -> Option<str> {
         let .Some(span) = w.dump.bodies.lookup(path) else { continue }
         if !w.dump.text[span.from..span.to].contains(last_name(d.path)) { continue }
         let b = w.read_body(path)
-        if w.misfit(b, d.path) is .Some((what, e)) {
+        if w.misfit(b, d.path, false) is .Some((what, e)) {
             let at = if e < b.exprs.len() { " at ${b.exprs[e].loc.file}:${b.exprs[e].loc.line}" } else { "" }
             return .Some("$what in $path$at")
         }
@@ -125,7 +126,7 @@ priv fn by_value(t: bloodclaat.thir.Ty, name: str) -> bool {
 }
 
 /// The first use in `b` of the struct `name` that its C address cannot stand for, and where.
-priv fn World.misfit(w: World, b: bloodclaat.thir.Body, name: str) -> Option<(str, u64)> {
+priv fn World.misfit(w: World, b: bloodclaat.thir.Body, name: str, handle: bool) -> Option<(str, u64)> {
     let _ = w
     // The uses that are of the place in memory, or of the making and ending of it.
     let allowed: Set<u64> = Set.new()
@@ -167,7 +168,7 @@ priv fn World.misfit(w: World, b: bloodclaat.thir.Body, name: str) -> Option<(st
         }
         if casts.contains(e) || b.exprs[e].kind is .Call { path, .. } && reads_nothing(path) || b.exprs[e].kind is .Zst { path, .. } && reads_nothing(path) { continue }
         for t in targs {
-            if by_value(t, name) || t.kind is .Ref | .RefMut | .Ptr && t.args.len() == 1 && t.args[0].kind == .Adt && t.args[0].name == name {
+            if by_value(t, name) || !handle && t.kind is .Ref | .RefMut | .Ptr && t.args.len() == 1 && t.args[0].kind == .Adt && t.args[0].name == name {
                 return .Some(("a generic function is given it", e))
             }
         }
@@ -231,9 +232,11 @@ pub fn World.lower_resident(w: World, mut b: bloodclaat.thir.Body) {
     if w.resident.len() == 0 { return }
     for e in 0..b.exprs.len() {
         if made_raw(b, e) is .Some((_, literal)) && w.resident.contains(b.exprs[literal].ty.name) {
-            b.exprs[e].kind = .Call { path: "resident::new", targs: [b.exprs[literal].ty.clone()], fun: bloodclaat.thir.NONE, args: [literal] }
+            let how = if w.laid_out(b.exprs[literal].ty.name) { "resident::new" } else { "handle::new" }
+            b.exprs[e].kind = .Call { path: how, targs: [b.exprs[literal].ty.clone()], fun: bloodclaat.thir.NONE, args: [literal] }
         } else if ended(b, e) is .Some(pointer) && b.exprs[pointer].ty.kind == .Ptr && w.resident.contains(b.exprs[pointer].ty.args[0].name) {
-            b.exprs[e].kind = .Call { path: "resident::free", targs: [b.exprs[pointer].ty.args[0].clone()], fun: bloodclaat.thir.NONE, args: [pointer] }
+            let how = if w.laid_out(b.exprs[pointer].ty.args[0].name) { "resident::free" } else { "handle::free" }
+            b.exprs[e].kind = .Call { path: how, targs: [b.exprs[pointer].ty.args[0].clone()], fun: bloodclaat.thir.NONE, args: [pointer] }
         }
     }
     for e in 0..b.exprs.len() {
@@ -247,6 +250,7 @@ pub fn World.lower_resident(w: World, mut b: bloodclaat.thir.Body) {
         as_address(mut b.params[i].ty, w.resident)
         w.address_pat(mut b.params[i].pat)
     }
+    w.read_handles(mut b)
     for i in 0..b.arms.len() { w.address_pat(mut b.arms[i].pat) }
     for i in 0..b.stmts.len() {
         if b.stmts[i].kind.clone() is .Let { pat, init, otherwise } {
@@ -254,6 +258,17 @@ pub fn World.lower_resident(w: World, mut b: bloodclaat.thir.Body) {
             w.address_pat(mut held)
             b.stmts[i].kind = .Let { pat: held, init, otherwise }
         }
+    }
+}
+
+/// `(*p).field` of a handle struct: a field of a copy of what the slot holds.
+priv fn World.read_handles(w: World, mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        let .Field { of, variant, index } = b.exprs[e].kind.clone() else { continue }
+        let at = strip(b, of)
+        let .Deref { of: pointer } = b.exprs[at].kind else { continue }
+        if !w.kept_at_address(b.exprs[pointer].ty) || w.laid_out(b.exprs[pointer].ty.args[0].name) { continue }
+        b.exprs[at].kind = .Call { path: "handle::get", targs: [b.exprs[at].ty.clone()], fun: bloodclaat.thir.NONE, args: [pointer] }
     }
 }
 
@@ -320,4 +335,94 @@ pub fn World.resident_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: s
     pre.push("let $made = ${c.rt(w, "Ptr")} { addr: ${w.krate.name}.rt.Mem.alloc($size, $align) }\n$writes")
     c.need("std.Unsafe")
     Out { pre, s: made, p: ATOM }
+}
+
+/// Whether the struct at `name` has a layout C can depend on; one that has none is held behind a
+/// handle when its pointer is made, and one that has is kept at its C address.
+pub fn World.laid_out(w: World, name: str) -> bool {
+    let i = w.type_def(name)
+    i != bloodclaat.thir.NONE && w.krate.types[i].repr.kind is "c" | "transparent"
+}
+
+/// Why the struct at `name`, which has no C layout, cannot be held in a slot with the address of
+/// a cell naming it as its pointer, or nothing.
+priv fn World.unfit_handle(w: World, name: str, skipped: Set<str>) -> Option<str> {
+    let i = w.type_def(name)
+    if i == bloodclaat.thir.NONE { return .Some("it is not of this program") }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || d.generics.len() > 0 { return .Some("it is an enum or has parameters") }
+    if d.exported { return .Some("it is public") }
+    if d.derives.len() > 0 { return .Some("it derives ${d.derives[0]}") }
+    for block in w.krate.trait_impls {
+        if block.self_ty.kind == .Adt && block.self_ty.name == d.path && !(block.of_trait is "std::Send" | "std::Sync") { return .Some("it implements ${block.of_trait}") }
+    }
+    for f in d.variants[0].fields {
+        if atomic_of(f.ty).len() > 0 || f.ty.is_std("SharedAtomic") { continue }
+        if w.needs_drop(f.ty) || w.holds_interior(f.ty, mut Set.new()) { return .Some("its field `${f.name}` changes in place or has drop work") }
+    }
+    for t in w.krate.types {
+        for v in t.variants { for f in v.fields { if by_value(f.ty, d.path) { return .Some("${t.path} holds it by value") } } }
+    }
+    for c in w.krate.consts { if by_value(c.ty, d.path) { return .Some("${c.name} holds it by value") } }
+    for path in w.dump.order {
+        if skipped.contains(path) { continue }
+        let .Some(span) = w.dump.bodies.lookup(path) else { continue }
+        if !w.dump.text[span.from..span.to].contains(last_name(d.path)) { continue }
+        let b = w.read_body(path)
+        let found: Option<(str, u64)> = match w.misfit(b, d.path, true) {
+            .Some(use_) => Option<(str, u64)>.Some(use_),
+            .None => writes_field(b, d.path),
+        }
+        if found is .Some((what, e)) {
+            let at = if e < b.exprs.len() { " at ${b.exprs[e].loc.file}:${b.exprs[e].loc.line}" } else { "" }
+            return .Some("$what in $path$at")
+        }
+    }
+    .None
+}
+
+/// The field of the struct `name` that the place `e` is, or is part of.
+priv fn field_under(b: bloodclaat.thir.Body, e: u64, name: str) -> Option<u64> {
+    let at = under(b, e)
+    match b.exprs[at].kind {
+        .Field { of, .. } => if b.exprs[under(b, of)].ty.peel().name == name { .Some(at) } else { field_under(b, of, name) },
+        .Index { of, .. } => field_under(b, of, name),
+        .Deref { of } => field_under(b, of, name),
+        .Borrow { of, .. } => field_under(b, of, name),
+        _ => .None,
+    }
+}
+
+/// The first place in `b` that writes a field of the struct `name`, borrows one to write it, or
+/// takes the address of one: what reads a copy of the struct cannot stand for.
+priv fn writes_field(b: bloodclaat.thir.Body, name: str) -> Option<(str, u64)> {
+    for e in 0..b.exprs.len() {
+        match b.exprs[e].kind {
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => if field_under(b, lhs, name) is .Some(_) { return .Some(("a field is written", e)) },
+            .Borrow { unique, of } => if unique && field_under(b, of, name) is .Some(_) { return .Some(("a field is borrowed to be written", e)) },
+            .RawBorrow { of } => if field_under(b, of, name) is .Some(_) { return .Some(("the address of a field is taken", e)) },
+            .Coerce { of, .. } | .Cast { of } => if b.exprs[e].ty.kind == .Ptr && b.exprs[under(b, of)].kind is .Borrow { of: place, .. } && field_under(b, place, name) is .Some(_) { return .Some(("the address of a field is taken", e)) },
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// `handle::new`, `get` and `free`, which `lower_resident` wrote.
+pub fn World.handle_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, of: bloodclaat.thir.Ty, arg: u64) -> Out {
+    let _ = c.rt(w, "Mem")
+    c.need("${w.krate.name}.rt.Mem")
+    c.need("std.Unsafe")
+    // Tells the cell of one struct from that of another, and from one whose value is gone.
+    let tag = 7521962890000000000u64 + w.type_def(of.name)
+    if path == "handle::new" {
+        let v = w.value(b, mut c, arg, true)
+        let put = w.cell_op(mut c, of, "put")
+        return Out { pre: v.pre.clone(), s: "${c.rt(w, "handle_new")}($put(${v.s}).at, $tag)", p: ATOM }
+    }
+    let p = w.expr(b, mut c, arg, false)
+    let op = if path == "handle::get" { "copy" } else { "release" }
+    let slot = c.rt(w, if path == "handle::get" { "handle_at" } else { "handle_end" })
+    let call = "${w.cell_op(mut c, of, op)}(${c.rt(w, "Handle")} { at: $slot(${p.s}, $tag) })"
+    Out { pre: p.pre.clone(), s: if path == "handle::get" { call } else { "{\nlet _ = $call\n}" }, p: ATOM }
 }

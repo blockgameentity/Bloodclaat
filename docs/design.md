@@ -602,6 +602,25 @@ of `migrate/lex.blood` beside `apply`.
 A new Blood version, in one commit: run `tools/next-blood X.Y.Z`, add the step from the release's
 `UPGRADE.md`, `api-diff.txt` and what breaks, with a case in `tests/migrations`, move `BLOOD_VERSION`
 and the places that repeat it, and change the runtime and the emitter to what the new version wants.
+## Handles to structs
+
+Which of the two a struct whose pointer the program makes with `Box::into_raw` gets depends on its layout alone:
+**`repr(C)` or `repr(transparent)`: kept at its C address (below). Any other: a handle.** C cannot depend on the
+layout of the latter, so its value stays a Blood value in the slab of its type (the locked one `Arc` uses, so other
+threads reach it), and its pointer is the address of a cell of C memory that holds the type's tag and the slot.
+`&T`, `*const T` and `*mut T` are that address (`rt.Ptr`), so comparing, null, `*mut c_void` to C and back, `as usize`
+and atomics of it work as for any pointer. `Box::into_raw(Box::new(T { .. }))` puts the value in a slot, `(*p).field`
+reads a copy of it, `drop(Box::from_raw(p))` takes it out, clearing the cell. Cells are never freed, so a pointer
+never comes to name another value: a use after `from_raw`, a second `from_raw` and an address that is no such cell
+of this type stop the program.
+
+It is chosen once per struct, where every use in reached code fits, and then: the struct is not an enum, has no
+parameters and is not `pub`; it has no derives and no trait impls but `Send` and `Sync`; each field is an atomic (a
+cell of its own) or a value that nothing changes in place and that has no drop work; it is made only by the literal
+in `into_raw(Box::new(..))` and appears by value nowhere else; no field is written, borrowed to be written or has
+its address taken. Anything else keeps the gap at `into_raw`, which names it. Not yet: writes of a plain field
+through the pointer, `Drop`, `pub`, `from_raw` whose box is kept.
+
 ## Structs at their C address
 
 A struct that is boxed and made raw, and then read and written through pointers (a COM object, a
