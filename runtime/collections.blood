@@ -1,4 +1,5 @@
-/// The `Vec`, slice and map methods Blood's `std` lacks or spells differently.
+/// The `Vec`, slice and map methods Blood's `std` lacks or spells differently, and `bytes`'s `Bytes`, a
+/// counted list of bytes (at the end).
 namespace bloodclaat.rt
 
 pub fn insert<T>(mut v: Vec<T>, i: u64, move x: T) {
@@ -383,7 +384,6 @@ pub fn Best.item<K, T: std.Clone>(best: Best<K, T>) -> Option<T> {
     .None
 }
 
-
 /// `retain` and `dedup_by`, written here because `std`'s cannot expand into a wrapping function.
 pub fn retain<T>(mut v: Vec<T>, keep: |T| -> bool) {
     let kept: u64 = 0
@@ -434,3 +434,167 @@ impl TextItem for str {
 }
 
 pub fn push_item<T: TextItem>(mut s: str, x: T) { TextItem.append_to(x, mut s) }
+
+/// `bytes::Bytes`: a block of bytes that is never written once made, which clones and parts of it
+/// share. The block is a count of its holders and then the bytes; the last holder to end frees it.
+/// What is empty holds no block.
+pub struct SharedBytes { block: u64, at: u64, len: u64 }
+
+pub fn SharedBytes.new() -> SharedBytes { SharedBytes { block: 0, at: 0, len: 0 } }
+
+/// A block of its own, with a copy of `from`.
+pub fn sharedbytes_copy_from_slice(from: [u8]) -> SharedBytes needs { std.Unsafe, bloodclaat.rt.Mem } {
+    let len = from.len()
+    if len == 0 { return SharedBytes.new() }
+    let block = bloodclaat.rt.Mem.alloc(len + 8, 8)
+    let p = Ptr { addr: block }
+    write<u64>(p, 1)
+    copy_bytes(bytes_at(from), p.add(8, 1), len)
+    SharedBytes { block, at: block + 8, len }
+}
+
+/// The bytes where they are.
+pub fn sharedbytes_view(b: SharedBytes) -> [u8] needs { std.Unsafe, bloodclaat.rt.Mem } {
+    if b.len == 0 { return [] }
+    view<u8>(Ptr { addr: b.at }, b.len)
+}
+
+pub fn sharedbytes_len(b: SharedBytes) -> u64 { b.len }
+
+pub fn sharedbytes_is_empty(b: SharedBytes) -> bool { b.len == 0 }
+
+/// Counts one more holder of the block: what a clone does beside copying the value.
+pub fn sharedbytes_retain(b: view SharedBytes) needs { bloodclaat.rt.Mem } {
+    if b.block != 0 {
+        let _ = bloodclaat.rt.Mem.atomic_update(b.block, 8, 1, 1)
+    }
+}
+
+/// The end of one holder.
+pub fn sharedbytes_close(move b: SharedBytes) needs { bloodclaat.rt.Mem } {
+    if b.block != 0 {
+        if bloodclaat.rt.Mem.atomic_update(b.block, 8, 2, 1) == 1 { bloodclaat.rt.Mem.free(b.block) }
+    }
+}
+
+/// Whether no other value holds the block, as `is_unique` asks.
+pub fn sharedbytes_is_unique(b: SharedBytes) -> bool needs { bloodclaat.rt.Mem } {
+    if b.block == 0 { return false }
+    bloodclaat.rt.Mem.atomic_update(b.block, 8, 1, 0) == 1
+}
+
+/// Another holder of the `len` bytes from `from` on.
+priv fn part(b: SharedBytes, from: u64, len: u64) -> SharedBytes needs { bloodclaat.rt.Mem } {
+    if len == 0 { return SharedBytes.new() }
+    sharedbytes_retain(b)
+    SharedBytes { block: b.block, at: b.at + from, len }
+}
+
+/// `slice`, of the bounds its range gives.
+pub fn sharedbytes_slice(b: SharedBytes, begin: u64, end: u64) -> SharedBytes needs { bloodclaat.rt.Mem } {
+    if begin > end { let _: () = bloodclaat.rt.panic("range start must not be greater than end: ${begin} <= ${end}") }
+    if end > b.len { let _: () = bloodclaat.rt.panic("range end out of bounds: ${end} <= ${b.len}") }
+    part(b, begin, end - begin)
+}
+
+pub fn sharedbytes_split_to(mut b: SharedBytes, at: u64) -> SharedBytes needs { bloodclaat.rt.Mem } {
+    if at > b.len { let _: () = bloodclaat.rt.panic("split_to out of bounds: ${at} <= ${b.len}") }
+    let head = part(b, 0, at)
+    sharedbytes_advance(mut b, at)
+    head
+}
+
+pub fn sharedbytes_split_off(mut b: SharedBytes, at: u64) -> SharedBytes needs { bloodclaat.rt.Mem } {
+    if at > b.len { let _: () = bloodclaat.rt.panic("split_off out of bounds: ${at} <= ${b.len}") }
+    let tail = part(b, at, b.len - at)
+    sharedbytes_truncate(mut b, at)
+    tail
+}
+
+pub fn sharedbytes_truncate(mut b: SharedBytes, len: u64) needs { bloodclaat.rt.Mem } {
+    if len >= b.len { return }
+    b.len = len
+    if len == 0 { release(mut b) }
+}
+
+pub fn sharedbytes_clear(mut b: SharedBytes) needs { bloodclaat.rt.Mem } { sharedbytes_truncate(mut b, 0) }
+
+pub fn sharedbytes_advance(mut b: SharedBytes, n: u64) needs { bloodclaat.rt.Mem } {
+    if n > b.len { let _: () = bloodclaat.rt.panic("cannot advance past `remaining`: ${n} <= ${b.len}") }
+    b.at += n
+    b.len -= n
+    if b.len == 0 { release(mut b) }
+}
+
+/// Gives the block up where nothing of it is left to hold.
+priv fn release(mut b: SharedBytes) needs { bloodclaat.rt.Mem } {
+    sharedbytes_close(SharedBytes { block: b.block, at: 0, len: 0 })
+    b.block = 0
+}
+
+/// How `own` stands to `other`, byte by byte: below, the same or above.
+pub fn sharedbytes_compare(own: [u8], other: [u8]) -> i32 {
+    let n = if own.len() < other.len() { own.len() } else { other.len() }
+    for i in 0..n {
+        if own[i] != other[i] { return if own[i] < other[i] { -1 } else { 1 } }
+    }
+    if own.len() == other.len() { 0 } else if own.len() < other.len() { -1 } else { 1 }
+}
+
+test "parts share a block and end it" {
+    provide { std.Unsafe, bloodclaat.rt.Mem } {
+        let all = sharedbytes_copy_from_slice([1, 2, 3, 4, 5])
+        let tail = sharedbytes_split_off(mut all, 3)
+        let head = sharedbytes_split_to(mut all, 1)
+        assert sharedbytes_view(head)[0] == 1 && sharedbytes_view(all)[0] == 2 && sharedbytes_view(tail)[1] == 5
+        assert !sharedbytes_is_unique(tail)
+        sharedbytes_close(move head)
+        sharedbytes_close(move all)
+        assert sharedbytes_is_unique(tail)
+        sharedbytes_close(move tail)
+    }
+}
+
+// Why an archive was not read. Rust's message names addresses in memory, which no other run could
+// say either.
+
+@derive(Copy, Eq, Show)
+pub struct ArchiveError {}
+
+impl Display for bloodclaat.rt.ArchiveError {
+    fn fmt_display(this: bloodclaat.rt.ArchiveError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        let _ = this
+        f.write_str("the archive is damaged")
+    }
+}
+impl Debug for bloodclaat.rt.ArchiveError {
+    fn fmt_debug(this: bloodclaat.rt.ArchiveError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        let _ = this
+        f.write_str("the archive is damaged")
+    }
+}
+
+/// Zeros up to the next place a value aligned to `align` may stand.
+pub fn pad_to(mut into: Vec<u8>, align: u64) {
+    while into.len() % align != 0 { into.push(0) }
+}
+
+/// The eight bytes of an archived list that starts at `first`, earlier in `into`: how far back that
+/// is from here, as an `i32`, and how many it has.
+pub fn put_archived_vec(mut into: Vec<u8>, first: u64, len: u64) {
+    let back = (into.len() - first).to_u32()
+    put_u32(mut into, 0u32.wrapping_sub(back))
+    put_u32(mut into, len.to_u32())
+}
+
+/// Where the list whose eight bytes stand at `at` starts, and how many it has: none where it would
+/// not lie between `start` and `end`, aligned, which is what `bytecheck` asks.
+pub fn archived_vec(of: [u8], at: u64, start: u64, end: u64, size: u64, align: u64) -> Option<(u64, u64)> {
+    let offset = le_u32(of, at).to_u64()
+    let len = le_u32(of, at + 4).to_u64()
+    let back = if offset < 0x8000_0000 { 0u64 } else { 0x1_0000_0000u64 - offset }
+    if back > at { return .None }
+    let first = if back == 0 { at + offset } else { at - back }
+    if first < start || first > end || len > (end - first) / size || first % align != 0 { return .None }
+    .Some((first, len))
+}

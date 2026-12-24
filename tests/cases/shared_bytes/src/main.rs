@@ -1,0 +1,57 @@
+// `Bytes` shares one block: clones and parts copy nothing and each ends on its own.
+// Buf, which the translator does not finish, leaves gaps in the crate itself.
+//@ gaps-in: bytes
+use bytes::Bytes;
+
+struct Frame {
+    head: Bytes,
+    body: Bytes,
+}
+
+fn cut(mut all: Bytes) -> Frame {
+    let head = all.split_to(2);
+    Frame { head, body: all }
+}
+
+fn main() {
+    let text = Bytes::copy_from_slice(b"hello, world");
+    let mut rest = text.clone();
+    let first = rest.split_to(5);
+    let tail = rest.split_off(2);
+    println!("{} {} {}", first.len(), rest.len(), tail.len());
+    println!("{:?} {:?} {:?}", first, rest, tail);
+    let middle = text.slice(3..8);
+    let end = text.slice(7..);
+    println!("{:?} {:?} {}", middle, end, middle[0]);
+    let mut cut_short = end.clone();
+    cut_short.truncate(2);
+    println!("{:?} {}", cut_short, cut_short.is_empty());
+    cut_short.clear();
+    println!("{:?} {}", cut_short, cut_short.is_empty());
+    let frame = cut(Bytes::from(vec![7u8, 8, 9, 10]));
+    println!("{:?} {:?}", &frame.head[..], &frame.body[..]);
+    let seven = Bytes::from_static(b"\x07\x08");
+    println!("{} {}", frame.head == seven, frame.body == frame.head);
+    println!("{}", many());
+    let none = Bytes::new();
+    let sum: u32 = frame.body.iter().map(|&b| b as u32).sum();
+    println!("{} {sum} {:?}", none.len(), Bytes::from(String::from("a\"b\\\n\x01")));
+    let mut all = Vec::new();
+    all.push(text.clone());
+    all.push(middle);
+    for part in &all {
+        println!("{}", part.len());
+    }
+}
+// A hundred thousand clones and parts of 64 MiB: were one of them a copy, the case would not end.
+fn many() -> u64 {
+    let big = Bytes::from(vec![1u8; 64 << 20]);
+    let mut sum = 0;
+    for i in 0..100_000usize {
+        let whole = big.clone();
+        let mut part = big.slice(i..i + 10);
+        let head = part.split_to(4);
+        sum += (whole.len() + head.len() + part.len()) as u64;
+    }
+    sum
+}
