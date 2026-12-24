@@ -212,7 +212,9 @@ adapter passed by value, which nothing could hand back: writing through those re
 
 ## Spans: a list lent into a struct that moves
 
-The spans are not built yet; this is the rule the steps follow. `lent_as_it_lies` is built, for `as_ptr`.
+Built (`emit/spans.blood`) for a plain struct whose owned data is its own or of a struct it holds, and
+that a signature puts in another type. Gaps: a pattern that binds such a field, writing one, a generic
+struct or enum, and a view in one struct with the owned data in the one around it.
 
 A field `&'a [T]`, `T` a number of a layout Rust fixes (later a struct C can lay out), stays a Blood view
 where Blood takes it. Blood (0.0.19) moves a struct that holds only views, but refuses to move one that holds
@@ -220,9 +222,9 @@ both a view and owned heap data, itself or in a field, through a generic functio
 (`BorrowedReturn`; `struct Record { name: str  packed: [u8] }` is enough). So only the slice fields of such a
 struct change, and only where a value of it goes where Blood refuses it (into a `Vec`, `Option`, map or other
 value that outlives the statement, out through `unwrap` or another generic by value, or moved into what a
-function answers). There the field is a span in the whole program: `rt.Span<T>`,
+function answers). There the field is a span in the whole program: `rt.Slice`,
 an address and a length. Reading it gives a view of the memory itself (`rt.view`), a part of it
-(`rec.packed[2..]`) is another span, and a copy of the struct copies two numbers. The bytes are never
+(`rec.packed[2..]`) is another view, lent on as any other, and a copy of the struct copies two numbers. The bytes are never
 copied instead: a parser would pay for its whole input at every record. A span is `Copy` and compares
 nothing of its own; where Rust compares the slices, the contents are compared. Reading takes `std.Unsafe`
 and `rt.Mem`, which no function can grant itself, so a derived trait that would read one (`Debug`, `==`),
