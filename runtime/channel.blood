@@ -28,6 +28,9 @@ pub enum BeamRecvTimeoutError { Timeout, Disconnected }
 /// `sent` counts the messages put in the queue, `waiting` the receivers blocked for one.
 struct Ends { senders: u64, receivers: u64, sent: u64, taken: u64, waiting: u64, bound: Option<u64> }
 
+/// One that waits for something to happen at `source`, a channel's number: its flag is set then.
+struct Waiter { source: u64, id: u64, flag: std.sync.Shared<std.sync.WaitFlag> }
+
 /// Every channel the program makes, by number.
 pub shareable service Chans {
     fn create(bound: Option<u64>) -> u64
@@ -46,12 +49,36 @@ pub shareable service Chans {
     fn stop_waiting(n: u64)
     fn queued(n: u64) -> u64
     fn bound(n: u64) -> Option<u64>
+    fn join(source: u64, move flag: std.sync.Shared<std.sync.WaitFlag>) -> u64
+    fn leave(id: u64)
+    fn wake(source: u64)
 }
 
 pub layer Chans.Store: Chans {
     let queues: std.sync.Shared<std.sync.Mutex<Vec<std.sync.Shared<std.sync.Channel<u64>>>>> = std.sync.Shared.new_mutex<Vec<std.sync.Shared<std.sync.Channel<u64>>>>([]);
     defer end_queues(move queues)
     let ends: std.sync.Shared<std.sync.Mutex<Vec<Ends>>> = std.sync.Shared.new_mutex<Vec<Ends>>([]);
+    let waiters: std.sync.Shared<std.sync.Mutex<Vec<Waiter>>> = std.sync.Shared.new_mutex<Vec<Waiter>>([]);
+    defer end_waiters(move waiters)
+    let joined: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64);
+
+    fn join(source: u64, move flag: std.sync.Shared<std.sync.WaitFlag>) -> u64 {
+        let id = joined.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        waiters.with_mutex { mut all => all.push(Waiter { source, id, flag }) }
+        id
+    }
+    fn leave(id: u64) {
+        let gone: Option<Waiter> = waiters.with_mutex { mut all =>
+            let at = all.len()
+            for i in 0..all.len() { if all[i].id == id { at = i } }
+            if at == all.len() { .None } else { (try all.swap_remove(at)).ok() }
+        }
+        match move gone {
+            .Some(w) => end_waiter(move w),
+            .None => {}
+        }
+    }
+    fn wake(source: u64) { wake_at(waiters, source) }
 
     fn create(bound: Option<u64>) -> u64 {
         // Blood's capacity 0 is unbounded, so a rendezvous holds one and its sender waits.
@@ -73,7 +100,10 @@ pub layer Chans.Store: Chans {
             all[n].senders -= 1
             all[n].senders == 0
         }
-        if last { queues.with_mutex { mut all => all[n].with { q => std.sync.Channel.close(q) } } }
+        if last {
+            queues.with_mutex { mut all => all[n].with { q => std.sync.Channel.close(q) } }
+            wake_at(waiters, n)
+        }
     }
     fn drop_receiver(n: u64) {
         let last = ends.with_mutex { mut all =>
@@ -112,6 +142,29 @@ pub layer Chans.Store: Chans {
     fn bound(n: u64) -> Option<u64> { ends.with_mutex { mut all => all[n].bound } }
 }
 
+fn wake_at(waiters: std.sync.Shared<std.sync.Mutex<Vec<Waiter>>>, source: u64) {
+    waiters.with_mutex { mut all =>
+        for i in 0..all.len() {
+            if all[i].source == source { all[i].flag.with { f => f.notify_all() } }
+        }
+    }
+}
+
+fn end_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move flag) { move f => std.sync.WaitFlag.close(move f) }
+}
+
+fn end_waiter(move w: Waiter) {
+    let Waiter { source, id, flag } = move w
+    end_flag(move flag)
+}
+
+fn end_waiters(move waiters: std.sync.Shared<std.sync.Mutex<Vec<Waiter>>>) {
+    std.sync.Shared.release_mutex_with(move waiters) { move all =>
+        for w in move all { end_waiter(move w) }
+    }
+}
+
 fn end_queues(move queues: std.sync.Shared<std.sync.Mutex<Vec<std.sync.Shared<std.sync.Channel<u64>>>>>) {
     std.sync.Shared.release_mutex_with(move queues) { move all =>
         for q in move all { end_queue(move q) }
@@ -146,6 +199,7 @@ pub fn channel_send(s: view Sender, at: u64) -> bool needs { bloodclaat.rt.Chans
     end_queue(move queue)
     if sent {
         let ticket = bloodclaat.rt.Chans.ticket(n)
+        bloodclaat.rt.Chans.wake(n)
         if bloodclaat.rt.Chans.rendezvous(n) { until_taken(n, ticket) }
     }
     sent
@@ -164,6 +218,7 @@ pub fn channel_try_send(s: view Sender, at: u64) -> u64 needs { bloodclaat.rt.Ch
     if bloodclaat.rt.Chans.rendezvous(n) {
         let ticket = bloodclaat.rt.Chans.hand(n, at)
         if ticket == 0 { return 1 }
+        bloodclaat.rt.Chans.wake(n)
         until_taken(n, ticket)
         return 0
     }
@@ -173,6 +228,7 @@ pub fn channel_try_send(s: view Sender, at: u64) -> u64 needs { bloodclaat.rt.Ch
     match move got {
         .Ok(_) => {
             let _ = bloodclaat.rt.Chans.ticket(n)
+            bloodclaat.rt.Chans.wake(n)
             0
         }
         .Err(why) => if why is .Full { .. } { 1 } else { 2 },
@@ -222,28 +278,31 @@ pub fn channel_try_recv(r: view Receiver) -> Result<u64, TryRecvError> needs { b
     }
 }
 
+/// The next slot, waiting `d` at most. Whoever sends, or lets go of the last sender, wakes this.
 pub fn channel_recv_timeout(r: view Receiver, d: Duration) -> Result<u64, RecvTimeoutError> needs { bloodclaat.rt.Chans, std.sys.Clock } {
     let started = std.sys.Clock.now()
     let secs = if d.secs < 9_000_000_000 { d.secs } else { 9_000_000_000 }
     let most = secs * 1_000_000_000 + d.nanos.to_u64()
-    let nanos: u64 = 1000
     bloodclaat.rt.Chans.wait(r.n)
     loop {
-        let late = std.sys.Clock.now() - started >= most
+        let passed = std.sys.Clock.now() - started
+        let late = passed >= most
         // It stops counting as waiting before the last look, so nothing is handed to it after.
         if late { bloodclaat.rt.Chans.stop_waiting(r.n) }
-        match channel_try_recv(r) {
-            .Ok(at) => {
-                if !late { bloodclaat.rt.Chans.stop_waiting(r.n) }
-                return .Ok(at)
-            }
-            .Err(why) => if why is .Disconnected {
-                if !late { bloodclaat.rt.Chans.stop_waiting(r.n) }
-                return .Err(.Disconnected)
-            },
+        // Joined before the look: what comes after the look finds the flag and sets it.
+        let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let id = bloodclaat.rt.Chans.join(r.n, std.sync.Shared.share(flag))
+        let got: Option<Result<u64, RecvTimeoutError>> = match channel_try_recv(r) {
+            .Ok(at) => .Some(.Ok(at)),
+            .Err(why) => if why is .Disconnected { .Some(.Err(.Disconnected)) } else if late { .Some(.Err(.Timeout)) } else { .None },
         }
-        if late { return .Err(.Timeout) }
-        nanos = backoff(nanos)
+        if got is .None { let _ = flag.with { f => f.wait_timeout(most - passed) } }
+        bloodclaat.rt.Chans.leave(id)
+        end_flag(move flag)
+        if got is .Some(answer) {
+            if !late { bloodclaat.rt.Chans.stop_waiting(r.n) }
+            return answer
+        }
     }
 }
 

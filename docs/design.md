@@ -819,7 +819,9 @@ number of tasks; what still runs when `main` returns is ended with the process, 
 An end of an `mpsc` channel is a number, counted and ended where Rust clones and drops it (`runtime/channel.blood`). A message waits in a
 slot of the slab of its type, and a Blood `Channel` carries the slot's number, so it wakes whoever waits. The channel closes when one side
 has no end left, which gives Rust's errors; a dropped receiver ends the messages still queued. A rendezvous (`sync_channel(0)`) holds one
-message and its sender waits for it to be taken. `recv_timeout` looks and sleeps in turns, up to a millisecond apart. A receiver iterates
+message and its sender waits for it to be taken. `recv_timeout` is woken by its source: it leaves a flag on the
+channel before it looks, and a send, or the last sender's end, sets it. `tokio::time::timeout` around a `recv` or a oneshot receiver is
+that wait; around anything else it is reported. A receiver iterates
 by receiving until that answers nothing; leaving early a loop that took one by value is a gap. `try_send` answers Rust's `TrySendError`;
 on a channel of no capacity it succeeds only while a receiver is blocked waiting.
 
