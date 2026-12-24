@@ -17,6 +17,8 @@ fn main() {
     names.sort();
     let again: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
     println!("{names:?} {}", again.len());
+    let listed = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str().map(str::to_string)).count();
+    println!("{listed}");
     std::fs::remove_dir_all(&dir).unwrap();
 
     let made: Vec<u32> = (1..9).map(halves).into_iter().flatten().collect();
