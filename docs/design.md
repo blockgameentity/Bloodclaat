@@ -491,6 +491,8 @@ removing each key, a `BTreeMap` in the order of its keys; its `Keys`, `Values` a
 A `for` that takes items with drop work (a list, array, deque or a list's `drain`) is written as a loop that
 pops them off a queue held by a local, so that however it is left the items not reached end with that local,
 in order, as they do with Rust's iterator.
+A chain that passes every item on ends none: `partition`, `for_each` and `collect` into a list, over `map`,
+`filter_map`, `inspect` and `enumerate` with closures of the program.
 
 **A value bound after its `let`.** Blood has no local without a value. A `let x;` with drop work that one
 `match` later binds, in its only arm that goes on (`parenthesized!` of `syn`), becomes the `let`: the `match`
