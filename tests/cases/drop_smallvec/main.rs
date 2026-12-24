@@ -93,7 +93,13 @@ fn parse(msg: Message) -> u32 {
     }
 }
 
+fn ignored(msg: Message) {
+    let mut unused = msg.args.into_iter();
+    println!("ignored {}", msg.opcode);
+}
+
 fn main() {
+    ignored(request(60));
     println!("{}", parse(request(50)));
     println!("{}", parse(Message { opcode: 9, args: smallvec![Arg::Owned(Loud2(51))] }));
     sent();
