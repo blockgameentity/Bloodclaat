@@ -8,26 +8,27 @@ The goal is whole codebases with all their external crates, as readable Blood wi
 One crate goes through completely: `victory-isa-ref` from Bloody (no dependencies, no `unsafe`), 199 of 199 items.
 The result type-checks and gives Rust's answers on every opcode, apart from the sign and payload of NaNs.
 
-The test build is the whole workspace of Bloody with what it reaches of its external crates: 222 crates with 204,895 items.
-Measured at 572e492 (2026-12-24):
+The test build is the whole workspace of Bloody with what it reaches of its external crates: 214 crates with 193,703 items.
+Measured at c18ab243 (2026-12-24):
 
 | | Items without a reported gap | Left |
 |---|---|---|
-| Bloody's own 24 crates | 27,094 of 29,046 (93.3%) | 1,952 |
-| 198 external crates | 167,653 of 175,849 (95.3%) | 8,196 |
-| All | 194,747 of 204,895 (95.0%) | 10,148 |
+| Bloody's own 26 crates | 29,528 of 31,248 (94.5%) | 1,720 |
+| 188 external crates | 155,707 of 162,455 (95.8%) | 6,748 |
+| All | 185,235 of 193,703 (95.6%) | 8,468 |
 
-Not in the count: 39,875 items of external crates that the program does not reach (`--all` translates them too), generic
+Not in the count: 39,435 items of external crates that the program does not reach (`--all` translates them too), generic
 items that nothing uses, and the mapped crates below. So the figures are not to be compared with those of before 2026-12-24,
 which counted those too: 222,798 of 247,218 (90.1%) at 2241558.
 
 It is an upper bound for what works. The type check of the build as one package has not run to its end yet, and
 crates checked with only their own dependencies still have type errors. A crate counts as finished only when it also behaves as in Rust.
-Thirty-three crates have no gap; nine of those hold no code.
+Thirty-six crates have no gap; nine of those hold no code.
 
 Like `std`, these crates are not translated but mapped onto Blood's parallel loops, channels, cells, locks, maps and runtime:
 `rayon`, `rayon_core`, `crossbeam_channel`, `arc_swap`, `once_cell`'s `Lazy`, `lock_api`, `parking_lot`, `hashbrown`, `smallvec`, `sharded_slab`,
-`thread_local`, `dashmap`, `anyhow`, `zerocopy`, `bitvec`, `ahash`, `bytemuck`, `slotmap` and `ringbuf`.
+`thread_local`, `dashmap`, `anyhow`, `zerocopy`, `bitvec`, `ahash`, `bytemuck`, `slotmap`, `ringbuf`,
+`cpp_demangle`, and `rkyv` with its helper crates.
 
 The largest gaps: generic functions copied for a type Blood has no name for, temporaries and calls that may drop a value with drop
 work, raw addresses, and writes through a `&mut` that a struct holds.
