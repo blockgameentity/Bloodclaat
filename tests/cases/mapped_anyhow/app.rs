@@ -103,5 +103,8 @@ pub fn run() -> String {
     all.push(shown(&mapped));
     all.push(mapped.source().map(|s| s.to_string()).unwrap_or_default());
     all.push(format!("{mapped:>9}|{mapped:#}"));
+    let alone = wraps().map_err(|_| Error::msg("Datei ünlesbar:\nspiel „Ärger“")).context("öffnen").unwrap_err();
+    all.push(shown(&alone));
+    all.push(shown(&alone.context("zweite\nZeile für Ümläute")));
     all.join("\n")
 }
