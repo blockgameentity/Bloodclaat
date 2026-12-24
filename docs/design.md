@@ -220,7 +220,9 @@ A `&mut` local that is only ever read through is a shared borrow by another name
 A function that only answers a `&mut` of a field or element of an argument is not called: its call is
 replaced by the place, so whatever is done with the `&mut` is done to the owner. An index it computes
 from its arguments (fields, casts, arithmetic) is written into the caller, which then reads an argument
-a second time, so that argument must be a place.
+a second time, so that argument must be a place. A trait's method is
+such a function where the receiver's type is a struct or enum of the crates with one `impl` of the
+trait; on a type parameter or a `dyn` it stays a call, and a write through it a gap.
 
 Such a function may first count a use or mark a field (`self.recording.touch()`): an assignment of a
 number, or a call that answers nothing and is given parts of the arguments. Those lines are written
