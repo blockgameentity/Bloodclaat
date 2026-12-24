@@ -29,7 +29,8 @@ pub enum BeamRecvTimeoutError { Timeout, Disconnected }
 struct Ends { senders: u64, receivers: u64, sent: u64, taken: u64, waiting: u64, bound: Option<u64> }
 
 /// One that waits for something to happen at `source`, a channel's number: its flag is set then.
-struct Waiter { source: u64, id: u64, flag: std.sync.Shared<std.sync.WaitFlag> }
+// `wake` is the pipe of a wait that polls a socket too, or -1.
+struct Waiter { source: u64, id: u64, flag: std.sync.Shared<std.sync.WaitFlag>, wake: i32 }
 
 /// What a wait under a composite also asks: its other arms or its time, those `off` has left out, the
 /// arm that was ready first and its message's slot, and the watch around this one.
@@ -110,6 +111,7 @@ pub shareable service Chans {
     fn bound(n: u64) -> Option<u64>
     fn join(source: u64, move flag: std.sync.Shared<std.sync.WaitFlag>) -> u64
     fn leave(id: u64)
+    fn wake_by(id: u64, fd: i32)
     fn wake(source: u64)
     fn abort(t: u64)
     fn aborted(t: u64) -> bool
@@ -147,7 +149,7 @@ pub shareable service Chans {
     fn cast_lagged(chan: u64) -> u64
 }
 
-pub layer Chans.Store: Chans {
+pub layer Chans.Store: Chans needs { bloodclaat.rt.Procs } {
     let queues: std.sync.Shared<std.sync.Mutex<Vec<std.sync.Shared<std.sync.Channel<u64>>>>> = std.sync.Shared.new_mutex<Vec<std.sync.Shared<std.sync.Channel<u64>>>>([]);
     defer end_queues(move queues)
     let ends: std.sync.Shared<std.sync.Mutex<Vec<Ends>>> = std.sync.Shared.new_mutex<Vec<Ends>>([]);
@@ -386,8 +388,13 @@ pub layer Chans.Store: Chans {
 
     fn join(source: u64, move flag: std.sync.Shared<std.sync.WaitFlag>) -> u64 {
         let id = joined.fetch_add(1u64, std.sync.Ordering.SeqCst)
-        waiters.with_mutex { mut all => all.push(Waiter { source, id, flag }) }
+        waiters.with_mutex { mut all => all.push(Waiter { source, id, flag, wake: -1i32 }) }
         id
+    }
+    fn wake_by(id: u64, fd: i32) {
+        waiters.with_mutex { mut all =>
+            for i in 0..all.len() { if all[i].id == id { all[i].wake = fd } }
+        }
     }
     fn leave(id: u64) {
         let gone: Option<Waiter> = waiters.with_mutex { mut all =>
@@ -464,10 +471,12 @@ pub layer Chans.Store: Chans {
     fn bound(n: u64) -> Option<u64> { ends.with_mutex { mut all => all[n].bound } }
 }
 
-fn wake_at(waiters: std.sync.Shared<std.sync.Mutex<Vec<Waiter>>>, source: u64) {
+fn wake_at(waiters: std.sync.Shared<std.sync.Mutex<Vec<Waiter>>>, source: u64) needs { bloodclaat.rt.Procs } {
     waiters.with_mutex { mut all =>
         for i in 0..all.len() {
-            if all[i].source == source { all[i].flag.with { f => f.notify_all() } }
+            if all[i].source != source { continue }
+            all[i].flag.with { f => f.notify_all() }
+            if all[i].wake >= 0 { bloodclaat.rt.Procs.serve_wake(all[i].wake) }
         }
     }
 }

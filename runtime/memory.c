@@ -455,6 +455,16 @@ int32_t bc_serve_pipe(int32_t *ends, size_t n) {
     return n != 2 || pipe2(ends, O_CLOEXEC | O_NONBLOCK) ? -1 : 0;
 }
 
+/* The pipe of this thread that wakes a wait of its for a socket, made once. */
+static _Thread_local int bc_woken[2] = {-1, -1};
+
+int32_t bc_waker(int32_t *ends, size_t n) {
+    if (n != 2 || (bc_woken[0] < 0 && pipe2(bc_woken, O_CLOEXEC | O_NONBLOCK))) return -1;
+    ends[0] = bc_woken[0];
+    ends[1] = bc_woken[1];
+    return 0;
+}
+
 void bc_serve_wake(int32_t fd) {
     uint8_t one = 1;
     if (write(fd, &one, 1) < 0) return; /* a full pipe wakes as well */

@@ -902,8 +902,8 @@ block that waits, it is a **composite**: the time is a watch while the call runs
 The runtime has what lets a wait inside a composite give up for the composite's other arms: the **watch**, a task's stack of those
 arms (`rt.watch_begin`, `rt.watch_end`). A wait asks them as well as its own source (`rt.watched`) and fails `rt.Cancelled` when
 one of them is ready first; its own comes first, so a result that is there is not lost. A mapped crate's op waits through
-`rt.socket_wait`: where the arms are only times, the nearest is the `poll`'s own limit; where there is another arm, which cannot
-wake a `poll`, it looks every 5 ms.
+`rt.socket_wait`: where the arms are only times, the nearest is the `poll`'s own limit; where there is another arm, whoever ends it
+writes to a pipe of the waiting task, polled beside the socket. Nothing looks in turns but for a signal, which nothing wakes.
 
 `emit/cancel.blood` walks from what each composite runs over what it awaits. A function or async block found to wait has
 `fails { rt.Cancelled }`, each of its waits asks the watch, and each wait and call that can fail is an exit, which drops what `?`

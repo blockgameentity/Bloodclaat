@@ -6,7 +6,7 @@ fn end_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
 }
 
 fn end_waiter(move w: Waiter) {
-    let Waiter { source, id, flag } = move w
+    let Waiter { source, id, flag, wake } = move w
     end_flag(move flag)
 }
 
@@ -190,10 +190,10 @@ pub fn select_after(d: Duration) -> Source needs { std.sys.Clock } {
 /// The arm that wins of those whose bit `skip` does not have, and the slot of its message where one
 /// came; `sources.len()` when no arm is left. An arm whose channel ended without the message it asks
 /// for is left out. The arms are asked in order where `biased`, else from one that changes.
-pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64, Option<u64>) needs { bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64, Option<u64>) needs { bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
     let count = sources.len()
     turns_dropped(sources, skip)
-    let (won, slot, _) = await_sources(sources, skip, count, biased, true)
+    let (won, slot, _) = await_sources(sources, skip, count, biased, true, no_socket())
     turns_over(sources, won)
     notify_over(sources)
     (won, slot)
@@ -210,10 +210,28 @@ fn turns_dropped(sources: view Vec<Source>, skip: u64) needs { bloodclaat.rt.Cha
     }
 }
 
+/// A socket waited for beside the arms: its descriptor, or -1, what for (1 to read, 2 to write), and
+/// the pipe that whoever ends an arm writes to.
+@derive(Copy)
+pub struct Polled { fd: i32, want: i32, woken: i32, waker: i32 }
+fn no_socket() -> Polled { Polled { fd: -1i32, want: 0i32, woken: -1i32, waker: -1i32 } }
+
+/// Sleeps `due` nanoseconds at most: true when the socket can be used, false when an arm woke it or
+/// the time passed. A failed socket counts as ready, and the call that follows answers why.
+fn socket_or_arm(socket: Polled, due: u64) -> bool needs { bloodclaat.rt.Procs } {
+    let millis = if due >= 2_000_000_000_000_000 { 2_000_000_000u64 } else { (due + 999_999) / 1_000_000 }
+    let fds: Vec<i32> = [socket.fd, socket.woken]
+    let want: Vec<i32> = [socket.want, 1i32]
+    let got: Vec<i32> = [0i32, 0i32]
+    let ready = bloodclaat.rt.Procs.serve_poll(fds[0..2], want[0..2], mut got.items.slice_mut(0, 2), millis.to_i32())
+    if got[1] & 1 != 0 { bloodclaat.rt.Procs.serve_drain(socket.woken) }
+    ready < 0 || got[0] != 0
+}
+
 /// Waits until an arm of `sources` that `skip` does not have is ready, or with `wait` false only
 /// looks: the arm, or `sources.len()`, its message's slot, and the arms left out by now. The first
 /// `own` arms are the caller's and are asked first: once none of them is left, nothing is waited for.
-fn await_sources(sources: view Vec<Source>, skip: u64, own: u64, biased: bool, wait: bool) -> (u64, Option<u64>, u64) needs { bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+fn await_sources(sources: view Vec<Source>, skip: u64, own: u64, biased: bool, wait: bool, socket: Polled) -> (u64, Option<u64>, u64) needs { bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
     let off = skip
     let count = sources.len()
     loop {
@@ -239,6 +257,14 @@ fn await_sources(sources: view Vec<Source>, skip: u64, own: u64, biased: bool, w
                 .Notify(n, _, _) => joined.push(bloodclaat.rt.Chans.join(notify_source(n), std.sync.Shared.share(flag))),
                 .Room(n) => joined.push(bloodclaat.rt.Chans.join(room_source(n), std.sync.Shared.share(flag))),
                 .Aborted(t) => joined.push(bloodclaat.rt.Chans.join(aborted_source(t), std.sync.Shared.share(flag))),
+            }
+            if socket.fd >= 0 {
+                match sources[i] {
+                    .After(_) => {}
+                    .Signal(_, _) => {}
+                    .Thread(_) => bloodclaat.rt.Threads.wake_by(joined[joined.len() - 1], socket.waker),
+                    _ => bloodclaat.rt.Chans.wake_by(joined[joined.len() - 1], socket.waker),
+                }
             }
         }
         let now = std.sys.Clock.now()
@@ -291,7 +317,11 @@ fn await_sources(sources: view Vec<Source>, skip: u64, own: u64, biased: bool, w
             if k < own && (off >> i) & 1u64 == 0u64 { mine = true }
             if won is .Some(_) { break }
         }
-        if won is .None && mine && left && wait { let _ = flag.with { f => f.wait_timeout(due) } }
+        if won is .None && mine && wait {
+            if socket.fd >= 0 {
+                if socket_or_arm(socket, due) { won = .Some((count + 1, .None)) }
+            } else if left { let _ = flag.with { f => f.wait_timeout(due) } }
+        }
         let at: u64 = 0
         for i in 0..count {
             if (waited >> i) & 1u64 != 0u64 { continue }
@@ -336,7 +366,7 @@ fn await_sources(sources: view Vec<Source>, skip: u64, own: u64, biased: bool, w
         }
         end_flag(move flag)
         if won is .Some(answer) { return (answer.0, answer.1, off) }
-        if !mine || !left || !wait { return (count, .None, off) }
+        if !mine || !left && socket.fd < 0 || !wait { return (count, .None, off) }
     }
 }
 
@@ -357,7 +387,7 @@ pub fn select_over(move sources: Vec<Source>, skip: u64, upto: u64, biased: bool
     let count = sources.len()
     turns_dropped(sources, skip)
     let first = (1u64 << upto) - 1u64
-    let (won, slot, out) = await_sources(sources, skip | (18446744073709551615u64 - first), count, biased, false)
+    let (won, slot, out) = await_sources(sources, skip | (18446744073709551615u64 - first), count, biased, false, no_socket())
     if won < count {
         turns_over(sources, won)
         notify_over(sources)
@@ -378,7 +408,7 @@ pub fn watch_end(id: u64, gave_up: bool) -> Option<(u64, Option<u64>)> needs { b
     let found = match won {
         .Some(arm) => .Some(arm),
         .None => if !gave_up { .None } else {
-            let (arm, slot, _) = await_sources(sources, off, count, true, false)
+            let (arm, slot, _) = await_sources(sources, off, count, true, false, no_socket())
             if arm == count { .None } else { .Some((arm, slot)) }
         },
     }
@@ -391,13 +421,20 @@ pub fn watch_end(id: u64, gave_up: bool) -> Option<(u64, Option<u64>)> needs { b
 /// is ready first it is noted for its composite and the wait fails. With no arm of its own it only
 /// looks whether one is ready.
 pub fn watched(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64, Option<u64>) needs { bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } fails { Cancelled } {
+    let (won, slot) = watched_from(bloodclaat.rt.Procs.watch(), sources, skip, biased, no_socket())?
+    (won, slot)
+}
+
+/// `watched` for the composites from `chain` outwards, beside `socket`: `sources.len() + 1` and the
+/// number of their arms when the socket was ready first.
+pub fn watched_from(chain: u64, move sources: Vec<Source>, skip: u64, biased: bool, socket: Polled) -> (u64, Option<u64>) needs { bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } fails { Cancelled } {
     let own = sources.len()
     let all: Vec<Source> = []
     for i in 0..own { all.push(sources[i]) }
     let off = skip
     // Each watch and where its arms begin, the innermost first.
     let levels: Vec<(u64, u64)> = []
-    let at = bloodclaat.rt.Procs.watch()
+    let at = chain
     while at != 0 {
         let (parent, more, left_out) = bloodclaat.rt.Chans.watch_read(at)
         levels.push((at, all.len()))
@@ -407,12 +444,17 @@ pub fn watched(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64, Opti
     }
     let count = all.len()
     turns_dropped(sources, skip)
-    let (won, slot, out) = await_sources(all, off, own, biased, own > 0)
+    let (won, slot, out) = await_sources(all, off, own, biased, own > 0, socket)
     for k in 0..levels.len() {
         let (id, start) = levels[k]
         let next = if k + 1 < levels.len() { let (_, after) = levels[k + 1]
             after } else { count }
         bloodclaat.rt.Chans.watch_note(id, (out >> start) & ((1u64 << (next - start)) - 1u64), if won >= start && won < next { .Some((won - start, slot)) } else { .None })
+    }
+    if won > count {
+        turns_over(sources, own)
+        notify_over(sources)
+        return (won, .None)
     }
     if won < own {
         turns_over(sources, won)
