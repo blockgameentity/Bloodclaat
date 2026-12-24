@@ -222,7 +222,8 @@ each release instead.
 A `&mut` local that is only ever read through is a shared borrow by another name, and is translated as one. Pointing a `&mut` local again at the place it already names does nothing.
 
 A function that only answers a `&mut` of a field or element of an argument is not called: its call is
-replaced by the place, so whatever is done with the `&mut` is done to the owner. An index it computes
+replaced by the place, so whatever is done with the `&mut` is done to the owner. So are `index_mut` and `as_mut` that a type of
+the program implements so, where it has one of them; any other such implementation is a gap. An index it computes
 from its arguments (fields, casts, arithmetic) is written into the caller, which then reads an argument
 a second time, so that argument must be a place. A trait's method is
 such a function where the receiver's type is a struct or enum of the crates with one `impl` of the
