@@ -808,6 +808,11 @@ copy, and neither are its overrides. One that an `impl` of the program overrides
 What is left out is neither done nor a gap. Each crate has its own line, `NAME: N items the program
 does not reach`, beside the one for items never used with concrete types.
 
+`http`, where the program does not translate it itself, is mapped: `Method`, `HeaderName`, `HeaderValue`, `HeaderMap`,
+`StatusCode` and `Uri` are those of `runtime/httptypes.blood`, which every program has. Each refuses what `http` refuses, a map
+names without case and in `http`'s order, and their `Display` and `Debug` are `http`'s. Reported: `Uri` made by a program,
+iteration over a map, `entry`, indexing, a value compared with a text, `Request`, `Response` and `Extensions`.
+
 ### Matching bodies to items
 
 The JSON names an impl block by an id and the dump by its place in the source, `{impl#4}`. `emit/join.blood` pairs whole blocks: a block's
