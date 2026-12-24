@@ -39,24 +39,71 @@ pub fn World.holder_params(w: World, n: u64, path: str) -> Vec<(u64, u64)> {
     let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
     if f.of_trait.len() > 0 || f.output.kind != .Adt { return none }
     let i = w.type_def(f.output.name)
-    if i == bloodclaat.thir.NONE || !w.holds_mut(i) { return none }
+    if i == bloodclaat.thir.NONE && !(f.output.is_std("Option") || f.output.is_std("Result")) { return none }
     let b = w.body(path)
     if b.exprs.len() == 0 { return none }
-    let .Adt { fields, base, .. } = b.exprs[answer_of(b)].kind.clone() else { return none }
+    let .Adt { path: made, fields, base, .. } = b.exprs[made_by(b)].kind.clone() else { return none }
+    let i = w.type_def(made)
+    // A struct in an `Option` or `Result` is reached by opening it, which only a kept `dyn` allows for:
+    // its handle is not the value.
+    if i == bloodclaat.thir.NONE || !(w.holds_mut(i) || w.keeps_dyn(i)) || made_by(b) != answer_of(b) && w.holds_mut(i) { return none }
     if base != bloodclaat.thir.NONE { return none }
     let found: Vec<(u64, u64)> = []
     for x in fields {
-        if !w.owned_field(i, x.field) { continue }
+        if !held_field_of(w, i, x.field) { continue }
         let .Some(at) = lender(b, x.value) else { return none }
         let .Var { id } = b.exprs[at].kind else { return none }
         for k in 0..b.params.len() {
-            if b.params[k].pat.kind is .Bind { id: bound, .. } && bound == id && b.params[k].ty.kind == .RefMut { found.push((x.field, k)) }
+            if b.params[k].pat.kind is .Bind { id: bound, .. } && bound == id && (b.params[k].ty.kind == .RefMut || b.params[k].ty.name == "std::Handle") { found.push((x.field, k)) }
         }
     }
     let taken: u64 = 0
-    for x in fields { if w.owned_field(i, x.field) { taken += 1 } }
+    for x in fields { if held_field_of(w, i, x.field) { taken += 1 } }
     if taken != found.len() { return none }
     found
+}
+
+/// Whether field `n` of struct `i` holds what its `&mut` points at, itself or in a cell.
+priv fn held_field_of(w: World, i: u64, n: u64) -> bool {
+    w.owned_field(i, n) || kept_dyn(w.krate.types[i].variants[0].fields[n].ty)
+}
+
+/// The struct a body answers with, out of the `Some` or `Ok` around it.
+pub fn made_by(b: bloodclaat.thir.Body) -> u64 {
+    let at = answer_of(b)
+    loop {
+        match b.exprs[at].kind {
+            .Block { id } => {
+                if b.blocks[id].tail == bloodclaat.thir.NONE { return at }
+                at = strip(b, b.blocks[id].tail)
+            }
+            .Adt { path, variant, fields } => {
+                if fields.len() == 1 && (path == "std::Option" && variant == 1 || path == "std::Result" && variant == 0) {
+                    at = strip(b, fields[0].value)
+                } else {
+                    return at
+                }
+            }
+            _ => return at,
+        }
+    }
+    at
+}
+
+/// The call or struct that makes the holder `init` answers, out of the `?`, `unwrap` or `expect` that
+/// opens it, and whether making it may fail.
+pub fn holder_made(b: bloodclaat.thir.Body, init: u64) -> (u64, bool) {
+    let at = strip(b, only(b, strip(b, init)))
+    match b.exprs[at].kind {
+        .Match { on } => if is_try(b, on) {
+            if b.exprs[strip(b, on)].kind is .Call { args } && args.len() == 1 { return (strip(b, args[0]), true) }
+        },
+        .Call { path, args, .. } => if args.len() >= 1 && short(path) is "core::option::unwrap" | "core::option::expect" | "core::result::unwrap" | "core::result::expect" {
+            return (strip(b, args[0]), false)
+        },
+        _ => {}
+    }
+    (at, false)
 }
 
 /// What the `&mut` that `e` makes or passes on points at.
@@ -71,7 +118,7 @@ priv fn lender(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
 
 /// Lets the function's last expression make the struct it answers with.
 pub fn World.allow_holder(w: World, b: bloodclaat.thir.Body, mut c: Cx, n: u64) {
-    if w.holders.contains(n) { let _ = c.holding.insert(holder_key(b, answer_of(b))) }
+    if w.holders.contains(n) { let _ = c.holding.insert(holder_key(b, made_by(b))) }
 }
 
 /// Whether `e` makes a holder, a struct with a `&mut` field, where nothing would hand the value back.
@@ -90,7 +137,7 @@ pub fn World.strays(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> bool {
 /// `let x = S { field: &mut place }`, or the same from a function that makes one: the struct takes
 /// the value and a `defer` hands it back. Nothing when `init` makes no holder.
 pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, id: u64, name: str, init: u64) -> Option<str> {
-    let at = strip(b, only(b, strip(b, init)))
+    let (at, may_fail) = holder_made(b, init)
     // Each owned field and what it borrows.
     let lent: Vec<(str, u64)> = []
     match b.exprs[at].kind {
@@ -102,7 +149,8 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
         .Call { path, args, .. } => {
             let n = w.fn_at.lookup(path) ?? return .None
             let params = w.holders.lookup(n) ?? return .None
-            let i = w.type_def(w.krate.fns[n].output.name)
+            let i = w.type_def(pat.ty.name)
+            if i == bloodclaat.thir.NONE { return .None }
             for (field, k) in params { if k < args.len() { lent.push((field_name(w.krate.types[i].variants[0], field), args[k])) } }
         }
         _ => return .None,
@@ -112,6 +160,11 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
     let back = ""
     for (field, value) in lent {
         let kept = b.exprs[strip(b, value)].kind is .Call { path: "bc::keep_dyn", .. }
+        if !kept && kept_dyn(b.exprs[strip(b, value)].ty) { return .Some(c.problem("a `&mut dyn` passed on into a struct that keeps it").s) }
+        if !kept && may_fail { return .Some(c.problem("a `&mut` held in a struct whose making may fail").s) }
+        // A failed making leaves the value in the cell, which only an owner that ends with this body
+        // does not see.
+        if kept && may_fail && !own_local(b, lent_place(b, keeper_arg(b, value))) { return .Some(c.problem("a `&mut dyn` of a value the caller sees, in a struct whose making may fail").s) }
         if !kept && b.exprs[strip(b, value)].ty.is_std("Handle") { return .Some(c.problem("a `&mut dyn` of a value that no cell can hold and give back").s) }
         if b.exprs[place_of(b, value)].ty.peel().kind is .Str | .Slice | .Dyn && b.exprs[place_of(b, value)].kind is .Borrow { .. } { return .Some(c.problem("a `&mut` of unsized data held in a struct").s) }
         let found: Option<u64> = if kept { Option.Some(lent_place(b, keeper_arg(b, value))) } else { lender(b, value) }
@@ -146,6 +199,15 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
     c.holding.insert(holder_key(b, at))
     let value = w.value(b, mut c, init, true)
     .Some("${value.pre}let $own = ${value.s}\n$back")
+}
+
+/// Whether the place `e` is in a local of this body, one that leaving it ends.
+priv fn own_local(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[place_of(b, e)].kind {
+        .Field { of, .. } => own_local(b, of),
+        .Var { id } => (b.stmts.any { s => s.kind is .Let { pat } && pat.kind is .Bind { id: bound, by_ref, .. } && bound == id && !by_ref && pat.ty.kind != .RefMut }) && !b.path.contains("{closure"),
+        _ => false,
+    }
 }
 
 /// What `bc::keep_dyn` was given.
@@ -236,10 +298,7 @@ priv fn used_again(b: bloodclaat.thir.Body, c: Cx, of: u64, id: u64, init: u64, 
                     .Eval { expr } => b.exprs[strip(b, expr)].loc.clone(),
                     _ => s.loc.clone(),
                 }
-                let whole = match s.kind {
-                    .Eval { expr } => expr,
-                    .Let { init: made } => made,
-                }
+                let whole = last_number(b, blk.stmts[j])
                 if !within(loc, after) && whole != bloodclaat.thir.NONE && walked < mention && mention <= whole {
                     let shared = false
                     for x in walked + 1..whole + 1 { if b.exprs[x].kind is .Var { id: v } && v == id { shared = true } }
@@ -256,12 +315,31 @@ priv fn used_again(b: bloodclaat.thir.Body, c: Cx, of: u64, id: u64, init: u64, 
                 from.col = loc.end_col
                 unplaced = bloodclaat.thir.NONE
             }
+            // Not named in the rest of this block at all.
+            if walked < mention && (blk.tail == bloodclaat.thir.NONE || blk.tail < mention) { return .None }
             if unplaced != bloodclaat.thir.NONE { return .Some((statement_key(b, unplaced), from)) }
             if blk.tail == bloodclaat.thir.NONE { return .None }
             return .Some((last_key(b, blk.tail), from))
         }
     }
     .None
+}
+
+/// The highest expression of statement `s`. A block is read as far as its last statement: one made
+/// by a pass is numbered after everything.
+pub fn last_number(b: bloodclaat.thir.Body, s: u64) -> u64 {
+    let at = s
+    loop {
+        match b.stmts[at].kind {
+            .Let { init } => return init,
+            .Eval { expr } => {
+                let .Block { id } = b.exprs[expr].kind else { return expr }
+                if b.blocks[id].tail != bloodclaat.thir.NONE || b.blocks[id].stmts.len() == 0 { return expr }
+                at = b.blocks[id].stmts[b.blocks[id].stmts.len() - 1]
+            }
+        }
+    }
+    0
 }
 
 priv fn starts_before(a: bloodclaat.thir.Loc, other: bloodclaat.thir.Loc) -> bool {

@@ -30,6 +30,7 @@ priv fn kept_node(mut b: bloodclaat.thir.Body, like: u64, kind: bloodclaat.thir.
 pub fn World.lower_kept_dyn(w: World, mut b: bloodclaat.thir.Body) {
     if b.exprs.len() == 0 { return }
     let root = b.exprs.len() - 1
+    w.take_handles(mut b)
     for e in 0..root + 1 {
         match b.exprs[e].kind.clone() {
             .Deref { of } => {
@@ -43,6 +44,24 @@ pub fn World.lower_kept_dyn(w: World, mut b: bloodclaat.thir.Body) {
                 let lent = kept_node(mut b, e, .Borrow { unique: true, of: lock }, bloodclaat.thir.Ty { kind: .RefMut, args: [guard.clone()] })
                 // The place itself, not a dereference of the guard's `&mut`: a `dyn` behind one is copied.
                 b.exprs[e].kind = .Call { path: "bc::held", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }
+            }
+            .Call { path, targs, fun, args } => {
+                let n = w.fn_at.lookup(path) ?? continue
+                let params = w.holders.lookup(n) ?? continue
+                let given = args.clone()
+                let changed = false
+                for (_, k) in params {
+                    if k >= given.len() { continue }
+                    let at = strip(b, given[k])
+                    let .Coerce { of } = b.exprs[at].kind.clone() else { continue }
+                    let to: bloodclaat.thir.Ty = b.exprs[at].ty.clone()
+                    if !kept_dyn(to) || !(b.exprs[strip(b, of)].kind is .Borrow { .. }) { continue }
+                    b.exprs[at].kind = .Call { path: "bc::keep_dyn", targs: [], fun: bloodclaat.thir.NONE, args: [of] }
+                    b.exprs[at].ty = kept_handle(to.args[0])
+                    given[k] = at
+                    changed = true
+                }
+                if changed { b.exprs[e].kind = .Call { path: path.clone(), targs: targs.clone(), fun, args: given } }
             }
             .Adt { path, fields, .. } => {
                 let i = w.type_def(path)
@@ -62,11 +81,112 @@ pub fn World.lower_kept_dyn(w: World, mut b: bloodclaat.thir.Body) {
             _ => {}
         }
     }
+    // The last holder first: the block made for it is then inside those of the ones it borrows.
+    for id in 0..b.blocks.len() {
+        let stmts: Vec<u64> = b.blocks[id].stmts.clone()
+        for i in 0..stmts.len() { w.close_after_holder(mut b, id, stmts[stmts.len() - 1 - i]) }
+    }
     // A body's last expression is the whole of it.
     if b.exprs.len() > root + 1 {
         let x = b.exprs[root].clone()
         b.exprs.push(move x)
     }
+}
+
+/// A parameter that only goes into such a field of the struct the function answers with is the
+/// handle: the caller fills the cell and takes the value back.
+priv fn World.take_handles(w: World, mut b: bloodclaat.thir.Body) {
+    let .Some(n) = w.fn_at.lookup(b.path) else { return }
+    if w.krate.fns[n].of_trait.len() > 0 { return }
+    let .Adt { path, fields, base, .. } = b.exprs[made_by(b)].kind.clone() else { return }
+    let i = w.type_def(path)
+    if i == bloodclaat.thir.NONE || !w.keeps_dyn(i) || base != bloodclaat.thir.NONE { return }
+    for f in fields {
+        if !kept_dyn(w.krate.types[i].variants[0].fields[f.field].ty) { continue }
+        let given = strip(b, f.value)
+        let at = match b.exprs[given].kind { .Coerce { of } => strip(b, of), _ => given }
+        let under = match b.exprs[at].kind { .Borrow { of } => strip(b, of), _ => at }
+        let var = match b.exprs[under].kind { .Deref { of } => strip(b, of), _ => under }
+        let .Var { id } = b.exprs[var].kind.clone() else { continue }
+        let uses: u64 = 0
+        for x in 0..b.exprs.len() { if b.exprs[x].kind is .Var { id: v } && v == id { uses += 1 } }
+        if uses != 1 { continue }
+        for k in 0..b.params.len() {
+            if !(b.params[k].pat.kind is .Bind { id: bound, .. } && bound == id && kept_dyn(b.params[k].ty)) { continue }
+            let handle = kept_handle(b.params[k].ty.args[0].clone())
+            b.params[k].ty = handle.clone()
+            b.exprs[var].ty = handle.clone()
+            b.exprs[given].kind = .Var { id }
+            b.exprs[given].ty = handle
+        }
+    }
+}
+
+/// Where statement `s` binds a struct that keeps a `&mut dyn`, and the owner is named later, the
+/// statements up to the struct's last use become a block: the value is then back before the owner is
+/// read, on every way out.
+priv fn World.close_after_holder(w: World, mut b: bloodclaat.thir.Body, block: u64, s: u64) {
+    let stmts: Vec<u64> = b.blocks[block].stmts.clone()
+    let i: u64 = 0
+    while i < stmts.len() && stmts[i] != s { i += 1 }
+    if i == stmts.len() { return }
+    let .Let { pat, init } = b.stmts[s].kind.clone() else { return }
+    let .Bind { id, by_ref, .. } = pat.kind.clone() else { return }
+    if by_ref || init == bloodclaat.thir.NONE { return }
+    let (made, _) = holder_made(b, init)
+    let lent: Vec<u64> = []
+    match b.exprs[made].kind {
+        .Adt { fields } => for f in fields { lent.push(strip(b, f.value)) },
+        .Call { args } => for a in args { lent.push(strip(b, a)) },
+        _ => return,
+    }
+    let roots: Vec<u64> = []
+    for x in lent {
+        let .Call { path, args } = b.exprs[x].kind.clone() else { continue }
+        if path == "bc::keep_dyn" && still_root(b, lent_place(b, args[0])) is .Some(root) { roots.push(root) }
+    }
+    if roots.len() == 0 { return }
+    // A statement made by a macro says nothing of where it is, so what a statement names is read from
+    // the numbers of its expressions, which THIR gives to its parts before its own.
+    let after: Vec<(u64, u64)> = []
+    let walked = init
+    for k in i + 1..stmts.len() {
+        let whole = last_number(b, stmts[k])
+        let to = if whole != bloodclaat.thir.NONE && whole > walked { whole } else { walked }
+        after.push((walked + 1, to + 1))
+        walked = to
+    }
+    let tail: u64 = b.blocks[block].tail
+    let rest = if tail != bloodclaat.thir.NONE && tail > walked { (walked + 1, tail + 1) } else { (walked + 1, walked + 1) }
+    if mentions_var(b, rest, id) { return }
+    let end = i
+    for k in 0..after.len() { if mentions_var(b, after[k], id) { end = i + 1 + k } }
+    let later = false
+    for owner in roots {
+        for k in end - i..after.len() { later = later || mentions_var(b, after[k], owner) }
+        later = later || mentions_var(b, rest, owner)
+    }
+    if !later { return }
+    // What else the block would take with it has no drop work and is not named after it.
+    for k in i + 1..end + 1 {
+        let .Let { pat } = b.stmts[stmts[k]].kind else { continue }
+        if w.needs_drop(pat.ty) { return }
+        let names: Set<u64> = Set.new()
+        bound(pat, mut names)
+        for v in names.items_view() {
+            for n in end - i..after.len() { if mentions_var(b, after[n], v) { return } }
+            if mentions_var(b, rest, v) { return }
+        }
+    }
+    close_block(mut b, block, i, end)
+}
+
+/// Whether one of the expressions numbered in `span` is the variable `v`.
+priv fn mentions_var(b: bloodclaat.thir.Body, span: (u64, u64), v: u64) -> bool {
+    let from = span.0
+    let to = span.1
+    for x in from..to { if b.exprs[x].kind is .Var { id } && id == v { return true } }
+    false
 }
 
 /// The variant of the trait's enum that holds a value of type `from`, where one can be taken out and

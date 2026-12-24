@@ -231,8 +231,12 @@ its last use of the struct and with no `return` or `break` between, it goes back
 instead (a `println!` or `write!` that names the owner is found by what its arguments are made of). A field `&mut dyn Trait` cannot hold the value: the trait's enum would hold itself. It holds an `rt.Handle`
 to a cell with the enum (`emit/kept_dyn.blood`): the value goes in as the struct is made, `*s.field`
 borrows the cell as a `RefCell` is borrowed, and the value comes back at the point above. So receivers
-can be nested in one another. A value with drop work or a view, a `&mut dyn` passed on into the field,
-and a struct made by a function are gaps.
+can be nested in one another. A function that only puts its `&mut dyn` parameter into the field of the struct
+it answers with (in `Some` or `Ok` too) takes the handle, and its caller fills the cell and takes the value
+back. Such a holder has no hand-back of its own to order, so where the owner is used after the struct's last
+use, the statements from its `let` to there become a block: the `defer` then runs before the use, and on
+every `return` and `?`. A value with drop work or a view, a `&mut dyn` passed on into the field, and a
+making that may fail while the owner outlives the body are gaps.
 
 A struct made anywhere else, moved, or held while its owner is used is a gap, as is pointing
 the field at something else. A `&mut [T]` field is a view and hands nothing back. A field whose pointee is text or a trait object has
