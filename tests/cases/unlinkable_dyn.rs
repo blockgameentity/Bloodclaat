@@ -1,5 +1,5 @@
-// A generic type that holds itself through the variants of a `dyn` enum does not link either.
-//@ gap: unlinkable_dyn::Node is or holds a generic type that holds itself
+// A generic type that holds itself through the variants of a `dyn` enum does not link either: a
+// copy of it for its argument does.
 
 trait Shape {
     fn area(&self) -> u32;

@@ -3,33 +3,23 @@
 // itself: the program still loads, and says what is not translated.
 use std::sync::OnceLock;
 
-struct Link<T> {
-    next: Option<Box<Link<T>>>,
-    value: T,
-}
-
-// Nothing copies a type that an impl of a trait is written for, so this one still cannot be written.
-trait Named {
-    fn name(&self) -> u32;
-}
-
-impl<T> Named for Link<T> {
-    fn name(&self) -> u32 {
-        1
-    }
+// Nothing copies a type with a constant parameter, so this one cannot be written.
+struct Link<T, const N: usize> {
+    next: Option<Box<Link<T, N>>>,
+    values: [T; N],
 }
 
 struct Collector {
-    list: Link<u32>,
+    list: Link<u32, 1>,
 }
 
 impl Collector {
     fn new() -> Collector {
-        Collector { list: Link { next: None, value: 4 } }
+        Collector { list: Link { next: None, values: [4] } }
     }
 
     fn register(&self) -> u32 {
-        self.list.value + self.list.next.is_some() as u32
+        self.list.values[0] + self.list.next.is_some() as u32
     }
 }
 
