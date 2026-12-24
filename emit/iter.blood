@@ -261,9 +261,18 @@ pub fn World.pipe(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Pipe 
     if stored != bloodclaat.thir.NONE {
         if c.chains.lookup(stored) is .Some(p) { return p.clone() }
     }
-    if object_at(b, mut c, at) is .Some(it) {
+    if x.kind is .Call { path: walked, args: of, .. } && of.len() == 1 && walked.ends_with("IntoIterator::into_iter") && is_iter_dyn(b.exprs[of[0]].ty) { return w.pipe(b, mut c, of[0]) }
+    if w.object_at(b, mut c, at) is .Some(it) {
         let m = mark(mut c)
         return Pipe { pre: "", mark: m.clone(), over: "", item: Item { s: m }, len: "", at: Item { s: "" }, pull: "$it.next()" }
+    }
+    // A boxed one that is no local: it is taken into one and stepped there.
+    if is_iter_dyn(x.ty) && x.ty.kind != .RefMut {
+        let held = w.value(b, mut c, at, false)
+        let it = c.fresh("boxed")
+        w.iter_dyn_stepped(mut c, x.ty.peel().args[0].clone())
+        let m = mark(mut c)
+        return Pipe { pre: "${held.pre}let $it = ${held.s}\n", mark: m.clone(), over: "", item: Item { s: m }, len: "", at: Item { s: "" }, pull: "$it.next()" }
     }
     if x.kind is .Block { id } && !b.blocks[id].labelled && b.blocks[id].tail != bloodclaat.thir.NONE {
         let pre = ""
@@ -376,6 +385,11 @@ pub fn World.adapter(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, ar
             let from: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
             // After an adapter only the closures say what the items are.
             let options = step == "flatten" && (from.args.len() > 0 && from.args[0].peel().is_std("Option") || w.yields_options(b, args[0], p.stages))
+            // A boxed iterator is stepped, where a list is walked.
+            if step == "flatten" && from.args.len() > 0 && is_iter_dyn(from.args[0]) {
+                p.stages.push(Stage { kind: "flatten_boxed", arg: args[0] })
+                return .Some(p)
+            }
             let kind = if options { "flatten_some" } else { step.clone() }
             p.stages.push(Stage { kind, arg: if args.len() > 1 { args[1] } else { 0 } })
             return .Some(p)
@@ -932,7 +946,7 @@ pub fn World.open_loop(w: World, b: bloodclaat.thir.Body, mut c: Cx, move p: Pip
     if p.widen.len() > 0 { l.head.push("let ${p.widen}: u32 = ${p.mark}\n") }
     l.closers.push("}\n")
     let nests = false
-    for s in p.stages { if s.kind is "flat_map" | "flatten" { nests = true } }
+    for s in p.stages { if s.kind is "flat_map" | "flatten" | "flatten_boxed" { nests = true } }
     if nests && p.stages.len() > 0 {
         let done = c.fresh("done")
         pre.push("let $done = false\n")
@@ -1074,7 +1088,7 @@ pub fn World.stage(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: Stage, mut l
             l.body.push("if $next == $count {\n${l.stop}\n}\nlet $at = $next\n$next += 1\n")
             l.item = Item { s: "", parts: [item, moved_to(q.at, q.mark, at)] }
         }
-        "flat_map" | "flatten" => w.nest(b, mut c, s, mut l, mut pre),
+        "flat_map" | "flatten" | "flatten_boxed" => w.nest(b, mut c, s, mut l, mut pre),
         _ => { let _ = c.problem("iterator adapter ${s.kind}") }
     }
 }
@@ -1090,7 +1104,12 @@ priv fn World.nest_called(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: u64, 
 
 /// A loop inside the loop, for `flat_map` and `flatten`.
 priv fn World.nest(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: Stage, mut l: Looping, mut pre: str) {
-    let inner: Pipe = if s.kind == "flatten" {
+    let inner: Pipe = if s.kind == "flatten_boxed" {
+        w.iter_dyn_stepped(mut c, b.exprs[s.arg].ty.peel().args[0].peel().args[0].clone())
+        let held = c.fresh("boxed")
+        let m = mark(mut c)
+        pulled("let $held = ${l.item.s}\n", m, "$held.next()")
+    } else if s.kind == "flatten" {
         let item = l.item.clone()
         if item.parts.len() > 0 { bad(mut c, "flatten of tuples") } else { over_slice(mut c, "", item.s, false, false) }
     } else {
@@ -1714,7 +1733,13 @@ priv fn range_next(place: str, name: str) -> str {
 pub fn World.step(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>, ty: bloodclaat.thir.Ty) -> Option<Out> {
     let at = strip(b, args[0])
     let of = if b.exprs[at].kind is .Borrow { of, .. } { of } else { at }
-    if name == "next" && object_at(b, mut c, of) is .Some(it) { return .Some(atom("$it.next()")) }
+    if name == "next" && w.object_at(b, mut c, of) is .Some(it) { return .Some(atom("$it.next()")) }
+    // A boxed one in a field is stepped where it is.
+    if name == "next" && is_iter_dyn(b.exprs[of].ty) {
+        let held = w.expr(b, mut c, of, false)
+        w.iter_dyn_stepped(mut c, b.exprs[of].ty.peel().args[0].clone())
+        return .Some(Out { pre: held.pre.clone(), s: "${held.under(ATOM)}.next()", p: ATOM })
+    }
     let stored = chain_of(b, c, of)
     if stored != bloodclaat.thir.NONE {
         if c.chains.lookup(stored) is .Some(p) && p.pull.len() > 0 {

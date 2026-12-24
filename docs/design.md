@@ -64,6 +64,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `dyn Debug`, `dyn Display` | enum `DynDebug` / `DynDisplay` in the root module with a variant for each type turned into it, written as that type is; `char`, values that change through a borrow or have drop work, and type parameters are gaps |
 | `dyn Error` | enum `DynError` in the root module with a variant for each type turned into it, and `Message` for a `String` or `&str` boxed by `?`, `into` or `from`; written as its type is, `source` as its type answers it. A downcast, a type parameter, `&mut dyn Error` and a value that changes through a borrow or has drop work are gaps |
 | `dyn Any` | enum `DynAny` in the root module with a variant for each type turned into it or asked about, named by the type's identity as `TypeId` is, so `usize` and `u64`, `Box<u64>` and `u64`, or `Arc<u32>` and `Rc<u32>` are two: `Ty.told` keeps what Blood's spelling drops. A type it does not keep apart, a lock or cell handle, a guard, or a `dyn` of a program trait, has no identity and is a gap. `is`, `type_id`, `downcast_ref` and `Box::downcast` match on it. It holds a copy, so a value with cells or drop work, `&mut`, `downcast_mut`, and a type parameter coerced in an implementation of a generic type are gaps; with `Send` and no `Sync` it is the payload of a panic, which holds nothing |
+| `dyn Iterator<Item = X>` | enum `DynIter_X` of the chains boxed as one; see Iterators as objects |
 | `dyn Fn` outside a parameter | an enum per signature with a variant for each closure or function coerced into it, holding copies of the captures, and `call`; one that changes what it captured is a gap |
 | `impl io::Write` or `io::Read` of the program | the methods it writes are functions of its type, which calls on the type reach; a call of one the trait would give by default, and the type used where the trait is asked for as `dyn`, are gaps |
 | `Range`, `RangeFrom`, `RangeTo`, `RangeFull`, `..=` held as values | structs of `rt` with Rust's fields, sliced by their ends |
@@ -245,6 +246,10 @@ and stopping early runs no more of them. Nothing proves a closure pure to list a
 - Passed by `&mut`, it is the struct as `mut`. A chain kept in a local and lent so is an object from its `let`, whatever it runs, as what the call takes is gone from it. A function taking `impl Iterator` or `I: Iterator` is copied for each such struct, by
   the copier of free functions (`emit/type_copies.blood`).
 - An adapter may name a function of the program instead of writing a closure, as `map(Tag::new)`: it captures nothing.
+- `Box<dyn Iterator<Item = X>>` is one enum for each `X` (`emit/iter_dyn.blood`), declared in the root module with a variant for the object
+  of each chain boxed as one, and a `next` that hands on to it. No variant holds a view: an object has its own list of what is left of its
+  source and copies of its captures, so one enum serves chains that borrow in Rust and chains that own. A boxed chain that no object can be
+  made of, or one that owns items with drop work, is a gap.
 - So far (`emit/iter_object.blood`): a chain held in a local, stepped with `next` there or in a closure, or walked by `for` over
   `by_ref`, or given to an `impl Iterator` or `I: Iterator` parameter of a function, which is then copied for that struct, also where a local kept the chain until the call. Stepped chains that only a list and a position are needed for stay as above.
 
