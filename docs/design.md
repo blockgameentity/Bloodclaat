@@ -12,7 +12,8 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
    Rust's own `core`, `alloc` and `std` are the exception: calls into them are mapped by table.
    So are the mapped crates, which Blood replaces with its own facilities: the one table of them is
    `mapped_crate` (`emit/mapped.blood`). None of their items are read, translated or counted, so what reaches
-   them ends there.
+   them ends there. Their `use`s alone are read: rustc may print a type of `std` by the path a mapped crate
+   re-exports it at, as `ringbuf::Arc`, and that name stands for the type.
 4. **Readable output.** Names, docs, comments and module structure survive. Prefer a Blood idiom or `std` call;
    put a helper in `runtime/` only when Blood has none.
 5. **Every feature has a case** in `tests/cases` that prints values which would differ if the translation were wrong.

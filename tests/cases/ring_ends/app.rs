@@ -5,6 +5,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 struct Source {
     cons: ringbuf::HeapCons<f32>,
     heard: f32,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct Handle {
@@ -21,7 +22,7 @@ impl Handle {
 
 fn open(cap: usize) -> (Handle, Source) {
     let (prod, cons) = ringbuf::HeapRb::<f32>::new(cap).split();
-    (Handle { prod }, Source { cons, heard: 0.0 })
+    (Handle { prod }, Source { cons, heard: 0.0, reads: Default::default() })
 }
 
 struct Mixer {
@@ -35,6 +36,8 @@ impl Mixer {
         self.mix[..need].fill(0.0);
         for s in &mut self.sources {
             let read = s.cons.pop_slice(&mut self.temp[..need]);
+            let count = std::sync::Arc::clone(&s.reads);
+            count.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
             for i in 0..read {
                 self.mix[i] += self.temp[i];
                 s.heard += self.temp[i];
@@ -57,6 +60,7 @@ fn main() {
     println!("{:?}", mixer.mix_into(4));
     println!("{:?}", mixer.mix_into(4));
     println!("{} {}", mixer.sources[0].heard, mixer.sources[1].heard);
+    println!("{}", mixer.sources[0].reads.load(std::sync::atomic::Ordering::Relaxed));
     println!("{}", b.write(&[1.0, 1.0]));
     println!("{} {}", mixer.sources[1].cons.clear(), mixer.sources[1].cons.is_empty());
 

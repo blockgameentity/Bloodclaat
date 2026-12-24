@@ -8,7 +8,8 @@ pub mod storage {
 
 pub mod rb {
     pub mod shared {
-        use std::sync::{Arc, Mutex};
+        use crate::Arc;
+        use std::sync::Mutex;
 
         pub struct SharedRb<S> {
             pub(crate) items: Mutex<std::collections::VecDeque<f32>>,
@@ -38,7 +39,7 @@ pub mod wrap {
     pub mod caching {
         use crate::rb::shared::SharedRb;
         use crate::storage::Heap;
-        use std::sync::Arc;
+        use crate::Arc;
 
         pub struct Caching<R, const P: bool, const C: bool> {
             pub(crate) rb: R,
@@ -104,6 +105,11 @@ pub mod traits {
     }
 }
 
-pub type HeapRb<T> = rb::shared::SharedRb<storage::Heap<T>>;
-pub type HeapProd<T> = wrap::caching::Caching<std::sync::Arc<HeapRb<T>>, true, false>;
-pub type HeapCons<T> = wrap::caching::Caching<std::sync::Arc<HeapRb<T>>, false, true>;
+mod alias {
+    use crate::{rb, storage, wrap};
+    pub use std::sync::Arc;
+    pub type HeapRb<T> = rb::shared::SharedRb<storage::Heap<T>>;
+    pub type HeapProd<T> = wrap::caching::Caching<Arc<HeapRb<T>>, true, false>;
+    pub type HeapCons<T> = wrap::caching::Caching<Arc<HeapRb<T>>, false, true>;
+}
+pub use alias::*;
