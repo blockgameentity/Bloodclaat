@@ -189,14 +189,15 @@ int32_t bc_ready(int32_t first, int32_t second) {
     return (both[0].revents != 0) | (both[1].revents != 0) << 1;
 }
 
-/* Waits until `fd` can be read, or written when `write` is not 0. 0, or the negated errno; a closed
- * or failed socket counts as ready, and the call that follows answers why. */
-int32_t bc_wait_fd(int32_t fd, int32_t write) {
+/* Waits until `fd` can be read, or written when `write` is not 0, for `most_ms` at most. 0 when
+ * ready, 1 when the time passed, or the negated errno; a closed or failed socket counts as ready, and
+ * the call that follows answers why. */
+int32_t bc_wait_fd(int32_t fd, int32_t write, int32_t most_ms) {
     struct pollfd one = {fd, write ? POLLOUT : POLLIN, 0};
     int got;
-    do got = poll(&one, 1, -1);
+    do got = poll(&one, 1, most_ms);
     while (got < 0 && errno == EINTR);
-    return got < 0 ? -errno : 0;
+    return got < 0 ? -errno : got == 0;
 }
 
 /* A C string of `len` bytes, or 0 where one of them is a NUL or there is no memory. */

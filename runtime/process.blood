@@ -13,7 +13,7 @@ pub shareable extern service Procs {
     fn serve_pipe(mut ends: [i32]) -> i32 = "bc_serve_pipe";
     fn serve_wake(fd: i32) = "bc_serve_wake";
     fn serve_drain(fd: i32) = "bc_serve_drain";
-    fn wait_fd(fd: i32, write: i32) -> i32 = "bc_wait_fd";
+    fn wait_fd(fd: i32, write: i32, most_ms: i32) -> i32 = "bc_wait_fd";
 }
 
 @derive(Copy, Eq)
@@ -333,11 +333,43 @@ fn signal_await(n: i32, seen: i64) needs { bloodclaat.rt.Signals, std.sys.Clock 
     while bloodclaat.rt.Signals.count(n) <= seen { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) }
 }
 
-/// What a mapped crate waits on a socket through: until `fd` can be read, or written. A `select!`
-/// or a `timeout` around the wait will end it here.
-pub fn socket_wait(fd: i32, write: bool) -> Result<(), IoError> needs { bloodclaat.rt.Procs } {
-    let got = bloodclaat.rt.Procs.wait_fd(fd, if write { 1i32 } else { 0i32 })
-    if got == 0i32 { .Ok(()) } else { .Err(io_error_from_raw_os_error(0i32 - got)) }
+/// What may end a wait besides what it waits for: the time of a `timeout`, and later the other
+/// arms of a `select!`. Every wait takes one; only the runtime looks into it.
+@derive(Copy)
+pub struct Watch { until: u64 }
+
+/// Nothing ends the wait but what it waits for.
+pub fn watch_none() -> Watch { Watch { until: 0xFFFF_FFFF_FFFF_FFFFu64 } }
+
+/// Gives up `d` from now.
+pub fn watch_for(d: Duration) -> Watch needs { std.sys.Clock } {
+    let secs = if d.secs < 9_000_000_000 { d.secs } else { 9_000_000_000 }
+    Watch { until: std.sys.Clock.now() + secs * 1_000_000_000 + d.nanos.to_u64() }
+}
+
+/// The nanoseconds a wait under `w` may still sleep: 0 once it has to give up.
+pub fn watch_left(w: Watch) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= w.until { 0u64 } else { w.until - now }
+}
+
+/// A wait that its watch ended. What gave up has left what it used fit to be used again, or marked
+/// that it is not.
+@derive(Copy)
+pub struct Cancelled {}
+
+/// What a mapped crate waits on a socket through: true when `fd` can be read, or written, false when
+/// the watch ended the wait first.
+pub fn socket_wait(fd: i32, write: bool, watch: Watch) -> Result<bool, IoError> needs { bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    loop {
+        let left = watch_left(watch)
+        // A wait that may be ended looks again, for what a time does not tell of.
+        let most = if left > 1_000_000_000 { 1000u64 } else { (left + 999_999) / 1_000_000 }
+        let got = bloodclaat.rt.Procs.wait_fd(fd, if write { 1i32 } else { 0i32 }, most.to_i32())
+        if got == 0i32 { return .Ok(true) }
+        if got < 0i32 { return .Err(io_error_from_raw_os_error(0i32 - got)) }
+        if left == 0 { return .Ok(false) }
+    }
 }
 
 // `std::env` and `std::process`. A value that is not UTF-8 stops the program: it has no `str`.
