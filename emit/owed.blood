@@ -1,0 +1,174 @@
+/// A borrow that is held as a copy of the value is a local with work owed at its end: the copy is
+/// stored back where it came from. The borrow is rewritten here into an ordinary local, and the pass
+/// that ends locals in `drop.blood` writes the store on every way out, before what was declared
+/// earlier, as a lock guard, is released. Not handled, and left to `held_mut`: a place with an index
+/// on the way, a value with drop work, and a body that holds none, where a `defer` does.
+namespace bloodclaat.emit
+
+/// Rewrites each `let x = y.as_mut()?` of a body that holds values with drop work, and gives by
+/// local the assignment owed where it ends.
+pub fn World.owe_backs(w: World, mut b: bloodclaat.thir.Body) -> Map<u64, u64> {
+    let owed: Map<u64, u64> = Map.new()
+    if b.is_const || b.exprs.len() == 0 || !(b.exprs.any { x => w.needs_drop(x.ty) }) { return owed }
+    let root = b.exprs.len() - 1
+    for id in 0..b.blocks.len() {
+        for s in b.blocks[id].stmts.clone() {
+            if w.owe(mut b, id, s) is .Some((local, back)) { owed.insert(local, back) }
+        }
+    }
+    // A body's last expression is the whole of it.
+    if b.exprs.len() > root + 1 {
+        let x = b.exprs[root].clone()
+        b.exprs.push(move x)
+    }
+    owed
+}
+
+priv fn World.owe(w: World, mut b: bloodclaat.thir.Body, block: u64, s: u64) -> Option<(u64, u64)> {
+    let stmts: Vec<u64> = b.blocks[block].stmts.clone()
+    let i: u64 = 0
+    while i < stmts.len() && stmts[i] != s { i += 1 }
+    if i == stmts.len() { return .None }
+    let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { return .None }
+    let .Bind { id, by_ref, sub, .. } = pat.kind.clone() else { return .None }
+    if pat.ty.kind != .RefMut || by_ref || sub.len() > 0 || init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE { return .None }
+    let at = strip(b, init)
+    let .Match { on, arms, .. } = b.exprs[at].kind.clone() else { return .None }
+    if !is_try(b, on) { return .None }
+    let branch = strip(b, on)
+    let .Call { path, targs, fun, args } = b.exprs[branch].kind.clone() else { return .None }
+    let of = opened(b, args[0]) ?? return .None
+    if !is_place(b, of) { return .None }
+    let place = place_of(b, of)
+    let root = still_root(b, place) ?? return .None
+    let held: bloodclaat.thir.Ty = pat.ty.args[0].clone()
+    if w.needs_drop(held) { return .None }
+
+    // The local is only ever used through a dereference.
+    let through: Set<u64> = Set.new()
+    for x in b.exprs { if x.kind is .Deref { of } { let _ = through.insert(strip(b, of)) } }
+    for n in 0..b.exprs.len() {
+        if b.exprs[n].kind is .Var { id: v } && v == id && !through.contains(n) { return .None }
+    }
+    let end = borrow_end(w, b, block, i, id, root, place) ?? return .None
+
+    // A guard answers with a reference, which is the place behind it.
+    if b.exprs[place].ty.kind is .Ref | .RefMut {
+        let behind: bloodclaat.thir.Ty = b.exprs[place].ty.args[0].clone()
+        place = push(mut b, .Deref { of: place }, behind, place)
+    }
+    let whole: bloodclaat.thir.Ty = b.exprs[place].ty.clone()
+    // What is matched is a copy of the whole, so the local is a value like any other.
+    let copy = place
+    if !w.copies(whole) {
+        let lent = push(mut b, .Borrow { unique: false, of: place }, bloodclaat.thir.Ty { kind: .Ref, args: [whole.clone()] }, place)
+        copy = push(mut b, .Call { path: "core::clone::Clone::clone", targs: [whole.clone()], fun: bloodclaat.thir.NONE, args: [lent] }, whole.clone(), place)
+    }
+    b.exprs[branch].kind = .Call { path: path.clone(), targs: targs.clone(), fun, args: [copy] }
+    b.exprs[at].ty = held.clone()
+    for a in arms {
+        let body = place_of(b, b.arms[a].body)
+        if b.exprs[body].kind is .Var { .. } { b.exprs[body].ty = held.clone() }
+    }
+    for n in 0..b.exprs.len() {
+        if b.exprs[n].kind is .Var { id: v } && v == id { b.exprs[n].ty = held.clone() }
+    }
+    for n in 0..b.exprs.len() {
+        if !(b.exprs[n].kind is .Deref { .. }) { continue }
+        let .Deref { of: inner } = b.exprs[n].kind else { continue }
+        if b.exprs[strip(b, inner)].kind is .Var { id: v } && v == id {
+            let read = b.exprs[strip(b, inner)].clone()
+            b.exprs[n] = read
+        }
+    }
+    let own = pat.clone()
+    own.ty = held.clone()
+    b.stmts[s].kind = .Let { pat: own, init, otherwise }
+    let read = push(mut b, .Var { id }, held.clone(), at)
+    let some = push(mut b, .Adt { path: "std::Option", variant: 1, fields: [bloodclaat.thir.FieldInit { field: 0, value: read }], base: bloodclaat.thir.NONE }, whole.clone(), at)
+    let back = push(mut b, .Assign { lhs: place, rhs: some }, bloodclaat.thir.Ty { kind: .Tuple }, at)
+    if end + 1 < stmts.len() { close_block(mut b, block, i, end) }
+    .Some((id, back))
+}
+
+/// The variable a place of fields and dereferences starts from, one whose copy can be read and
+/// written again later: nothing on the way is worked out, as an index is.
+priv fn still_root(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let at = place_of(b, e)
+    match b.exprs[at].kind {
+        .Var { id } => .Some(id),
+        .Field { of, .. } => still_root(b, of),
+        .Deref { of } => still_root(b, of),
+        .Borrow { of, .. } => still_root(b, of),
+        .Call { path, args, .. } => if args.len() == 1 && (path.ends_with("::DerefMut::deref_mut") || path == "bc::held") { still_root(b, args[0]) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The statement of `block` after which the borrow made by statement `i` is over, or the number of
+/// statements where it lasts to the end. Nothing where the owner is seen while the copy is held.
+priv fn borrow_end(w: World, b: bloodclaat.thir.Body, block: u64, i: u64, id: u64, root: u64, place: u64) -> Option<u64> {
+    let blk: view bloodclaat.thir.Block = b.blocks[block]
+    let count = blk.stmts.len()
+    let end = i
+    for k in i + 1..count { if names_within(b, statement_loc(b, blk.stmts[k]), id) { end = k } }
+    if blk.tail != bloodclaat.thir.NONE && names_within(b, b.exprs[blk.tail].loc, id) { end = count }
+    // The owner is not named again: the store can wait for the end of the block.
+    let later = false
+    for k in end + 1..count { later = later || names_within(b, statement_loc(b, blk.stmts[k]), root) }
+    if blk.tail != bloodclaat.thir.NONE && end < count { later = later || names_within(b, b.exprs[blk.tail].loc, root) }
+    if !later { end = count }
+    let spans: Vec<bloodclaat.thir.Loc> = []
+    for k in i + 1..std.num.min(end + 1, count) { spans.push(statement_loc(b, blk.stmts[k])) }
+    if end == count && blk.tail != bloodclaat.thir.NONE { spans.push(b.exprs[blk.tail].loc.clone()) }
+    for span in spans {
+        let apart = elsewhere(b, place, span)
+        for n in 0..b.exprs.len() {
+            let x: view bloodclaat.thir.Expr = b.exprs[n]
+            if !within(x.loc, span) { continue }
+            if x.kind is .Var { id: v } && v == root && !apart.contains(n) { return .None }
+            // A `&mut` into the copy must not leave with a value.
+            if x.kind is .Return { value } && value != bloodclaat.thir.NONE && lends(b.exprs[value].ty) { return .None }
+            if x.kind is .Break { value, .. } && value != bloodclaat.thir.NONE && lends(b.exprs[value].ty) { return .None }
+            if x.kind is .Adt { .. } | .Tuple { .. } && lends(x.ty) { return .None }
+        }
+    }
+    if end == count && blk.tail != bloodclaat.thir.NONE && lends(b.exprs[blk.tail].ty) { return .None }
+    // A block that closes early takes its other locals with it.
+    if end + 1 < count {
+        for k in i + 1..end + 1 {
+            let .Let { pat, .. } = b.stmts[blk.stmts[k]].kind else { continue }
+            if w.needs_drop(pat.ty) { return .None }
+            let names: Set<u64> = Set.new()
+            bound(pat, mut names)
+            for later_stmt in end + 1..count {
+                for v in names.items_view() { if names_within(b, statement_loc(b, blk.stmts[later_stmt]), v) { return .None } }
+            }
+            if blk.tail != bloodclaat.thir.NONE {
+                for v in names.items_view() { if names_within(b, b.exprs[blk.tail].loc, v) { return .None } }
+            }
+        }
+    }
+    .Some(end)
+}
+
+/// Makes statements `from` to `to` of `block` a block of their own.
+priv fn close_block(mut b: bloodclaat.thir.Body, block: u64, from: u64, to: u64) {
+    let all: Vec<u64> = b.blocks[block].stmts.clone()
+    let inner: Vec<u64> = []
+    for k in from..to + 1 { inner.push(all[k]) }
+    let loc = statement_loc(b, all[from])
+    let last = statement_loc(b, all[to])
+    loc.end_line = last.end_line
+    loc.end_col = last.end_col
+    b.blocks.push(bloodclaat.thir.Block { stmts: inner, tail: bloodclaat.thir.NONE, scope: bloodclaat.thir.NONE, labelled: false, loc: loc.clone() })
+    let scope = b.exprs[b.exprs.len() - 1].scope
+    b.exprs.push(bloodclaat.thir.Expr { kind: .Block { id: b.blocks.len() - 1 }, ty: bloodclaat.thir.Ty { kind: .Tuple }, scope, loc: loc.clone() })
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: b.exprs.len() - 1 }, loc })
+    let outer: Vec<u64> = []
+    for k in 0..all.len() {
+        if k == from { outer.push(b.stmts.len() - 1) }
+        if k < from || k > to { outer.push(all[k]) }
+    }
+    b.blocks[block].stmts = outer
+}

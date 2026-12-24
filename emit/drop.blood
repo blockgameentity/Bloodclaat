@@ -296,6 +296,9 @@ struct Local {
     drops: Vec<u64>
     revivals: Vec<u64>
     flagged: bool
+    /// The store owed where it ends, for a copy of a borrowed value: it has no drop work, and is
+    /// never moved.
+    back: u64
 }
 
 /// What has happened to the locals on the way here: missing is owned, 1 moved, 2 moved on some paths.
@@ -325,6 +328,8 @@ pub struct Pass {
     returns_ref: bool
     /// Why the body cannot be rewritten, and where.
     gap: Option<(str, u64)>
+    /// By local, the store `owe_backs` owes.
+    owed: Map<u64, u64>
 }
 
 priv fn Flow.fork(f: Flow) -> Flow { Flow { gone: f.gone.clone(), dead: f.dead } }
@@ -398,7 +403,7 @@ priv fn World.lists_stepped(w: World, mut b: bloodclaat.thir.Body) {
 }
 
 /// Rewrites `b` so that every value with drop work ends where Rust ends it.
-pub fn World.insert_drops(w: World, mut b: bloodclaat.thir.Body, owned: Vec<(u64, bloodclaat.thir.Ty)>) {
+pub fn World.insert_drops(w: World, mut b: bloodclaat.thir.Body, owned: Vec<(u64, bloodclaat.thir.Ty)>, owed: Map<u64, u64>) {
     if b.is_const || b.exprs.len() == 0 { return }
     // A body that holds no such value is left alone, whatever its shape.
     let held = false
@@ -410,7 +415,7 @@ pub fn World.insert_drops(w: World, mut b: bloodclaat.thir.Body, owned: Vec<(u64
     if !held { return }
     w.lists_stepped(mut b)
     let root = b.exprs.len() - 1
-    let p = Pass { locals: [], at: Map.new(), scopes: [], flow: Flow { gone: Map.new(), dead: false }, taken: Set.new(), next: made_from(b.path), closed: Set.new(), returns_ref: b.exprs[root].ty.kind is .Ref | .RefMut, gap: .None }
+    let p = Pass { locals: [], at: Map.new(), scopes: [], flow: Flow { gone: Map.new(), dead: false }, taken: Set.new(), next: made_from(b.path), closed: Set.new(), returns_ref: b.exprs[root].ty.kind is .Ref | .RefMut, gap: .None, owed: owed.clone() }
     for s in b.stmts { if s.kind is .Let { pat, .. } { note_names(pat, mut p.taken) } }
     for a in b.arms { note_names(a.pat, mut p.taken) }
     for q in b.params { note_names(q.pat, mut p.taken) }
@@ -469,7 +474,7 @@ pub fn Pass.close(mut p: Pass, b: bloodclaat.thir.Body, e: u64) { let _ = p.clos
 priv fn Pass.track(mut p: Pass, id: u64, name: str, ty: bloodclaat.thir.Ty, block: u64, stmt: u64, in_arm: bool) {
     let n = p.locals.len()
     p.at.insert(id, n)
-    p.locals.push(Local { id, name: name.clone(), ty: ty.clone(), block, stmt, in_arm, takings: [], guarded: false, moves: [], drops: [], revivals: [], flagged: false })
+    p.locals.push(Local { id, name: name.clone(), ty: ty.clone(), block, stmt, in_arm, takings: [], guarded: false, moves: [], drops: [], revivals: [], flagged: false, back: p.owed.lookup(id) ?? bloodclaat.thir.NONE })
     p.scopes[p.scopes.len() - 1].locals.push(n)
     let _ = p.flow.gone.remove(id)
 }
@@ -536,6 +541,11 @@ priv fn World.after(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, 
 priv fn drop_of(mut b: bloodclaat.thir.Body, mut p: Pass, n: u64, at: u64) -> u64 {
     let id = p.locals[n].id
     let ty = p.locals[n].ty.clone()
+    if p.locals[n].back != bloodclaat.thir.NONE {
+        let store = b.exprs[p.locals[n].back].clone()
+        b.exprs.push(move store)
+        return statement(mut b, b.exprs.len() - 1)
+    }
     let of = push(mut b, .Var { id }, ty, at)
     let e = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), at)
     p.locals[n].drops.push(e)
@@ -555,7 +565,8 @@ priv fn World.leave(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, depth: u
         while i > 0 {
             i -= 1
             let n = p.scopes[s].locals[i]
-            let state = p.flow.state(p.locals[n].id)
+            // A store is owed however the value was used.
+            let state = if p.locals[n].back != bloodclaat.thir.NONE { 0 } else { p.flow.state(p.locals[n].id) }
             if state == 1 { continue }
             if state == 2 { p.locals[n].flagged = true }
             out.push(drop_of(mut b, mut p, n, at))
@@ -677,7 +688,7 @@ priv fn World.declare_pat(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, mu
         .Bind { name, id, by_ref, mutable, sub } => {
             let own = name.clone()
             if p.live_name(own) { own = p.unused(name) }
-            if !by_ref && w.needs_drop(pat.ty) {
+            if !by_ref && (w.needs_drop(pat.ty) || p.owed.lookup(id).is_some()) {
                 if sub.len() > 0 { p.give_up(b.exprs.len() - 1, "`name @ pattern` over a value with drop work") }
                 p.track(id, own, pat.ty, block, stmt, in_arm)
             }
@@ -725,7 +736,7 @@ priv fn World.walk(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, v
     let kind = b.exprs[e].kind.clone()
     match kind {
         .Wrap { of } | .Coerce { of, .. } => w.walk(mut b, mut p, of, value),
-        .Var { id } => if value && p.at.lookup(id) is .Some(n) {
+        .Var { id } => if value && p.owed.lookup(id).is_none() && p.at.lookup(id) is .Some(n) {
             p.locals[n].moves.push(e)
             p.flow.gone.insert(id, 1)
         },
@@ -1489,6 +1500,7 @@ priv fn World.start_flags(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, ro
     let params: Vec<u64> = []
     let bool = bloodclaat.thir.Ty.prim("bool")
     for n in 0..p.locals.len() {
+        if p.locals[n].back != bloodclaat.thir.NONE { continue }
         // A pattern takes a copy where the local is dropped by another way.
         if p.locals[n].flagged || p.locals[n].drops.len() > 0 {
             if p.locals[n].guarded { return p.give_up(root, "a value with drop work that a guarded pattern takes on only some paths") }
