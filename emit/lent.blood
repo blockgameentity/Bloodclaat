@@ -416,3 +416,109 @@ pub fn World.shows_span(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> 
     for v in w.krate.types[i].variants { for f in v.fields { if w.shows_span(f.ty, mut seen) { return true } } }
     false
 }
+
+/// The methods of `dyn path` where one blanket impl gives them to every closure by calling it.
+priv fn World.forwarded(w: World, path: str) -> Option<Vec<bloodclaat.krate.FnDef>> {
+    let i = w.trait_at(path) ?? return .None
+    let found: Vec<bloodclaat.krate.FnDef> = []
+    for m in w.krate.traits[i].methods {
+        let forwards = false
+        for k in 0..w.krate.fns.len() {
+            let f: view bloodclaat.krate.FnDef = w.krate.fns[k]
+            if f.of_trait != path || f.name != m.name || f.on.kind != .Param { continue }
+            if w.fn_body.lookup(k) is .Some(body) && calls_itself(w.body(body)) { forwards = true }
+        }
+        if !forwards { return .None }
+        found.push(m.clone())
+    }
+    if found.len() == 0 { .None } else { .Some(found) }
+}
+
+/// Whether all `b` does is to call its first parameter with the others, in their order.
+priv fn calls_itself(b: bloodclaat.thir.Body) -> bool {
+    let ids: Vec<u64> = []
+    for p in b.params { if p.pat.kind is .Bind { id, .. } { ids.push(id) } }
+    if ids.len() != b.params.len() { return false }
+    let calls: u64 = 0
+    for x in b.exprs {
+        match x.kind {
+            .Call { path, args, .. } => {
+                if !calls_closure(path) || args.len() != 2 || !(b.exprs[place_of(b, args[0])].kind is .Var { id } && id == ids[0]) { return false }
+                let .Tuple { items } = b.exprs[place_of(b, args[1])].kind else { return false }
+                if items.len() + 1 != ids.len() { return false }
+                for n in 0..items.len() { if !(b.exprs[place_of(b, items[n])].kind is .Var { id } && id == ids[n + 1]) { return false } }
+                calls += 1
+            }
+            .Wrap { .. } | .Block { .. } | .Borrow { .. } | .Deref { .. } | .Var { .. } | .Tuple { .. } | .Zst { .. } => {}
+            _ => return false,
+        }
+    }
+    calls == 1
+}
+
+/// `&mut closure` passed as `&mut dyn`. What the closure captures is a struct of its own, whose
+/// method is the lifted closure. The enum holds it for the call, and what the closure was lent goes
+/// back after, so that what it wrote is seen.
+pub fn World.lend_closure(w: World, mut c: Cx, n: u64, target: str, spelled: str, mut pre: str, mut after: str) -> str {
+    let l = c.lifted[n].clone()
+    let gap = "a closure as dyn ${last_name(target)}"
+    let .Some(methods) = w.forwarded(target) else { return c.problem(gap).s.clone() }
+    let t: view bloodclaat.krate.Trait = w.krate.traits[w.trait_at(target) ?? 0]
+    let held = "Held_${l.name}"
+    let fields = ""
+    let taken: Vec<str> = []
+    let gives = ""
+    // What was moved out has to be filled in the arm that cannot be, too.
+    let lost = ""
+    let passed: Vec<str> = []
+    let back = c.fresh("back")
+    for i in 0..l.captures.len() {
+        let id = l.captures[i]
+        let .Some(place) = c.names.lookup(id) else { return c.problem("closure capture out of scope").s.clone() }
+        let ty = c.tys.lookup(id) ?? bloodclaat.thir.Ty { kind: .Other }
+        let of: bloodclaat.thir.Ty = ty.peel().to_owned()
+        if c.callables.contains(id) || w.droppy(of, mut Set.new()) || names_a_param(of) { return c.problem(gap).s.clone() }
+        let written = w.ty(mut c, of)
+        let how = if l.muts[i] { "mut " } else { "" }
+        // A `dyn` may be the enum that holds this, which a list keeps apart.
+        if of.kind == .Dyn {
+            fields.push("c$i: Vec<$written>,\n")
+            taken.push("c$i: [${if l.muts[i] { "move $place" } else { "$place.clone()" }}]")
+            if l.muts[i] { gives.push("$place = $back.c$i.pop() ?? ${c.rt(w, "panic")}<$written>(\"a capture was lost\")\n") }
+            if l.muts[i] { lost.push("$place = ${c.rt(w, "panic")}<$written>(\"a capture was lost\")\n") }
+            passed.push("${how}this.c$i[0]")
+            continue
+        }
+        fields.push("c$i: $written,\n")
+        taken.push("c$i: ${if w.copies(of) { place.clone() } else if l.muts[i] { "move $place" } else { "$place.clone()" }}")
+        if l.muts[i] { gives.push("$place = $back.c$i\n") }
+        if l.muts[i] && !w.copies(of) { lost.push("$place = ${c.rt(w, "panic")}<$written>(\"a capture was lost\")\n") }
+        passed.push("${how}this.c$i")
+    }
+    let text = "\npub struct $held {\n$fields}\n"
+    if !(c.lifted_text.any() { x => x.starts_with(text) }) {
+        let written = ""
+        for m in methods {
+            let params: Vec<str> = ["${w.mode(m.params[0])}this: $held"]
+            let args = passed.clone()
+            for i in 1..m.params.len() {
+                let (how, ty) = w.trait_param(mut c, m.params[i])
+                params.push("${how}a$i: $ty")
+                args.push("${how}a$i")
+            }
+            let ret = if m.output.is_unit() { "" } else { " -> ${w.ty(mut c, m.output)}" }
+            written.push("fn ${ident(m.name)}(${std.text.join(params, ", ")})$ret {\n${l.name}(${std.text.join(args, ", ")})\n}\n")
+        }
+        c.lifted_text.push("${text}impl ${w.spell(mut c, t.module, t.name)} for $held {\n$written}\n")
+    }
+    c.called(c.module.clone(), l.name.clone())
+    // Spelled as the enum's own module has to write it.
+    let at = Cx.new(dyn_name(target).0, "")
+    let there = w.spell(mut at, c.module, held)
+    for u in at.uses.items_view() { c.uses.insert(u.clone()) }
+    c.uses.insert("dyn+ $target|$held|$there")
+    let lent = c.fresh("lent")
+    pre.push("let $lent = $spelled.$held($held { ${std.text.join(taken, ", ")} })\n")
+    if gives.len() > 0 { after.push("match move $lent {\n.$held($back) => {\n$gives}\n_ => {\n${c.rt(w, "panic")}<()>(\"not the closure that was lent\")\n$lost}\n}\n") }
+    "mut $lent"
+}
