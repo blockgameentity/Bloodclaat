@@ -5,6 +5,61 @@
 /// takes such impls beside each other, and `blood check` refuses a use of a type none is written for.
 namespace bloodclaat.emit
 
+/// Where `type_blocks` holds the blanket impls over what can be called, which have no type's name.
+const CALLED: str = "#fn"
+
+/// Whether `block` is for every type that can be called so, as `impl<F: Fn() -> W, W> Make for F`.
+priv fn World.over_callables(w: World, block: bloodclaat.krate.Impl) -> bool {
+    block.self_ty.kind == .Param && w.trait_at(block.of_trait).is_some()
+        && (block.generics.any { g => g.name == block.self_ty.name && (g.bounds.any { b => b.name is "std::Fn" | "std::FnMut" | "std::FnOnce" }) })
+}
+
+/// Asks for the impls of a trait over what can be called that `of`'s arguments are bounded by: each
+/// is written for the pointer type given, which is then a struct that the impl can name.
+priv fn World.ask_callable_blocks(w: World, mut c: Cx, of: bloodclaat.thir.Ty) {
+    if w.type_def(of.name) == bloodclaat.thir.NONE { return }
+    for n in 0..of.args.len() {
+        let given: bloodclaat.thir.Ty = without_refs(of.args[n])
+        if given.kind != .FnPtr || !closed(given) { continue }
+        for j in w.type_blocks.lookup(CALLED) ?? [] {
+            let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+            if w.returned_of(block, given).is_none() || !w.bounds_argument(of.name, n, block.of_trait) { continue }
+            c.uses.insert("#I $j ${written(given)}")
+            w.pointer_as_struct(mut c, given)
+        }
+    }
+}
+
+/// Whether some impl for the type `name` bounds its `n`th argument by the trait `path`.
+priv fn World.bounds_argument(w: World, name: str, n: u64, path: str) -> bool {
+    for block in w.krate.trait_impls {
+        if block.self_ty.kind != .Adt || block.self_ty.name != name || n >= block.self_ty.args.len() || block.self_ty.args[n].kind != .Param { continue }
+        for g in block.generics {
+            if g.name == block.self_ty.args[n].name && (g.bounds.any { b => w.trait_at(b.name) == w.trait_at(path) }) { return true }
+        }
+    }
+    false
+}
+
+/// What stands for the parameters of `block`, one over what can be called, where that is the pointer
+/// type `given`. Nothing where it takes another number of arguments.
+priv fn World.returned_of(w: World, block: bloodclaat.krate.Impl, given: bloodclaat.thir.Ty) -> Option<Map<str, bloodclaat.thir.Ty>> {
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    with.insert(block.self_ty.name.clone(), given.clone())
+    for g in block.generics {
+        if g.name != block.self_ty.name { continue }
+        for bound in g.bounds {
+            if !(bound.name is "std::Fn" | "std::FnMut" | "std::FnOnce") { continue }
+            // What the bound lists is the arguments, then the result.
+            if bound.args.len() != given.args.len() { return .None }
+            let named: view bloodclaat.thir.Ty = bound.args[bound.args.len() - 1]
+            if named.kind == .Param { with.insert(named.name.clone(), given.args[given.args.len() - 1].clone()) }
+        }
+    }
+    for g in block.generics { if !with.contains(g.name) { return .None } }
+    .Some(with)
+}
+
 /// Finds these blocks among those of the modules `from..to`, while their dump is open.
 pub fn Program.find_type_blocks(mut p: Program, o: Open, from: u64, to: u64) {
     let here: Set<str> = Set.new()
@@ -13,9 +68,12 @@ pub fn Program.find_type_blocks(mut p: Program, o: Open, from: u64, to: u64) {
     let w = p.world(o)
     for j in 0..w.krate.trait_impls.len() {
         let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
-        if here.contains(block.module) && w.over_own_parameters(block) && w.shows_parameter(block) { found.push(j) }
+        if here.contains(block.module) && (w.over_own_parameters(block) && w.shows_parameter(block) || w.over_callables(block)) { found.push(j) }
     }
-    for j in found { add(mut p.type_blocks, p.krate.trait_impls[j].self_ty.name, j) }
+    for j in found {
+        let name: str = if p.krate.trait_impls[j].self_ty.kind == .Param { "#fn" } else { p.krate.trait_impls[j].self_ty.name.clone() }
+        add(mut p.type_blocks, name, j)
+    }
 }
 
 /// Whether `block` is for a type of the program whose arguments are its own type parameters, each once.
@@ -56,14 +114,16 @@ priv fn World.body_shows(w: World, path: str) -> bool {
 /// Whether impl block `j` is only written as its copies for types.
 pub fn World.is_type_block(w: World, j: u64) -> bool {
     let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
-    if block.self_ty.kind != .Adt { return false }
-    w.type_blocks.lookup(block.self_ty.name).is_some() && (w.type_blocks.lookup(block.self_ty.name) ?? []).contains(j)
+    let name: view str = if block.self_ty.kind == .Param { CALLED } else { block.self_ty.name }
+    (w.type_blocks.lookup(name) ?? []).contains(j)
 }
 
 /// Asks for the blocks that a value of type `t` has.
 pub fn World.ask_type_blocks(w: World, mut c: Cx, t: bloodclaat.thir.Ty) {
     let of: view bloodclaat.thir.Ty = t.peel()
-    if of.kind != .Adt || of.args.len() == 0 || !w.type_blocks.contains(of.name) { return }
+    if of.kind != .Adt || of.args.len() == 0 { return }
+    if w.type_blocks.contains(CALLED) { w.ask_callable_blocks(mut c, of.to_owned()) }
+    if !w.type_blocks.contains(of.name) { return }
     let given = without_refs(of)
     if !closed(given) { return }
     for j in w.type_blocks.lookup(of.name) ?? [] { c.uses.insert("#I $j ${written(given)}") }
@@ -73,16 +133,24 @@ pub fn World.ask_type_blocks(w: World, mut c: Cx, t: bloodclaat.thir.Ty) {
 /// same, as `DisplayValue<String>` and `DisplayValue<str>`.
 pub fn Program.copy_type_block(mut p: Program, j: u64, given: bloodclaat.thir.Ty, mut seen: Set<str>) -> Option<OneCopy> {
     let block = p.krate.trait_impls[j].clone()
-    if given.args.len() != block.self_ty.args.len() { return .None }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
     let quiet = Cx.new(block.module, "")
     let spelled = p.world(Open.none("")).ty(mut quiet, given)
     if !seen.insert("#I= $j $spelled") { return .None }
-    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
-    for k in 0..given.args.len() { with.insert(block.self_ty.args[k].name.clone(), given.args[k].clone()) }
+    if block.self_ty.kind == .Param {
+        with = p.world(Open.none("")).returned_of(block, given) ?? return .None
+    } else {
+        if given.args.len() != block.self_ty.args.len() { return .None }
+        for k in 0..given.args.len() { with.insert(block.self_ty.args[k].name.clone(), given.args[k].clone()) }
+    }
     let copy = block.clone()
     copy.generics = []
     copy.self_ty = given.clone()
     for k in 0..copy.trait_args.len() { copy.trait_args[k] = substituted(copy.trait_args[k].clone(), with) }
+    for name in copy.types.keys() {
+        let ty = copy.types.remove(name) ?? continue
+        copy.types.insert(name.clone(), substituted(ty.clone(), with))
+    }
     let module = p.block_methods(block, mut copy, with)
     let place = p.krate.trait_impls.len()
     add(mut p.impls_of, block.of_trait, place)

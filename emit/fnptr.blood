@@ -19,7 +19,8 @@ const SAYS: str = "\u{1f}"
 /// `t` as one spelling in every module, or nothing for a type with a parameter.
 priv fn key(t: bloodclaat.thir.Ty, mut into: str) -> bool {
     if t.kind == .Param { return false }
-    into.push("${kind_code(t.kind)}:${t.name}(")
+    // With no `::`, which what names a thing by the last part of a path would cut a mark at.
+    into.push("${kind_code(t.kind)}:${t.name.replace("::", ".")}(")
     // A field's type is written without the arguments Rust fills in, which a body's has.
     for a in t.args { if a.name != "std::Global" && a.name != "std::RandomState" && !key(a, mut into) { return false } }
     into.push(")")
@@ -39,7 +40,7 @@ priv fn signature(t: bloodclaat.thir.Ty) -> Option<str> {
 priv fn heads_of(t: bloodclaat.thir.Ty) -> str {
     let out = ""
     for a in t.args {
-        out.push(if a.kind == .Param { "*" } else { "${kind_code(a.kind)}:${a.name}" })
+        out.push(if a.kind == .Param { "*" } else { "${kind_code(a.kind)}:${a.name.replace("::", ".")}" })
         out.push(";")
     }
     out
@@ -85,6 +86,22 @@ pub fn World.pointer_kept(w: World, mut c: Cx, t: bloodclaat.thir.Ty) {
 
 /// Whether the entry `u` of `uses` says that a pointer type stays a `fn` type.
 pub fn keeps_pointer_type(u: str) -> bool { u.starts_with("${SAYS}!") }
+/// Has the pointer type `t` spelled as a struct of its own, which an `impl` can name. Its call is
+/// written even where nothing names a function for it, so its signature is kept.
+pub fn World.pointer_as_struct(w: World, mut c: Cx, t: bloodclaat.thir.Ty) {
+    let .Some(k) = signature(t) else { return }
+    let d = Cx.new(w.krate.name, "fnptr")
+    let params: Vec<str> = []
+    for i in 0..t.args.len() - 1 {
+        let a = t.args[i].clone()
+        let spelled = if a.kind == .Ref || a.kind == .RefMut { w.ty(mut d, a.args[0]) } else { w.ty(mut d, a) }
+        params.push("${w.mode(a)}a$i: $spelled")
+    }
+    let out = t.args[t.args.len() - 1].clone()
+    let answer = if out.is_unit() { "" } else { w.ty(mut d, out) }
+    for u in d.uses.items_view() { let _ = c.uses.insert(u.clone()) }
+    let _ = c.uses.insert("${SAYS}s$FIELD$k$FIELD${std.text.join(params, ", ")}$FIELD$answer")
+}
 
 /// A call of `name`, a value of the pointer type `t`, with `args`.
 pub fn World.pointer_call(w: World, mut c: Cx, t: bloodclaat.thir.Ty, name: str, args: str) -> str {
@@ -111,9 +128,11 @@ pub struct Pointers {
     /// The types that are numbers, each with its place among them.
     priv numbered: Map<str, u64>
     priv order: Vec<str>
+    /// Those that are a struct around the number, for an `impl` to name.
+    priv structs: Map<str, (str, str)>
 }
 
-pub fn Pointers.none() -> Pointers { Pointers { held: Map.new(), numbered: Map.new(), order: [], gone: Set.new() } }
+pub fn Pointers.none() -> Pointers { Pointers { held: Map.new(), numbered: Map.new(), order: [], gone: Set.new(), structs: Map.new() } }
 
 /// Reads what was said of each pointer type and gives each a node of the call graph, which calls
 /// every function it holds.
@@ -127,11 +146,14 @@ pub fn pointers(uses: Set<str>, mut effects: Map<str, Effect>) -> Pointers {
     for s in said {
         let p = std.text.split(s, FIELD)
         if p[0] == "${SAYS}!" { let _ = kept.insert(p[1].clone()) }
+        if p[0] == "${SAYS}s" && !found.structs.contains(p[1]) { found.structs.insert(p[1].clone(), (p[2].clone(), p[3].clone())) }
         if p[0] == "${SAYS}g" { shapes.push((std.text.split(p[1], ";"), p[2].clone())) }
     }
     for s in said {
         let p = std.text.split(s, FIELD)
-        if p[0] != "${SAYS}t" || kept.contains(p[1]) || (shapes.any { g => could_be(g.0, g.1, p[1], crate_of(p[2])) }) { continue }
+        // What an `impl` names is a struct whatever else it holds: a closure of that type is then refused
+        // where it stands, and not the whole package for an `impl` of a `fn` type.
+        if p[0] != "${SAYS}t" || !found.structs.contains(p[1]) && (kept.contains(p[1]) || (shapes.any { g => could_be(g.0, g.1, p[1], crate_of(p[2])) })) { continue }
         let k = p[1].clone()
         if !found.held.contains(k) {
             found.held.insert(k.clone(), [])
@@ -142,6 +164,14 @@ pub fn pointers(uses: Set<str>, mut effects: Map<str, Effect>) -> Pointers {
             all.push(Pointee { id: p[2].clone(), spelled: p[3].clone(), params: p[4].clone(), args: p[5].clone(), answer: p[6].clone() })
         }
         found.held.insert(k, move all)
+    }
+    // One whose functions are all named elsewhere still has its struct.
+    let named: Vec<str> = []
+    for k in found.structs.keys_view() { if !found.held.contains(k) { named.push(k.clone()) } }
+    named.sort()
+    for k in named {
+        found.held.insert(k.clone(), [])
+        found.order.push(k.clone())
     }
     for k in found.order {
         let e = Effect.new()
@@ -193,7 +223,7 @@ pub fn Pointers.closures(p: Pointers) -> Vec<str> {
 pub fn Pointers.settle(mut p: Pointers, needs: Needs) -> Set<str> {
     let targets: Set<str> = Set.new()
     for k in p.order {
-        if !needs.any("fnptr::$k") { continue }
+        if !needs.any("fnptr::$k") && !p.structs.contains(k) { continue }
         p.numbered.insert(k.clone(), p.numbered.len())
         if p.held.get_view(k) is .Some(all) { for i in 0..all.len() { let _ = targets.insert(all[i].id.clone()) } }
     }
@@ -206,10 +236,20 @@ pub fn Pointers.callers(p: Pointers, root: str) -> str {
     for k in p.order {
         let n = p.numbered.lookup(k) ?? continue
         let .Some(all) = p.held.get_view(k) else { continue }
+        // No function is named for it, so no value of it is ever made: the call is still written.
+        if all.len() == 0 {
+            let .Some((params, answer)) = p.structs.lookup(k) else { continue }
+            let comma = if params.len() == 0 { "" } else { ", " }
+            let arrow = if answer.len() == 0 { "" } else { " -> $answer" }
+            let ret = if answer.len() == 0 { "()" } else { answer.clone() }
+            text.push("\n@derive(Copy)\npub struct FnValue_$n { at: u64 }\n\npub fn fnptr_$n(f: u64$comma$params)$arrow${slot("fnptr::$k")} {\n$root.rt.panic<$ret>(\"a call through a pointer that holds no function\")\n}\n")
+            continue
+        }
         let params: str = all[0].params.clone()
         let comma = if params.len() == 0 { "" } else { ", " }
         let answer: str = all[0].answer.clone()
         let arrow = if answer.len() == 0 { "" } else { " -> $answer" }
+        if p.structs.contains(k) { text.push("\n/// A pointer to one of the functions an impl is written for.\n@derive(Copy)\npub struct FnValue_$n { at: u64 }\n") }
         text.push("\npub fn fnptr_$n(f: u64$comma$params)$arrow${slot("fnptr::$k")} {\n")
         for i in 0..all.len() {
             let h: view Pointee = all[i]
@@ -250,12 +290,15 @@ pub fn Pointers.pointed(p: Pointers, text: str, root: str) -> str {
 priv fn Pointers.written(p: Pointers, mark: Vec<str>, root: str) -> str {
     let n = p.numbered.lookup(mark[1])
     if mark[0] == "c" {
-        return if n is .Some(n) { "$root.fnptr_$n(${mark[2]}${mark[3]}" } else { "${mark[2]}(" }
+        let at = if p.structs.contains(mark[1]) { ".at" } else { "" }
+        return if n is .Some(n) { "$root.fnptr_$n(${mark[2]}$at${mark[3]}" } else { "${mark[2]}(" }
     }
     if n is .None { return mark[mark.len() - 1].clone() }
-    if mark[0] == "t" { return "u64" }
+    let held = p.structs.contains(mark[1])
+    let place = n ?? 0
+    if mark[0] == "t" { return if held { "$root.FnValue_$place" } else { "u64" } }
     if p.held.get_view(mark[1]) is .Some(all) {
-        for i in 0..all.len() { if all[i].id == mark[2] { return "${i + 1}u64" } }
+        for i in 0..all.len() { if all[i].id == mark[2] { return if held { "$root.FnValue_$place { at: ${i + 1}u64 }" } else { "${i + 1}u64" } } }
     }
     mark[mark.len() - 1].clone()
 }
