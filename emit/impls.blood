@@ -481,3 +481,92 @@ pub fn World.same_impls(w: World, i: u64, j: u64) -> bool {
     let dead = (first.problems.all { p => p.what.ends_with("no type is known to implement it") }) && (second.problems.all { p => p.what.ends_with("no type is known to implement it") })
     dead && unslotted(a.text) == unslotted(b.text) && unslotted(a.lifted) == unslotted(b.lifted)
 }
+
+/// `impl<Q: Eq, K: Borrow<Q>> Tr<K> for Q`, comparing `self` with `key.borrow()`, as indexmap's
+/// `Equivalent`: the way a map of the program is asked by what its keys borrow as.
+pub fn World.borrowed_lookup(w: World, block: bloodclaat.krate.Impl) -> bool {
+    if block.self_ty.kind != .Param || block.trait_args.len() != 1 || block.trait_args[0].peel().kind != .Param { return false }
+    let q = block.self_ty.name.clone()
+    let k = block.trait_args[0].peel().name.clone()
+    let eq = false
+    let borrows = false
+    for g in block.generics {
+        for bound in g.bounds {
+            if g.name == q && bound.name == "std::Eq" { eq = true }
+            if g.name == k && bound.name == "std::Borrow" && bound.args.len() > 0 && bound.args[bound.args.len() - 1].peel().name == q { borrows = true }
+        }
+    }
+    if !eq || !borrows { return false }
+    // The one method, and nothing in it but that comparison.
+    let methods: u64 = 0
+    for f in w.krate.fns {
+        if f.of_trait != block.of_trait || f.block != block.at.id { continue }
+        methods += 1
+    }
+    methods == 1 && (w.fns_in.lookup(block.module) ?? []).any({ n => w.compares_borrowed(n, block.clone()) })
+}
+
+priv fn World.compares_borrowed(w: World, n: u64, block: bloodclaat.krate.Impl) -> bool {
+    if w.krate.fns[n].of_trait != block.of_trait || w.krate.fns[n].block != block.at.id { return false }
+    let .Some(path) = w.fn_body.lookup(n) else { return false }
+    let b = w.read_body(path)
+    let compared: u64 = 0
+    let borrowed: u64 = 0
+    for e in b.exprs {
+        if e.kind is .Call { path: called, .. } {
+            if short(called) == "core::cmp::PartialEq::eq" { compared += 1 } else if short(called) == "core::borrow::Borrow::borrow" { borrowed += 1 } else { return false }
+        }
+    }
+    compared == 1 && borrowed == 1
+}
+
+/// The `borrow` that answers the text of type `i`, where a map may be asked for such a key by it.
+pub fn World.looked_up_as(w: World, i: u64) -> Option<u64> {
+    if w.krate.types[i].generics.len() > 0 { return .None }
+    for n in w.targets(i, "std::Borrow", "borrow") {
+        let to = w.krate.fns[n].trait_args[0].peel()
+        if (to.kind == .Str || to.is_std("String")) && w.krate.trait_impls.any({ b => w.borrowed_lookup(b.clone()) }) { return .Some(n) }
+    }
+    .None
+}
+
+/// Blood takes one impl of a trait for a type and none over any: the lookup blanket is written for
+/// each kind of key. Text is asked for by the program's one type that borrows as text, else by text.
+pub fn World.lookup_impls(w: World, mut c: Cx, block: bloodclaat.krate.Impl, t: bloodclaat.krate.Trait, mut out: Output) -> str {
+    let over = w.spell(mut c, t.module, t.name)
+    let method = ident(t.methods[0].name)
+    let text = ""
+    let by_text: str = ""
+    for i in 0..w.krate.types.len() {
+        let .Some(n) = w.looked_up_as(i) else { continue }
+        let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+        let key = w.spell(mut c, d.module, d.name)
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        let borrow = w.spell(mut c, f.module, w.fn_name(f))
+        if by_text.len() == 0 {
+            by_text = d.path.clone()
+            text = "${text}impl $over<$key> for str {\nfn $method(this: str, key: $key) -> bool { this == $borrow(key) }\n}\n"
+        } else {
+            out.problems.push(Problem { what: "lookup by text of a second type that borrows as text", file: d.path.clone(), line: 0, item: d.name.clone() })
+        }
+        text = "${text}impl $over<$key> for $key {\nfn $method(this: $key, key: $key) -> bool { this == key }\n}\n"
+        // A derived `Hash` is left out of the type: see `type_items.blood`. The two hash alike in Rust.
+        if d.derives.contains("std::Hash") { text = "${text}impl std.Hash for $key {\nfn hash(this: $key) -> u64 { std.Hash.hash($borrow(this)) }\n}\n" }
+    }
+    let plain: Vec<str> = []
+    if by_text.len() == 0 { plain.push("str") }
+    for name in ["u64", "u32", "u16", "u8", "i64", "i32", "bool"] { plain.push(name.clone()) }
+    for name in plain { text = "${text}impl $over<$name> for $name {\nfn $method(this: $name, key: $name) -> bool { this == key }\n}\n" }
+    text
+}
+
+/// The body of a hand-written `hash` of a type a map is asked for by its text: the text's own, which
+/// `Borrow` promises is the same.
+pub fn World.text_hash(w: World, mut c: Cx, f: bloodclaat.krate.FnDef, how: str) -> Option<str> {
+    if how != "hash" { return .None }
+    let i = w.type_def(f.owner)
+    if i == bloodclaat.thir.NONE { return .None }
+    let n = w.looked_up_as(i) ?? return .None
+    let by: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    .Some("std.Hash.hash(${w.spell(mut c, by.module, w.fn_name(by))}(this))\n")
+}

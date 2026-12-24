@@ -756,6 +756,14 @@ struct without parameters that satisfies the bounds, as an `impl` of its own (`e
 tracing-subscriber's `FormatFields`). A generic method of it is reached through a bound, not by a direct
 call. One bounded by its own trait is for a `Box<M>` or an `Arc<M>` and is not written.
 
+A map asked by what its keys borrow as. `impl<Q: Eq, K: Borrow<Q>> Tr<K> for Q` whose one method
+compares `self` with `key.borrow()` (indexmap's `Equivalent`) is written as concrete impls, Blood taking
+one impl of a trait for a type: `Tr<T> for str` and `Tr<T> for T` for the program's type `T` that is
+`Borrow<str>`, or `Tr<str> for str` where there is none (a second such type is a gap), and each integer
+and `bool` for itself. `T`'s `Hash` is the borrowed text's, as `Borrow` promises, or a lookup would miss.
+A method's `where String: Borrow<Q>` makes `Q` a `String`, converted by its callers. Not handled: a key
+of a program's own type that borrows as nothing else, `Comparable`.
+
 Reported, not translated: other blanket impls, and impls for references or second ones with parameters,
 constants or generic methods (unless a second one translates to the same code as the first).
 Blood itself refuses a generic `impl` whose method stores a type parameter into `Self`.
