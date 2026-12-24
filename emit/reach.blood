@@ -475,22 +475,111 @@ pub fn Program.leave_out_defaults(mut p: Program, gone: Set<str>) {
     }
 }
 
-/// How many items of the modules `from..to` were left out as unreached.
-pub fn Program.unreached_in(p: Program, from: u64, to: u64) -> u64 {
-    let n = 0u64
+/// The items of the modules `from..to` that were left out as unreached.
+pub fn Program.unreached_in(p: Program, from: u64, to: u64) -> Vec<u64> {
+    let left: Vec<u64> = []
     for m in from..to {
         let path: view str = p.krate.modules[m].path
-        for i in p.consts_in.lookup(path) ?? [] { if p.skipped_consts.contains(i) { n += 1 } }
         for i in p.fns_in.lookup(path) ?? [] {
             let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
-            if p.skipped_fns.contains(i) {
-                n += 1
+            // A method of a marker trait is written nowhere, whether or not the reach pass ran.
+            if p.skipped_fns.contains(i) || marker_trait(f.of_trait) && !f.foreign {
+                left.push(i)
                 continue
             }
             if f.foreign || f.of_trait.len() == 0 { continue }
             // Once for the function, though blocks made alike share an id and a module.
-            if ((p.impls_of.lookup(f.of_trait) ?? []).any { j => p.krate.trait_impls[j].at.id == f.block && p.krate.trait_impls[j].module == f.module && p.skipped_blocks.contains(j) }) { n += 1 }
+            if ((p.impls_of.lookup(f.of_trait) ?? []).any { j => p.krate.trait_impls[j].at.id == f.block && p.krate.trait_impls[j].module == f.module && p.skipped_blocks.contains(j) }) { left.push(i) }
         }
     }
-    n
+    left
+}
+
+/// The report's line for an item of the crate `key` of the program that was left out, and whether
+/// the runtime stands in for it: a method that a derive of a mapped library wrote for one of its
+/// marker traits, whose uses the runtime translates or names as gaps. `written` is the source
+/// line it points at. One written by hand is a gap, since the runtime cannot know what it does;
+/// so is all else, as nothing of the program's own leaves the count.
+pub fn Program.left_out(p: Program, i: u64, key: str, written: str) -> (bool, str) {
+    let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+    let owner: str = if f.owner.len() == 0 { "" } else { "${f.owner[((try f.owner.rfind("::")).ok() ?? 0)..]}.".replace("::", "") }
+    let at = "${f.at.file}:${f.at.line}: $owner${f.name}"
+    if !marker_trait(f.of_trait) { return (false, "  $at: left out as unreached\n") }
+    // A library's own macro points into the library; in a case, into the file that stands for it.
+    let file: view str = f.at.file
+    let library = file.contains("/registry/src/") || file.contains("/git/checkouts/") || file.ends_with("${head_of(f.of_trait)}.rs")
+    if library || !written.contains("fn ${f.name}") { return (true, "stands $key: $at of ${f.of_trait}\n") }
+    (false, "  $at: a method of ${f.of_trait} written by hand, whose crate the runtime stands in for\n")
+}
+
+/// `marker_trait`'s libraries.
+priv const MARKED: [str; 5] = ["zerocopy", "bytemuck", "slotmap", "rkyv", "bytecheck"]
+
+/// Whether a macro or derive of a library with marker traits wrote the body at `at`, one no item
+/// stands for: it points into the library (in a case, the file that stands for it) or at the name of
+/// one of its derives.
+pub fn World.mapped_wrote(w: World, at: bloodclaat.thir.Loc) -> bool {
+    let file: view str = at.file
+    let line = w.line(at.file, at.line)
+    let from = if at.col == 0 || at.col > line.len() || !line.is_char_boundary(at.col - 1) { line.len() } else { at.col - 1 }
+    for name in MARKED {
+        if (file.contains("/registry/src/") || file.contains("/git/checkouts/")) && file.contains("/$name-") { return true }
+        if file.ends_with("$name.rs") || line[from..].starts_with("$name::") { return true }
+    }
+    false
+}
+
+/// What the items of one crate that the reach pass or the runtime left out add to its count.
+pub struct Owed {
+    pub total: u64
+    pub done: u64
+    pub stands: u64
+    /// The report's lines for those not done.
+    pub lines: str
+}
+
+/// Of the program itself each is done, stood in for or a gap; of a dependency they are only counted.
+/// `root` is the crate's directory.
+pub fn Program.owed(p: Program, from: u64, to: u64, own: bool, key: str, root: str) -> Owed needs { std.sys.Fs } {
+    let owed = Owed { total: 0, done: 0, stands: 0, lines: "" }
+    let left = p.unreached_in(from, to)
+    let consts = p.consts_left(from, to)
+    if !own {
+        if left.len() + consts.len() > 0 { owed.lines = "$key: ${left.len() + consts.len()} items the program does not reach\n" }
+        return owed
+    }
+    for i in left {
+        owed.total += 1
+        // Every call of one is translated as what it stands for, as `skip_forwards` has it.
+        if p.handed_on.contains(i) {
+            owed.done += 1
+            continue
+        }
+        let at: view bloodclaat.krate.Where = p.krate.fns[i].at
+        let (covered, line) = p.left_out(i, key, source_line(root, at.file, at.line))
+        if covered { owed.stands += 1 }
+        owed.lines.push(line)
+    }
+    for line in consts {
+        owed.total += 1
+        owed.lines.push(line)
+    }
+    owed
+}
+
+/// Line `line` of `file`, a path of a dump of the crate at `root`; nothing where it cannot be read.
+priv fn source_line(root: str, file: str, line: u64) -> str needs { std.sys.Fs } {
+    let path = if file.starts_with("/") { file.clone() } else { std.path.join(root, file) }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    let lines = text.split("\n")
+    if line == 0 || line > lines.len() { "" } else { lines[line - 1].clone() }
+}
+
+/// Marks a wrapper whose every call is read as what it stands for, so that no body of it is written.
+pub fn Program.hand_on(mut p: Program, i: u64) {
+    let _ = p.skipped_fns.insert(i)
+    let _ = p.handed_on.insert(i)
 }

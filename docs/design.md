@@ -897,8 +897,18 @@ A default method of a dependency's trait is left out until a reached body names 
 type, through a bound or through `dyn` all do: the trait does not declare it and no `impl` is given a
 copy, and neither are its overrides. One that an `impl` of the program overrides stays.
 
-What is left out is neither done nor a gap. Each crate has its own line, `NAME: N items the program
-does not reach`, beside the one for items never used with concrete types.
+What a dependency has left out is neither done nor a gap. Each such crate has its own line, `NAME: N
+items the program does not reach`, beside the one for items never used with concrete types. Nothing
+of the program's own leaves the count.
+
+A method that a derive or macro of a mapped library writes for one of its marker traits (`zerocopy`,
+`rkyv`, `slotmap`, `bytemuck`, `bytecheck`) is not written, since the runtime stands in for the crate:
+it is in the crate's total, neither translated nor a gap, on a `stands NAME: ..` line and counted as
+`N the runtime stands in for`. Every use of such a trait is translated through the runtime or is a gap
+where it stands, a call through the trait's bound among them. One written by hand is a gap, since the
+runtime cannot know what it does (`emit/reach.blood`). A function of the program that only hands what it
+is given to the runtime, whose every call is read as the runtime's, counts as translated. Where a count
+falls short and no line says why, the report adds one that calls it a fault of the translator.
 
 `http`, where the program does not translate it itself, is mapped: `Method`, `HeaderName`, `HeaderValue`, `HeaderMap`,
 `StatusCode` and `Uri` are those of `runtime/httptypes.blood`, which every program has. Each refuses what `http` refuses, a map
