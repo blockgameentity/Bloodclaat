@@ -36,6 +36,11 @@ impl Store {
     }
 }
 
+fn say(n: u64) -> u64 {
+    println!("said {n}");
+    n
+}
+
 fn grow(item: &mut Item) -> u64 {
     item.n += 100;
     item.n
@@ -52,6 +57,8 @@ fn main() {
     let name = s.pick(k + 1).name.clone();
     let first = s.pick(k);
     first.name.push('!');
+    let once = say(first.n);
+    say(once + 1);
     k += 1;
     first.n += k as u64;
     s.log.push(seen);
@@ -75,6 +82,10 @@ fn main() {
         }
     }
     s.pick(7).n += 5;
+    s.pick(say(1) as usize).n += say(2);
+    let noted = s.pick(0);
+    say(noted.n);
+    noted.n += say(3);
     s.pick(0).name = String::from("z");
     println!("{} {}", s.find(77).is_some(), s.find(77).is_none());
     println!("{s:?}");

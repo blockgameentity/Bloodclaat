@@ -267,7 +267,7 @@ priv fn way_choose(mut b: bloodclaat.thir.Body, like: u64, way: u64, ty: bloodcl
 
 
 /// Writes what uses the `&mut` of the call `e` of a way getter once for each place.
-pub fn World.lower_way(w: World, mut b: bloodclaat.thir.Body, e: u64, g: WayGetter, args: Vec<u64>) -> bool {
+pub fn World.lower_way(w: World, mut b: bloodclaat.thir.Body, e: u64, g: WayGetter, args: Vec<u64>, mut done: Set<u64>) -> bool {
     if g.from >= args.len() || b.exprs[args[g.from]].ty.args.len() == 0 || !inert(b, args[g.from]) { return false }
     let base = args[g.from]
     let used = e
@@ -279,7 +279,7 @@ pub fn World.lower_way(w: World, mut b: bloodclaat.thir.Body, e: u64, g: WayGett
         if way_opened(b, e) is .Some(u) {
             used = u
         } else {
-            return w.lower_way_match(mut b, e, g, base)
+            return w.lower_way_match(mut b, e, g, base, mut done)
         }
     }
     // The right side of an assignment comes before the place.
@@ -299,6 +299,18 @@ pub fn World.lower_way(w: World, mut b: bloodclaat.thir.Body, e: u64, g: WayGett
         named = .Some(pat.clone())
         held = true
     }
+    // A `let` of a value that borrows nothing needs only its own value written for each place.
+    let plain = named.is_none() && at < count && b.stmts[block_stmts[at]].kind.clone() is .Let { pat, init, otherwise } && otherwise == bloodclaat.thir.NONE && init != bloodclaat.thir.NONE && way_plain(pat.ty)
+    // The last statement written for each place, `count` for the tail.
+    let reach = if !plain && at < count && b.stmts[block_stmts[at]].kind is .Let { .. } { way_reach(b, block_stmts, at, tail) } else { at }
+    let takes_tail = reach == count && tail != bloodclaat.thir.NONE
+    let written: Vec<u64> = []
+    for k in at..count { if k <= reach { way_statement_exprs(b, block_stmts[k], mut written) } }
+    if takes_tail { written.push(tail) }
+    if way_nests(b, done, written) {
+        b.exprs[e].kind = .Unknown { name: "one `&mut` that a function picks used among the statements written for each place of another" }
+        return true
+    }
     let way = (5u64 << 44) + b.stmts.len()
     let like = used
     let found = push_node(mut b, used, b.exprs[used].kind.clone(), b.exprs[used].ty.clone())
@@ -311,15 +323,17 @@ pub fn World.lower_way(w: World, mut b: bloodclaat.thir.Body, e: u64, g: WayGett
         b.exprs[used].ty = lent_ty.clone()
     }
     let blocks: Vec<u64> = []
-    // The last statement written for each place, `count` for the tail.
-    let reach = if at < count && b.stmts[block_stmts[at]].kind is .Let { .. } { way_reach(b, block_stmts, at, tail) } else { at }
-    let takes_tail = reach == count && tail != bloodclaat.thir.NONE
-    let ty = if takes_tail { b.exprs[tail].ty.clone() } else { bloodclaat.thir.Ty { kind: .Tuple } }
+    let init = bloodclaat.thir.NONE
+    if plain && b.stmts[block_stmts[at]].kind.clone() is .Let { init: value, .. } { init = value }
+    let ty = if plain { b.exprs[init].ty.clone() } else if takes_tail { b.exprs[tail].ty.clone() } else { bloodclaat.thir.Ty { kind: .Tuple } }
     for steps in g.shapes {
         let place = way_place(mut b, like, base, steps, way)
         let stmts: Vec<u64> = []
         let last = if takes_tail && at < count { tail } else { bloodclaat.thir.NONE }
-        if named is .Some(pat) {
+        if plain {
+            stmts.push(push_let(mut b, place, "lent", id, lent_ty.clone()))
+            last = init
+        } else if named is .Some(pat) {
             b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat: pat.clone(), init: place, otherwise: bloodclaat.thir.NONE }, loc: b.stmts[block_stmts[at]].loc.clone() })
             stmts.push(b.stmts.len() - 1)
             for k in at + 1..count { if k <= reach { stmts.push(block_stmts[k]) } }
@@ -330,6 +344,7 @@ pub fn World.lower_way(w: World, mut b: bloodclaat.thir.Body, e: u64, g: WayGett
         blocks.push(way_block(mut b, like, stmts, last, ty.clone(), loc.clone()))
     }
     let chosen = way_choose(mut b, like, way, ty.clone(), blocks)
+    let _ = done.insert(chosen)
     let kept: Vec<u64> = []
     for k in 0..at { kept.push(block_stmts[k]) }
     for r in rights {
@@ -341,7 +356,12 @@ pub fn World.lower_way(w: World, mut b: bloodclaat.thir.Body, e: u64, g: WayGett
     }
     kept.push(first)
     let new_tail = tail
-    if takes_tail {
+    if plain {
+        if b.stmts[block_stmts[at]].kind.clone() is .Let { pat, otherwise, .. } {
+            b.stmts[block_stmts[at]].kind = .Let { pat: pat.clone(), init: chosen, otherwise }
+        }
+        for k in at..count { kept.push(block_stmts[k]) }
+    } else if takes_tail {
         new_tail = chosen
     } else {
         b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: chosen }, loc: b.stmts[block_stmts[at]].loc.clone() })
@@ -355,7 +375,7 @@ pub fn World.lower_way(w: World, mut b: bloodclaat.thir.Body, e: u64, g: WayGett
 
 /// `match f(..) { Some(x) => .., None => .. }`, and `if let Some(x) = f(..)`: the arm that binds `x`
 /// binds the way, and its body is written once for each place.
-priv fn World.lower_way_match(w: World, mut b: bloodclaat.thir.Body, e: u64, g: WayGetter, base: u64) -> bool {
+priv fn World.lower_way_match(w: World, mut b: bloodclaat.thir.Body, e: u64, g: WayGetter, base: u64, mut done: Set<u64>) -> bool {
     let asked: Option<(u64, bloodclaat.thir.Pat, u64)> = .None
     for x in 0..b.exprs.len() {
         match b.exprs[x].kind.clone() {
@@ -395,6 +415,10 @@ priv fn World.lower_way_match(w: World, mut b: bloodclaat.thir.Body, e: u64, g: 
         let .Is { value, .. } = b.exprs[x].kind.clone() else { return false }
         b.exprs[x].kind = .Is { value, pat: next }
     }
+    if way_nests(b, done, [yes]) {
+        b.exprs[e].kind = .Unknown { name: "one `&mut` that a function picks used among the statements written for each place of another" }
+        return true
+    }
     way_retype_call(mut b, e)
     // The body keeps its node, so that what points at it still does.
     let body = push_node(mut b, yes, b.exprs[yes].kind.clone(), b.exprs[yes].ty.clone())
@@ -408,6 +432,7 @@ priv fn World.lower_way_match(w: World, mut b: bloodclaat.thir.Body, e: u64, g: 
         blocks.push(way_block(mut b, yes, stmts, body, ty.clone(), loc.clone()))
     }
     let chosen = way_choose(mut b, yes, way, ty.clone(), blocks)
+    let _ = done.insert(chosen)
     b.exprs[yes].kind = b.exprs[chosen].kind.clone()
     true
 }
@@ -438,6 +463,7 @@ pub fn World.lower_ways(w: World, mut b: bloodclaat.thir.Body) {
     }
     let calls: Vec<u64> = []
     for e in 0..b.exprs.len() { if b.exprs[e].kind is .Call { .. } { calls.push(e) } }
+    let done: Set<u64> = Set.new()
     let n = calls.len()
     while n > 0 {
         n -= 1
@@ -445,7 +471,7 @@ pub fn World.lower_ways(w: World, mut b: bloodclaat.thir.Body) {
         let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
         let .Some(f) = w.called_getter(b, path, args) else { continue }
         let .Some(g) = w.ways.lookup(f) else { continue }
-        if !w.lower_way(mut b, e, g, args) { b.exprs[e].kind = .Unknown { name: "a `&mut` that a function picks, used other than by `let`, `?`, `unwrap`, `match` or `if let`" } }
+        if !w.lower_way(mut b, e, g, args, mut done) { b.exprs[e].kind = .Unknown { name: "a `&mut` that a function picks, used other than by `let`, `?`, `unwrap`, `match` or `if let`" } }
     }
 }
 
@@ -484,6 +510,29 @@ priv fn way_only_asked(b: bloodclaat.thir.Body, e: u64) -> bool {
     for x in b.exprs {
         let .Call { path, args, .. } = x.kind.clone() else { continue }
         if short(path) is "core::option::is_some" | "core::option::is_none" && args.len() == 1 && way_leads(b, args[0], e) { return true }
+    }
+    false
+}
+
+/// A type whose value can borrow nothing.
+priv fn way_plain(t: bloodclaat.thir.Ty) -> bool {
+    t.kind == .Prim || t.is_unit() || t.is_std("String")
+}
+
+priv fn way_statement_exprs(b: bloodclaat.thir.Body, s: u64, mut into: Vec<u64>) {
+    match b.stmts[s].kind.clone() {
+        .Eval { expr } => into.push(expr),
+        .Let { init, otherwise, .. } => {
+            if init != bloodclaat.thir.NONE { into.push(init) }
+            if otherwise != bloodclaat.thir.NONE { into.push(otherwise) }
+        }
+    }
+}
+
+/// Whether the trees of `roots` hold statements already written once for each place.
+priv fn way_nests(b: bloodclaat.thir.Body, done: Set<u64>, roots: Vec<u64>) -> bool {
+    for r in roots {
+        for x in within_tree(b, r) { if done.contains(x) { return true } }
     }
     false
 }

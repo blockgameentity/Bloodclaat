@@ -269,7 +269,8 @@ One that answers a `&mut`, or an `Option` of one, of one of several places of it
 (fields, and elements found by a loop or a test) answers which place and the element's number
 (`emit/way.blood`). Its caller writes what uses the `&mut` once for each place, where the place is
 named as any other: the statement, or for a `let` the statements up to the last that names it, or the
-arm of a `match` or `if let`. Nothing is copied or taken out of the owner. Used any other way
+arm of a `match` or `if let`. A `let` of a number or a `String` has only its own value written so. Nothing
+is copied or taken out of the owner. At most four places, and none written among another's. Used any other way
 (`let else`, a method of the `Option` beside `is_some` and `is_none`, the function as a value) is a gap.
 
 One that chooses among fields of its argument, as a tally's `counter(t, stage, k)`, has its references
