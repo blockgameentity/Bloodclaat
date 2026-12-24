@@ -86,6 +86,11 @@ fn plus(n: u32) -> u32 {
     n + 100
 }
 
+/// Run where it stands: `AssertUnwindSafe` stores nothing, so what the closure writes is seen.
+fn guarded(f: impl FnOnce()) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+}
+
 fn wrapped(f: impl Fn(u32) -> u32 + 'static) -> Box<dyn Fn(u32) -> u32> {
     Box::new(move |n| f(n) + 1)
 }
@@ -110,6 +115,8 @@ pub fn run() -> String {
     let kept = some(Box::new(|n| n.to_string()));
     let held = later(Box::new(|n| format!("h{n}")));
     let mut count = 0;
+    let mut ran = 0;
+    guarded(|| ran += 1);
     let got = renamed(|| {
         count += 1;
         count
@@ -122,7 +129,7 @@ pub fn run() -> String {
     let (a, b) = bump(|_, g| *g = g.saturating_add(40));
     let listed: u32 = list.iter().map(|job| job(10)).sum();
     format!(
-        "{} {} {} {} {got} {count} {} {listed} {a} {b} {} {} {}",
+        "{} {} {} {} {got} {count} {} {listed} {a} {b} {} {} {} {ran}",
         teller.say(1),
         queue.run(),
         kept.map(|job| job(5)).unwrap_or_default(),
