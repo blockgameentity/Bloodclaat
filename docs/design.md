@@ -233,6 +233,11 @@ Such a function may first count a use or mark a field (`self.recording.touch()`)
 number, or a call that answers nothing and is given parts of the arguments. Those lines are written
 before the statement that makes the call, and only where the call is the first thing the statement does.
 
+A `&mut self` method that answers `self` on every path, as a builder's setter does, is called for what
+it does, and the receiver stands where the call did: `b.a(1).name("x")` is the two calls, then `b`. A
+receiver made on the spot (`B::new().a(2)`) is first named, in a block that the calls of the chain are
+added to and that answers it. On a place, the call has to be the first thing its statement does.
+
 ## A struct that holds a `&mut`
 
 Blood has no `&mut` to keep in a field, and a copy would leave the owner unchanged, so the struct

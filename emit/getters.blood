@@ -10,7 +10,8 @@ pub struct GetterStep {
     pub ty: bloodclaat.thir.Ty
 }
 
-/// The place a getter answers: the parts walked from one of its arguments.
+/// The place a getter answers: the parts walked from one of its arguments. No parts: the receiver
+/// itself, after a body that does more than name it.
 pub struct Getter {
     pub from: u64
     /// Calls the body makes first, on the arguments alone.
@@ -24,6 +25,7 @@ pub fn World.getter(w: World, n: u64, path: str) -> Option<Getter> {
     if f.output.kind != .RefMut || !w.has_body(path) { return .None }
     let b = w.body(path)
     if b.exprs.len() == 0 { return .None }
+    if f.params.len() > 0 && f.params[0].kind == .RefMut && w.answers_receiver(b) { return .Some(Getter { from: 0, parts: [], first: [] }) }
     let parts: Vec<GetterStep> = []
     let at = b.exprs.len() - 1
     let from: u64 = 0
@@ -144,11 +146,79 @@ priv fn World.called_getter(w: World, b: bloodclaat.thir.Body, path: str, args: 
     if w.getters.contains(n) { .Some(n) } else { .None }
 }
 
+/// Whether `e`, of a body whose function takes `&mut self` first, is that receiver: itself, or what
+/// a method that answers its own receiver was given it as.
+priv fn World.is_receiver(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    if e == bloodclaat.thir.NONE { return false }
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } | .Deref { of } | .Coerce { of, .. } | .Borrow { of, .. } => w.is_receiver(b, of),
+        .Block { id } => w.is_receiver(b, b.blocks[id].tail),
+        .Return { value } => w.is_receiver(b, value),
+        .Var { id } => argument(b, id) == .Some(0u64),
+        .If { yes, no, .. } => w.is_receiver(b, yes) && w.is_receiver(b, no),
+        .Match { arms, .. } => arms.len() > 0 && !(arms.any { a => !w.is_receiver(b, b.arms[a].body) }),
+        .Call { path, args, .. } => args.len() > 0 && w.called_getter(b, path, args) is .Some(n) && w.getters.lookup(n) is .Some(g) && g.parts.len() == 0 && w.is_receiver(b, args[0]),
+        _ => false,
+    }
+}
+
+/// Whether all a `&mut self` method of body `b` answers is `self`, as a builder's setter does.
+priv fn World.answers_receiver(w: World, b: bloodclaat.thir.Body) -> bool {
+    if !w.is_receiver(b, b.exprs.len() - 1) { return false }
+    for x in b.exprs { if x.kind is .Return { value } && !w.is_receiver(b, value) { return false } }
+    true
+}
+
+/// Makes the call `e` of a method that answers its receiver the call for what it does, and then that
+/// receiver. A place is named again. A value made on the spot is named first, in a block that the
+/// next methods of the chain add their calls to.
+priv fn World.lower_chain(w: World, mut b: bloodclaat.thir.Body, e: u64, args: Vec<u64>) {
+    let at = strip(b, args[0])
+    while b.exprs[at].kind is .Borrow { of, .. } { at = strip(b, of); if b.exprs[at].kind is .Deref { of: under } { at = strip(b, under) } }
+    let call = b.exprs[e].clone()
+    let kind = b.exprs[at].kind.clone()
+    if kind is .Block { id } && b.blocks[id].stmts.len() > 0 && declares(b, b.blocks[id].stmts[0]) == "chained" {
+        let run = calling(mut b, e, call, args, b.blocks[id].tail)
+        b.blocks[id].stmts.push(run)
+        b.exprs[e].kind = .Borrow { unique: true, of: at }
+    } else if kind is .Var { .. } | .Field { .. } && inert(b, at) {
+        let run = push_node(mut b, e, call.kind.clone(), call.ty.clone())
+        if !run_before(mut b, e, [run]) { return }
+        b.exprs[e].kind = .Borrow { unique: true, of: at }
+    } else if (kind is .Adt { .. } || kind is .Call { .. }) && b.exprs[at].ty.kind == .Adt && !(kind is .Call { path, .. } && is_deref(short(path))) {
+        let ty = b.exprs[at].ty.clone()
+        let id = (3u64 << 44) + b.stmts.len()
+        let first = push_let(mut b, at, "chained", id, ty.clone())
+        let var = push_node(mut b, e, .Var { id }, ty.clone())
+        let run = calling(mut b, e, call, args, var)
+        b.blocks.push(bloodclaat.thir.Block { stmts: [first, run], tail: var, scope: bloodclaat.thir.NONE, labelled: false, loc: call.loc.clone() })
+        let made = push_node(mut b, e, .Block { id: b.blocks.len() - 1 }, ty)
+        b.exprs[e].kind = .Borrow { unique: true, of: made }
+    }
+}
+
+/// The statement that makes `call`, the node `e`, with a borrow of `receiver` for its receiver.
+priv fn calling(mut b: bloodclaat.thir.Body, e: u64, call: bloodclaat.thir.Expr, args: Vec<u64>, receiver: u64) -> u64 {
+    let given = args.clone()
+    given[0] = push_node(mut b, e, .Borrow { unique: true, of: receiver }, b.exprs[args[0]].ty.clone())
+    let kind: bloodclaat.thir.Kind = match call.kind.clone() { .Call { path, targs, fun, .. } => .Call { path, targs, fun, args: given }, other => other }
+    let run = push_node(mut b, e, kind, call.ty.clone())
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: run }, loc: call.loc.clone() })
+    b.stmts.len() - 1
+}
+
+/// The name that statement `s` declares.
+priv fn declares(b: bloodclaat.thir.Body, s: u64) -> str {
+    if b.stmts[s].kind.clone() is .Let { pat, .. } && pat.kind is .Bind { name, .. } { return name.clone() }
+    ""
+}
+
 /// Makes the call `e` of a getter the `&mut` of the place it answers.
 pub fn World.lower_getter(w: World, mut b: bloodclaat.thir.Body, e: u64, path: str, args: Vec<u64>) {
     let found = w.called_getter(b, path, args)
     let .Some(n) = if found is .Some(_) { found } else { w.implemented_getter(b, path, args) } else { return }
     let .Some(g) = w.getters.lookup(n) else { return }
+    if g.parts.len() == 0 { return w.lower_chain(mut b, e, args) }
     if g.from >= args.len() || b.exprs[args[g.from]].ty.args.len() == 0 { return }
     // An argument the place does not use would not be run, so it has to be one that does nothing.
     for k in 0..args.len() {
