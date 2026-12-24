@@ -1,0 +1,225 @@
+/// Lists that stay lent after the call that lends them.
+///
+/// A function that keeps the address of a list it borrows needs two things of everything that
+/// reaches it: the list is lent as it lies, not as a copy the translator made, and it is not freed
+/// before Rust drops it. Both are read off the whole program before anything is translated: which
+/// parameters are asked about, and then what every caller gives for them.
+namespace bloodclaat.emit
+
+/// Where what a caller lends to one parameter lies.
+pub enum Lies {
+    /// In a local of the caller, or in a part of it: kept to the end of its scope.
+    Kept(u64),
+    /// Where the caller's own caller put it: parameter `k` of function `n`.
+    Passed(u64, u64),
+    /// Nowhere it stays, for the reason given.
+    Not(str),
+}
+
+/// One argument of one call that lends by reference.
+pub struct Lending {
+    /// The function called, and which of its parameters.
+    pub of: u64
+    pub k: u64
+    /// The body the call is in.
+    pub caller: str
+    pub lies: Lies
+}
+
+/// What the bodies of one crate lend.
+pub struct LendUses {
+    pub sites: Vec<Lending> = []
+    /// Functions named other than to be called: who calls them then is not known.
+    pub values: Set<u64> = Set.new()
+}
+
+/// The parameters of the program's functions that are asked about, as (function, parameter): those
+/// of a list whose address the function may keep.
+pub fn World.lent_wanted(w: World, named: Map<str, u64>) -> Vec<(u64, u64)> {
+    let wanted: Vec<(u64, u64)> = []
+    for path in w.dump.order {
+        let .Some(span) = w.dump.bodies.lookup(path) else { continue }
+        let text: view str = w.dump.text[span.from..span.to]
+        if !(text.contains("::as_ptr)") || text.contains("::as_mut_ptr)")) { continue }
+        let .Some(n) = named.lookup(path) else { continue }
+        if w.skipped_fns.contains(n) { continue }
+        let b = w.read_body(path)
+        for k in w.keeps_address(b) { wanted.push((n, k)) }
+    }
+    wanted
+}
+
+/// The parameters of `b`, lists it borrows, whose elements' address may outlive the call.
+priv fn World.keeps_address(w: World, b: bloodclaat.thir.Body) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for n in 0..b.exprs.len() {
+        let list = list_taken(b, n) ?? continue
+        let id = root(b, list) ?? continue
+        let k = lent_at(b, id) ?? continue
+        if b.params[k].ty.kind is .Ref | .RefMut && w.escapes(b) && !found.contains(k) { found.push(k) }
+    }
+    found
+}
+
+/// What the bodies of a crate lend by reference, and which functions they name as values.
+pub fn World.lend_uses(w: World, named: Map<str, u64>) -> LendUses {
+    let uses = LendUses {}
+    for path in w.dump.order {
+        if named.lookup(path) is .Some(n) && w.skipped_fns.contains(n) { continue }
+        let b = w.read_body(path)
+        let callees: Set<u64> = Set.new()
+        for x in b.exprs { if x.kind is .Call { fun, .. } { let _ = callees.insert(strip(b, fun)) } }
+        for e in 0..b.exprs.len() {
+            let t: view bloodclaat.thir.Ty = b.exprs[e].ty
+            if t.kind == .FnDef && !callees.contains(e) && !(b.exprs[e].kind is .Wrap { .. }) && named.lookup(t.name) is .Some(i) { let _ = uses.values.insert(i) }
+            let .Call { path: of, args, .. } = b.exprs[e].kind else { continue }
+            let i = named.lookup(of) ?? continue
+            for k in 0..args.len() {
+                let lent: view bloodclaat.thir.Ty = b.exprs[args[k]].ty
+                if !(lent.kind is .Ref | .RefMut) || lent.args.len() == 0 { continue }
+                if !(lent.args[0].kind is .Slice | .Array | .Adt) { continue }
+                uses.sites.push(Lending { of: i, k, caller: path.clone(), lies: w.lies(named, b, args[k]) })
+            }
+        }
+    }
+    uses
+}
+
+/// Where the list that `e` borrows lies.
+priv fn World.lies(w: World, named: Map<str, u64>, b: bloodclaat.thir.Body, e: u64) -> Lies {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } => w.lies(named, b, of),
+        .Deref { of } => {
+            let from: view bloodclaat.thir.Ty = b.exprs[of].ty
+            if from.kind is .Ref | .RefMut || from.is_std("Box") { w.lies(named, b, of) } else { .Not("behind a pointer or a guard") }
+        },
+        // A part of a list lies where the list does.
+        .Call { path, args, .. } => {
+            if args.len() > 0 && b.exprs[e].ty.kind is .Ref | .RefMut && last_name(short(path)) is "deref" | "deref_mut" | "index" | "index_mut" | "as_slice" | "as_mut_slice" && is_list(b.exprs[args[0]].ty.peel()) {
+                w.lies(named, b, args[0])
+            } else {
+                .Not("answered by a call")
+            }
+        },
+        .Field { of, .. } => {
+            let held: view bloodclaat.thir.Ty = b.exprs[e].ty
+            if held.kind == .Array { .Not("a fixed array in a struct, which moves with it") }
+            else if held.is_std("Vec") || held.is_std("Box") || held.kind == .Ref && is_list(held.peel()) { w.holder_lies(named, b, of) }
+            else { .Not("a field that is not a list") }
+        },
+        .Var { id } => w.local_lies(named, b, id),
+        _ => .Not("a temporary"),
+    }
+}
+
+/// Where the struct `e` lies, one of whose fields holds the list.
+priv fn World.holder_lies(w: World, named: Map<str, u64>, b: bloodclaat.thir.Body, e: u64) -> Lies {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Field { of, .. } => w.holder_lies(named, b, of),
+        .Deref { of } => {
+            let from: view bloodclaat.thir.Ty = b.exprs[of].ty
+            if from.kind is .Ref | .RefMut || from.is_std("Box") { w.holder_lies(named, b, of) } else { .Not("in a struct behind a pointer or a guard") }
+        },
+        .Borrow { of, .. } => w.holder_lies(named, b, of),
+        .Var { id } => w.local_lies(named, b, id),
+        _ => .Not("in a struct that no local holds"),
+    }
+}
+
+/// Where local `id`, which is or holds the list, has it.
+priv fn World.local_lies(w: World, named: Map<str, u64>, b: bloodclaat.thir.Body, id: u64) -> Lies {
+    let held = false
+    if lent_at(b, id) is .Some(k) {
+        if b.params[k].ty.kind is .Ref | .RefMut {
+            let .Some(n) = named.lookup(b.path) else { return .Not("a parameter of a closure") }
+            return .Passed(n, k)
+        }
+        held = true
+    }
+    for s in b.stmts {
+        let .Let { pat, init, .. } = s.kind else { continue }
+        let .Bind { id: own, by_ref, .. } = pat.kind else { continue }
+        if own != id { continue }
+        if by_ref { return .Not("bound by reference") }
+        if pat.ty.kind is .Ref | .RefMut {
+            if init == bloodclaat.thir.NONE || writes_local(b, id, w) { return .Not("a reference that is assigned to") }
+            return w.lies(named, b, init)
+        }
+        held = true
+    }
+    if !held { return .Not("bound by a pattern") }
+    // Blood frees what a local held at its last use, which a new value would end.
+    if writes_local(b, id, w) { return .Not("assigned to") }
+    if w.moved(b, id) { return .Not("given away") }
+    .Kept(id)
+}
+
+/// Whether local `id`, or what it holds other than a plain part, is assigned to.
+priv fn writes_local(b: bloodclaat.thir.Body, id: u64, w: World) -> bool {
+    for x in b.exprs {
+        let .Assign { lhs, .. } = x.kind else { continue }
+        let at = strip(b, lhs)
+        if b.exprs[at].kind is .Index { .. } || b.exprs[at].kind is .Field { .. } && w.rust_copy(b.exprs[at].ty) { continue }
+        if root(b, lhs) is .Some(to) && to == id { return true }
+    }
+    false
+}
+
+priv fn is_list(t: view bloodclaat.thir.Ty) -> bool { t.kind is .Slice | .Array || t.is_std("Vec") }
+
+/// Follows each wanted parameter to the locals that in the end hold what is lent to it. Where
+/// every way there is one Blood keeps, those locals are kept and the parameter is lent as it lies.
+pub fn Program.settle_lent(mut p: Program, wanted: Vec<(u64, u64)>, uses: Vec<LendUses>) {
+    if wanted.len() == 0 { return }
+    let at: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<(u64, u64)>> = []
+    for c in 0..uses.len() {
+        for n in 0..uses[c].sites.len() {
+            let key = "${uses[c].sites[n].of} ${uses[c].sites[n].k}"
+            if !at.contains(key) {
+                at.insert(key.clone(), groups.len())
+                groups.push([])
+            }
+            let g = at.lookup(key) ?? continue
+            groups[g].push((c, n))
+        }
+    }
+    for (first, param) in wanted {
+        let todo: Vec<(u64, u64)> = [(first, param)]
+        let seen: Set<str> = Set.new()
+        let kept: Vec<str> = []
+        let why = ""
+        while why.len() == 0 && todo.len() > 0 {
+            let (i, k) = todo.pop() ?? break
+            let key = "$i $k"
+            if seen.contains(key) { continue }
+            seen.insert(key.clone())
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+            if f.of_trait.len() > 0 || f.copied { why = "that a trait's method is given" }
+            if f.symbol.len() > 0 { why = "that C may give" }
+            if (uses.any { u => u.values.contains(i) }) { why = "given to a function that is used as a value" }
+            let g = at.lookup(key) ?? continue
+            let all: view Vec<(u64, u64)> = groups[g]
+            for m in 0..all.len() {
+                let (c, n) = all[m]
+                let site: view Lending = uses[c].sites[n]
+                match site.lies {
+                    .Kept(id) => kept.push("${site.caller} $id"),
+                    .Passed(from, their) => todo.push((from, their)),
+                    .Not(reason) => why = "$reason in ${site.caller}",
+                }
+            }
+        }
+        if why.len() == 0 {
+            for one in kept { let _ = p.lent_kept.insert(one.clone()) }
+        }
+        p.lent.insert("$first $param", why.clone())
+    }
+}
+
+/// Whether what every caller lends to parameter `k` of function `n` stays where it is for as long as
+/// Rust keeps it: empty when it does, else why not. Only the parameters in [`World.lent_wanted`]
+/// are answered.
+pub fn World.lent_as_it_lies(w: World, n: u64, k: u64) -> str {
+    w.lent.lookup("$n $k") ?? "that was not asked about"
+}

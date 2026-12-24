@@ -81,7 +81,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `p.as_ref()` | `None` for null, else a copy of what is there (numbers, pointers, arrays and C-laid structs): nothing may write it while the shared borrow lasts. `as_mut` stays a gap, as writes to a copy would be lost |
 | `mem::replace`, `swap`, `take`, `zeroed` | `std.mem`, and a value spelled out with every field zero |
 | `std::alloc` | C `malloc` through `rt.Mem` (`memory.c`), which the program's entry point provides |
-| `as_ptr` on a borrowed slice or list | where it goes straight to a C call, which keeps no pointer, or cannot outlive the function; Blood frees a list at its last use, so otherwise a gap |
+| `as_ptr` on a borrowed slice or list | where it goes straight to a C call, which keeps no pointer, cannot outlive the function, or every reached caller lends the list as it lies (`emit/lent.blood`, see Spans), who then keeps it to the end of its scope; otherwise a gap, as Blood frees a list at its last use |
 | `&raw` of a whole local struct C can lay out, and `ptr::from_ref`, `from_mut` | the local is kept where it is to the end of its scope and its own address is given, so what C writes through it is read back; through a reference parameter it is a gap |
 | `size_of`, `align_of` | the number Rust gives, only where `repr` or the language fixes it |
 | `asm!` | a C function of GNU extended `asm` per block; the translator picks the registers and writes their names into the template; blocks naming `rsp` or `rbp` are gaps |
@@ -207,7 +207,7 @@ adapter passed by value, which nothing could hand back: writing through those re
 
 ## Spans: a list lent into a struct that moves
 
-Not built yet; this is the rule the steps below follow.
+The spans are not built yet; this is the rule the steps follow. `lent_as_it_lies` is built, for `as_ptr`.
 
 A field `&'a [T]`, `T` a number of a layout Rust fixes (later a struct C can lay out), stays a Blood view
 where all uses of its struct allow one. Where a value of the struct goes where Blood takes no view (into a
@@ -222,9 +222,10 @@ would look at the two numbers is a gap. `&str` and `Option<&[T]>` fields stay wh
 Rust has proved that the list outlives the span and is not changed meanwhile. The translator adds two
 things (`emit/lent.blood`, `lent_as_it_lies`, which `as_ptr` of a parameter uses too):
 
-- the list is lent **as it lies**: a heap list (`Vec`, `Box<[T]>`) that is a local, a field or a static, or
+- the list is lent **as it lies**: a heap list (`Vec`, `Box<[T]>`) that is a local or a field, a fixed array
+  that is a local, a part of either, a `&[T]` field, or
   a parameter that every reached caller lends as it lies (a fixed point over the call graph). Never a copy
-  the translator made (out of a slot, cell, handle or `dyn`, or a temporary), and not a fixed array, which
+  the translator made (out of a slot, cell, handle or `dyn`, or a temporary), and not an array field, which
   lies in its owner and moves with it. Anything else is a gap that names the place;
 - Blood does not free the list after its last visible use: `defer rt.keep(list)` in the function that owns
   it, as for `as_ptr`. Rust moves no owner while it is lent, and moving a `Vec` leaves its buffer where it is.
