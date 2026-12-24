@@ -25,22 +25,37 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     let force = false
     let times = false
     let fresh = false
+    let cache = ""
+    let cache_mb = 4096u64
     let args: Vec<str> = []
-    for a in given { if a == "--all" { all = true } else if a == "--times" { times = true } else if a == "--fresh" { fresh = true } else if a == "--force" { force = true } else { args.push(a.clone()) } }
+    let n = 0u64
+    while n < given.len() {
+        let a: str = given[n].clone()
+        n += 1
+        if a == "--all" { all = true } else if a == "--times" { times = true } else if a == "--fresh" { fresh = true } else if a == "--force" { force = true }
+        else if a == "--cache" && n < given.len() {
+            cache = given[n].clone()
+            n += 1
+        } else if a == "--cache-mb" && n < given.len() {
+            cache_mb = std.text.parse_u64(given[n]) ?? cache_mb
+            n += 1
+        } else { args.push(a) }
+    }
     if args.len() == 3 && args[0] == "place" { return bloodclaat.migrate.install(args[1], args[2], force) }
     if args.len() != 6 && args.len() != 3 {
         std.sys.Stdio.eprintln("usage: bloodclaat CRATE DUMP.thir DOC.json CRATE_DIR RUNTIME.blood OUT_DIR")
         std.sys.Stdio.eprintln("       bloodclaat CRATES.tsv RUNTIME.blood OUT_DIR")
         std.sys.Stdio.eprintln("       bloodclaat place FROM INTO")
         std.sys.Stdio.eprintln("       bloodclaat migrate DIR [--to X.Y.Z] [--from X.Y.Z] [--check] [--force]")
+        std.sys.Stdio.eprintln("flags: --all --force --fresh --times --cache DIR [--cache-mb 4096]")
         return 2
     }
     try {
         if args.len() == 3 {
-            translate(translated(bloodclaat.crates.read_list(read(args[0])?)), args[1], args[2], Asked { all, force, times, fresh })?
+            translate(translated(bloodclaat.crates.read_list(read(args[0])?)), args[1], args[2], Asked { all, force, times, fresh, cache: cache.clone(), cache_mb })?
         } else {
             let one = bloodclaat.crates.Crate { id: args[0].clone(), name: args[0].clone(), dump: args[1].clone(), doc: args[2].clone(), root: args[3].clone(), old: true, dependency: false, deps: [], key: "", hash: "", version: "", libs: [] }
-            translate([one], args[4], args[5], Asked { all, force, times, fresh })?
+            translate([one], args[4], args[5], Asked { all, force, times, fresh, cache: cache.clone(), cache_mb })?
         }
     } catch {
         Refused { why } => {
@@ -60,6 +75,9 @@ struct Asked {
     force: bool
     times: bool
     fresh: bool
+    /// Where packed dumps are kept, or empty, and the most megabytes of them.
+    cache: str
+    cache_mb: u64
 }
 
 /// An input that is not what it should be.
@@ -101,13 +119,13 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
         std.sys.Stdio.eprintln("bloodclaat: no crates")
         return 2
     }
-    let Asked { all, force, times, fresh } = asked_for
+    let Asked { all, force, times, fresh, cache, cache_mb } = asked_for
     // Everything the run is made from, before any of it is read.
     let told = "$all ${std.sys.Env.var("BLOODCLAAT_COMMIT") ?? ""} ${std.sys.Env.var("BLOODCLAAT_RUSTC") ?? ""}"
     let held = bloodclaat.incremental.hold(out)?
     defer std.sys.Fs.close_quiet(move held)
     std.sys.Fs.lock(held, std.os.FlockMode.Exclusive)?
-    let key = bloodclaat.incremental.key(crates, std.path.parent(runtime) ?? ".", told)?
+    let (key, dump_hashes) = bloodclaat.incremental.key(crates, std.path.parent(runtime) ?? ".", told)?
     if !fresh && bloodclaat.incremental.last(out, key)? is .Some(run) {
         std.sys.Stdio.write_out(run.report)?
         return run.code
@@ -164,6 +182,8 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
     let check = std.sys.Env.var("BLOODCLAAT_CHECK_PACK") is .Some(_)
     // The crates in `order`, as is everything made of them below.
     let opens: Vec<bloodclaat.emit.Open> = []
+    let dumps = bloodclaat.dumpcache.Cache.new(cache, cache_mb * 1024 * 1024, fresh, check, renames, program.krate.type_at)?
+    let used: Set<str> = Set.new()
     let next = 0u64
     while next < order.len() {
         // Only so much text at once: it is many times what is kept of it.
@@ -174,15 +194,17 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
             held += sizes[order[next]]
             next += 1
         }
-        let loaded = std.tasks.par_map_dynamic(batch, 1) { i => try { open(crates[i], program.krate.files(modules[i].0, modules[i].1), program.krate.type_at, renames, check)? } }
+        let loaded = std.tasks.par_map_dynamic(batch, 1) { i => try { open(crates[i], program.krate.files(modules[i].0, modules[i].1), program.krate.type_at, dumps, dump_hashes[i])? } }
         for o in move loaded {
-            let (open, hash) = o?
+            let (open, hash, file) = o?
+            if file.len() > 0 { used.insert(file) }
             let i = order[opens.len()]
             inputs[i] = bloodclaat.migrate.hash_pair(hash, doc_hashes[i])
             for file in open.sources.keys_view() { read_from.insert(std.path.join(open.root, file)) }
             opens.push(open)
         }
     }
+    dumps.trim(used)?
     clock.note("read dumps")
     let numbers: Vec<u64> = []
     for n in 0..order.len() { numbers.push(n) }
@@ -435,16 +457,24 @@ priv fn restore_expressions(mut program: bloodclaat.emit.Program, crates: Vec<bl
 }
 
 /// Reads what one crate is translated from: its dump, and those of `files` it has.
-priv fn open(c: bloodclaat.crates.Crate, files: Vec<str>, types: Map<str, u64>, renames: Map<str, str>, check: bool) -> (bloodclaat.emit.Open, str) needs { std.sys.Fs } fails { Refused } {
+/// A crate's dump and sources, the dump's hash, and where the packed dump is kept. A dump that was
+/// kept is not read: `dump_hash` is the hash of its text.
+priv fn open(c: bloodclaat.crates.Crate, files: Vec<str>, types: Map<str, u64>, dumps: bloodclaat.dumpcache.Cache, dump_hash: str) -> (bloodclaat.emit.Open, str, str) needs { std.sys.Fs } fails { Refused } {
     let sources: Map<str, Vec<str>> = Map.new()
     for f in files { load(c.root, f, mut sources)? }
-    let text = read(c.dump)?
-    let hash = bloodclaat.migrate.hash(text)
-    let raw = bloodclaat.thir.Raw.read(bloodclaat.thir.narrowed(bloodclaat.crates.rename(move text, renames))).apart(types)
+    let file = dumps.file(c.key, dump_hash)
+    let hash: str = dump_hash.clone()
+    let dump = match dumps.get(file) {
+        .Some(kept) => kept,
+        .None => {
+            let text = read(c.dump)?
+            hash = bloodclaat.migrate.hash(text)
+            dumps.make(file, move text, types)
+        }
+    }
     // What a macro of another crate wrote says what trait a hidden type's method is of.
-    for path in raw.order { if bloodclaat.thir.block_of(path).is_some() { load(c.root, raw.loc(path).file, mut sources)? } }
-    let dump = bloodclaat.thir.Dump.pack(raw, check)
-    (bloodclaat.emit.Open { at: c.key.clone(), root: c.root.clone(), old: c.old, dump, sources }, hash)
+    for path in dump.order { if bloodclaat.thir.block_of(path).is_some() { load(c.root, dump.loc(path).file, mut sources)? } }
+    (bloodclaat.emit.Open { at: c.key.clone(), root: c.root.clone(), old: c.old, dump, sources }, hash, file)
 }
 
 /// Lists the problems from `from` on.

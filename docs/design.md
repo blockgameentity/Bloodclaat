@@ -875,7 +875,15 @@ exit code, the report, and each Rust source it read with its hash.
   foreign or older one counts as none.
 - Files with the same text are not touched and files no longer made are removed, with the folders
   that leaves empty (`migrate.place`).
-- Nothing is kept per crate. Names, reach and specialisation go across crates, so reusing one
+- With `--cache DIR` (off without it) each crate's dump is kept there packed (`dumpcache.blood`,
+  `thir/disk.blood`), and a later run over the same dump neither parses it nor looks at its text;
+  only its bytes are hashed, for the key of the run. An entry's name is the hash of what goes into it:
+  the translator binary, the renames, the names of the crate's types and the dump. No option and
+  nothing else of the program goes into a packed dump: what is reached and what is chosen are worked
+  out from it in each run. An entry carries its length and hash, and one that is cut or changed is
+  made again. It takes its name only once written, so runs may share a folder. The folder is kept
+  under `--cache-mb` (4096), entries the last run did not use going first. `--fresh` reads none.
+- Nothing else is kept per crate. Names, reach and specialisation go across crates, so reusing one
   crate's output needs every fact it took from the others, and none of that is written down yet.
 
 Keeping a crate's output while still making those facts anew would not pay. Of 220 s over 242
