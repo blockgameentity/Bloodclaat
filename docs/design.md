@@ -706,7 +706,7 @@ An `impl` Blood cannot hold beside another (a second one of a trait for what it 
 a call whose types are known goes to its own (`emit/generic_types.blood`). A trait's one impl for text, written for `&str`, is an `impl` for `str`, which a generic caller finds. Where one for `str` or `String` stands beside it, a generic caller would find that one, so the pair is a gap.
 
 A blanket `impl<M: Bound> Trait for M` of the program with a method of its own is written once for each
-struct without parameters that satisfies the bounds, as an `impl` of its own (`emit/bound_blocks.blood`,
+struct without parameters that satisfies the bounds, as an `impl` of its own (`emit/trait_calls.blood`,
 tracing-subscriber's `FormatFields`). A generic method of it is reached through a bound, not by a direct
 call. One bounded by its own trait is for a `Box<M>` or an `Arc<M>` and is not written.
 
