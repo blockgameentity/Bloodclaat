@@ -162,6 +162,8 @@ pub fn system_closes(name: str) -> bool { system_type(name) is "OwnedFd" | "File
 
 /// The name of field `index` of a standard type the runtime has a struct for, or an empty string.
 pub fn system_field(name: str, index: u64) -> str {
+    let message = message_fields(http_type(name))
+    if index < message.len() { return message[index].clone() }
     match system_type(name) {
         // The first field of `Child` is private.
         "Child" => if index == 1 { "stdin" } else if index == 2 { "stdout" } else if index == 3 { "stderr" } else { "" },
@@ -437,6 +439,14 @@ pub fn World.call_io(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, ar
 /// The runtime type standing for the type of `http` named `name`, or an empty string.
 pub fn http_type(name: str) -> str {
     if !name.starts_with("http::") { return "" }
+    match name {
+        "http::request::Request" | "http::Request" => return "MsgRequest",
+        "http::response::Response" | "http::Response" => return "MsgResponse",
+        "http::request::Builder" => return "MsgRequestBuilder",
+        "http::response::Builder" => return "MsgResponseBuilder",
+        "http::error::Error" | "http::Error" => return "MsgError",
+        _ => {}
+    }
     let own = last_name(name)
     if own is "Method" | "HeaderName" | "HeaderValue" | "HeaderMap" | "StatusCode" | "Uri" | "InvalidMethod" | "InvalidHeaderName" | "InvalidHeaderValue" | "ToStrError" | "InvalidStatusCode" { own.clone() } else { "" }
 }
@@ -460,13 +470,19 @@ pub fn World.call_http(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
     let kind = std.text.lower(http_type(of.name))
     let name = last_name(path)
     let helper = "${kind}_$name"
+    // A builder takes a text where it takes a value of `http`'s.
+    if (kind is "msgrequestbuilder" | "msgresponsebuilder") && args.len() > 1 {
+        let last: view bloodclaat.thir.Ty = b.exprs[args[args.len() - 1]].ty.peel()
+        if name is "method" | "uri" | "header" && (last.kind == .Str || last.is_std("String")) { helper = "${helper}_text" }
+        if name == "status" && last.is_int() { helper = "${helper}_number" }
+    }
     if kind.len() == 0 || !w.helpers.contains(helper) { return .Some(c.problem("call to $path")) }
     let pre = ""
     let parts: Vec<str> = []
     // What takes `&mut self` is given the value's own place, not a copy of it.
     let changes = name is "insert" | "append" | "remove" | "clear" | "reserve" | "set_sensitive"
     // A map is asked by a name or by a text.
-    let keyed = kind == "headermap" && name is "insert" | "append" | "get" | "get_all" | "remove" | "contains_key"
+    let keyed = kind == "headermap" && name is "insert" | "append" | "get" | "get_all" | "remove" | "contains_key" || (kind is "msgrequestbuilder" | "msgresponsebuilder") && name == "header"
     for i in 0..args.len() {
         let lent = changes && i == 0
         let value = if lent { w.expr(b, mut c, args[i], true) } else { w.value(b, mut c, args[i], true) }
@@ -480,4 +496,53 @@ pub fn World.call_http(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
 /// The type a call that takes none of `http`'s makes: what it answers, or what its `Result` holds.
 priv fn made_type(t: bloodclaat.thir.Ty) -> view bloodclaat.thir.Ty {
     if t.is_std("Result") && t.args.len() == 2 { t.args[0].peel() } else { t.peel() }
+}
+
+priv fn message_fields(own: str) -> Vec<str> {
+    match own {
+        "MsgRequest" => ["method", "uri", "headers", "body"],
+        "MsgResponse" => ["status", "headers", "body"],
+        _ => [],
+    }
+}
+
+/// What a request or an answer of `http` holds is a field of the runtime's struct: the calls that
+/// reach it are made that place, so that it is lent and written as any field is.
+pub fn lower_messages(mut b: bloodclaat.thir.Body) {
+    let count = b.exprs.len()
+    for e in 0..count {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if !path.starts_with("http::") || args.len() != 1 { continue }
+        let held: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+        let fields = message_fields(http_type(held.name))
+        let name = last_name(path)
+        let field = match name { "headers_mut" => "headers", "body_mut" | "into_body" => "body", "status_mut" => "status", _ => name }
+        let index = 0u64
+        while index < fields.len() && fields[index] != field { index += 1 }
+        if index == fields.len() { continue }
+        let whole = held.to_owned()
+        let loc = b.exprs[e].loc.clone()
+        let scope = b.exprs[e].scope
+        let of = match b.exprs[strip(b, args[0])].kind.clone() {
+            .Borrow { of, .. } => of,
+            _ => if b.exprs[args[0]].ty.kind == .Ref || b.exprs[args[0]].ty.kind == .RefMut {
+                b.exprs.push(bloodclaat.thir.Expr { kind: .Deref { of: args[0] }, ty: whole, scope, loc: loc.clone() })
+                b.exprs.len() - 1
+            } else { args[0] },
+        }
+        let answered = b.exprs[e].ty.clone()
+        let place: bloodclaat.thir.Kind = .Field { of, variant: 0u64, index }
+        if answered.kind == .Ref || answered.kind == .RefMut {
+            b.exprs.push(bloodclaat.thir.Expr { kind: place, ty: answered.args[0].clone(), scope, loc })
+            b.exprs[e].kind = .Borrow { unique: answered.kind == .RefMut, of: b.exprs.len() - 1 }
+        } else {
+            b.exprs[e].kind = place
+        }
+    }
+    // The last expression is the body's own: it stays last.
+    if b.exprs.len() > count {
+        let root = b.exprs[count - 1].clone()
+        b.exprs[count - 1].kind = .Tuple { items: [] }
+        b.exprs.push(root)
+    }
 }

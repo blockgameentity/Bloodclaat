@@ -3,6 +3,8 @@
 use http::header::{self, HeaderName};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 
+mod message;
+
 fn show(map: &HeaderMap) {
     println!("{} {:?}", map.len(), map);
 }
@@ -44,4 +46,5 @@ fn main() {
     }
     println!("{} {}", StatusCode::CREATED == StatusCode::OK, StatusCode::from_u16(99).is_err());
     println!("{:?}", StatusCode::IM_A_TEAPOT.canonical_reason());
+    message::run();
 }
