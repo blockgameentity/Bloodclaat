@@ -724,6 +724,9 @@ or a child's pipe, with Rust's buffer size and flush points; over anything else 
 reader) they are a gap. A `for` over `lines()` closes the descriptor at the end of the enclosing scope, not of the loop. `bytes`,
 `split`, `fill_buf`, `consume`, `with_capacity`, `get_ref` and `into_inner` are gaps.
 
+`Cursor` is a runtime struct over bytes (`runtime/io.blood`): over a `Vec<u8>` it is given, or over a copy of a slice it only
+reads. A `Cursor` that writes through a borrow (`&mut` of an array, a slice or a `Vec`), and one over anything but bytes, is a gap.
+
 ## Threads
 
 The translator works in stages, and each hands the next something that no longer changes:
