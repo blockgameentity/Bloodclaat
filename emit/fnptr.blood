@@ -1,0 +1,241 @@
+/// Pointers to functions that need services. Blood's `fn` values capture none, so where one of the
+/// functions a pointer type holds needs any, the whole type is a number, and a call through it goes to
+/// a function that calls the one the number stands for.
+///
+/// Which types those are only shows once the whole call graph is known, so the text holds a mark for
+/// each type, function named and call, and `pointed` writes them out at the end.
+namespace bloodclaat.emit
+
+/// Open, part and close of a mark.
+const OPEN: str = "\u{1c}"
+const PART: str = "\u{1d}"
+/// Between the fields of an entry of `uses`, which hold marks of their own.
+const FIELD: str = "\u{1b}"
+const CLOSE: str = "\u{1e}"
+
+/// Begins an entry of `uses` that says something about a pointer type and uses nothing.
+const SAYS: str = "\u{1f}"
+
+/// `t` as one spelling in every module, or nothing for a type with a parameter.
+priv fn key(t: bloodclaat.thir.Ty, mut into: str) -> bool {
+    if t.kind == .Param { return false }
+    into.push("${kind_code(t.kind)}:${t.name}(")
+    // A field's type is written without the arguments Rust fills in, which a body's has.
+    for a in t.args { if a.name != "std::Global" && a.name != "std::RandomState" && !key(a, mut into) { return false } }
+    into.push(")")
+    true
+}
+
+/// The key of the pointer type `t`, whose arguments and answer are all concrete.
+priv fn signature(t: bloodclaat.thir.Ty) -> Option<str> {
+    if t.kind != .FnPtr || t.name.len() > 0 || t.args.len() == 0 { return .None }
+    let out = ""
+    if !key(t, mut out) { return .None }
+    .Some(out)
+}
+
+/// What a generic pointer type could stand for: how many parameters, and each one's kind and name
+/// where it is no parameter.
+priv fn heads_of(t: bloodclaat.thir.Ty) -> str {
+    let out = ""
+    for a in t.args {
+        out.push(if a.kind == .Param { "*" } else { "${kind_code(a.kind)}:${a.name}" })
+        out.push(";")
+    }
+    out
+}
+
+/// The type `t`, spelled `plain` where it stays a `fn` type.
+pub fn World.pointer_type(w: World, mut c: Cx, t: bloodclaat.thir.Ty, move plain: str) -> str {
+    if signature(t) is .Some(k) { return "${OPEN}t$PART$k$PART$plain$CLOSE" }
+    if t.kind == .FnPtr && t.name.len() == 0 { c.uses.insert("${SAYS}g$FIELD${heads_of(t)}") }
+    plain
+}
+
+/// The function `name` of `module`, spelled `plain`, as a value of the pointer type `t`.
+pub fn World.pointer_to(w: World, mut c: Cx, t: bloodclaat.thir.Ty, module: str, name: str, move plain: str) -> str {
+    let .Some(k) = signature(t) else { return plain }
+    // The function that calls it stands in the root, so everything it names is spelled from there.
+    let d = Cx.new(w.krate.name, "fnptr")
+    let params: Vec<str> = []
+    let args: Vec<str> = []
+    for i in 0..t.args.len() - 1 {
+        let a = t.args[i].clone()
+        let spelled = if a.kind == .Ref || a.kind == .RefMut { w.ty(mut d, a.args[0]) } else { w.ty(mut d, a) }
+        params.push("${w.mode(a)}a$i: $spelled")
+        args.push("${w.mode(a)}a$i")
+    }
+    let out = t.args[t.args.len() - 1].clone()
+    let answer = if out.is_unit() { "" } else { w.ty(mut d, out) }
+    let target = w.spell(mut d, module, name)
+    if d.problems.len() > 0 {
+        w.pointer_kept(mut c, t)
+        return plain
+    }
+    for u in d.uses.items_view() { let _ = c.uses.insert(u.clone()) }
+    let _ = c.uses.insert("$module::$name")
+    let _ = c.uses.insert("${SAYS}t$FIELD$k$FIELD$module::$name$FIELD$target$FIELD${std.text.join(params, ", ")}$FIELD${std.text.join(args, ", ")}$FIELD$answer")
+    "${OPEN}v$PART$k$PART$module::$name$PART$plain$CLOSE"
+}
+
+/// A value of the pointer type `t` that is no named function, which keeps the type a `fn` type.
+pub fn World.pointer_kept(w: World, mut c: Cx, t: bloodclaat.thir.Ty) {
+    if signature(t) is .Some(k) { let _ = c.uses.insert("${SAYS}!$FIELD$k") }
+}
+
+/// A call of `name`, a value of the pointer type `t`, with `args`.
+pub fn World.pointer_call(w: World, mut c: Cx, t: bloodclaat.thir.Ty, name: str, args: str) -> str {
+    let .Some(k) = signature(t) else { return "$name($args)" }
+    let _ = c.effect.calls.insert("fnptr::$k")
+    let comma = if args.len() == 0 { "" } else { ", " }
+    "${OPEN}c$PART$k$PART$name$PART$comma$CLOSE$args)"
+}
+
+/// One function a pointer type holds.
+struct Pointee {
+    id: str
+    spelled: str
+    params: str
+    args: str
+    answer: str
+}
+
+/// The pointer types of the program that have a function named as a value.
+pub struct Pointers {
+    priv held: Map<str, Vec<Pointee>>
+    /// The types that are numbers, each with its place among them.
+    priv numbered: Map<str, u64>
+    priv order: Vec<str>
+}
+
+pub fn Pointers.none() -> Pointers { Pointers { held: Map.new(), numbered: Map.new(), order: [] } }
+
+/// Reads what was said of each pointer type and gives each a node of the call graph, which calls
+/// every function it holds.
+pub fn pointers(uses: Set<str>, mut effects: Map<str, Effect>) -> Pointers {
+    let said: Vec<str> = []
+    for u in uses.items_view() { if u.starts_with(SAYS) { said.push(u.clone()) } }
+    said.sort()
+    let found = Pointers.none()
+    let kept: Set<str> = Set.new()
+    let shapes: Vec<Vec<str>> = []
+    for s in said {
+        let p = std.text.split(s, FIELD)
+        if p[0] == "${SAYS}!" { let _ = kept.insert(p[1].clone()) }
+        if p[0] == "${SAYS}g" { shapes.push(std.text.split(p[1], ";")) }
+    }
+    for s in said {
+        let p = std.text.split(s, FIELD)
+        if p[0] != "${SAYS}t" || kept.contains(p[1]) || (shapes.any { g => could_be(g, p[1]) }) { continue }
+        let k = p[1].clone()
+        if !found.held.contains(k) {
+            found.held.insert(k.clone(), [])
+            found.order.push(k.clone())
+        }
+        let all = found.held.remove(k) ?? []
+        if !(all.any { h => h.id == p[2] }) {
+            all.push(Pointee { id: p[2].clone(), spelled: p[3].clone(), params: p[4].clone(), args: p[5].clone(), answer: p[6].clone() })
+        }
+        found.held.insert(k, move all)
+    }
+    for k in found.order {
+        let e = Effect.new()
+        let _ = e.calls.insert("rt::panic")
+        if found.held.get_view(k) is .Some(all) { for i in 0..all.len() { let _ = e.calls.insert(all[i].id.clone()) } }
+        effects.insert("fnptr::$k", e)
+    }
+    found
+}
+
+/// Whether the generic type of shape `g` could be the type of key `k`, going by the heads of `k`'s
+/// parameters.
+priv fn could_be(g: Vec<str>, k: str) -> bool {
+    let heads: Vec<str> = []
+    let depth = 0u64
+    let from = 0u64
+    for i in 0..k.len() {
+        let b = k.byte(i)
+        if b == '(' {
+            if depth == 1 { heads.push(k[from..i].clone()) }
+            depth += 1
+            from = i + 1
+        } else if b == ')' {
+            depth -= 1
+            from = i + 1
+        }
+    }
+    // A shape ends with a `;`, which gives it one empty part more.
+    if g.len() != heads.len() + 1 { return false }
+    for i in 0..heads.len() { if g[i] != "*" && g[i] != heads[i] { return false } }
+    true
+}
+
+/// Settles which types are numbers, and answers the functions they hold, which stay as they are.
+pub fn Pointers.settle(mut p: Pointers, needs: Needs) -> Set<str> {
+    let targets: Set<str> = Set.new()
+    for k in p.order {
+        if !needs.any("fnptr::$k") { continue }
+        p.numbered.insert(k.clone(), p.numbered.len())
+        if p.held.get_view(k) is .Some(all) { for i in 0..all.len() { let _ = targets.insert(all[i].id.clone()) } }
+    }
+    targets
+}
+
+/// The functions that call what a number stands for, to be written in the root module.
+pub fn Pointers.callers(p: Pointers, root: str) -> str {
+    let text = ""
+    for k in p.order {
+        let n = p.numbered.lookup(k) ?? continue
+        let .Some(all) = p.held.get_view(k) else { continue }
+        let params: str = all[0].params.clone()
+        let comma = if params.len() == 0 { "" } else { ", " }
+        let answer: str = all[0].answer.clone()
+        let arrow = if answer.len() == 0 { "" } else { " -> $answer" }
+        text.push("\npub fn fnptr_$n(f: u64$comma$params)$arrow${slot("fnptr::$k")} {\n")
+        for i in 0..all.len() {
+            let h: view Pointee = all[i]
+            let call = "${h.spelled}(${h.args})"
+            let go = if answer.len() == 0 { "$call\nreturn" } else { "return $call" }
+            text.push("if f == ${i + 1}u64 {\n$go\n}\n")
+        }
+        text.push("$root.rt.panic(\"a call through a pointer that holds no function\")\n}\n")
+    }
+    text
+}
+
+/// `text` with every mark written out.
+pub fn Pointers.pointed(p: Pointers, text: str, root: str) -> str {
+    if !text.contains("$OPEN") { return text.clone() }
+    let out = ""
+    // The marks still open, each with the text read so far inside it.
+    let open: Vec<str> = []
+    let from: u64 = 0
+    for at in 0..text.len() {
+        let b = text.byte(at)
+        if b != 0x1c && b != 0x1e { continue }
+        if open.len() == 0 { out.push(text[from..at].clone()) } else { open[open.len() - 1].push(text[from..at].clone()) }
+        from = at + 1
+        if b == 0x1c {
+            open.push("")
+        } else {
+            let mark = open.pop() ?? ""
+            let written = p.written(std.text.split(mark, PART), root)
+            if open.len() == 0 { out.push(written) } else { open[open.len() - 1].push(written) }
+        }
+    }
+    out.push(text[from..text.len()].clone())
+    out
+}
+
+priv fn Pointers.written(p: Pointers, mark: Vec<str>, root: str) -> str {
+    let n = p.numbered.lookup(mark[1])
+    if mark[0] == "c" {
+        return if n is .Some(n) { "$root.fnptr_$n(${mark[2]}${mark[3]}" } else { "${mark[2]}(" }
+    }
+    if n is .None { return mark[mark.len() - 1].clone() }
+    if mark[0] == "t" { return "u64" }
+    if p.held.get_view(mark[1]) is .Some(all) {
+        for i in 0..all.len() { if all[i].id == mark[2] { return "${i + 1}u64" } }
+    }
+    mark[mark.len() - 1].clone()
+}
