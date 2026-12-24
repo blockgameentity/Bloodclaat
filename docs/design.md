@@ -136,6 +136,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | a union of integers, floats and thin pointers | a struct of its bits; reading and writing a field takes its bytes of them |
 | a union with a C struct or an array among its fields, as `XEvent` | a struct of its words; a field is read and written at its C offsets, as a copy, and a write through a field (`u.key.x = 1`, `as_mut`) is a reported gap |
 | a value lent to a C struct that no local holds (what a pattern binds, `from_ref` of a field, a range), shared and of numbers, pointers or C structs that copy | a copy in a list the function holds to its end, where neither its answer nor a `&mut` parameter can hold the struct (`emit/lend_copy.blood`): Rust does not let the value change while the struct lives |
+| a function that only prefetches (`_mm_prefetch`) | left out where it is called, with the local that held its address: a hint changes nothing a program can see |
 | any other union without type parameters, as `memchr`'s `SearcherKind` | an enum with a variant for each field; writing a field makes that variant, reading the one written answers it, and reading another panics, naming both. A union with a field that is read and never written is meant to be reinterpreted, and stays a reported gap |
 | immutable `static` | `const` |
 | a `&'static` list in a field of a struct | a `Vec` of its own |
