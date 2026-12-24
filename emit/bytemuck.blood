@@ -1,0 +1,77 @@
+/// `bytemuck`, a mapped crate. A `Pod` value has no padding, so its bytes are those of its parts in
+/// order. A cast makes a list of its own, which nothing can tell from the memory read in place while
+/// that is only read. These and no other: `cast_slice` and `bytes_of`. Rust's panic on a misaligned
+/// `cast_slice` is not kept.
+namespace bloodclaat.emit
+
+pub fn World.pod_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
+    let one = path == "bytemuck::bytes_of"
+    if !(one || path == "bytemuck::cast_slice") || args.len() != 1 { return .None }
+    let from: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    let list: view bloodclaat.thir.Ty = b.exprs[e].ty.peel()
+    if list.args.len() != 1 || !one && !(from.kind is .Slice | .Array || from.is_std("Vec")) { return .None }
+    let to: view bloodclaat.thir.Ty = list.args[0]
+    let given = c.fresh("given")
+    let bytes = c.fresh("bytes")
+    let pre = "let $given = ${w.value(b, mut c, args[0], false).flat()}\nlet $bytes: Vec<u8> = []\n"
+    let pushed = if one {
+        w.push_bytes(mut c, from, given, bytes)
+    } else {
+        let k = c.fresh("k")
+        w.push_bytes(mut c, from.args[0], "$given[$k]", bytes).map({ move body => "for $k in 0..$given.len() {\n$body}\n" })
+    }
+    let .Some(filled) = pushed else { return .Some(c.problem("bytes of a ${from.name}")) }
+    if to.is_prim("u8") { return .Some(atom("{\n$pre$filled$bytes\n}")) }
+    let (size, _) = w.layout(to) ?? return .Some(c.problem("cast_slice to ${to.name}"))
+    let at = c.fresh("at")
+    let read = if to.is_prim("u16") || to.is_prim("u32") || to.is_prim("u64") {
+        "${c.rt(w, "le_${to.name}")}($bytes, $at * $size)"
+    } else if to.is_prim("i32") {
+        let word = "${c.rt(w, "le_u32")}($bytes, $at * 4)"
+        w.cast(mut c, atom(word), bloodclaat.thir.Ty.prim("u32"), to.clone()).flat()
+    } else if to.is_prim("f32") {
+        "std.f32.from_bits(${c.rt(w, "le_u32")}($bytes, $at * 4))"
+    } else {
+        return .Some(c.problem("cast_slice to ${to.name}"))
+    }
+    let out = c.fresh("cast")
+    let whole = "if $bytes.len() % $size != 0 { ${c.rt(w, "panic")}<()>(\"cast_slice leaves part of an element over\") }\n"
+    .Some(atom("{\n$pre$filled${whole}let $out: Vec<${w.ty(mut c, to)}> = []\nfor $at in 0..$bytes.len() / $size {\n$out.push($read)\n}\n$out\n}"))
+}
+
+/// Lines that add the bytes of the value of `t` at `place` to the list `into`.
+priv fn World.push_bytes(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str, into: str) -> Option<str> {
+    match t.kind {
+        .Prim => {
+            if t.name == "u8" { return .Some("$into.push($place)\n") }
+            let (size, _) = w.layout(t) ?? return .None
+            let bits = match t.name {
+                "u16" | "u32" | "u64" => place.clone(),
+                "f32" | "f64" => "$place.to_bits()",
+                "i8" | "i16" | "i32" | "i64" => w.cast(mut c, atom(place.clone()), t.clone(), bloodclaat.thir.Ty.prim("u${size * 8}")).flat(),
+                _ => return .None,
+            }
+            let wide = if size == 8 { bits } else { "($bits).to_u64()" }
+            .Some("${c.rt(w, "push_le")}(mut $into, $wide, $size)\n")
+        }
+        .Array => {
+            let k = c.fresh("k")
+            let body = w.push_bytes(mut c, t.args[0], "$place[$k]", into) ?? return .None
+            .Some("for $k in 0..${t.name}u64 {\n$body}\n")
+        }
+        .Adt => {
+            let i = w.type_def(t.name)
+            if i == bloodclaat.thir.NONE { return .None }
+            let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+            if d.is_enum || d.generics.len() != 0 || !(d.repr.kind is "c" | "transparent") { return .None }
+            let lines = ""
+            for n in 0..d.variants[0].fields.len() {
+                if w.numbered_field(i, n) || w.cut_field(i, n) || w.omitted(i, n) { return .None }
+                let f: view bloodclaat.thir.Ty = d.variants[0].fields[n].ty
+                lines.push(w.push_bytes(mut c, f, "$place.${field_name(d.variants[0], n)}", into) ?? return .None)
+            }
+            .Some(lines)
+        }
+        _ => .None,
+    }
+}
