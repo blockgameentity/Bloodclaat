@@ -243,6 +243,9 @@ and stopping early runs no more of them. Nothing proves a closure pure to list a
   struct, with a `next` that stops.
 - An object ends without running its closures: `end_object` drops what its source still holds, where it owns items with drop work, and
   the drop pass calls it. A chain that owns such items and has an adapter that can pass one over is a gap.
+- A string's `chars`, `char_indices` and `bytes` are the text and how far into it the next item starts, so `as_str` reads what is left.
+  Its `split`s and `lines` are the list of their pieces.
+- A chain or range made where it is lent (`f(&mut s.chars())`) is held in a local first. A range local that is lent is an object too.
 - Passed by `&mut`, it is the struct as `mut`. A chain kept in a local and lent so is an object from its `let`, whatever it runs, as what the call takes is gone from it. A function taking `impl Iterator` or `I: Iterator` is copied for each such struct, by
   the copier of free functions (`emit/type_copies.blood`).
 - An adapter may name a function of the program instead of writing a closure, as `map(Tag::new)`: it captures nothing.
