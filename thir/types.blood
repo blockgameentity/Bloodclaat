@@ -440,3 +440,92 @@ pub fn std_type(name: str, move adt: str, move args: Vec<Ty>) -> Ty {
     let full = if adt == name { "" } else { name.clone() }
     Ty { kind: .Adt, name: adt, args, full, told: told_apart(name) }
 }
+
+// A branch on a constant, as `debug_assert!` and `cfg!` leave in a build without debug assertions, never
+// runs on one side. That side is taken out of the body before anything reads it, so nothing only it does
+// is translated, counted or reached.
+
+/// Makes each `if` on a constant the branch it takes, and answers the expressions of the branches that are
+/// never run. One that leaves a loop stays, as a loop without it would have no end.
+pub fn Body.prune(mut b: Body) -> Set<u64> {
+    let dead: Set<u64> = Set.new()
+    for e in 0..b.exprs.len() {
+        let .If { cond, yes, no } = b.exprs[e].kind else { continue }
+        let .Some(holds) = b.constant(cond) else { continue }
+        let (taken, other) = if holds { (yes, no) } else { (no, yes) }
+        let under: Vec<u64> = []
+        if !b.gather(other, mut under) { continue }
+        for x in under { let _ = dead.insert(x) }
+        b.exprs[e].kind = if taken == NONE { .Tuple { items: [] } } else { .Wrap { of: taken } }
+    }
+    for e in dead.items_view() { b.exprs[e].kind = .Tuple { items: [] } }
+    dead
+}
+
+/// The value of `e`, where it is a `bool` written or left by a macro.
+pub fn Body.constant(b: Body, e: u64) -> Option<bool> {
+    match b.exprs[e].kind {
+        .Bool { yes } => .Some(yes),
+        .Wrap { of } => b.constant(of),
+        .Unary { not, arg } if not => if b.constant(arg) is .Some(x) { .Some(!x) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Adds `e` and all under it to `out`; false where a `break` is among them.
+pub fn Body.gather(b: Body, e: u64, mut out: Vec<u64>) -> bool {
+    if e == NONE { return true }
+    out.push(e)
+    let under: Vec<u64> = []
+    match b.exprs[e].kind {
+        .Break { .. } => return false,
+        .Wrap { of } | .Field { of, .. } | .Cast { of } | .Borrow { of, .. } | .RawBorrow { of } | .Deref { of } | .Coerce { of, .. } => under.push(of),
+        .Call { fun, args, .. } => {
+            under.push(fun)
+            for a in args { under.push(a) }
+        }
+        .Adt { fields, base, .. } => {
+            for f in fields { under.push(f.value) }
+            under.push(base)
+        }
+        .Binary { lhs, rhs, .. } | .Logic { lhs, rhs, .. } | .OpAssign { lhs, rhs, .. } | .Assign { lhs, rhs } => {
+            under.push(lhs)
+            under.push(rhs)
+        }
+        .Unary { arg, .. } => under.push(arg),
+        .If { cond, yes, no } => {
+            under.push(cond)
+            under.push(yes)
+            under.push(no)
+        }
+        .Is { value, .. } => under.push(value),
+        .Match { on, arms, .. } => {
+            under.push(on)
+            for a in arms {
+                under.push(b.arms[a].guard)
+                under.push(b.arms[a].body)
+            }
+        }
+        .Block { id } => {
+            for s in b.blocks[id].stmts {
+                match b.stmts[s].kind {
+                    .Eval { expr } => under.push(expr),
+                    .Let { init, .. } => under.push(init),
+                }
+            }
+            under.push(b.blocks[id].tail)
+        }
+        .Loop { body } => under.push(body),
+        .Return { value } => under.push(value),
+        .Index { of, at } => {
+            under.push(of)
+            under.push(at)
+        }
+        .Array { items } | .Tuple { items } => for i in items { under.push(i) },
+        .Repeat { value, .. } => under.push(value),
+        .Closure { upvars, .. } => for u in upvars { under.push(u) },
+        _ => {}
+    }
+    for x in under { if !b.gather(x, mut out) { return false } }
+    true
+}
