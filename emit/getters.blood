@@ -13,6 +13,8 @@ pub struct GetterStep {
 /// The place a getter answers: the parts walked from one of its arguments.
 pub struct Getter {
     pub from: u64
+    /// Calls the body makes first, on the arguments alone.
+    pub first: Vec<u64>
     pub parts: Vec<GetterStep>
 }
 
@@ -25,13 +27,20 @@ pub fn World.getter(w: World, n: u64, path: str) -> Option<Getter> {
     let parts: Vec<GetterStep> = []
     let at = b.exprs.len() - 1
     let from: u64 = 0
+    let first: Vec<u64> = []
     loop {
         let ty: view bloodclaat.thir.Ty = b.exprs[at].ty
         match b.exprs[at].kind {
             .Wrap { of } | .Deref { of } | .Coerce { of, .. } | .Borrow { of, .. } => { at = of }
             .Block { id } => {
                 let blk: view bloodclaat.thir.Block = b.blocks[id]
-                if blk.stmts.len() != 0 || blk.tail == bloodclaat.thir.NONE { return .None }
+                if blk.tail == bloodclaat.thir.NONE { return .None }
+                for s in blk.stmts {
+                    let .Eval { expr } = b.stmts[s].kind else { return .None }
+                    // Only before the place is walked: they are run before it is named.
+                    if parts.len() > 0 || !calls_on_arguments(b, expr) { return .None }
+                    first.push(expr)
+                }
                 at = blk.tail
             }
             .Field { of, variant, index } => {
@@ -62,7 +71,7 @@ pub fn World.getter(w: World, n: u64, path: str) -> Option<Getter> {
     }
     if parts.len() == 0 { return .None }
     parts.reverse()
-    .Some(Getter { from, parts })
+    .Some(Getter { from, parts, first })
 }
 
 priv fn argument(b: bloodclaat.thir.Body, id: u64) -> Option<u64> {
@@ -101,11 +110,14 @@ priv fn copied(mut b: bloodclaat.thir.Body, e: u64, from: bloodclaat.thir.Body, 
         .Borrow { unique, of } => .Borrow { unique, of: copied(mut b, e, from, of, args) },
         .Coerce { of, how } => .Coerce { of: copied(mut b, e, from, of, args), how },
         .Cast { of } => .Cast { of: copied(mut b, e, from, of, args) },
+        .Assign { lhs, rhs } => .Assign { lhs: copied(mut b, e, from, lhs, args), rhs: copied(mut b, e, from, rhs, args) },
+        .OpAssign { op, lhs, rhs } => .OpAssign { op, lhs: copied(mut b, e, from, lhs, args), rhs: copied(mut b, e, from, rhs, args) },
         .Field { of, variant, index } => .Field { of: copied(mut b, e, from, of, args), variant, index },
         .Binary { op, lhs, rhs } => .Binary { op, lhs: copied(mut b, e, from, lhs, args), rhs: copied(mut b, e, from, rhs, args) },
         .Call { path, targs, fun, args: given } => {
-            let inner = copied(mut b, e, from, given[0], args)
-            .Call { path, targs, fun: if fun == bloodclaat.thir.NONE { fun } else { push_node(mut b, e, from.exprs[fun].kind.clone(), from.exprs[fun].ty.clone()) }, args: [inner] }
+            let out: Vec<u64> = []
+            for a in given { out.push(copied(mut b, e, from, a, args)) }
+            .Call { path, targs, fun: if fun == bloodclaat.thir.NONE { fun } else { push_node(mut b, e, from.exprs[fun].kind.clone(), from.exprs[fun].ty.clone()) }, args: out }
         }
         other => other,
     }
@@ -123,6 +135,8 @@ pub fn World.lower_getter(w: World, mut b: bloodclaat.thir.Body, e: u64, path: s
     }
     // What an index reads of an argument is read a second time.
     for p in g.parts { if p.field is .None && !inert(b, args[g.from]) { return } }
+    // What runs first reads the argument as well as the place does.
+    if g.first.len() > 0 && !runs_nothing(b, args[g.from]) { return }
     let .Some(src) = w.fn_body.lookup(n) else { return }
     if !w.has_body(src) { return }
     let from: view bloodclaat.thir.Body = w.body(src)
@@ -134,6 +148,11 @@ pub fn World.lower_getter(w: World, mut b: bloodclaat.thir.Body, e: u64, path: s
             .Index { of: at, at: copied(mut b, e, from, p.index, args) }
         }
         at = push_node(mut b, e, kind, p.ty.clone())
+    }
+    if g.first.len() > 0 {
+        let runs: Vec<u64> = []
+        for x in g.first { runs.push(copied(mut b, e, from, x, args)) }
+        if !run_before(mut b, e, runs) { return }
     }
     b.exprs[e].kind = .Borrow { unique: true, of: at }
 }
@@ -152,6 +171,84 @@ priv fn inert(b: bloodclaat.thir.Body, e: u64) -> bool {
         .Field { of, .. } => inert(b, of),
         .Adt { fields, base, .. } => fields.len() == 0 && base == bloodclaat.thir.NONE,
         _ => is_quiet(b, e),
+    }
+}
+
+/// Whether `e` writes a number to a part of an argument, or is a call that is given such parts and
+/// numbers computed from them and answers nothing.
+priv fn calls_on_arguments(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        // A count of the uses, or a mark set on a field.
+        .Assign { lhs, rhs } => return part_of_argument(b, lhs) && computes(b, rhs),
+        .OpAssign { lhs, rhs, .. } => return part_of_argument(b, lhs) && computes(b, rhs),
+        _ => {},
+    }
+    if !b.exprs[at].ty.is_unit() { return false }
+    let .Call { args, .. } = b.exprs[at].kind else { return false }
+    for a in args { if !computes(b, a) && !part_of_argument(b, a) { return false } }
+    true
+}
+
+priv fn part_of_argument(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[e].kind {
+        .Var { id } => argument(b, id) is .Some(_),
+        .Wrap { of } | .Deref { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Field { of, .. } => part_of_argument(b, of),
+        _ => false,
+    }
+}
+
+/// Whether evaluating `e` twice does nothing twice: a place, one behind a held guard included.
+priv fn runs_nothing(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[place_of(b, e)].kind.clone() {
+        .Call { path, args, .. } => args.len() == 1 && is_deref(short(path)) && runs_nothing(b, args[0]),
+        .Field { of, .. } => runs_nothing(b, of),
+        _ => inert(b, e),
+    }
+}
+
+/// Puts `runs` before the statement that evaluates `e` first of all it does. False where something
+/// else of the statement runs before `e` does.
+priv fn run_before(mut b: bloodclaat.thir.Body, e: u64, runs: Vec<u64>) -> bool {
+    let cur = e
+    loop {
+        for n in 0..b.blocks.len() {
+            let blk: view bloodclaat.thir.Block = b.blocks[n]
+            let at = blk.stmts.len() + 1
+            if blk.tail == cur { at = blk.stmts.len() }
+            for i in 0..blk.stmts.len() {
+                match b.stmts[blk.stmts[i]].kind {
+                    .Eval { expr } => if expr == cur { at = i },
+                    .Let { init, .. } => if init == cur { at = i },
+                }
+            }
+            if at > blk.stmts.len() { continue }
+            let stmts: Vec<u64> = []
+            for i in 0..=blk.stmts.len() {
+                if i == at { for x in runs {
+                    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: x }, loc: b.exprs[x].loc.clone() })
+                    stmts.push(b.stmts.len() - 1)
+                } }
+                if i < blk.stmts.len() { stmts.push(blk.stmts[i]) }
+            }
+            b.blocks[n].stmts = stmts
+            return true
+        }
+        let up = bloodclaat.thir.NONE
+        for x in 0..b.exprs.len() {
+            let first = match b.exprs[x].kind {
+                .Borrow { of, .. } | .Deref { of } | .Field { of, .. } | .Index { of, .. } | .Wrap { of } | .Coerce { of, .. } => of == cur,
+                .Call { args, .. } => args.len() > 0 && args[0] == cur,
+                // Rust works out the right side of an assignment first.
+                .Assign { lhs, rhs } => lhs == cur && inert(b, rhs),
+                .OpAssign { lhs, rhs, .. } => lhs == cur && inert(b, rhs),
+                .Match { on, .. } => on == cur,
+                _ => false,
+            }
+            if first { up = x }
+        }
+        if up == bloodclaat.thir.NONE { return false }
+        cur = up
     }
 }
 

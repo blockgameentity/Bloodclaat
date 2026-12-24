@@ -142,7 +142,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | a `&mut [T]` a function answers with, or a struct keeps | Blood's `[T]`, a view, which writes reach the owner through. One kept in a struct is lent to it (`rt.lent(mut v[1..])`), and a call's is named before it is written through. A call's answer counts only where the function visibly lends a part of a `&mut` parameter: any other view Blood may only read, and a slice of an answer cannot be lent, so both are gaps. Blood cannot point such a view further along and keep writing: a parameter that is only ever pointed further into itself (`dst = &mut dst[n..]`) keeps the whole view with its start and end beside it (`emit/cursor.blood`), and assigning any other is a gap |
 | `let x = &mut a.b[i]`, `v.get_mut(i).unwrap()`, `v.get_unchecked_mut(i)` | `x` is another spelling of the element; the index is worked out once |
 | `if let`, `match` or `let` on `v.iter_mut().find(..)`, tuple and struct patterns too | the position of the first element that passes is searched once, and what is bound is another spelling of the element or its parts at it |
-| `x.as_mut().and_then(|m| m.get_mut(k))` of a hash map, opened by `if let`, `match` or `let else` | the value at `k` in a copy of the map, which is stored back in `x` as the borrow ends |
+| `x.as_mut().and_then(|m| m.get_mut(k))` of a hash map, opened by `if let`, `match` or `let else` | the value at `k`, in the map moved out of `x` and moved back as the borrow ends |
 | `part[i] = v`, `part` being `&mut list[lo..hi]` or a chunk of it | `list[lo + i] = v`, after the check Rust makes against the part |
 | `o.as_mut().unwrap()`, `match o { Some(ref mut x) => x, None => return }` | `let .Some(x) = o else ..` and `defer { o = .Some(x) }` |
 | `o.get_or_insert_with(f).insert(..)`, `*o.get_or_insert(v) += 1`, `o.as_mut().unwrap().push(..)` | the empty `Option` is filled, its value moved out for that one expression and put back |
@@ -167,6 +167,10 @@ A function that only answers a `&mut` of a field or element of an argument is no
 replaced by the place, so whatever is done with the `&mut` is done to the owner. An index it computes
 from its arguments (fields, casts, arithmetic) is written into the caller, which then reads an argument
 a second time, so that argument must be a place.
+
+Such a function may first count a use or mark a field (`self.recording.touch()`): an assignment of a
+number, or a call that answers nothing and is given parts of the arguments. Those lines are written
+before the statement that makes the call, and only where the call is the first thing the statement does.
 
 ## A struct that holds a `&mut`
 
