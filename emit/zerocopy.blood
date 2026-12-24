@@ -1,7 +1,8 @@
 /// `zerocopy`, a mapped crate. What it would reinterpret in place is read out of the bytes field by
 /// field, where the layout says each one is: a `&T` answered is such a copy, which nothing can tell
 /// apart while the bytes are only read. These and no other: `FromBytes::read_from_bytes`,
-/// `ref_from_bytes` and `ref_from_prefix`, the little-endian `U16`, `U32` and `U64`, and the call
+/// `ref_from_bytes`, their `_prefix` and `_suffix`, `IntoBytes::as_bytes` and the three `write_to`,
+/// the little-endian `U16`, `U32` and `U64`, and the call
 /// its `transmute!` expands to.
 namespace bloodclaat.emit
 
@@ -16,29 +17,42 @@ pub fn World.bytes_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pa
         "zerocopy::FromBytes::read_from_bytes" => "read_from_bytes",
         "zerocopy::FromBytes::ref_from_bytes" => "ref_from_bytes",
         "zerocopy::FromBytes::ref_from_prefix" => "ref_from_prefix",
+        "zerocopy::FromBytes::read_from_prefix" => "read_from_prefix",
+        "zerocopy::FromBytes::read_from_suffix" => "read_from_suffix",
+        "zerocopy::FromBytes::ref_from_suffix" => "ref_from_suffix",
+        "zerocopy::IntoBytes::as_bytes" => "as_bytes",
+        "zerocopy::IntoBytes::write_to" => "write_to",
+        "zerocopy::IntoBytes::write_to_prefix" => "write_to_prefix",
+        "zerocopy::IntoBytes::write_to_suffix" => "write_to_suffix",
         _ => return .None,
     }
-    if targs.len() == 0 || args.len() != 1 { return .None }
+    if targs.len() == 0 { return .None }
+    if name == "as_bytes" || name.starts_with("write_to") { return w.bytes_written(b, mut c, e, name, targs[0].clone(), args) }
+    if args.len() != 1 { return .None }
     let of = targs[0].clone()
     let many = of.kind == .Slice
     let item = if many { of.args[0].clone() } else { of.clone() }
     let .Some((size, align)) = w.layout(item) else { return .Some(c.problem("$name of ${item.name}, whose layout Rust does not fix")) }
     // Where a list lies cannot be asked, so no answer on its alignment can be given.
-    if name != "read_from_bytes" && align != 1 { return .Some(c.problem("$name of ${item.name}, which needs the bytes aligned")) }
+    if name.starts_with("ref_") && align != 1 { return .Some(c.problem("$name of ${item.name}, which needs the bytes aligned")) }
     if size == 0 || many && name != "ref_from_bytes" { return .Some(c.problem("$name of ${if many { "a slice" } else { "a value of no size" }}")) }
     let given = c.fresh("given")
     let bytes = w.expr(b, mut c, args[0], false)
     let answer = w.ty(mut c, b.exprs[e].ty.clone())
     let base = c.fresh("at")
     let .Some(read) = w.from_bytes(mut c, item, given, if many { base.clone() } else { "" }, 0) else { return .Some(c.problem("$name of ${item.name}, not every byte pattern of which is read here")) }
-    let refused = "$answer.Err(${c.rt(w, "BytesError")} {})"
     let pre = "${bytes.pre}let $given = ${bytes.s}\n"
+    let refused = "$answer.Err(${c.rt(w, "BytesError")} {})"
+    if name.ends_with("_suffix") {
+        let .Some(read) = w.from_bytes(mut c, item, given, base, 0) else { return .Some(c.problem("$name of ${item.name}, not every byte pattern of which is read here")) }
+        return .Some(Out { pre, s: "if $given.len() < $size {\n$refused\n} else {\nlet $base = $given.len() - $size\n$answer.Ok(($given[..$base], $read))\n}", p: 0 })
+    }
     if many {
         let items = c.fresh("items")
         let index = c.fresh("n")
         return .Some(Out { pre, s: "if $given.len() % $size != 0 {\n$refused\n} else {\nlet $items: Vec<${w.ty(mut c, item)}> = []\nfor $index in 0..$given.len() / $size {\nlet $base = $index * $size\n$items.push($read)\n}\n$answer.Ok($items)\n}", p: 0 })
     }
-    let out = if name == "ref_from_prefix" {
+    let out = if name.ends_with("_prefix") {
         "if $given.len() < $size {\n$refused\n} else {\n$answer.Ok(($read, $given[$size..]))\n}"
     } else {
         "if $given.len() != $size {\n$refused\n} else {\n$answer.Ok($read)\n}"
@@ -80,13 +94,83 @@ priv fn World.from_bytes(w: World, mut c: Cx, t: bloodclaat.thir.Ty, given: str,
                 if w.numbered_field(i, n) || w.cut_field(i, n) || w.omitted(i, n) { return .None }
                 let f: view bloodclaat.thir.Ty = d.variants[0].fields[n].ty
                 let (size, align) = w.layout(f) ?? return .None
-                next = round_up(next, if d.repr.packed != 0 { std.num.min(align, d.repr.packed) } else { align })
+                next = offset + round_up(next - offset, if d.repr.packed != 0 { std.num.min(align, d.repr.packed) } else { align })
                 let value = w.from_bytes(mut c, f, given, base, next) ?? return .None
                 fields.push("${field_name(d.variants[0], n)}: $value")
                 next += size
             }
             let name = w.ty(mut c, t)
             .Some("$name { ${std.text.join(fields, ", ")} }")
+        }
+        _ => .None,
+    }
+}
+
+/// `as_bytes` and the three `write_to`: the bytes of `args[0]`, field by field, which Rust lets
+/// only a type without padding give.
+priv fn World.bytes_written(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, name: str, of: bloodclaat.thir.Ty, args: Vec<u64>) -> Option<Out> {
+    let given = w.expr(b, mut c, args[0], false)
+    let pre: str = given.pre.clone()
+    let value: str = given.bare(ATOM)
+    // What is made by a call is made once.
+    if value.contains("(") {
+        let held = c.fresh("value")
+        pre = "${pre}let $held = $value\n"
+        value = held
+    }
+    let out = c.fresh("bytes")
+    let made = if of.kind == .Slice {
+        let item = c.fresh("n")
+        let .Some(one) = w.to_bytes(mut c, of.args[0], "$value[$item]", out) else { return .Some(c.problem("$name of ${of.args[0].name}, whose bytes are not written here")) }
+        "for $item in 0..$value.len() {\n$one}\n"
+    } else {
+        w.to_bytes(mut c, of, value, out) ?? return .Some(c.problem("$name of ${of.name}, whose bytes are not written here"))
+    }
+    pre = "${pre}let $out: Vec<u8> = []\n$made"
+    if name == "as_bytes" { return .Some(Out { pre, s: out, p: ATOM }) }
+    let into = w.expr(b, mut c, args[1], false)
+    let dst: str = into.bare(ATOM)
+    let answer = w.ty(mut c, b.exprs[e].ty.clone())
+    let wrong = if name == "write_to" { "!=" } else { "<" }
+    let at = if name == "write_to_suffix" { c.fresh("from") } else { "0" }
+    let placed = if name == "write_to_suffix" { "let $at = $dst.len() - $out.len()\n" } else { "" }
+    .Some(Out { pre: "$pre${into.pre}", s: "if $dst.len() $wrong $out.len() {\n$answer.Err(${c.rt(w, "BytesError")} {})\n} else {\n$placed${c.rt(w, "write_at")}(mut $dst, $at, $out)\n$answer.Ok(())\n}", p: 0 })
+}
+
+/// Statements that push the bytes of `value`, a `t`, onto `out`.
+priv fn World.to_bytes(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str, out: str) -> Option<str> {
+    match t.kind {
+        .Prim => match t.name {
+            "u8" => .Some("$out.push($value)\n"),
+            "i8" => .Some("$out.push($value.to_u8())\n"),
+            "u16" | "u32" | "u64" => .Some("${c.rt(w, "put_${t.name}")}(mut $out, $value)\n"),
+            _ => .None,
+        },
+        .Array => {
+            let item = c.fresh("n")
+            let one = w.to_bytes(mut c, t.args[0], "$value[$item]", out) ?? return .None
+            .Some("for $item in 0..${t.name}u64 {\n$one}\n")
+        }
+        .Adt => {
+            if t.name == "std::PhantomData" { return .Some("") }
+            if t.name == "std::LittleEndian" { return w.to_bytes(mut c, t.args[0], "$value.value", out) }
+            let i = w.type_def(t.name)
+            if i == bloodclaat.thir.NONE { return .None }
+            let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+            if d.is_enum || d.generics.len() != 0 || !(d.repr.kind is "c" | "transparent") { return .None }
+            let next = 0u64
+            let made: Vec<str> = []
+            for n in 0..d.variants[0].fields.len() {
+                if w.numbered_field(i, n) || w.cut_field(i, n) || w.omitted(i, n) { return .None }
+                let f: view bloodclaat.thir.Ty = d.variants[0].fields[n].ty
+                let (size, align) = w.layout(f) ?? return .None
+                if next != round_up(next, if d.repr.packed != 0 { std.num.min(align, d.repr.packed) } else { align }) { return .None }
+                made.push(w.to_bytes(mut c, f, "$value.${field_name(d.variants[0], n)}", out) ?? return .None)
+                next += size
+            }
+            let (size, _) = w.layout(t) ?? return .None
+            if size != next { return .None }
+            .Some(std.text.join(made, ""))
         }
         _ => .None,
     }
