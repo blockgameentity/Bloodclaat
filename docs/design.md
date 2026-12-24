@@ -84,6 +84,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `Drop` | explicit `T.dispose` calls at every scope exit, `return`, `?`, `break` and reassignment; a value that moves on only some paths is copied out there and guarded by a flag; what cannot be placed exactly is a gap . A `Drop` that only takes its own value apart (no references, cells, statics, raw pointers or calls that could be seen) is not run |
 | atomics, `Cell<T: Copy>` | `std.sync.Atomic`, `std.cell.Cell`: both change through a read borrow, so `&self` stays as it is |
 | an atomic field of a struct | `rt.Atom`, the address of a cell of its own; see Atomic fields |
+| `&AtomicX` as a parameter, a field or an answer | `rt.Atom`, wherever the atomic is; see Atomic fields |
 | `let t = |a: &AtomicU64| a.load(order)` given an atomic field | each `t(&self.n)` is `self.n.load(order)` |
 | a closure of one `&S` answering `&AtomicX`, `S` with such a field, and a `fn(&S) -> &AtomicX` | answers the field's cell, an `rt.Atom`; a named function or anything else handed on as such a function is a gap |
 | a name for a place reached through a reference that is later pointed elsewhere, or for the first place of a `mut` reference local | the name holds a value of its own, not the path; through a `&mut` it is a gap |
@@ -439,6 +440,15 @@ initializer of a `static` or `const` can lay out, or that a `const fn` makes and
 callsite inside a function starts from), keeps `std.sync.Atomic`, as does one with a `repr`; atomics in a `Vec` or an array, and `Cell`s, are as before. A struct whose only shared state is such
 fields needs no slot behind an `Arc`: each holder has its own copy. Four threads doing ten million `fetch_add` each
 on one `Arc` took 0.45 to 0.61 s, against 0.41 to 0.55 s in Rust.
+
+A `&AtomicX` that a function takes or answers, or that a field holds, is an `rt.Atom` too, so that one
+function serves wherever the atomic is. The address is made where Rust borrows the atomic to give it away:
+a field's cell; a static's place in C storage, or an element's there, with its bound checked; the place behind
+a raw pointer or `from_ptr`; and, for a local, a cell made with it and freed where its scope ends, which Rust's
+borrows keep every holder within. A method on a borrowed atomic that is not given away stays on the atomic
+itself, so a list of atomics is walked as before. Gaps: an element of a `Vec` or a local array given away (they
+have no address), a field of a static that `Sites` holds or of another struct that keeps `std.sync.Atomic`, an atomic made where it is lent, a local that is also moved or changed through `&mut`, and a
+reference handed to what takes the atomic itself, as a closure's parameter, a generic one, a tuple or a `Some`.
 
 A `fmt` or `Default` impl that needs effects, as one that reads or makes such a cell does, leaves its trait like a
 method of the program's traits: it is a plain `T.fmt_debug` or `T.default`, derived `Debug` included, and calls that
