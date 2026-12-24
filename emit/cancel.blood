@@ -1,0 +1,459 @@
+/// Waits that another part of the program can end: a `timeout` round code that waits itself. The wait
+/// fails `rt.Cancelled`, which leaves each function on the way as `?` does, with what it owns dropped,
+/// up to the composite that asked. Nothing else catches it, so the program's own code never sees it.
+///
+/// Only what runs under a composite is written for this: a program without one is written as before.
+namespace bloodclaat.emit
+
+/// Stands among the names a body says for a wait in it.
+const WAITS: str = "\u{1}waits\u{1}"
+
+const TIMEOUT: str = "tokio::time::timeout::timeout"
+
+/// The bodies, of those `graphs` hold, that need the row: those reached from `roots` that name one
+/// of `sites`, and those that name one that does. A body is named by its path without its closures,
+/// as [`Edges::owner`] is, and a closure counts to the function it stands in.
+///
+/// Calls are found by the names a body says. A call of a trait's method names the trait's and not
+/// the implementation's, and a call through a closure names nothing: the caller has to report
+/// those as gaps.
+pub fn raising(graphs: Vec<Graph>, sites: Set<str>, roots: Set<str>) -> Set<str> {
+    let number: Map<str, u64> = Map.new()
+    let names: Vec<Vec<str>> = []
+    let paths: Vec<str> = []
+    for g in graphs {
+        for body in g.bodies {
+            let at = match number.lookup(body.owner) {
+                .Some(i) => i,
+                .None => {
+                    number.insert(body.owner.clone(), names.len())
+                    paths.push(body.owner.clone())
+                    names.push([])
+                    names.len() - 1
+                }
+            }
+            for p in body.paths { names[at].push(p.clone()) }
+        }
+    }
+    // Forward from the roots, noting who names whom; then back from those that raise.
+    let reached: Vec<bool> = Vec.filled(names.len(), false)
+    let callers: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(names.len(), [])
+    let work: Vec<u64> = []
+    for root in roots.items_view() {
+        let .Some(i) = number.lookup(root) else { continue }
+        if !reached[i] {
+            reached[i] = true
+            work.push(i)
+        }
+    }
+    let raises: Vec<bool> = Vec.filled(names.len(), false)
+    let back: Vec<u64> = []
+    while work.len() > 0 {
+        let i = work.pop() ?? break
+        for k in 0..names[i].len() {
+            if sites.contains(names[i][k]) && !raises[i] {
+                raises[i] = true
+                back.push(i)
+            }
+            let .Some(callee) = number.lookup(names[i][k]) else { continue }
+            if callee == i { continue }
+            callers[callee].push(i)
+            if !reached[callee] {
+                reached[callee] = true
+                work.push(callee)
+            }
+        }
+    }
+    while back.len() > 0 {
+        let i = back.pop() ?? break
+        for k in 0..callers[i].len() {
+            let caller = callers[i][k]
+            if !raises[caller] {
+                raises[caller] = true
+                back.push(caller)
+            }
+        }
+    }
+    let out: Set<str> = Set.new()
+    for i in 0..paths.len() { if raises[i] { let _ = out.insert(paths[i].clone()) } }
+    out
+}
+
+/// What an awaited expression runs.
+pub enum Awaited {
+    /// A wait that asks the watch itself.
+    Wait,
+    /// A wait that cannot be ended from outside, and what it is.
+    Deaf(str),
+    /// An `async fn`, by its path, and an async block, by its closure's.
+    Calls(str),
+    Block(str),
+    Other,
+}
+
+/// What the future `made` of `b` does when it is run. `known` names the `async fn`s where the
+/// program does not yet know where its functions are.
+pub fn World.awaited(w: World, b: bloodclaat.thir.Body, made: u64, known: view Set<str>) -> Awaited {
+    if w.askable(b, made) is .Some(_) { return .Wait }
+    match b.exprs[made].kind.clone() {
+        .Closure { path, .. } => .Block(path),
+        .Call { path, .. } => match short(path) {
+            "tokio::sync::mutex::lock" | "core::future::poll_fn::poll_fn" | "tokio::time::timeout::timeout" => .Wait,
+            // A send that waits for room does not ask the watch yet.
+            other => if other == "tokio::sync::mpsc::bounded::send" || other.starts_with("reqwest::") || other.starts_with("tokio::sync::rwlock::") {
+                .Deaf(other.clone())
+            } else if !known.contains(path) && !w.is_async(path) {
+                .Other
+            } else if w.trait_item(path) is .Some(_) {
+                .Deaf("a trait's method")
+            } else {
+                .Calls(path.clone())
+            },
+        },
+        _ => .Other,
+    }
+}
+
+/// The futures `b` awaits, and those a `timeout` in it is given that are no single wait.
+priv fn World.awaits(w: World, b: bloodclaat.thir.Body, known: view Set<str>, mut runs: Vec<Awaited>, mut roots: Vec<Awaited>) {
+    for e in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if short(path) == "bc::await" {
+            let .Call { args: of, .. } = b.exprs[strip(b, args[0])].kind.clone() else { continue }
+            if of.len() == 1 { runs.push(w.awaited(b, strip(b, of[0]), known)) }
+        } else if short(path) == TIMEOUT && args.len() == 2 {
+            let waited = strip(b, args[1])
+            match w.awaited(b, waited, known) {
+                .Calls(to) => roots.push(.Calls(to)),
+                .Block(at) => roots.push(.Block(at)),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Where each function of the crates is: the crate, by its place in the list, and its body.
+priv struct Homes {
+    fns: Map<str, (u64, str)>
+    blocks: Map<str, u64>
+}
+
+/// What runs under a composite and waits: the paths of the `async fn`s, of their bodies and of the
+/// async blocks. Empty, and nothing of the bodies read, where no `timeout` is round such code.
+pub fn Program.cancelled(p: Program, opens: view Vec<Open>, found: view Vec<Claims>) -> Set<str> {
+    let homes = Homes { fns: Map.new(), blocks: Map.new() }
+    let known: Set<str> = Set.new()
+    for n in 0..opens.len() {
+        for path in found[n].fn_at.keys_view() {
+            let .Some(i) = found[n].fn_at.lookup(path) else { continue }
+            if p.krate.fns[i].asynchronous { let _ = known.insert(path.clone()) }
+        }
+    }
+    // The composites' own futures, and the bodies still to be looked into.
+    let roots: Vec<(u64, str)> = []
+    for n in 0..opens.len() {
+        let w = p.world(opens[n])
+        for path in opens[n].dump.order {
+            if !opens[n].dump.calls_like(path, "::timeout::timeout") { continue }
+            let runs: Vec<Awaited> = []
+            let asked: Vec<Awaited> = []
+            w.awaits(w.named_body(path), known, mut runs, mut asked)
+            for a in asked {
+                match a {
+                    .Calls(to) => roots.push((n, to.clone())),
+                    .Block(at) => roots.push((n, at.clone())),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let out: Set<str> = Set.new()
+    if roots.len() == 0 { return out }
+    for n in 0..opens.len() {
+        for path in found[n].fn_at.keys_view() {
+            let .Some(i) = found[n].fn_at.lookup(path) else { continue }
+            if !p.krate.fns[i].asynchronous { continue }
+            if found[n].fn_body.lookup(i) is .Some(body) { homes.fns.insert(path.clone(), (n, body.clone())) }
+        }
+        for path in opens[n].dump.order { if path.contains("{closure") { homes.blocks.insert(path.clone(), n) } }
+    }
+    let bodies: Vec<Edges> = []
+    let seen: Set<str> = Set.new()
+    let work: Vec<str> = []
+    let from: Set<str> = Set.new()
+    for (_, key) in roots {
+        let _ = from.insert(key.clone())
+        work.push(key.clone())
+    }
+    while work.len() > 0 {
+        let key: str = work.pop() ?? break
+        if !seen.insert(key.clone()) { continue }
+        let (n, path) = match homes.fns.lookup(key) {
+            .Some(home) => home,
+            .None => match homes.blocks.lookup(key) {
+                .Some(n) => (n, key.clone()),
+                .None => continue,
+            },
+        }
+        let w = p.world(opens[n])
+        let body = w.named_body(path)
+        // An `async fn`'s body only makes the block that runs.
+        if w.coroutine_of(body) is .Some(inner) && homes.fns.contains(key) {
+            homes.fns.insert(key.clone(), (n, inner.clone()))
+            body = w.named_body(inner)
+        }
+        let runs: Vec<Awaited> = []
+        let asked: Vec<Awaited> = []
+        w.awaits(body, known, mut runs, mut asked)
+        let said: Vec<str> = []
+        for a in runs {
+            match a {
+                .Wait | .Deaf(_) => said.push(WAITS.clone()),
+                .Calls(to) => {
+                    said.push(to.clone())
+                    work.push(to.clone())
+                }
+                .Block(at) => {
+                    said.push(at.clone())
+                    work.push(at.clone())
+                }
+                .Other => {}
+            }
+        }
+        bodies.push(Edges { owner: key.clone(), paths: said, words: [], on: "" })
+    }
+    let sites: Set<str> = Set.new()
+    let _ = sites.insert(WAITS.clone())
+    for key in raising([Graph { fn_at: Map.new(), bodies }], sites, from).items_view() {
+        let _ = out.insert(key.clone())
+        if homes.fns.lookup(key) is .Some((_, body)) { let _ = out.insert(body.clone()) }
+    }
+    out
+}
+
+/// `timeout(d, future)` of a future that is no single wait, made the call of `bc::timed` with the
+/// time and what runs, in place of the `.await` at `e`. `spare` is an expression nothing reads.
+pub fn World.lower_timed(w: World, mut b: bloodclaat.thir.Body, mut run: Set<u64>, e: u64, time: u64, waited: u64, spare: u64) {
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if !ty.is_std("Result") {
+        b.exprs[e].kind = .Unknown { name: "a `timeout` that answers no `Result`" }
+        return
+    }
+    let answer = ty.args[0].clone()
+    let ran = match w.awaited(b, waited, Set.new()) {
+        .Calls(_) => {
+            b.exprs[waited].ty = answer
+            waited
+        }
+        .Block(_) => {
+            b.exprs[spare].kind = .Call { path: "bc::block", targs: [], fun: waited, args: [waited] }
+            b.exprs[spare].ty = answer
+            spare
+        }
+        .Deaf(what) => {
+            b.exprs[e].kind = .Unknown { name: "`timeout` of ${what}" }
+            return
+        }
+        _ => {
+            b.exprs[e].kind = .Unknown { name: "`timeout` of a future made earlier" }
+            return
+        }
+    }
+    let _ = run.insert(waited)
+    // Whether what runs can fail is said here: the passes after this one wrap the call in others.
+    let how: str = match w.awaited(b, waited, Set.new()) {
+        .Calls(to) if w.cancels.contains(to) => "bc::timed",
+        .Block(at) if w.cancels.contains(at) => "bc::timed",
+        _ => "bc::timed_now",
+    }
+    b.exprs[e].kind = .Call { path: how, targs: [], fun: bloodclaat.thir.NONE, args: [time, ran] }
+}
+
+/// The composite: its time is the watch while it runs. A `.Err` that is not of its own time goes on
+/// to the composite around it.
+pub fn World.call_timed(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, args: Vec<u64>) -> Out {
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    let outer = w.asks(mut c, e)
+    let time = w.value(b, mut c, args[0], true)
+    let ran = strip(b, args[1])
+    let may_fail = b.exprs[e].kind is .Call { path, .. } && path == "bc::timed"
+    let lifted = b.exprs[ran].kind.clone() is .Call { path: "bc::block", fun, .. } && returns(w.body(closure_at(b, fun)))
+    let made = w.expr(b, mut c, args[1], true)
+    let of = w.ty(mut c, ty)
+    let run = "{\n${made.pre}${made.s}\n}"
+    // What waits for nothing is done at the first try, whatever the time.
+    if !may_fail {
+        return Out { pre: time.pre.clone(), s: "{\nlet got: $of = .Ok($run)\ngot\n}", p: ATOM }
+    }
+    // A call has its `?` from the exit round it, and so has each wait of a block written in place.
+    let call: str = if lifted { "{\n${made.pre}${made.s}?\n}" } else { run }
+    let (watch, got, ended) = (c.fresh("watch"), c.fresh("got"), c.fresh("ended"))
+    let (begin, after, end, cancelled) = (c.rt(w, "watch_begin"), c.rt(w, "select_after"), c.rt(w, "watch_end"), c.rt(w, "Cancelled"))
+    let onward = if outer { "fail $cancelled {}" } else { "${c.rt(w, "panic")}<()>(\"bloodclaat: a `timeout` was ended by none of its own; this is a fault of the translator\")" }
+    let text = "{\nlet $watch = $begin([$after(${time.s})])\nlet $got: $of = try { .Ok($call) } catch { $cancelled => .Err(()) }\nlet $ended = $end($watch, $got is .Err(_))\nif $got is .Err(_) && $ended is .None {\n$onward\n}\n$got\n}"
+    Out { pre: time.pre.clone(), s: text, p: ATOM }
+}
+
+/// The wait the future `made` is, where it can be looked at without waiting: a letter for what it
+/// is, and what its source is made of.
+pub fn World.askable(w: World, b: bloodclaat.thir.Body, made: u64) -> Option<(str, Vec<u64>)> {
+    let _ = w
+    if b.exprs[made].kind.clone() is .Call { path, args, .. } {
+        let name = short(path)
+        if name == "tokio::sync::mpsc::bounded::recv" || name == "tokio::sync::mpsc::unbounded::recv" { return .Some(("r", [args[0]])) }
+        if path == "tokio::signal::ctrl_c::ctrl_c" { return .Some(("c", [made])) }
+        if path.starts_with("tokio::signal::unix::") && path.ends_with("::recv") { return .Some(("g", [args[0]])) }
+        if path.starts_with("tokio::sync::notify::") && path.ends_with("::notified") { return .Some(("n", [args[0]])) }
+        if path.starts_with("tokio::sync::semaphore::") && path.contains("::acquire") && args.len() > 0 {
+            let of: Vec<u64> = []
+            for a in args { of.push(a) }
+            return .Some(("a", of))
+        }
+        if path.starts_with("tokio::sync::watch::") && path.ends_with("::changed") { return .Some(("w", [args[0]])) }
+        if path.starts_with("tokio::sync::broadcast::") && path.ends_with("::recv") { return .Some(("b", [args[0]])) }
+        if name == "tokio::time::interval::tick" { return .Some(("i", [args[0]])) }
+        if name == "tokio::time::sleep::sleep" { return .Some(("t", [args[0]])) }
+    }
+    // A handle, or a oneshot receiver or a `&mut` of one.
+    let ty: view str = b.exprs[made].ty.peel().name
+    if ty == "std::JoinHandle" { return .Some(("j", [made])) }
+    if ty == "std::Receiver" { return .Some(("o", [made])) }
+    .None
+}
+
+/// `tokio::time::timeout` of one wait, the time first in `args`: a `select!` of the wait and a
+/// sleep, the wait asked first as `tokio` polls it first.
+pub fn World.call_within(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, kind: str, args: Vec<u64>) -> Out {
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if !ty.is_std("Result") { return c.problem("a `timeout` that answers no `Result`") }
+    let time = w.value(b, mut c, args[0], true)
+    let pre = time.pre.clone()
+    let rest: Vec<u64> = []
+    for i in 1..args.len() { rest.push(args[i]) }
+    let (source, of) = w.arm_source(b, mut c, kind, rest, mut pre)
+    let (arm, slot) = (c.fresh("arm"), c.fresh("slot"))
+    let outer = w.asks(mut c, e)
+    let ready = c.rt(w, if outer { "watched" } else { "select_ready" })
+    let asked = if outer { "?" } else { "" }
+    let after = c.rt(w, "select_after")
+    let answer = w.arm_answer(mut c, kind, of, ty.args[0], slot)
+    let text = "{\nlet ($arm, $slot) = $ready([$source, $after(${time.s})], 0u64, true)$asked\nlet answer: ${w.ty(mut c, ty)} = if $arm == 0 { .Ok($answer) } else { .Err(()) }\nanswer\n}"
+    Out { pre, s: text, p: ATOM }
+}
+
+/// What the source of the wait `made` is made of. A oneshot receiver given by value is only looked
+/// into, and ends with its scope: `spare` lends it.
+pub fn lent_source(mut b: bloodclaat.thir.Body, kind: str, of: Vec<u64>, made: u64, spare: u64) -> Vec<u64> {
+    let given: Vec<u64> = []
+    if kind == "o" && b.exprs[made].ty.kind == .Adt {
+        b.exprs[spare].kind = .Borrow { unique: false, of: made }
+        b.exprs[spare].ty = bloodclaat.thir.Ty { kind: .Ref, args: [b.exprs[made].ty.clone()] }
+        given.push(spare)
+    } else {
+        for a in of { given.push(a) }
+    }
+    given
+}
+
+/// Notes what of the `.await` at `e` can fail where the body runs under a composite, and, where it
+/// does not, guards a call of a function that runs under one elsewhere.
+pub fn World.exit_of(w: World, mut b: bloodclaat.thir.Body, e: u64, runs: Awaited, watched: bool, mut exits: Vec<u64>, mut guards: Vec<u64>) {
+    let fails = match runs {
+        .Wait => true,
+        .Calls(to) => w.cancels.contains(to),
+        // One written out in place has its exits inside it.
+        .Block(at) => w.cancels.contains(at) && returns(w.body(at)),
+        .Deaf(what) => {
+            if watched { b.exprs[e].kind = .Unknown { name: "a wait under a `timeout` for ${what}" } }
+            false
+        }
+        .Other => false,
+    }
+    if !fails { return }
+    if watched {
+        exits.push(e)
+    } else if runs is .Calls(_) {
+        guards.push(e)
+    }
+}
+
+/// A wait alone, under a composite: a `select!` of it, which the composite's arms are asked beside.
+pub fn World.call_wait(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, kind: str, args: Vec<u64>) -> Out {
+    let _ = w.asks(mut c, e)
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    let pre = ""
+    let (source, of) = w.arm_source(b, mut c, kind, args, mut pre)
+    let slot = c.fresh("slot")
+    let watched = c.rt(w, "watched")
+    let answer = w.arm_answer(mut c, kind, of, ty, slot)
+    let text = "{\nlet (_, $slot) = $watched([$source], 0u64, true)?\nlet answer: ${w.ty(mut c, ty)} = $answer\nanswer\n}"
+    Out { pre, s: text, p: ATOM }
+}
+
+/// The row of the function at `path`, where it runs under a composite and waits.
+pub fn World.row(w: World, mut c: Cx, path: str) -> str {
+    if w.cancels.contains(path) { " fails { ${c.rt(w, "Cancelled")} }" } else { "" }
+}
+
+/// The row of a closure lifted to a function, one of an async block with exits of its own.
+pub fn World.block_row(w: World, mut c: Cx, body: bloodclaat.thir.Body) -> str {
+    if (body.exprs.any { x => x.kind is .Call { path, .. } && path.starts_with("bc::exits") }) { " fails { ${c.rt(w, "Cancelled")} }" } else { "" }
+}
+
+/// Whether the wait being written at `e` has to ask the watch: one that does says so here, once.
+pub fn World.asks(w: World, mut c: Cx, e: u64) -> bool {
+    let _ = w
+    let yes = c.watched == e
+    if yes { c.watched = bloodclaat.thir.NONE }
+    yes
+}
+
+/// The exit at `args[0]`: the failure is raised again after what `args[1]` drops, and no code of the
+/// program sees it. A wait writes its own `?`; a call gets one.
+pub fn World.call_exit(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Out {
+    let before = c.watched
+    c.watched = args[0]
+    let call = w.expr(b, mut c, args[0], true)
+    let waited = c.watched != args[0]
+    c.watched = before
+    let run: str = if waited { call.s.clone() } else { "${call.flat()}?" }
+    if args.len() == 1 { return Out { pre: call.pre.clone(), s: run, p: ATOM } }
+    let way_out = w.expr(b, mut c, args[1], false)
+    // What the wait does before its value, as the turns of a lock, leaves through the same drops.
+    Out { pre: "", s: "try { {\n${call.pre}$run\n} } catch { e => {\n${way_out.pre}${way_out.s}\nfail e\n} }", p: ATOM }
+}
+
+/// A call, outside every composite, of a function that runs under one too: no watch is set there, so
+/// it cannot fail, and Blood is told what happens if it did.
+pub fn World.unraised(w: World, mut c: Cx, what: str, of: str, call: str) -> str {
+    "try { $call? } catch { e => ${c.rt(w, "panic")}<$of>(\"bloodclaat: $what was cancelled outside every `timeout`; this is a fault of the translator\") }"
+}
+
+priv fn half() -> Graph { graph_of([("f", ["g"]), ("g", ["f", "h"])]) }
+priv fn rest() -> Graph { graph_of([("h", ["wait"]), ("h", ["f"])]) }
+
+priv fn graph_of(bodies: Vec<(str, Vec<str>)>) -> Graph {
+    let out: Vec<Edges> = []
+    for (owner, said) in bodies { out.push(Edges { owner: owner.clone(), paths: said.clone(), words: [], on: "" }) }
+    Graph { fn_at: Map.new(), bodies: out }
+}
+
+priv fn set_of(names: Vec<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for n in names { let _ = out.insert(n.clone()) }
+    out
+}
+
+test "the row goes from a site up to the root and no further" {
+    let a = graph_of([("main", ["root", "aside"]), ("root", ["mid", "quiet"]), ("mid", ["leaf"])])
+    let b = graph_of([("leaf", ["sleep", "leaf"]), ("quiet", []), ("aside", ["sleep"])])
+    let got = raising([a, b], set_of(["sleep"]), set_of(["root"]))
+    assert got.contains("root") && got.contains("mid") && got.contains("leaf")
+    assert !got.contains("main") && !got.contains("quiet") && !got.contains("aside")
+}
+
+test "the row does not depend on the order of the crates, through recursion" {
+    let one = raising([half(), rest()], set_of(["wait"]), set_of(["f"]))
+    let other = raising([rest(), half()], set_of(["wait"]), set_of(["f"]))
+    assert one.len() == 3 && other.len() == 3 && other.contains("g")
+}

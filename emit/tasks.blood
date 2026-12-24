@@ -27,6 +27,11 @@ pub fn World.lower_awaits(w: World, mut b: bloodclaat.thir.Body) {
     for p in b.params { if p.ty.name != "std::ResumeTy" { params.push(p.clone()) } }
     b.params = params
     let run: Set<u64> = Set.new()
+    // Under a composite each wait can fail, and so can a call that waits.
+    let watched = w.cancels.contains(b.path)
+    let exits: Vec<u64> = []
+    let timed: Vec<u64> = []
+    let guards: Vec<u64> = []
     let size = b.exprs.len()
     for e in 0..size {
         let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
@@ -35,17 +40,20 @@ pub fn World.lower_awaits(w: World, mut b: bloodclaat.thir.Body) {
             "bc::await" => {
                 let .Call { args: of, .. } = b.exprs[strip(b, args[0])].kind.clone() else { continue }
                 if of.len() != 1 { continue }
-                w.lower_run(mut b, mut run, e, strip(b, of[0]), strip(b, args[0]))
+                let made = strip(b, of[0])
+                let runs = w.awaited(b, made, Set.new())
+                w.lower_run(mut b, mut run, e, made, strip(b, args[0]), watched)
+                w.exit_of(mut b, e, runs, watched, mut exits, mut guards)
             }
             "futures::executor::block_on" | "futures_executor::local_pool::block_on" => {
-                if args.len() == 1 { w.lower_run(mut b, mut run, e, strip(b, args[0]), bloodclaat.thir.NONE) }
+                if args.len() == 1 { w.lower_run(mut b, mut run, e, strip(b, args[0]), bloodclaat.thir.NONE, watched) }
             }
             // What `#[tokio::main]` expands to. The runtime is not made: what it would run runs here.
             "tokio::runtime::runtime::block_on" => {
                 if args.len() != 2 { continue }
                 let held = strip(b, args[1])
                 let made = taken_block(mut b, held)
-                w.lower_run(mut b, mut run, e, made, bloodclaat.thir.NONE)
+                w.lower_run(mut b, mut run, e, made, bloodclaat.thir.NONE, watched)
             }
             // A `watch::Ref<T>` is a `T` here, so its `deref` answers what it is given.
             "core::ops::deref::Deref::deref" if args.len() == 1 && b.exprs[e].ty.kind == .Ref && b.exprs[args[0]].ty == b.exprs[e].ty => b.exprs[e].kind = .Wrap { of: args[0] },
@@ -75,11 +83,25 @@ pub fn World.lower_awaits(w: World, mut b: bloodclaat.thir.Body) {
     for e in 0..size {
         if !run.contains(e) && w.makes_future(b, e) { b.exprs[e].kind = .Unknown { name: "a future kept to be awaited later" } }
     }
+    // What a `timeout` runs that is a call leaves through it as through any other wait.
+    for e in 0..size {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if path == "bc::timed" && b.exprs[args[1]].kind is .Call { path: of, .. } && of != "bc::block" { timed.push(args[1]) }
+    }
+    mark_exits(mut b, exits, "bc::exits")
+    mark_exits(mut b, timed, "bc::exits here")
+    mark_exits(mut b, guards, "bc::unraised")
 }
 
 /// Makes `e` run the future `made`, where `e` awaits it. `spare` is an expression the `.await` had,
 /// which nothing reads once `e` is rewritten, or `NONE`.
-priv fn World.lower_run(w: World, mut b: bloodclaat.thir.Body, mut run: Set<u64>, e: u64, made: u64, spare: u64) {
+priv fn World.lower_run(w: World, mut b: bloodclaat.thir.Body, mut run: Set<u64>, e: u64, made: u64, spare: u64, watched: bool) {
+    // A wait that has to ask the watch is one arm of its own.
+    if watched && spare != bloodclaat.thir.NONE && w.askable(b, made) is .Some((kind, of)) {
+        let given = lent_source(mut b, kind, of, made, spare)
+        b.exprs[e].kind = plain_call("bc::wait $kind", given)
+        return
+    }
     if w.makes_future(b, made) {
         let _ = run.insert(made)
         b.exprs[made].ty = b.exprs[e].ty.clone()
@@ -102,19 +124,9 @@ priv fn World.lower_run(w: World, mut b: bloodclaat.thir.Body, mut run: Set<u64>
             "tokio::time::sleep::sleep" => b.exprs[e].kind = plain_call("std::thread::functions::sleep", args),
             "tokio::time::timeout::timeout" if args.len() == 2 && spare != bloodclaat.thir.NONE => {
                 let waited = strip(b, args[1])
-                let .Some((kind, of)) = w.askable(b, waited) else {
-                    b.exprs[e].kind = .Unknown { name: "`timeout` of what is no wait" }
-                    return
-                }
+                let .Some((kind, of)) = w.askable(b, waited) else { return w.lower_timed(mut b, mut run, e, args[0], waited, spare) }
                 let given: Vec<u64> = [args[0]]
-                // A oneshot receiver given by value is only looked into, and ends with its scope.
-                if kind == "o" && b.exprs[waited].ty.kind == .Adt {
-                    b.exprs[spare].kind = .Borrow { unique: false, of: waited }
-                    b.exprs[spare].ty = bloodclaat.thir.Ty { kind: .Ref, args: [b.exprs[waited].ty.clone()] }
-                    given.push(spare)
-                } else {
-                    for a in of { given.push(a) }
-                }
+                for a in lent_source(mut b, kind, of, waited, spare) { given.push(a) }
                 b.exprs[e].kind = plain_call("bc::within $kind", given)
             }
             "tokio::sync::mpsc::bounded::send" => b.exprs[e].kind = plain_call("std::sync::mpsc::send", args),
@@ -383,33 +395,6 @@ priv fn World.selected(w: World, mut b: bloodclaat.thir.Body, e: u64, poll: u64)
     true
 }
 
-/// The wait the future `made` is, where it can be looked at without waiting: a letter for what it
-/// is, and what its source is made of.
-pub fn World.askable(w: World, b: bloodclaat.thir.Body, made: u64) -> Option<(str, Vec<u64>)> {
-    let _ = w
-    if b.exprs[made].kind.clone() is .Call { path, args, .. } {
-        let name = short(path)
-        if name == "tokio::sync::mpsc::bounded::recv" || name == "tokio::sync::mpsc::unbounded::recv" { return .Some(("r", [args[0]])) }
-        if path == "tokio::signal::ctrl_c::ctrl_c" { return .Some(("c", [made])) }
-        if path.starts_with("tokio::signal::unix::") && path.ends_with("::recv") { return .Some(("g", [args[0]])) }
-        if path.starts_with("tokio::sync::notify::") && path.ends_with("::notified") { return .Some(("n", [args[0]])) }
-        if path.starts_with("tokio::sync::semaphore::") && path.contains("::acquire") && args.len() > 0 {
-            let of: Vec<u64> = []
-            for a in args { of.push(a) }
-            return .Some(("a", of))
-        }
-        if path.starts_with("tokio::sync::watch::") && path.ends_with("::changed") { return .Some(("w", [args[0]])) }
-        if path.starts_with("tokio::sync::broadcast::") && path.ends_with("::recv") { return .Some(("b", [args[0]])) }
-        if name == "tokio::time::interval::tick" { return .Some(("i", [args[0]])) }
-        if name == "tokio::time::sleep::sleep" { return .Some(("t", [args[0]])) }
-    }
-    // A handle, or a oneshot receiver or a `&mut` of one.
-    let ty: view str = b.exprs[made].ty.peel().name
-    if ty == "std::JoinHandle" { return .Some(("j", [made])) }
-    if ty == "std::Receiver" { return .Some(("o", [made])) }
-    .None
-}
-
 /// What `join` answers for the thread of handle `held`, which has ended: `ty` is the `Result`.
 priv fn World.joined_result(w: World, mut c: Cx, ty: bloodclaat.thir.Ty, held: str) -> str {
     let release = w.cell_op(mut c, optional(ty.args[0]), "release")
@@ -418,7 +403,7 @@ priv fn World.joined_result(w: World, mut c: Cx, ty: bloodclaat.thir.Ty, held: s
 
 /// The `Source` of the arm of letter `kind` made of `args`, the lines that have to run before it, and
 /// the name its answer is taken by.
-priv fn World.arm_source(w: World, b: bloodclaat.thir.Body, mut c: Cx, kind: str, args: Vec<u64>, mut pre: str) -> (str, str) {
+pub fn World.arm_source(w: World, b: bloodclaat.thir.Body, mut c: Cx, kind: str, args: Vec<u64>, mut pre: str) -> (str, str) {
     // A tick moves its interval on, so it is the interval itself and no copy of it.
     let source = if kind is "i" | "g" | "w" { w.expr(b, mut c, args[0], true) } else { w.value(b, mut c, args[0], kind == "t") }
     pre.push(source.pre)
@@ -452,7 +437,7 @@ priv fn World.arm_source(w: World, b: bloodclaat.thir.Body, mut c: Cx, kind: str
 
 /// What the future of the arm of letter `kind` answers, a `value`, once the arm has won: `of` is its
 /// name from `arm_source`, `slot` the slot its message came in.
-priv fn World.arm_answer(w: World, mut c: Cx, kind: str, of: str, value: bloodclaat.thir.Ty, slot: str) -> str {
+pub fn World.arm_answer(w: World, mut c: Cx, kind: str, of: str, value: bloodclaat.thir.Ty, slot: str) -> str {
     match kind {
         "t" | "n" => "()",
         "i" => "${c.rt(w, "interval_take")}(mut $of)",
@@ -474,24 +459,6 @@ priv fn World.arm_answer(w: World, mut c: Cx, kind: str, of: str, value: bloodcl
             "match $slot {\n.Some($taken) => $some,\n.None => $none,\n}"
         }
     }
-}
-
-/// `tokio::time::timeout` of one wait, the time first in `args`: a `select!` of the wait and a
-/// sleep, the wait asked first as `tokio` polls it first.
-pub fn World.call_within(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, kind: str, args: Vec<u64>) -> Out {
-    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
-    if !ty.is_std("Result") { return c.problem("a `timeout` that answers no `Result`") }
-    let time = w.value(b, mut c, args[0], true)
-    let pre = time.pre.clone()
-    let rest: Vec<u64> = []
-    for i in 1..args.len() { rest.push(args[i]) }
-    let (source, of) = w.arm_source(b, mut c, kind, rest, mut pre)
-    let (arm, slot) = (c.fresh("arm"), c.fresh("slot"))
-    let ready = c.rt(w, "select_ready")
-    let after = c.rt(w, "select_after")
-    let answer = w.arm_answer(mut c, kind, of, ty.args[0], slot)
-    let text = "{\nlet ($arm, $slot) = $ready([$source, $after(${time.s})], 0u64, true)\nlet answer: ${w.ty(mut c, ty)} = if $arm == 0 { .Ok($answer) } else { .Err(()) }\nanswer\n}"
-    Out { pre, s: text, p: ATOM }
 }
 
 /// The wait itself: `spec` says whether the arms are asked in order, then what each is.
@@ -521,7 +488,9 @@ pub fn World.call_select(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, s
         lets = "${lets}let $part: ${w.ty(mut c, ty.args[i])} = if $at == ${i - 1} { .Some($answer) } else { .None }\n"
         parts.push(part)
     }
-    let ready = c.rt(w, "select_ready")
-    let text = "{\nlet ($at, $slot) = $ready([${std.text.join(sources, ", ")}], (${mask.s}).to_u64(), ${letters[0] == "b"})\n$lets(${std.text.join(parts, ",\n")})\n}"
+    let outer = w.asks(mut c, e)
+    let ready = c.rt(w, if outer { "watched" } else { "select_ready" })
+    let asked = if outer { "?" } else { "" }
+    let text = "{\nlet ($at, $slot) = $ready([${std.text.join(sources, ", ")}], (${mask.s}).to_u64(), ${letters[0] == "b"})$asked\n$lets(${std.text.join(parts, ",\n")})\n}"
     Out { pre, s: text, p: ATOM }
 }

@@ -891,13 +891,22 @@ does not match disables its arm, a task's end wakes whoever waits on its handle,
 arm, and a pattern that asks more of the message than to be one, is reported.
 
 `tokio::time::timeout` round one such wait (a receive, `sleep`, `notified`, `changed`, a tick, an `acquire`, a task's handle) is
-that `select!` of the wait and the time, the wait asked first as `tokio` polls it first; round anything else it is reported.
+that `select!` of the wait and the time, the wait asked first as `tokio` polls it first. Round a call of an `async fn` or an async
+block that waits, it is a **composite**: the time is a watch while the call runs, and `.Err` is what the call was ended by.
 
 The runtime has what lets a wait inside a composite give up for the composite's other arms: the **watch**, a task's stack of those
 arms (`rt.watch_begin`, `rt.watch_end`). A wait asks them as well as its own source (`rt.watched`) and fails `rt.Cancelled` when
 one of them is ready first; its own comes first, so a result that is there is not lost. A mapped crate's op waits through
 `rt.socket_wait`: where the arms are only times, the nearest is the `poll`'s own limit; where there is another arm, which cannot
-wake a `poll`, it looks every 5 ms. No translated code begins a watch yet.
+wake a `poll`, it looks every 5 ms.
+
+`emit/cancel.blood` walks from what each composite runs over what it awaits. A function or async block found to wait has
+`fails { rt.Cancelled }`, each of its waits asks the watch, and each wait and call that can fail is an exit, which drops what `?`
+would and fails again (a guard or permit is given back on the way). The failure ends at the composite that set the watch, or goes
+on to the one around it; no code of the program sees it. Such a function called outside every composite cannot fail, which the
+caller says with a `panic` that would be a fault of the translator. Nothing is read, and nothing of a program changes, where no
+`timeout` is round such code. Reported: a trait's method, `reqwest`, a `tokio` `RwLock` or a `send` waiting for room under a
+composite, and a `timeout` of a future made earlier.
 
 ## Channels
 
