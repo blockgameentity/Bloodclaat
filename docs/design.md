@@ -273,6 +273,13 @@ arm of a `match` or `if let`. A `let` of a number or a `String` has only its own
 is copied or taken out of the owner. At most four places, and none written among another's. Used any other way
 (`let else`, a method of the `Option` beside `is_some` and `is_none`, the function as a value) is a gap.
 
+Types that hold a `&mut` of what made them, as a map's own `Entry`, lose that field where every value
+is made by `M::entry(&mut self, ..)`, or a function that only hands it on, and is used where it is made
+(`emit/entry_held.blood`, the one place that decides it): the methods that reach it take the owner as
+their last parameter, the caller names the entry first and passes the owner, and what answers a `&mut`
+of the owner is a getter as above. A type with a trait or derive, or used any other way, keeps the
+field and the gaps it had.
+
 One that chooses among fields of its argument, as a tally's `counter(t, stage, k)`, has its references
 made the fields' numbers, types and all (`emit/chosen.blood`): arrays, `match` and `nth` move
 numbers as they moved references. The caller names the field by an `if` for each. Only a body that does
