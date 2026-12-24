@@ -36,6 +36,7 @@ fn main() {
     written();
     println!("{}", streamed());
     buffered();
+    filled();
     let none = Bytes::new();
     let sum: u32 = frame.body.iter().map(|&b| b as u32).sum();
     println!("{} {sum} {:?}", none.len(), Bytes::from(String::from("a\"b\\\n\x01")));
@@ -120,4 +121,25 @@ fn buffered() {
     let mut rest = frozen.clone();
     let part = rest.copy_to_bytes(3);
     println!("{:?} {:?} {}", part, rest, rest.has_remaining());
+}
+
+// `BytesMut`'s own ways of putting, directly and through a bound.
+fn put<B: BufMut>(into: &mut B) {
+    into.put_u8(7);
+    into.put_i8(-2);
+    into.put_u16(513);
+    into.put_bytes(b'-', 3);
+}
+
+fn filled() {
+    let mut out = BytesMut::new();
+    put(&mut out);
+    out.put_u8(1);
+    let mut more = BytesMut::new();
+    more.put(out.clone());
+    more.put(&mut out);
+    let mut left = Bytes::copy_from_slice(b"tail");
+    more.put(&mut left);
+    println!("{:?}", left);
+    println!("{:?} {}", more, out.len());
 }
