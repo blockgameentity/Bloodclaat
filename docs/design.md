@@ -75,7 +75,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | an atomic field of a struct | `rt.Atom`, the address of a cell of its own; see Atomic fields |
 | a name for a place reached through a reference that is later pointed elsewhere, or for the first place of a `mut` reference local | the name holds a value of its own, not the path; through a `&mut` it is a gap |
 | `let x = a.get_mut()` of an atomic | a local of its value, stored back as the block is left, where nothing names the owner of the atomic after it |
-| `self.rest = &self.rest[n..]` of a `&[u8]`, and what was taken of it before | the part is made again from its address (`rt.bytes_at`, `rt.view`), which has no lender: Blood takes every other spelling for a loan of the holder. Other element types are a gap, and so is `*input = ..` through a `&mut`, which would not reach the caller's view |
+| `self.rest = &self.rest[n..]` of a `&[u8]`, and what was taken of it before | the part is made again from its address (`rt.bytes_at`, `rt.view`), which has no lender: Blood takes every other spelling for a loan of the holder. Only where the place is found from a parameter: Blood frees an owner after the last use it sees, and a view without a lender would outlive it. Other element types are a gap, and so is `*input = ..` through a `&mut`, which would not reach the caller's view |
 | a `match` guard with effects, or one that turns an array or a `Vec` into a slice, which Blood refuses in a guard | the arms up to it become an `if` chain, tried in order; the rest stays a `match` |
 | `?` | `match` with an early `return`; Rust errors stay ordinary `Result` values |
 | `Option` and `Result` methods | `match`, closure bodies spliced in; a closure that returns early stays a function |
