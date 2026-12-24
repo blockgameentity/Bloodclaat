@@ -59,8 +59,31 @@ document() (
   env CARGO_PKG_VERSION=0.0.0 CARGO_PKG_NAME="$name" CARGO_CRATE_NAME="$name" CARGO_MANIFEST_DIR="${manifest:-${a[0]}}" "${envs[@]}" \
     rustdoc "${args[@]}" -Zunstable-options --output-format json --document-private-items --document-hidden-items \
     -o "$d" >"$d/rustdoc.log" 2>&1 || return 1
+  shallow "$d/$name.json" || return 1
   printf '%s\t%s\n' "$name" "${a[0]}" > "$d/unit"
 )
+
+# The deepest JSON `shallow` leaves: `std.json`, with which the translator reads it, stops at 128 levels,
+# and rustdoc writes a type such as typenum's U9223372036854775808 nearly 400 deep.
+export DEEPEST=120
+
+# shallow JSON: where JSON nests deeper than DEEPEST, cuts the type that does, no higher than it must,
+# to a marker that names the item: a gap where the translator has to read it. Most files are left
+# as they are, after one pass over their text.
+shallow() {
+  [ "$(depth "$1")" -gt $DEEPEST ] || return 0
+  jq -c --argjson most $DEEPEST '
+    def height: ([paths | length] | max) // 0;
+    def cut($at; $item): if type == "object" then
+        if $at > $most - 30 and (has("resolved_path") or has("tuple") or has("qualified_path")) and $at + height > $most
+        then {"primitive": "too_deep: \($item)"} else with_entries(.value |= cut($at + 1; $item)) end
+      elif type == "array" then map(cut($at + 1; $item)) else . end;
+    .index |= with_entries(.value |= cut(3; .name // "an impl"))' "$1" > "$1.new" && mv "$1.new" "$1"
+}
+
+# depth JSON: how deep its brackets outside strings go, as the rounds it takes to take away the
+# innermost pairs.
+depth() { perl -0777 -ne 's/"(?:[^"\\]++|\\.)*+"//g; tr/[]{}//cd; my $n = 0; $n++ while s/\[\]|\{\}//g; print $n' "$1"; }
 
 # package_dir UNIT ROOT: the folder of the package above the unit's source, or nothing.
 package_dir() {
