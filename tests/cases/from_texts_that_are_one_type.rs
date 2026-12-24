@@ -12,6 +12,12 @@ impl From<String> for Name {
     }
 }
 
+impl From<&std::ffi::OsStr> for Name {
+    fn from(s: &std::ffi::OsStr) -> Self {
+        Name(format!("os {}", s.to_string_lossy()))
+    }
+}
+
 enum Answer<T> {
     Value(T),
 }
@@ -41,5 +47,5 @@ fn show(n: impl IntoValue<Name>) -> String {
 pub fn run() -> String {
     let direct: Name = "a".into();
     let owned: Name = String::from("b").into();
-    format!("{} {} {} {}", direct.0, owned.0, show("c"), show(String::from("d")))
+    format!("{} {} {} {} {}", direct.0, owned.0, show("c"), show(String::from("d")), show(std::ffi::OsStr::new("e")))
 }
