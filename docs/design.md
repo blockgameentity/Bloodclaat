@@ -511,7 +511,7 @@ drop work that names none of them (`for _ in`) binds each, so it ends with its t
 Each operand of `&&` and `||` ends its own temporaries before the next runs, as Rust does; a `let` in a
 chain does not.
 `let x = { let n = …; &mut Thing::new(n) }` keeps the temporary as long as `x`: the block's `let`s, where they
-bind nothing with drop work, are written before the outer one. With one that does, it is a gap or Blood rejects it.
+bind nothing with drop work, are written before the outer one. With one that does, it is a gap.
 
 **Calls that hand a value on.** A call of std's that is given a value with drop work by value is a gap
 unless every such value is known to stay owned. `map`, `and_then`, `map_err` and the like take one with a
