@@ -569,3 +569,115 @@ priv fn borrowing(p: bloodclaat.thir.Pat) -> bloodclaat.thir.Pat {
     }
     out
 }
+
+/// `join!`, or `try_join!` where `spec` begins with `t`: the futures `args` run are threads of a
+/// scope that are one task, one of them running at a time, begun in the order written. The first
+/// error of a `try_join!` aborts the others, which end where they wait.
+pub fn World.call_join(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, spec: str, args: Vec<u64>) -> Out {
+    let letters: Vec<str> = []
+    for part in spec.split(" ") { letters.push(part.clone()) }
+    let tried = letters[0] == "t"
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    let whole = w.ty(mut c, ty)
+    let turns = c.fresh("turns")
+    let group = c.fresh("group")
+    let open = w.opened(mut c)
+    c.uses.insert(SCOPED.clone())
+    c.need("std.tasks.Tasks")
+    let head = "let $turns = ${c.rt(w, "turn_new")}()\n"
+    if tried { head = "${head}let $group = $open(.None)\n" }
+    let forks = ""
+    let joins = ""
+    let parts: Vec<str> = []
+    let values: Vec<str> = []
+    let failed = c.fresh("failed")
+    for i in 0..args.len() {
+        let arm = args[i]
+        let may_fail = letters[i + 1] == "x"
+        // A fork moves nothing in: a local the future is given goes by way of a cell.
+        let takes = ""
+        let inner = match b.exprs[arm].kind.clone() {
+            .Call { path, args: of, .. } if path.starts_with("bc::exits") => of[0],
+            _ => arm,
+        }
+        if b.exprs[inner].kind is .Call { path, args: given, .. } && path != "bc::block" {
+            for a in given {
+                let .Var { id } = b.exprs[strip(b, a)].kind else { continue }
+                let of: view bloodclaat.thir.Ty = b.exprs[a].ty
+                let .Some(name) = c.names.lookup(id) else { continue }
+                if of.kind == .Ref || w.copies(of) { continue }
+                let held = option_of(of)
+                let (put, release) = (w.cell_op(mut c, held, "put"), w.cell_op(mut c, held, "release"))
+                let carried = c.fresh("carried")
+                head = "${head}let $carried = $put(.Some(move $name)).at\n"
+                takes = "${takes}let $name = match $release(${c.rt(w, "Handle")} { at: $carried }) {\n.Some(.Some(given)) => given,\n_ => ${c.rt(w, "panic")}(\"a value given to a future twice\"),\n}\n"
+            }
+        }
+        let lifted = match b.exprs[arm].kind.clone() {
+            .Call { path: "bc::block", fun, .. } => {
+                let path = closure_at(b, fun)
+                let body = w.body(path)
+                let caps: Vec<u64> = []
+                let muts: Vec<bool> = []
+                w.captures(c, body, mut caps, mut muts)
+                // A receiver is a number here: what reading it changes is not in the variable.
+                for i in 0..caps.len() {
+                    let held: view bloodclaat.thir.Ty = (c.tys.lookup(caps[i]) ?? bloodclaat.thir.Ty { kind: .Other }).peel().to_owned()
+                    if muts[i] && held.name != "std::Receiver" && !is_handle(held) { return c.problem("a `join!` future that changes what it borrows") }
+                }
+                returns(body)
+            }
+            .Call { .. } => {
+                if b.exprs[inner].kind is .Call { args: given, .. } {
+                    for a in given { if b.exprs[a].ty.kind == .RefMut { return c.problem("a `join!` future given a `&mut`") } }
+                }
+                false
+            }
+            _ => false,
+        }
+        let answer: view bloodclaat.thir.Ty = if tried { ty.args[0].args[i] } else { ty.args[i] }
+        let out = w.ty(mut c, b.exprs[arm].ty)
+        let made = w.expr(b, mut c, arm, true)
+        let run: str = if lifted && may_fail { "{\n${made.pre}${made.s}?\n}" } else { "{\n${made.pre}${made.s}\n}" }
+        let (ticket, number, task, value) = (c.fresh("ticket"), c.fresh("thread"), c.fresh("future"), c.fresh("value"))
+        let (saved, before) = (c.fresh("saved"), c.fresh("before"))
+        head = "${head}let $ticket = ${c.rt(w, "turn_ticket")}($turns)\nlet $number = $open(.None)\n"
+        let body = if !tried {
+            let ran: str = if may_fail {
+                "try { $run } catch { e => ${c.rt(w, "panic")}<$out>(\"bloodclaat: a future of a `join!` was cancelled; this is a fault of the translator\") }"
+            } else {
+                run
+            }
+            "let answered: $out = $ran\n"
+        } else {
+            let (watch, got, why, yes) = (c.fresh("watch"), c.fresh("got"), c.fresh("why"), c.fresh("yes"))
+            let (begin, end, cancelled) = (c.rt(w, "watch_begin"), c.rt(w, "watch_end"), if may_fail { c.rt(w, "Cancelled") } else { "" })
+            let (abort, aborted) = (c.rt(w, "task_abort"), c.rt(w, "task_aborted"))
+            let ran: str = if may_fail { "try { .Ok($run) } catch { $cancelled => .Err(()) }" } else { ".Ok($run)" }
+            "let $watch = $begin([.Aborted($group)])\nlet $got: Result<$out, ()> = if $aborted($group) { .Err(()) } else { $ran }\nlet _ = $end($watch, $got is .Err(_))\nlet answered: Option<$out> = match $got {\n.Ok(.Ok($yes)) => .Some(.Ok($yes)),\n.Ok(.Err($why)) => if $aborted($group) { .None } else {\n$abort($group)\n.Some(.Err($why))\n},\n.Err(_) => .None,\n}\n"
+        }
+        forks = "${forks}let $task = fork {\nlet $saved = ${w.thread_fn(mut c, "thread_begin")}($number)\nlet $before = ${c.rt(w, "turn_enter")}($turns, $ticket)\n${takes}${body}${c.rt(w, "turn_leave")}($turns, $before)\n${w.thread_fn(mut c, "thread_end")}($number, $saved)\nanswered\n}\n"
+        joins = "${joins}let $value = std.tasks.Task.join_ok(move $task)\n"
+        if tried {
+            let (good, yes, why) = (c.fresh("good"), c.fresh("yes"), c.fresh("why"))
+            let of = w.ty(mut c, answer)
+            joins = "${joins}let $good: Option<$of> = match $value {\n.Some(.Ok($yes)) => .Some($yes),\n.Some(.Err($why)) => {\n$failed.push($why)\n.None\n}\n.None => .None,\n}\n"
+            values.push(good)
+        } else {
+            values.push(value)
+        }
+    }
+    let all = std.text.join(values, ", ")
+    let result: str = if !tried {
+        "($all)"
+    } else {
+        for v in values { parts.push(".Some(${v}_in)") }
+        let names = ""
+        for v in values { names = if names.len() == 0 { "${v}_in" } else { "$names, ${v}_in" } }
+        let why = c.fresh("why")
+        "match (try $failed.pop()).ok() {\n.Some($why) => .Err($why),\n.None => match ($all) {\n(${std.text.join(parts, ", ")}) => .Ok(($names)),\n_ => ${c.rt(w, "panic")}<$whole>(\"bloodclaat: a `try_join!` was left short of a value; this is a fault of the translator\"),\n},\n}"
+    }
+    let errors = if tried { "let $failed: Vec<${w.ty(mut c, ty.args[1])}> = []\n" } else { "" }
+    let answer = c.fresh("joined")
+    atom("{\n${head}scope {\n${forks}${errors}${joins}let $answer: $whole = $result\n$answer\n}\n}")
+}

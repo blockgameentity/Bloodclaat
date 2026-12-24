@@ -975,6 +975,12 @@ caller says with a `panic` that would be a fault of the translator. Nothing is r
 turns (`rt.channel_send_watched`) and, given up, takes its message back and drops it. A `timeout` straight round one of these
 sets the same watch. Reported: a trait's method, `reqwest` under a composite, and a `timeout` of a future made earlier.
 
+`join!` and `try_join!` are one task in `tokio`, so here each future is a thread of a scope and they share a lock: one runs at a
+time, they begin in the order written, and a wait gives the lock up only when it sleeps. The first error of a `try_join!` aborts the
+others, which end where they wait. A local a future is given is moved to it through a cell. Reported: a `join!` in code that
+another `join!`, a `timeout`, a `select!` or an `abort` can end, a future that is no `async fn` or block, one given a `&mut` or
+changing what it borrows. The futures run on Blood's pool, so with a single thread one that waits for a later one never ends.
+
 `JoinHandle::abort` is the same watch with one arm, that the task was aborted: where a program calls it, each spawned future that
 waits runs under one, leaves no value when it is ended, and its handle answers `.Err`. Differences from `tokio`: a task aborted before
 it starts runs to its first wait, the `JoinError` says nothing and prints as `()`, and `AbortHandle` is reported.

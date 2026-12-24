@@ -474,3 +474,10 @@ void bc_serve_drain(int32_t fd) {
     uint8_t all[256];
     while (read(fd, all, sizeof all) > 0) {}
 }
+
+/* The lock the running future of a `join!` holds, one more than its number, or 0 (thread.blood). */
+static _Thread_local uint64_t bc_turned;
+
+uint64_t bc_turn(void) { return bc_turned; }
+
+void bc_set_turn(uint64_t n) { bc_turned = n; }

@@ -512,3 +512,81 @@ pub fn only(b: bloodclaat.thir.Body, e: u64) -> u64 {
     }
     at
 }
+
+/// The block that `join!` or `try_join!` expands to, whose last expression is the `.await` at `e`,
+/// and the futures it was given: each is in a `maybe_done` of the tuple `futures`.
+pub fn join_block(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, Vec<u64>)> {
+    for k in 0..b.blocks.len() {
+        if b.blocks[k].tail == bloodclaat.thir.NONE || strip(b, b.blocks[k].tail) != e { continue }
+        let .Some((_, init)) = let_named(b, k, "futures") else { continue }
+        let .Some(items) = joined_futures(b, init) else { continue }
+        return .Some((k, items))
+    }
+    .None
+}
+
+/// The futures of a tuple of `maybe_done`, or `.None` where `e` is no such tuple.
+pub fn joined_futures(b: bloodclaat.thir.Body, e: u64) -> Option<Vec<u64>> {
+    let .Tuple { items } = b.exprs[strip(b, e)].kind.clone() else { return .None }
+    let out: Vec<u64> = []
+    for item in items {
+        let .Call { path, args, .. } = b.exprs[strip(b, item)].kind.clone() else { return .None }
+        if !path.ends_with("::maybe_done") || args.len() != 1 { return .None }
+        let made = strip(b, args[0])
+        match b.exprs[made].kind.clone() {
+            .Call { path: to, args: of, .. } if to.ends_with("::into_future") && of.len() == 1 => out.push(strip(b, of[0])),
+            _ => out.push(made),
+        }
+    }
+    .Some(out)
+}
+
+/// `join!` as `bc::join` of what its futures run, each marked `x` where a wait in it can fail; the
+/// first letter is `t` for `try_join!`.
+pub fn World.lower_join(w: World, mut b: bloodclaat.thir.Body, mut run: Set<u64>, e: u64, watched: bool) {
+    let .Some((block, items)) = join_block(b, e) else { return }
+    b.blocks[block].stmts = []
+    if watched {
+        b.exprs[e].kind = .Unknown { name: "a `join!` in code that another `join!`, a `timeout`, a `select!` or an `abort` can end" }
+        return
+    }
+    let ty = b.exprs[e].ty.clone()
+    let tried = ty.is_std("Result")
+    let kinds = if tried { "t" } else { "j" }
+    // The last expression is the body, and stays last.
+    let body = b.exprs[b.exprs.len() - 1].clone()
+    let given: Vec<u64> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        let answer = if tried {
+            let of = ty.clone()
+            of.args[0] = ty.args[0].args[i].clone()
+            of
+        } else {
+            ty.args[i].clone()
+        }
+        let can_fail = match w.awaited(b, item, Set.new()) {
+            .Calls(to) => w.cancels.contains(to),
+            .Block(at) => w.cancels.contains(at),
+            _ => {
+                b.exprs[e].kind = .Unknown { name: "a `join!` of what is no `async fn` or block" }
+                return
+            }
+        }
+        if b.exprs[item].kind is .Closure { .. } {
+            let x = b.exprs[item].clone()
+            x.kind = .Call { path: "bc::block", targs: [], fun: item, args: [item] }
+            x.ty = answer.clone()
+            b.exprs.push(move x)
+            given.push(b.exprs.len() - 1)
+        } else {
+            b.exprs[item].ty = answer.clone()
+            given.push(item)
+        }
+        let _ = run.insert(item)
+        let letter: str = if can_fail { "x" } else { "y" }
+        kinds = "$kinds $letter"
+    }
+    b.exprs[e].kind = .Call { path: "bc::join $kinds", targs: [], fun: bloodclaat.thir.NONE, args: given }
+    b.exprs.push(body)
+}

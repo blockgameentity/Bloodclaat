@@ -480,3 +480,58 @@ fn wake_at(waiters: std.sync.Shared<std.sync.Mutex<Vec<Waiter>>>, source: u64) n
         }
     }
 }
+
+/// A socket waited for beside the arms: its descriptor, or -1, what for (1 to read, 2 to write), and
+/// the pipe that whoever ends an arm writes to.
+@derive(Copy)
+pub struct Polled { fd: i32, want: i32, woken: i32, waker: i32 }
+fn no_socket() -> Polled { Polled { fd: -1i32, want: 0i32, woken: -1i32, waker: -1i32 } }
+
+/// Sleeps `due` nanoseconds at most: true when the socket can be used, false when an arm woke it or
+/// the time passed. A failed socket counts as ready, and the call that follows answers why.
+fn socket_or_arm(socket: Polled, due: u64) -> bool needs { bloodclaat.rt.Procs } {
+    let millis = if due >= 2_000_000_000_000_000 { 2_000_000_000u64 } else { (due + 999_999) / 1_000_000 }
+    let fds: Vec<i32> = [socket.fd, socket.woken]
+    let want: Vec<i32> = [socket.want, 1i32]
+    let got: Vec<i32> = [0i32, 0i32]
+    let ready = bloodclaat.rt.Procs.serve_poll(fds[0..2], want[0..2], mut got.items.slice_mut(0, 2), millis.to_i32())
+    if got[1] & 1 != 0 { bloodclaat.rt.Procs.serve_drain(socket.woken) }
+    ready < 0 || got[0] != 0
+}
+
+// The number the next descriptor gets.
+fn next_fd() -> i32 needs { bloodclaat.rt.Mem, std.os.Libc } {
+    let probe = match tcplistener_bind("127.0.0.1:0") {
+        .Ok(made) => made,
+        .Err(_) => panic<TcpListener>("no probe"),
+    }
+    close_fd(probe.fd)
+    probe.fd
+}
+
+test "ten thousand waits for a socket beside an arm leave no descriptor open" {
+    provide { std.sys.Host, std.os.Libc, bloodclaat.rt.Mem, bloodclaat.rt.Procs, bloodclaat.rt.Signals, bloodclaat.rt.Chans.Store, bloodclaat.rt.Threads.Store } {
+        let listener = match tcplistener_bind("127.0.0.1:0") {
+            .Ok(made) => made,
+            .Err(_) => panic<TcpListener>("no listener"),
+        }
+        let stream = match tcpstream_connect("127.0.0.1:${listener.local_port}") {
+            .Ok(made) => made,
+            .Err(_) => panic<TcpStream>("no stream"),
+        }
+        let before: i32 = -1
+        for i in 0..10_001u64 {
+            // Every other wait is ended by its arm, the rest by the socket, which can be written.
+            let ended = i % 2u64 == 0u64
+            if ended { task_abort(i) }
+            let watched = watch_begin([.Aborted(if ended { i } else { 1_000_000u64 })])
+            let waited = socket_wait(if ended { listener.fd } else { stream.fd }, !ended, watch_current())
+            assert waited is .Ok(usable) && usable != ended
+            let _ = watch_end(watched, ended)
+            if i == 0u64 { before = next_fd() }
+        }
+        assert next_fd() == before
+        close_fd(stream.fd)
+        close_fd(listener.fd)
+    }
+}
