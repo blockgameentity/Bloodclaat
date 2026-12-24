@@ -619,10 +619,29 @@ What each field becomes: a number or pointer is that at its `repr(C)` offset; an
 number at its offset, read and changed atomically by `rt.Mem` on the address, so threads and C see
 the same memory.
 
-Not yet: fields that C cannot hold (`Vec`, `Arc`, locks), which are to be slab numbers released
-once when the box is dropped; structs nested by value; generic functions given the struct.
-The last two need `Box<T>` told apart from `T`, which the typed bodies no longer do once names are
-resolved.
+Not yet, and how each is to be done. The struct keeps its C layout as a whole, because C and title
+code read more than the first word of some objects; nothing moves out of it but what C cannot hold.
+
+- **By value.** A value of such a struct is the address of memory it owns, the same as a `Box` of it.
+  Making one allocates and writes the fields; a move hands the address on; `Box::new`, `into_raw`
+  and `from_raw` change nothing; a value that ends runs its drop work and is freed; a `Copy` or
+  `clone` is new memory. So `Box<T>` need not be told apart from `T`, and a local, parameter, answer
+  or field of a type stops being a reason against it.
+- **Nested by value.** The inner struct lies at its offset. A move into the field copies the bytes
+  there and frees the memory they came from; a move out does the reverse. `&outer.inner` is the
+  outer address and the offset. An inner struct that is plain data elsewhere stays plain data: it is
+  read and written whole at the offset, and its address is given only where a raw pointer is made.
+- **With type parameters.** One copy per type it is used with, chosen before the copies of its
+  functions, whose addresses a vtable holds and which C cannot call generic anyway.
+- **Fields C cannot hold** (`Vec`, `String`, `Arc`, locks, closures, a `T` that is one of these). A
+  number in the field's place names the value in a slab of the field's type; the field keeps its Rust
+  size, so what follows it stays where C looks. The value leaves the slab once: when the field is
+  moved out or written over, or when the struct ends, after `Drop::drop` and in the order of the
+  fields.
+- **Trait impls**, for a trait that is reached through a bound or called on the type itself: the
+  receiver is the address. Behind `dyn` it stays a gap.
+- **`pub`.** The choice is made over every crate of the program, so a use in another crate counts
+  like one at home.
 
 ## Incremental runs
 
