@@ -39,6 +39,7 @@ pub fn World.layout(w: World, t: bloodclaat.thir.Ty) -> Option<(u64, u64)> {
         }
         .Tuple => if t.args.len() == 0 { .Some((0, 1)) } else { .None },
         .Adt => {
+            if c_function(t) { return .Some((8, 8)) }
             if t.name == "std::c_void" { return .Some((1, 1)) }
             if t.name == "std::PhantomData" { return .Some((0, 1)) }
             if t.name == "std::LittleEndian" && t.args.len() == 1 { return .Some((w.layout(t.args[0])?.0, 1)) }
@@ -312,6 +313,9 @@ priv fn scalar_in_memory(t: bloodclaat.thir.Ty) -> bool {
     t.kind == .Ptr || t.kind == .Prim && !(t.name is "u128" | "i128" | "f16" | "f128")
 }
 
+/// Whether `t` is a C function pointer that may be null, which is held as `Option<u64>`.
+priv fn c_function(t: bloodclaat.thir.Ty) -> bool { t.is_std("Option") && t.args.len() == 1 && t.args[0].kind == .FnPtr && t.args[0].name.len() > 0 }
+
 /// The pointer, when `place` is `*pointer`.
 pub fn World.through_pointer(w: World, b: bloodclaat.thir.Body, place: u64) -> Option<u64> {
     let _ = w
@@ -330,6 +334,21 @@ pub fn World.load(w: World, b: bloodclaat.thir.Body, mut c: Cx, pointer: u64) ->
 pub fn World.read_value(w: World, mut c: Cx, of: bloodclaat.thir.Ty, at: str) -> Option<str> {
     if w.identity_value(of) && of.kind == .Adt { return w.identity_at(mut c, of, at) }
     if scalar_in_memory(of) { return .Some("${c.rt(w, "read")}<${w.ty(mut c, of)}>($at)") }
+    // A C function or null is its address or 0.
+    if c_function(of) {
+        let address = c.fresh("address")
+        return .Some("{\nlet $address = ${c.rt(w, "read")}<u64>($at)\nif $address == 0u64 {\nOption.None\n} else {\nOption.Some($address)\n}\n}")
+    }
+    // A long array of scalars is read in a loop rather than written out.
+    if of.kind == .Array && scalar_in_memory(of.args[0]) && (std.text.parse_u64(of.name) ?? 0) > 64 {
+        let (size, _) = w.layout(of.args[0]) ?? return .None
+        let base = c.fresh("whole")
+        let list = c.fresh("list")
+        let k = c.fresh("k")
+        let item = w.ty(mut c, of.args[0])
+        let read = c.rt(w, "read")
+        return .Some("{\nlet $base = $at\nlet $list = [$read<$item>($base); ${of.name}]\nfor $k in 1u64..${of.name}u64 {\n$list[$k] = $read<$item>($base.add($k, ${size}u64))\n}\n$list\n}")
+    }
     if of.is_std("PhantomData") { return .Some("()") }
     // Junk where nothing was written, which only a program Rust leaves undefined reads.
     if of.is_std("MaybeUninit") { return .Some("Option.Some(${w.read_value(mut c, of.args[0], at) ?? return .None})") }
@@ -358,6 +377,7 @@ pub fn World.read_value(w: World, mut c: Cx, of: bloodclaat.thir.Ty, at: str) ->
 /// The scalar type in memory for `of`, and how to get it out of the value `value`.
 priv fn World.stored_value(w: World, of: bloodclaat.thir.Ty, value: str) -> Option<(bloodclaat.thir.Ty, str)> {
     if scalar_in_memory(of) { return .Some((of.clone(), value.clone())) }
+    if c_function(of) { return .Some((bloodclaat.thir.Ty.prim("u64"), "($value ?? 0u64)")) }
     let (i, field) = w.wrapper(of) ?? return .None
     let v: view bloodclaat.krate.Variant = w.krate.types[i].variants[0]
     w.stored_value(v.fields[field].ty, "$value.${field_name(v, field)}")
@@ -454,6 +474,10 @@ priv fn World.memory_write(w: World, mut c: Cx, of: bloodclaat.thir.Ty, at: str,
     if of.kind == .Array {
         let (size, _) = w.layout(of.args[0]) ?? return .None
         let n = std.text.parse_u64(of.name) ?? return .None
+        if n > 64 && scalar_in_memory(of.args[0]) {
+            let k = c.fresh("k")
+            return .Some("for $k in 0u64..${n}u64 {\n${c.rt(w, "write")}<${w.ty(mut c, of.args[0])}>($at.add($k, ${size}u64), $value[$k])\n}\n")
+        }
         if n > 64 { return .None }
         for k in 0..n { out.push(w.memory_write(mut c, of.args[0], moved_by(at, k * size), "$value[$k]") ?? return .None) }
         return .Some(out)
