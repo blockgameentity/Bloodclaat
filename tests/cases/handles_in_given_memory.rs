@@ -38,6 +38,16 @@ struct Stream {
     state: *mut State,
 }
 
+struct Keeper<'a> {
+    state: &'a mut State,
+}
+
+/// A reborrow of the pointer, answered: the address again.
+fn state_of(stream: Stream) -> &'static mut State {
+    // SAFETY: a stream that is open.
+    unsafe { &mut *stream.state }
+}
+
 fn open(step: u32) -> Stream {
     let layout = Layout::from_size_align(SIZE, 64).unwrap();
     // SAFETY: the layout has a size, and the state lies within the block.
@@ -81,6 +91,9 @@ fn main() {
     close(one);
     feed(two, 7);
     report(two);
+    let again = Keeper { state: unsafe { &mut *two.state } };
+    again.state.feed(2);
+    state_of(two).feed(4);
     let mut sum = 0;
     for i in 0..10_000 {
         let stream = open(2);

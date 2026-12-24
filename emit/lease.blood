@@ -18,7 +18,7 @@ pub fn value_ref(t: bloodclaat.thir.Ty, loaned: Set<str>) -> bool {
 priv fn address(b: bloodclaat.thir.Body, e: u64, loaned: Set<str>) -> bool {
     let t = b.exprs[e].ty
     if t.args.len() != 1 || t.args[0].kind != .Adt || !loaned.contains(t.args[0].name) { return false }
-    t.kind == .Ptr || t.kind is .Ref | .RefMut && b.exprs[under(b, e)].kind is .Field { .. } | .Deref { .. }
+    t.kind == .Ptr || t.kind is .Ref | .RefMut && b.exprs[under(b, e)].kind is .Field { .. } | .Deref { .. } | .Call { .. }
 }
 
 /// What names the pointer `e` alike wherever it is written, or nothing for one that is computed.
@@ -61,10 +61,8 @@ priv fn under_address(b: bloodclaat.thir.Body, e: u64, loaned: Set<str>) -> bool
 pub fn World.lower_leases(w: World, mut b: bloodclaat.thir.Body) {
     if w.loaned.len() == 0 || b.exprs.len() == 0 { return }
     let root = b.exprs.len() - 1
-    if value_ref(b.exprs[root].ty, w.loaned) {
-        b.exprs[root].kind = .Unknown { name: "a reference to a loaned struct answered" }
-        return
-    }
+    w.kept_addresses(mut b, root)
+    w.nested_bindings(mut b)
     // A body is walked from its last expression, which is its whole.
     w.lease_scope(mut b, root)
     w.copy_shared(mut b)
@@ -72,6 +70,66 @@ pub fn World.lower_leases(w: World, mut b: bloodclaat.thir.Body) {
         let x = b.exprs[root].clone()
         b.exprs.push(move x)
     }
+}
+
+/// Where a reference to a loaned struct is answered or stored, it is an address: a reborrow of one is
+/// that address, and a borrowed value has none.
+priv fn World.kept_addresses(w: World, mut b: bloodclaat.thir.Body, root: u64) {
+    let answered = root
+    loop {
+        let .Block { id } = b.exprs[under(b, answered)].kind else { break }
+        if b.blocks[id].tail == bloodclaat.thir.NONE { break }
+        answered = b.blocks[id].tail
+    }
+    let kept: Vec<u64> = [answered]
+    for x in b.exprs {
+        match x.kind {
+            .Return { value } | .Break { value } => kept.push(value),
+            .Adt { fields } => for f in fields { kept.push(f.value) },
+            .Tuple { items } | .Array { items } => for i in items { kept.push(i) },
+            .Assign { rhs } => kept.push(rhs),
+            _ => {}
+        }
+    }
+    for e in kept {
+        if e >= b.exprs.len() || !value_ref(b.exprs[e].ty, w.loaned) { continue }
+        let at = under(b, e)
+        // Through the reborrows, `unsafe` blocks between them, to what was borrowed.
+        while !address(b, at, w.loaned) && b.exprs[at].kind is .Borrow { of } && b.exprs[under(b, of)].kind is .Deref { of: p } { at = under(b, p) }
+        if !address(b, at, w.loaned) {
+            b.exprs[e].kind = .Unknown { name: "a reference to a borrowed loaned struct answered or stored" }
+        } else if at != under(b, e) {
+            b.exprs[e].kind = b.exprs[at].kind.clone()
+            b.exprs[e].ty = b.exprs[at].ty.clone()
+        }
+    }
+}
+
+/// A reference to a loaned struct that a pattern takes out of something is neither a value nor an
+/// address that can be told apart.
+priv fn World.nested_bindings(w: World, mut b: bloodclaat.thir.Body) {
+    for a in 0..b.arms.len() {
+        if binds_reference(b.arms[a].pat, w.loaned, false) { b.exprs[b.arms[a].body].kind = .Unknown { name: "a reference to a loaned struct bound by a pattern" } }
+    }
+    for s in 0..b.stmts.len() {
+        if b.stmts[s].kind is .Let { pat, init } && init != bloodclaat.thir.NONE && binds_reference(pat, w.loaned, false) { b.exprs[init].kind = .Unknown { name: "a reference to a loaned struct bound by a pattern" } }
+    }
+}
+
+priv fn binds_reference(p: bloodclaat.thir.Pat, loaned: Set<str>, inner: bool) -> bool {
+    let subs: view Vec<bloodclaat.thir.Pat> = match p.kind {
+        .Bind { sub } => {
+            if inner && value_ref(p.ty, loaned) { return true }
+            sub
+        }
+        .Variant { subs, .. } => subs,
+        .Leaf { subs, .. } => subs,
+        .Or { pats } => pats,
+        .Deref { sub } => sub,
+        _ => return false,
+    }
+    for i in 0..subs.len() { if binds_reference(subs[i], loaned, true) { return true } }
+    false
 }
 
 /// A `&*p` that writes nothing hands on a copy of what the slot holds.
@@ -205,7 +263,8 @@ priv fn World.reaches(w: World, mut b: bloodclaat.thir.Body, e: u64, unique: boo
         } else if address(b, of, w.loaned) {
             match pointer_path(b, of) {
                 .Some(path) => found.push(Reach { at: e, path, unique }),
-                .None => b.exprs[e].kind = .Unknown { name: "a loaned struct behind a computed pointer" },
+                // What a call answers is leased for this one reach, the call made as the lease is.
+                .None => if b.exprs[under(b, of)].kind is .Call { .. } { found.push(Reach { at: e, path: "@$e", unique }) } else { b.exprs[e].kind = .Unknown { name: "a loaned struct behind a computed pointer" } },
             }
         } else {
             w.reaches(mut b, of, unique, mut found)
