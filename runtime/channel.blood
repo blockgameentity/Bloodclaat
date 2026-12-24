@@ -51,6 +51,30 @@ fn sem_advance(mut all: Vec<Permits>, n: u64) {
 /// Where the waiters of the semaphore `n` are woken: a number no channel has.
 fn sem_source(n: u64) -> u64 { 0xFFFF_FFFF_FFFF_FFFFu64 - n }
 
+/// A `tokio` `Notify`: a permit that `notify_one` stored for want of a waiter, how often all were
+/// notified, the tickets that wait in the order they came and those `notify_one` chose.
+struct Notice { stored: bool, epoch: u64, tickets: u64, queue: Vec<u64>, chosen: Vec<u64> }
+
+fn notify_source(n: u64) -> u64 { 0x7FFF_FFFF_FFFF_FFFFu64 - n }
+
+/// Takes `ticket` out of `list`, if it is there.
+fn ticket_taken(mut list: Vec<u64>, ticket: u64) -> bool {
+    let at = list.len()
+    for i in 0..list.len() { if list[i] == ticket { at = i } }
+    if at == list.len() { return false }
+    for i in at + 1..list.len() { list[i - 1] = list[i] }
+    let _ = try list.pop()
+    true
+}
+
+fn chose_one(mut all: Vec<Notice>, n: u64) {
+    if all[n].queue.len() == 0 { all[n].stored = true } else {
+        let first = all[n].queue[0]
+        let _ = ticket_taken(mut all[n].queue, first)
+        all[n].chosen.push(first)
+    }
+}
+
 /// Every channel the program makes, by number.
 pub shareable service Chans {
     fn create(bound: Option<u64>) -> u64
@@ -81,6 +105,12 @@ pub shareable service Chans {
     fn sem_free(n: u64) -> u64
     fn sem_close(n: u64)
     fn sem_closed(n: u64) -> bool
+    fn notify_new() -> u64
+    fn notify_enter(n: u64) -> (u64, u64)
+    fn notify_poll(n: u64, ticket: u64, epoch: u64) -> bool
+    fn notify_leave(n: u64, ticket: u64)
+    fn notify_one(n: u64)
+    fn notify_all(n: u64)
 }
 
 pub layer Chans.Store: Chans {
@@ -91,6 +121,51 @@ pub layer Chans.Store: Chans {
     defer end_waiters(move waiters)
     let joined: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64);
     let permits: std.sync.Shared<std.sync.Mutex<Vec<Permits>>> = std.sync.Shared.new_mutex<Vec<Permits>>([]);
+    let notices: std.sync.Shared<std.sync.Mutex<Vec<Notice>>> = std.sync.Shared.new_mutex<Vec<Notice>>([]);
+
+    fn notify_new() -> u64 {
+        notices.with_mutex { mut all =>
+            all.push(Notice { stored: false, epoch: 0, tickets: 0, queue: [], chosen: [] })
+            all.len() - 1
+        }
+    }
+    fn notify_enter(n: u64) -> (u64, u64) {
+        notices.with_mutex { mut all =>
+            let ticket = all[n].tickets
+            all[n].tickets += 1
+            if all[n].stored {
+                all[n].stored = false
+                all[n].chosen.push(ticket)
+            } else { all[n].queue.push(ticket) }
+            (ticket, all[n].epoch)
+        }
+    }
+    fn notify_poll(n: u64, ticket: u64, epoch: u64) -> bool {
+        notices.with_mutex { mut all =>
+            ticket_taken(mut all[n].chosen, ticket) || all[n].epoch != epoch
+        }
+    }
+    // One chosen that gives up hands its notification on.
+    fn notify_leave(n: u64, ticket: u64) {
+        let passed = notices.with_mutex { mut all =>
+            let _ = ticket_taken(mut all[n].queue, ticket)
+            let chosen = ticket_taken(mut all[n].chosen, ticket)
+            if chosen { chose_one(mut all, n) }
+            chosen
+        }
+        if passed { wake_at(waiters, notify_source(n)) }
+    }
+    fn notify_one(n: u64) {
+        notices.with_mutex { mut all => chose_one(mut all, n) }
+        wake_at(waiters, notify_source(n))
+    }
+    fn notify_all(n: u64) {
+        notices.with_mutex { mut all =>
+            all[n].epoch += 1
+            all[n].queue.clear()
+        }
+        wake_at(waiters, notify_source(n))
+    }
 
     fn sem_new(free: u64) -> u64 {
         permits.with_mutex { mut all =>
@@ -390,7 +465,7 @@ pub fn channel_recv_timeout(r: view Receiver, d: Duration) -> Result<u64, RecvTi
 
 /// What one arm of a `select!` waits for: a message of channel `n`, and whether the arm only
 /// takes one, not the channel's end; or a time; or thread `t` to have ended.
-pub enum Source { Receive(u64, bool), After(u64), Thread(u64), Signal(i32, i64) }
+pub enum Source { Receive(u64, bool), After(u64), Thread(u64), Signal(i32, i64), Notify(u64, u64, u64) }
 
 /// The arm of a `sleep` of `d` that begins now.
 pub fn select_after(d: Duration) -> Source needs { std.sys.Clock } {
@@ -418,6 +493,7 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
                 .Thread(t) => joined.push(bloodclaat.rt.Threads.watch(t, std.sync.Shared.share(flag))),
                 .After(_) => {}
                 .Signal(_, _) => {}
+                .Notify(n, _, _) => joined.push(bloodclaat.rt.Chans.join(notify_source(n), std.sync.Shared.share(flag))),
             }
         }
         let now = std.sys.Clock.now()
@@ -442,6 +518,7 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
                         if at - now < due { due = at - now }
                     }
                 }
+                .Notify(n, ticket, epoch) => if bloodclaat.rt.Chans.notify_poll(n, ticket, epoch) { won = .Some((i, .None)) } else { left = true },
                 .Receive(n, only) => match channel_try_recv(Receiver { n }) {
                     .Ok(at) => won = .Some((i, .Some(at))),
                     .Err(why) => if why is .Empty { left = true } else if only { off |= 1u64 << i } else { won = .Some((i, .None)) },
@@ -465,11 +542,21 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
                 }
                 .After(_) => {}
                 .Signal(_, _) => {}
+                .Notify(_, _, _) => {
+                    bloodclaat.rt.Chans.leave(joined[at])
+                    at += 1
+                }
             }
         }
         end_flag(move flag)
-        if won is .Some(answer) { return answer }
-        if !left { return (count, .None) }
+        if won is .Some(answer) {
+            notify_over(sources)
+            return answer
+        }
+        if !left {
+            notify_over(sources)
+            return (count, .None)
+        }
     }
 }
 
@@ -692,5 +779,44 @@ impl Debug for TryAcquireError {
 impl Display for TryAcquireError {
     fn fmt_display(this: TryAcquireError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
         f.write_str(if this == .Closed { "semaphore closed" } else { "no permits available" })
+    }
+}
+
+/// `tokio::sync::Notify`, by number: a copy is the same one.
+@derive(Copy)
+pub struct Notify { pub n: u64 }
+
+pub fn notify_new() -> Notify needs { bloodclaat.rt.Chans } { Notify { n: bloodclaat.rt.Chans.notify_new() } }
+pub fn notify_notify_one(s: Notify) needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.notify_one(s.n) }
+pub fn notify_notify_waiters(s: Notify) needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.notify_all(s.n) }
+
+/// The arm of a `notified` that waits from now on.
+pub fn notify_arm(s: Notify) -> Source needs { bloodclaat.rt.Chans } {
+    let (ticket, epoch) = bloodclaat.rt.Chans.notify_enter(s.n)
+    .Notify(s.n, ticket, epoch)
+}
+
+/// Gives up the tickets of a `select!` that is over; one that won has none left.
+fn notify_over(move sources: Vec<Source>) needs { bloodclaat.rt.Chans } {
+    for i in 0..sources.len() {
+        match sources[i] {
+            .Notify(n, ticket, _) => bloodclaat.rt.Chans.notify_leave(n, ticket),
+            _ => {}
+        }
+    }
+}
+
+pub fn notify_wait(s: Notify) needs { bloodclaat.rt.Chans } {
+    let n = s.n
+    let (ticket, epoch) = bloodclaat.rt.Chans.notify_enter(n)
+    let waiting = true
+    while waiting {
+        // Joined before the look: what comes after the look finds the flag and sets it.
+        let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let id = bloodclaat.rt.Chans.join(notify_source(n), std.sync.Shared.share(flag))
+        waiting = !bloodclaat.rt.Chans.notify_poll(n, ticket, epoch)
+        if waiting { let _ = flag.with { f => f.wait_timeout(1_000_000_000u64) } }
+        bloodclaat.rt.Chans.leave(id)
+        end_flag(move flag)
     }
 }

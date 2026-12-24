@@ -117,4 +117,39 @@ async fn main() {
     }
     feeder.await.unwrap();
     println!("{} {}", (3..=7).contains(&ticked), started.elapsed() >= Duration::from_millis(100));
+
+    // A `Notify`: a permit stored for want of a waiter, one waiter woken, all woken.
+    let bell = std::sync::Arc::new(tokio::sync::Notify::new());
+    bell.notify_one();
+    bell.notify_one();
+    bell.notified().await;
+    println!("stored");
+    tokio::select! {
+        _ = bell.notified() => println!("rung"),
+        _ = sleep(Duration::from_millis(20)) => println!("silent"),
+    }
+    let heard = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let mut waiters = Vec::new();
+    for _ in 0..3 {
+        let bell = bell.clone();
+        let heard = heard.clone();
+        waiters.push(tokio::spawn(async move {
+            bell.notified().await;
+            heard.add_permits(1);
+            bell.notified().await;
+            heard.add_permits(1);
+        }));
+    }
+    sleep(Duration::from_millis(50)).await;
+    bell.notify_one();
+    sleep(Duration::from_millis(50)).await;
+    println!("{}", heard.available_permits());
+    bell.notify_waiters();
+    sleep(Duration::from_millis(50)).await;
+    println!("{}", heard.available_permits());
+    bell.notify_waiters();
+    for w in waiters {
+        w.await.unwrap();
+    }
+    println!("{}", heard.available_permits());
 }
