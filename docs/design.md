@@ -750,6 +750,10 @@ The translator works in stages, and each hands the next something that no longer
 What an item's translation finds out goes into its own `Output` or `Cx`, never into something another item reads. So the output is the same
 for any number of threads, which `tests/run` checks. `BLOOD_THREADS=1` also names each crate as it is reached, to find a crash.
 
+A finder, which reads bodies to note something in the `Program`, keeps that too in two steps: it looks at them on all threads changing
+nothing, then notes what it found on one thread, in the order of the bodies. What a later step of the same finder reads of the
+`Program` must not be something noting changes, or the bodies looked at side by side would have missed it.
+
 ## Blood versions
 
 Blood is pre-alpha and each release may break the one before. One constant, `BLOOD_VERSION` in
