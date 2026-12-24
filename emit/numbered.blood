@@ -1,0 +1,157 @@
+/// A function that answers a `&mut` of an element of a list of its argument, which element being
+/// found as it runs: a find-or-push. It answers the element's number, and its caller names the place.
+namespace bloodclaat.emit
+
+priv fn number_type() -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Prim, name: "usize" } }
+
+/// Whether `g` answers a number: its last step is an element that no expression of the getter names.
+pub fn numbered(g: Getter) -> bool {
+    g.parts.len() > 0 && g.parts[g.parts.len() - 1].field is .None && g.parts[g.parts.len() - 1].index == bloodclaat.thir.NONE
+}
+
+/// The expressions that say what `e` answers, and the ones on the way to them.
+priv fn answers(b: bloodclaat.thir.Body, e: u64, mut leaves: Vec<u64>, mut way: Vec<u64>) -> bool {
+    if e == bloodclaat.thir.NONE { return false }
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } | .Coerce { of, .. } => { way.push(e); answers(b, of, mut leaves, mut way) }
+        .Return { value } => answers(b, value, mut leaves, mut way),
+        .Block { id } => {
+            way.push(e)
+            // A block with no tail returns or stops, and what it returns is read on its own.
+            b.blocks[id].tail == bloodclaat.thir.NONE || answers(b, b.blocks[id].tail, mut leaves, mut way)
+        }
+        .If { yes, no, .. } => { way.push(e); answers(b, yes, mut leaves, mut way) && answers(b, no, mut leaves, mut way) }
+        .Match { arms, .. } => {
+            way.push(e)
+            for a in arms { if !answers(b, b.arms[a].body, mut leaves, mut way) { return false } }
+            true
+        }
+        _ => {
+            if b.exprs[e].ty.kind != .Never { leaves.push(e) }
+            true
+        }
+    }
+}
+
+priv fn every_answer(b: bloodclaat.thir.Body, mut leaves: Vec<u64>, mut way: Vec<u64>) -> bool {
+    if b.exprs.len() == 0 || !answers(b, b.exprs.len() - 1, mut leaves, mut way) { return false }
+    for x in b.exprs {
+        if x.kind is .Return { value } && !answers(b, value, mut leaves, mut way) { return false }
+    }
+    leaves.len() > 0
+}
+
+/// `e` without the borrows, derefs and scopes around it.
+priv fn below_refs(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = e
+    loop {
+        match b.exprs[at].kind {
+            .Wrap { of } | .Coerce { of, .. } | .Deref { of } | .Borrow { of, .. } => at = of,
+            .Call { path, args, .. } => { if args.len() != 1 || !is_deref(short(path)) { break } else { at = args[0] } },
+            _ => break,
+        }
+    }
+    at
+}
+
+/// The list a leaf takes an element of, and the element's number: the last one where it is `None`.
+priv fn element_of(b: bloodclaat.thir.Body, leaf: u64) -> Option<(u64, Option<u64>)> {
+    let at = below_refs(b, leaf)
+    match b.exprs[at].kind.clone() {
+        .Index { of, at: i } => .Some((of, Option.Some(i))),
+        .Call { path, args, .. } => {
+            if short(path) == "core::ops::index::IndexMut::index_mut" && args.len() == 2 { return .Some((args[0], Option.Some(args[1]))) }
+            if !(short(path) is "core::option::expect" | "core::option::unwrap") || args.len() == 0 { return .None }
+            let last = below_refs(b, args[0])
+            let .Call { path: taken, args: of, .. } = b.exprs[last].kind.clone() else { return .None }
+            if short(taken) != "core::slice::last_mut" || of.len() != 1 { return .None }
+            .Some((of[0], Option.None))
+        }
+        _ => .None,
+    }
+}
+
+/// The argument and the fields that lead to the one list `b` answers elements of, where which one
+/// it answers is found by running it.
+pub fn answering_elements(b: bloodclaat.thir.Body, element: bloodclaat.thir.Ty) -> Option<Getter> {
+    let leaves: Vec<u64> = []
+    let way: Vec<u64> = []
+    if !every_answer(b, mut leaves, mut way) { return .None }
+    let from: u64 = 0
+    let parts: Vec<GetterStep> = []
+    for n in 0..leaves.len() {
+        let (list, _) = element_of(b, leaves[n]) ?? return .None
+        let steps: Vec<GetterStep> = []
+        let at = below_refs(b, list)
+        while b.exprs[at].kind is .Field { of, variant, index } {
+            steps.push(GetterStep { field: .Some((variant, index)), index: bloodclaat.thir.NONE, ty: b.exprs[at].ty.clone() })
+            at = below_refs(b, of)
+        }
+        let .Var { id } = b.exprs[at].kind else { return .None }
+        let k = argument(b, id) ?? return .None
+        if steps.len() == 0 || n > 0 && (k != from || steps.len() != parts.len()) { return .None }
+        steps.reverse()
+        if n > 0 { for i in 0..steps.len() { if steps[i].field != parts[i].field { return .None } } }
+        from = k
+        parts = steps
+    }
+    parts.push(GetterStep { field: .None, index: bloodclaat.thir.NONE, ty: element.clone() })
+    .Some(Getter { from, parts, first: [] })
+}
+
+/// Makes the body of a numbered getter answer the numbers.
+pub fn number_answers(mut b: bloodclaat.thir.Body) {
+    let leaves: Vec<u64> = []
+    let way: Vec<u64> = []
+    let size = b.exprs.len()
+    if !every_answer(b, mut leaves, mut way) { return }
+    for leaf in leaves {
+        let (list, index) = element_of(b, leaf) ?? return
+        if index is .Some(i) {
+            b.exprs[leaf] = b.exprs[i].clone()
+        } else {
+            let lent = push_node(mut b, leaf, .Borrow { unique: false, of: below_refs(b, list) }, b.exprs[below_refs(b, list)].ty.clone())
+            let length = push_node(mut b, leaf, .Call { path: "alloc::vec::len", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }, number_type())
+            let one = push_node(mut b, leaf, .Int { digits: "1", neg: false }, number_type())
+            b.exprs[leaf].kind = .Binary { op: "Sub", lhs: length, rhs: one }
+            b.exprs[leaf].ty = number_type()
+        }
+    }
+    for x in way { b.exprs[x].ty = number_type() }
+    // The body's value stays the last expression.
+    if b.exprs.len() > size {
+        let value = b.exprs[size - 1].clone()
+        b.exprs.push(value)
+    }
+}
+
+/// Makes the call `e` of a numbered getter the `&mut` of the element it picks, the number taken in a
+/// `let` before the statement. Where the statement does something else first, that is a gap.
+pub fn World.lower_numbered(w: World, mut b: bloodclaat.thir.Body, e: u64, g: Getter, args: Vec<u64>) {
+    let rights: Vec<u64> = []
+    let found: Option<(u64, u64)> = if inert(b, args[g.from]) { first_statement(b, e, true, mut rights) } else { .None }
+    let .Some((n, at)) = found else {
+        b.exprs[e].kind = .Unknown { name: "a `&mut` of an element that a function picks, after other work of its statement" }
+        return
+    }
+    let lets: Vec<u64> = []
+    // The right side of an assignment comes before the place.
+    for r in rights {
+        let ty = b.exprs[r].ty.clone()
+        let value = push_node(mut b, r, b.exprs[r].kind.clone(), ty.clone())
+        let id = (7u64 << 44) + b.stmts.len()
+        lets.push(push_let(mut b, value, "by", id, ty))
+        b.exprs[r].kind = .Var { id }
+    }
+    let picked = push_node(mut b, e, b.exprs[e].kind.clone(), number_type())
+    let id = (7u64 << 44) + b.stmts.len()
+    lets.push(push_let(mut b, picked, "picked", id, number_type()))
+    let number = push_node(mut b, e, .Var { id }, number_type())
+    let place = push_node(mut b, e, .Deref { of: args[g.from] }, b.exprs[args[g.from]].ty.args[0].clone())
+    for p in g.parts {
+        let kind: bloodclaat.thir.Kind = if p.field is .Some((variant, index)) { .Field { of: place, variant, index } } else { .Index { of: place, at: number } }
+        place = push_node(mut b, e, kind, p.ty.clone())
+    }
+    insert_statements(mut b, n, at, lets)
+    b.exprs[e].kind = .Borrow { unique: true, of: place }
+}

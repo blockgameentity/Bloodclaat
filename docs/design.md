@@ -237,6 +237,12 @@ before the statement that makes the call, and only where the call is the first t
 Where the receiver is reached through a value the statement itself makes, as `list()?.stream_mut()` through
 a lock guard, that value is named first and the statement becomes a block, at whose end it is let go.
 
+A function that answers a `&mut` of an element of one list of its argument, which element being found as
+it runs (find the thread, or add it and answer the last), is translated to answer the element's number
+(`emit/numbered.blood`). Its caller takes the number in a `let` before the statement and names the
+element. The right side of an assignment is taken before that, as Rust takes it; a statement that does
+anything else first is a gap. Such a function used as a value is not handled.
+
 A `&mut self` method that answers `self` on every path, as a builder's setter does, is called for what
 it does, and the receiver stands where the call did: `b.a(1).name("x")` is the two calls, then `b`. A
 receiver made on the spot (`B::new().a(2)`) is first named, in a block that the calls of the chain are
