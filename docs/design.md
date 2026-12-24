@@ -699,6 +699,10 @@ crate is a dependency where its root is in Cargo's registry or a repository; the
 is, and nor is another crate of the workspace. All of those are roots, and so is what C or the linker
 can call.
 
+A word wakes only what the crate saying it could name: an `impl` waiting for a trait or a type of a
+crate hears its name only from that crate and those that depend on it, directly or through others, and a
+function reached by its name alone only from its own crate and those. `std`'s names are anyone's.
+
 The edges are read from the dumps before anything is translated, so that a gap cuts nothing off: every
 path a body names and every word of the types in it. A function of its own is reached where a reached
 body names it. An `impl` of a trait is reached as a whole, where its trait is named (a trait of another

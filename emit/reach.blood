@@ -48,24 +48,44 @@ pub struct Unreached {
 
 /// A walk over the graph from its roots.
 struct Walk {
-    words: Set<str>
+    /// Each word said, after the crate that said it and `|`.
+    heard: Set<str>
+    /// The crate whose body, function or `impl` is being read.
+    by: str
+    /// Each crate with what it depends on, however far, and itself.
+    sees: Map<str, Set<str>>
     fns: Set<u64>
     blocks: Set<u64>
-    /// Blocks that lack one or two words, by each word.
-    waiting: Map<str, Vec<u64>>
+    /// Blocks that lack one or two words, by each word, with the crate that defines what it names.
+    waiting: Map<str, Vec<(u64, str)>>
     missing: Map<u64, u64>
     /// Blocks and functions reached and not yet followed.
     new_blocks: Vec<u64>
     new_fns: Vec<u64>
 }
 
+/// Whether the crate saying now could name what `crate` defines. It could where that is no crate of
+/// the list, as `std`.
+priv fn Walk.may_name(k: Walk, crate: str) -> bool {
+    if !k.sees.contains(crate) { return true }
+    let seen: view Set<str> = k.sees.get_view(k.by) ?? return true
+    seen.contains(crate)
+}
+
 priv fn Walk.say(mut k: Walk, word: str) {
-    if !k.words.insert(word.clone()) { return }
-    for j in k.waiting.lookup(word) ?? [] {
+    if !k.heard.insert("${k.by}|$word") { return }
+    let all = k.waiting.lookup(word) ?? return
+    let still: Vec<(u64, str)> = []
+    for (j, defined) in all {
+        if !k.may_name(defined) {
+            still.push((j, defined.clone()))
+            continue
+        }
         let left = k.missing.lookup(j) ?? continue
         k.missing.insert(j, left - 1)
         if left == 1 && k.blocks.insert(j) { k.new_blocks.push(j) }
     }
+    k.waiting.insert(word.clone(), still)
 }
 
 priv fn Walk.say_ty(mut k: Walk, t: bloodclaat.thir.Ty) {
@@ -84,7 +104,7 @@ priv fn Walk.say_generics(mut k: Walk, generics: Vec<bloodclaat.krate.Generic>) 
 priv fn Walk.reach_fn(mut k: Walk, i: u64) { if k.fns.insert(i) { k.new_fns.push(i) } }
 
 /// What nothing reaches from the crates `ranges` marks as the program's own.
-pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, graphs: Vec<Graph>) -> Unreached {
+pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: Map<str, Set<str>>, graphs: Vec<Graph>) -> Unreached {
     let fn_at: Map<str, u64> = Map.new()
     for g in graphs { for path in g.fn_at.keys_view() { if g.fn_at.lookup(path) is .Some(i) { fn_at.insert(path.clone(), i) } } }
     let block_at: Map<str, u64> = Map.new()
@@ -108,16 +128,16 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, graphs: Vec<
     }
     let own_modules: Set<str> = Set.new()
     for (from, to, own) in ranges { if own { for m in from..to { own_modules.insert(p.krate.modules[m].path.clone()) } } }
-    let k = Walk { words: Set.new(), fns: Set.new(), blocks: Set.new(), waiting: Map.new(), missing: Map.new(), new_blocks: [], new_fns: [] }
+    let k = Walk { heard: Set.new(), by: "", sees, fns: Set.new(), blocks: Set.new(), waiting: Map.new(), missing: Map.new(), new_blocks: [], new_fns: [] }
     // What each block waits for.
     for j in 0..p.krate.trait_impls.len() {
         let b: view bloodclaat.krate.Impl = p.krate.trait_impls[j]
-        let needs: Vec<str> = []
-        if traits.lookup(b.of_trait) is .Some(n) { needs.push(p.krate.traits[n].name.clone()) }
+        let needs: Vec<(str, str)> = []
+        if traits.lookup(b.of_trait) is .Some(n) { needs.push((p.krate.traits[n].name.clone(), head_of(b.of_trait))) }
         // The standard streams are one type of the runtime, of whose blocks one is written for all: a
         // program that names another of them needs it as much.
         // `std::io::Error` is held by a name of its own, which no body says.
-        if b.self_ty.kind == .Adt && b.of_trait != "std::Drop" && system_type(b.self_ty.name) != "Stream" { needs.push(if b.self_ty.name == "std::IoError" { "Error" } else { last_word(b.self_ty.name) }) }
+        if b.self_ty.kind == .Adt && b.of_trait != "std::Drop" && system_type(b.self_ty.name) != "Stream" { needs.push(if b.self_ty.name == "std::IoError" { ("Error", "std") } else { (last_word(b.self_ty.name), head_of(b.self_ty.name)) }) }
         // How a dependency's raw lock works is replaced by the translator's lock, with the crate that
         // says what a raw lock is.
         if b.of_trait.starts_with("lock_api::") && !own_modules.contains(b.module) { continue }
@@ -127,7 +147,7 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, graphs: Vec<
             continue
         }
         k.missing.insert(j, needs.len())
-        for word in needs { k.waiting.push_entry(word.clone(), j) }
+        for (word, defined) in needs { k.waiting.push_entry(word.clone(), (j, defined.clone())) }
     }
     // The body of each function, and of each trait's defaults.
     let body_of: Map<u64, Vec<(u64, u64)>> = Map.new()
@@ -169,10 +189,11 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, graphs: Vec<
         if queue.len() > 0 {
             let at = queue.pop() ?? (0, 0)
             let e: view Edges = graphs[at.0].bodies[at.1]
+            k.by = head_of(e.owner)
             for word in e.words {
-                if !k.words.contains(word) {
+                if !k.heard.contains("${k.by}|$word") {
                     k.say(word.clone())
-                    for i in unclaimed.lookup(word) ?? [] { k.reach_fn(i) }
+                    for i in unclaimed.lookup(word) ?? [] { if k.may_name(head_of(p.krate.fns[i].module)) { k.reach_fn(i) } }
                 }
             }
             for path in e.paths {
@@ -185,6 +206,7 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, graphs: Vec<
         } else if k.new_fns.len() > 0 {
             let i = k.new_fns.pop() ?? 0
             let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+            k.by = head_of(f.module)
             k.say_generics(f.generics)
             for t in f.params { k.say_ty(t) }
             k.say_ty(f.output)
@@ -192,6 +214,7 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, graphs: Vec<
         } else if k.new_blocks.len() > 0 {
             let j = k.new_blocks.pop() ?? 0
             let b: view bloodclaat.krate.Impl = p.krate.trait_impls[j]
+            k.by = head_of(b.module)
             k.say_generics(b.generics)
             for t in b.trait_args { k.say_ty(t) }
             for name in b.types.keys_view() { if b.types.lookup(name) is .Some(t) { k.say_ty(t) } }
@@ -221,6 +244,8 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, graphs: Vec<
 priv fn add_to(mut into: Map<u64, Vec<u64>>, key: u64, i: u64) { into.push_entry(key, i) }
 
 priv fn add_to_pairs(mut into: Map<u64, Vec<(u64, u64)>>, key: u64, at: (u64, u64)) { into.push_entry(key, at) }
+
+priv fn head_of(path: str) -> str { path[..path.find("::") ?? path.len()].clone() }
 
 priv fn last_word(path: str) -> str {
     let at = path.rfind("::") ?? return path.clone()
