@@ -208,7 +208,7 @@ priv fn ended(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
 /// A generic function that reads nothing of what it is given: the making and ending of a box, a
 /// cast of a pointer, and asking whether one is null.
 priv fn reads_nothing(path: str) -> bool {
-    short(path) is "alloc::boxed::into_raw" | "alloc::boxed::new" | "alloc::boxed::from_raw" | "core::mem::drop" | "core::ptr::const_ptr::cast" | "core::ptr::mut_ptr::cast" | "core::ptr::const_ptr::cast_mut" | "core::ptr::mut_ptr::cast_const" | "core::ptr::const_ptr::is_null" | "core::ptr::mut_ptr::is_null"
+    short(path) is "alloc::boxed::into_raw" | "alloc::boxed::new" | "alloc::boxed::from_raw" | "core::mem::drop" | "core::mem::size_of" | "core::mem::align_of" | "core::ptr::const_ptr::cast" | "core::ptr::mut_ptr::cast" | "core::ptr::const_ptr::cast_mut" | "core::ptr::mut_ptr::cast_const" | "core::ptr::const_ptr::is_null" | "core::ptr::mut_ptr::is_null"
 }
 
 /// Why the struct at `name` cannot be kept at its C address, or nothing.
@@ -222,7 +222,7 @@ pub fn World.unfit(w: World, name: str) -> Option<str> {
         if block.self_ty.kind == .Adt && block.self_ty.name == d.path && !(block.of_trait is "std::Send" | "std::Sync" | "std::Drop") { return .Some("it implements ${block.of_trait}") }
     }
     for f in d.variants[0].fields {
-        if !(f.ty.kind == .Ptr && !w.unsized(f.ty.args[0]) || f.ty.kind == .Prim && !(f.ty.name is "u128" | "i128" | "f16" | "f128") || atomic_of(f.ty).len() > 0) {
+        if !holds_in_c(w, f.ty) && w.slab_ty(f.ty) is .None {
             return .Some("its field `${f.name}` is not a number, a pointer or an atomic")
         }
     }
@@ -375,6 +375,7 @@ pub fn World.lower_resident(w: World, mut b: bloodclaat.thir.Body) {
     }
     w.write_handles(mut b)
     w.read_handles(mut b)
+    w.lower_slabs(mut b)
     for i in 0..b.arms.len() { w.address_pat(mut b.arms[i].pat) }
     for i in 0..b.stmts.len() {
         if b.stmts[i].kind is .Let { .. } && b.stmts[i].kind.clone() is .Let { pat, init, otherwise } {
@@ -430,15 +431,17 @@ pub fn World.resident_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: s
     c.need("${w.krate.name}.rt.Mem")
     if path == "resident::free" {
         let p = w.expr(b, mut c, arg, false)
-        let freed = "${w.krate.name}.rt.Mem.free(${p.under(ATOM)}.addr)"
         let i = w.type_def(of.name)
-        if !w.droppers.contains(of.name) || i == bloodclaat.thir.NONE { return Out { pre: p.pre.clone(), s: freed, p: ATOM } }
-        // `Drop::drop` runs on the memory before it is freed. The fields need no drop of their own.
-        let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
-        c.called(d.module, "${d.name}.drop")
         let pre = p.pre.clone()
         let held = c.fresh("ending")
-        pre.push("let $held = ${p.s}\n${w.spell(mut c, d.module, "${d.name}.drop")}($held)\n")
+        pre.push("let $held = ${p.s}\n")
+        // `Drop::drop` runs on the memory, then what is in slots is ended.
+        if w.droppers.contains(of.name) && i != bloodclaat.thir.NONE {
+            let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+            c.called(d.module, "${d.name}.drop")
+            pre.push("${w.spell(mut c, d.module, "${d.name}.drop")}($held)\n")
+        }
+        pre.push(w.release_slabs(mut c, of.name, held))
         return Out { pre, s: "${w.krate.name}.rt.Mem.free($held.addr)", p: ATOM }
     }
     let .Adt { fields, base, .. } = b.exprs[arg].kind.clone() else { return c.problem("a boxed ${of.name}") }
@@ -460,9 +463,14 @@ pub fn World.resident_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: s
         }
         let v = w.value(b, mut c, value, true)
         let held = c.fresh("part")
-        pre.push("${v.pre}let $held: ${w.ty(mut c, ty)} = ${v.s}\n")
+        let slot = w.slab_ty(ty)
+        if slot is .Some(slot) {
+            let put = w.cell_op(mut c, ty, "put")
+            pre.push("${v.pre}let $held = $put(${v.s})\n")
+        } else { pre.push("${v.pre}let $held: ${w.ty(mut c, ty)} = ${v.s}\n") }
         let offset = w.field_offset(of, f.field) ?? return c.problem("a boxed ${of.name}, whose layout Rust does not fix")
-        writes.push("${c.rt(w, "write")}<${w.ty(mut c, ty)}>(${moved_by(made, offset)}, $held)\n")
+        let (kind, what) = if slot is .Some(_) { ("u64", "$held.at") } else { (w.ty(mut c, ty), held.clone()) }
+        writes.push("${c.rt(w, "write")}<$kind>(${moved_by(made, offset)}, $what)\n")
     }
     pre.push("let $made = ${c.rt(w, "Ptr")} { addr: ${w.krate.name}.rt.Mem.alloc($size, $align) }\n$writes")
     c.need("std.Unsafe")
@@ -502,4 +510,74 @@ priv fn World.unfit_handle(w: World, name: str) -> Option<str> {
     }
     for c in w.krate.consts { if by_value(c.ty, d.path) { return .Some("${c.name} holds it by value") } }
     .None
+}
+
+/// `(*p).field` of a resident struct, for a field kept in a slot: a borrow of that slot, which
+/// `lower_cells` writes as it does one of a `RefCell`.
+priv fn World.lower_slabs(w: World, mut b: bloodclaat.thir.Body) {
+    if b.exprs.len() == 0 { return }
+    let written: Set<u64> = Set.new()
+    for x in b.exprs {
+        let at = match x.kind {
+            .Borrow { unique: true, of } => of,
+            .RawBorrow { of } => of,
+            .Assign { lhs, .. } => lhs,
+            .OpAssign { lhs, .. } => lhs,
+            _ => continue,
+        }
+        // The places on the way to what is written are written too.
+        loop {
+            let _ = written.insert(at)
+            match b.exprs[at].kind {
+                .Wrap { of } => at = of,
+                .Field { of, .. } => at = of,
+                .Index { of, .. } => at = of,
+                .Block { id } => if b.blocks[id].tail == bloodclaat.thir.NONE { break } else { at = b.blocks[id].tail },
+                _ => break,
+            }
+        }
+    }
+    let n = b.exprs.len()
+    for e in 0..n {
+        if !(b.exprs[e].kind is .Field { .. }) { continue }
+        let .Field { of, index, .. } = b.exprs[e].kind.clone() else { continue }
+        let .Deref { of: pointer } = b.exprs[strip(b, of)].kind else { continue }
+        if !w.kept_at_address(b.exprs[pointer].ty) { continue }
+        let owner: bloodclaat.thir.Ty = b.exprs[pointer].ty.args[0].clone()
+        let i = w.type_def(owner.name)
+        if i == bloodclaat.thir.NONE || !w.owns_memory(owner.name) { continue }
+        let .Some(slot) = w.slab_ty(w.krate.types[i].variants[0].fields[index].ty) else { continue }
+        let at = b.exprs[e].clone()
+        at.kind = .Call { path: "slab::at::$index", targs: [owner], fun: bloodclaat.thir.NONE, args: [pointer] }
+        // Behind a reference, so that the number read out owns nothing and frees nothing.
+        at.ty = bloodclaat.thir.Ty { kind: .Ref, args: [slot.clone()] }
+        b.exprs.push(move at)
+        // As Rust has it for a `RefCell`: `*borrow(&slot)` through its guard, which `lower_cells` writes.
+        let writes = written.contains(e)
+        let lent = b.exprs[e].ty.clone()
+        let guard = bloodclaat.thir.Ty { kind: .Adt, name: if writes { "std::GuardMut" } else { "std::Guard" }, args: [lent.clone()] }
+        let cell = slab_node(mut b, e, .Deref { of: b.exprs.len() - 1 }, slot)
+        let held = slab_node(mut b, e, .Call { path: if writes { "slab::borrow_mut" } else { "slab::borrow" }, targs: [], fun: bloodclaat.thir.NONE, args: [cell] }, guard.clone())
+        let through = slab_node(mut b, e, .Borrow { unique: writes, of: held }, bloodclaat.thir.Ty { kind: if writes { .RefMut } else { .Ref }, args: [guard] })
+        let by = if writes { "core::ops::deref::DerefMut::deref_mut" } else { "core::ops::deref::Deref::deref" }
+        let reached = slab_node(mut b, e, .Call { path: by, targs: [], fun: bloodclaat.thir.NONE, args: [through] }, bloodclaat.thir.Ty { kind: if writes { .RefMut } else { .Ref }, args: [lent] })
+        b.exprs[e].kind = .Deref { of: reached }
+    }
+    // The body's value stays the last expression.
+    if b.exprs.len() > n {
+        let value = b.exprs[n - 1].clone()
+        b.exprs[n - 1].kind = .Tuple { items: [] }
+        b.exprs[n - 1].ty = bloodclaat.thir.Ty { kind: .Tuple }
+        b.exprs.push(value)
+    }
+}
+
+
+/// A node added to `b`, placed as `like` is.
+priv fn slab_node(mut b: bloodclaat.thir.Body, like: u64, kind: bloodclaat.thir.Kind, ty: bloodclaat.thir.Ty) -> u64 {
+    let x = b.exprs[like].clone()
+    x.kind = kind.clone()
+    x.ty = ty.clone()
+    b.exprs.push(move x)
+    b.exprs.len() - 1
 }

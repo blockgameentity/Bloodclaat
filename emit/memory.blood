@@ -43,6 +43,11 @@ pub fn World.layout(w: World, t: bloodclaat.thir.Ty) -> Option<(u64, u64)> {
             if c_function(t) { return .Some((8, 8)) }
             if t.name == "std::c_void" { return .Some((1, 1)) }
             if t.name == "std::PhantomData" { return .Some((0, 1)) }
+            // What these measure here, which a struct that keeps one in a slot has its offsets from.
+            if t.name is "std::Vec" | "std::String" { return .Some((24, 8)) }
+            if t.name == "std::VecDeque" { return .Some((32, 8)) }
+            if t.name == "std::HashMap" && t.args.len() == 2 { return .Some((48, 8)) }
+            if t.name is "std::Arc" | "std::Rc" && t.args.len() == 1 { return .Some((if w.unsized(t.args[0]) { 16 } else { 8 }, 8)) }
             if t.name == "std::LittleEndian" && t.args.len() == 1 { return .Some((w.layout(t.args[0])?.0, 1)) }
             // The vector types are their registers.
             if t.name is "std::__m128" | "std::__m128i" | "std::__m128d" { return .Some((16, 16)) }
@@ -455,4 +460,45 @@ test "an erased parameter leaves the list" {
     assert without("<N: std.Clone + A<B, C>, T: std.Clone>", "T") == "<N: std.Clone + A<B, C>>"
     assert without("<T>", "T") == ""
     assert names_word("f(T)", "T") && !names_word("Ty", "T")
+}
+
+/// The slot a field of a resident struct is kept in, where C cannot hold it: the slot's number
+/// lies in the field's place, so the field has to have room for one.
+pub fn World.slab_ty(w: World, t: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
+    if holds_in_c(w, t) || w.holds_interior(t, mut Set.new()) { return .None }
+    let .Some((size, _)) = w.layout(t) else { return .None }
+    if size < 8 { return .None }
+    .Some(bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [t.clone()], told: "slab " })
+}
+
+pub fn holds_in_c(w: World, t: bloodclaat.thir.Ty) -> bool {
+    t.kind == .Ptr && !w.unsized(t.args[0]) || t.kind == .Prim && !(t.name is "u128" | "i128" | "f16" | "f128") || atomic_of(t).len() > 0
+}
+
+/// `slab::at::N`: the handle of the slot whose number lies in field `N`.
+pub fn World.slab_at(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, of: bloodclaat.thir.Ty, arg: u64) -> Out {
+    let index = std.text.parse_u64(path["slab::at::".len()..]) ?? 0
+    let p = w.expr(b, mut c, arg, false)
+    let .Some(offset) = w.field_offset(of, index) else { return c.problem("a field of a ${of.name}, whose layout Rust does not fix") }
+    c.need("std.Unsafe")
+    let read = "${c.rt(w, "read")}<u64>(${moved_by(p.under(ATOM), offset)})"
+    Out { pre: p.pre.clone(), s: "${c.rt(w, "Handle")} { at: $read }", p: ATOM }
+}
+
+/// What ends the slots of the struct `name`, at `addr`, before its memory is given back.
+pub fn World.release_slabs(w: World, mut c: Cx, name: str, addr: str) -> str {
+    let i = w.type_def(name)
+    if i == bloodclaat.thir.NONE { return "" }
+    let out = ""
+    let fields = w.krate.types[i].variants[0].fields.clone()
+    for n in 0..fields.len() {
+        let .Some(slot) = w.slab_ty(fields[n].ty) else { continue }
+        let of = bloodclaat.thir.Ty { kind: .Adt, name: name.clone() }
+        let .Some(offset) = w.field_offset(of, n) else { continue }
+        c.need("std.Unsafe")
+        let held = c.fresh("slot")
+        out.push("let $held = ${c.rt(w, "Handle")} { at: ${c.rt(w, "read")}<u64>(${moved_by(addr, offset)}) }\n")
+        out.push(w.dispose(mut c, slot, held))
+    }
+    out
 }
