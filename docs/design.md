@@ -230,7 +230,7 @@ copied instead: a parser would pay for its whole input at every record. A span i
 nothing of its own; where Rust compares the slices, the contents are compared. Reading takes `std.Unsafe`
 and `rt.Mem`, which no function can grant itself, so a derived trait that would read one (`Debug`, `==`),
 whose method must stay pure to stay in its trait, is a gap, as is a derived trait that
-would look at the two numbers is a gap. `&str` and `Option<&[T]>` fields stay what they are now.
+would look at the two numbers. `&str` and `Option<&[T]>` fields stay what they are now.
 
 Rust has proved that the list outlives the span and is not changed meanwhile. The translator adds two
 things (`emit/lent.blood`, `lent_as_it_lies`, which `as_ptr` of a parameter uses too):
