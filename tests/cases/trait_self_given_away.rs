@@ -1,7 +1,13 @@
-// A trait with one implementer that holds a borrow, and others that give a field of self away,
-// change one, or only read.
+// A self taken by value stays movable wherever an implementer gives a field of it away, changes it
+// or writes through it, one that holds a view included.
 trait End {
     fn end(self) -> Result<String, ()>;
+}
+trait Close {
+    fn close(self) -> String;
+}
+trait Tally {
+    fn tally(self);
 }
 struct Seq<'a> {
     held: &'a [u8],
@@ -14,6 +20,14 @@ struct Counted {
 }
 struct Read {
     size: u32,
+}
+struct Named<'a> {
+    held: &'a [u8],
+    name: String,
+}
+struct Into<'a> {
+    held: &'a [u8],
+    into: &'a mut u32,
 }
 impl<'a> End for Seq<'a> {
     fn end(self) -> Result<String, ()> {
@@ -34,6 +48,16 @@ impl End for Counted {
 impl End for Read {
     fn end(self) -> Result<String, ()> {
         Ok(self.size.to_string())
+    }
+}
+impl<'a> Close for Named<'a> {
+    fn close(self) -> String {
+        self.name
+    }
+}
+impl<'a> Tally for Into<'a> {
+    fn tally(self) {
+        *self.into += self.held.len() as u32;
     }
 }
 fn end<T: End>(t: T) -> String {
