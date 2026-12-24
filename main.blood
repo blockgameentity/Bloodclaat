@@ -160,27 +160,38 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
         sizes.push(std.sys.Fs.stat(crates[i].dump)?.len)
     }
     let renames = bloodclaat.crates.renames(crates)
+    // Every dump is read once: its bodies are parsed here and held packed.
+    let check = std.sys.Env.var("BLOODCLAAT_CHECK_PACK") is .Some(_)
+    // The crates in `order`, as is everything made of them below.
+    let opens: Vec<bloodclaat.emit.Open> = []
+    let next = 0u64
+    while next < order.len() {
+        // Only so much text at once: it is many times what is kept of it.
+        let batch: Vec<u64> = []
+        let held = 0u64
+        while next < order.len() && (batch.len() == 0 || held + sizes[order[next]] <= BATCH) {
+            batch.push(order[next])
+            held += sizes[order[next]]
+            next += 1
+        }
+        let loaded = std.tasks.par_map_dynamic(batch, 1) { i => try { open(crates[i], program.krate.files(modules[i].0, modules[i].1), program.krate.type_at, renames, check)? } }
+        for o in move loaded {
+            let (open, hash) = o?
+            let i = order[opens.len()]
+            inputs[i] = bloodclaat.migrate.hash_pair(hash, doc_hashes[i])
+            for file in open.sources.keys_view() { read_from.insert(std.path.join(open.root, file)) }
+            opens.push(open)
+        }
+    }
+    clock.note("read dumps")
+    let numbers: Vec<u64> = []
+    for n in 0..order.len() { numbers.push(n) }
     // The first crate is the one asked for; the others that are not dependencies are of the
     // program too.
     let ranges: Vec<(u64, u64, bool)> = []
     for i in 0..crates.len() { ranges.push((modules[i].0, modules[i].1, i == 0 || !crates[i].dependency)) }
     if !all && (ranges.any { r => !r.2 }) {
-        let graphs: Vec<bloodclaat.emit.Graph> = []
-        let next = 0u64
-        while next < order.len() {
-            let batch: Vec<u64> = []
-            let held = 0u64
-            while next < order.len() && (batch.len() == 0 || held + sizes[order[next]] <= BATCH) {
-                batch.push(order[next])
-                held += sizes[order[next]]
-                next += 1
-            }
-            let found = std.tasks.par_map_dynamic(batch, 1) { i => try {
-                let (o, _) = open(crates[i], program.krate.files(modules[i].0, modules[i].1), program.krate.type_at, renames)?
-                program.world(o).edges(modules[i].0, modules[i].1)
-            } }
-            for g in move found { graphs.push(g?) }
-        }
+        let graphs = std.tasks.par_map_dynamic(numbers.clone(), 1) { n => program.world(opens[n]).edges(modules[order[n]].0, modules[order[n]].1) }
         let left = program.unreached(ranges, graphs)
         program.skipped_fns = left.fns
         program.skipped_blocks = left.blocks
@@ -190,13 +201,48 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
     let alone = std.tasks.Tasks.width() == 1
     // The crate asked for comes last. The package's `main` is written from its dump.
     let asked = bloodclaat.emit.Open.none(name)
-    // Every body is read once before any is translated, for what is chosen ahead of it.
-    let planned: Vec<(Vec<u64>, Vec<bloodclaat.emit.Claims>)> = []
+    // What is chosen ahead of translating any of them.
     let facts: Vec<bloodclaat.emit.Fact> = []
     let claimed: Map<u64, str> = Map.new()
     let unions: Vec<bloodclaat.emit.UnionUses> = []
     let wanted: Vec<(u64, u64)> = []
     let named: Map<str, u64> = Map.new()
+    let found: Vec<bloodclaat.emit.Claims> = []
+    if alone {
+        for n in 0..order.len() {
+            announce(crates[order[n]])
+            found.push(program.world(opens[n]).claims(modules[order[n]].0, modules[order[n]].1))
+        }
+    } else {
+        found = std.tasks.par_map_dynamic(numbers.clone(), 1) { n => program.world(opens[n]).claims(modules[order[n]].0, modules[order[n]].1) }
+    }
+    clock.note("claims")
+    for n in 0..order.len() { program.scan_resident(opens[n], found[n].fn_body, modules[order[n]].0, modules[order[n]].1) }
+    clock.lap("estimate: scan_resident")
+    let said_by = std.tasks.par_map_dynamic(numbers.clone(), 1) { n => bloodclaat.emit.facts(opens[n].dump) }
+    for of_crate in move said_by { for f in move of_crate { facts.push(f) } }
+    clock.lap("estimate: facts")
+    for claims in found { claims.fn_body.for_each { n, path => claimed.insert(n, path.clone()) } }
+    for n in 0..order.len() { unions.push(program.world(opens[n]).union_uses(modules[order[n]].0, modules[order[n]].1)) }
+    clock.lap("estimate: union_uses")
+    for claims in found { for path in claims.fn_at.keys_view() { if claims.fn_at.lookup(path) is .Some(i) { named.insert(path.clone(), i) } } }
+    for n in 0..order.len() { for one in program.world(opens[n]).lent_wanted(named) { wanted.push(one) } }
+    clock.lap("estimate: lent_wanted")
+    program.settle_unions(unions)
+    program.settle_resident()
+    for (i, f) in spans { wanted.push((bloodclaat.emit.SPANS + i, f)) }
+    // Only where a function keeps an address are the callers of all of them looked at.
+    if wanted.len() > 0 {
+        let lending = std.tasks.par_map_dynamic(numbers.clone(), 1) { n => program.world(opens[n]).lend_uses(named) }
+        clock.lap("estimate: lend_uses")
+        program.settle_lent(wanted, lending)
+        clock.lap("estimate: settle_lent")
+    }
+    program.loud = program.world(asked).loud_methods(move facts, claimed)
+    clock.note("estimate")
+    // Taken from the back, the first crate of `order` first.
+    opens.reverse()
+    found.reverse()
     let at = 0u64
     while at < order.len() {
         let batch: Vec<u64> = []
@@ -206,101 +252,41 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
             held += sizes[order[at]]
             at += 1
         }
-        let loaded = std.tasks.par_map_dynamic(batch, 1) { i => try { open(crates[i], program.krate.files(modules[i].0, modules[i].1), program.krate.type_at, renames)? } }
-        let opens: Vec<bloodclaat.emit.Open> = []
-        for o in move loaded {
-            let (open, hash) = o?
-            let i = batch[opens.len()]
-            inputs[i] = bloodclaat.migrate.hash_pair(hash, doc_hashes[i])
-            for file in open.sources.keys_view() { read_from.insert(std.path.join(open.root, file)) }
-            opens.push(open)
+        let these: Vec<bloodclaat.emit.Open> = []
+        let claimed_by: Vec<bloodclaat.emit.Claims> = []
+        for _ in 0..batch.len() {
+            these.push(opens.pop() ?? break)
+            claimed_by.push(found.pop() ?? break)
         }
-        clock.note("read dumps")
-        let numbers: Vec<u64> = []
-        for n in 0..batch.len() { numbers.push(n) }
-        let found: Vec<bloodclaat.emit.Claims> = []
-        if alone {
-            for n in numbers {
-                announce(crates[batch[n]])
-                found.push(program.world(opens[n]).claims(modules[batch[n]].0, modules[batch[n]].1))
-            }
-        } else {
-            found = std.tasks.par_map_dynamic(numbers, 1) { n => program.world(opens[n]).claims(modules[batch[n]].0, modules[batch[n]].1) }
-        }
-        clock.note("claims")
-        for n in 0..batch.len() { program.scan_resident(opens[n], found[n].fn_body, modules[batch[n]].0, modules[batch[n]].1) }
-        clock.lap("estimate: scan_resident")
-        let read = std.tasks.par_map_dynamic(numbers, 1) { n => bloodclaat.emit.facts(opens[n].dump) }
-        for of_crate in move read { for f in move of_crate { facts.push(f) } }
-        clock.lap("estimate: facts")
-        for claims in found { claims.fn_body.for_each { n, path => claimed.insert(n, path.clone()) } }
-        for n in 0..batch.len() { unions.push(program.world(opens[n]).union_uses(modules[batch[n]].0, modules[batch[n]].1)) }
-        clock.lap("estimate: union_uses")
-        for claims in found { for path in claims.fn_at.keys_view() { if claims.fn_at.lookup(path) is .Some(i) { named.insert(path.clone(), i) } } }
-        for n in 0..batch.len() { for one in program.world(opens[n]).lent_wanted(named) { wanted.push(one) } }
-        clock.lap("estimate: lent_wanted")
-        planned.push((move batch, move found))
-    }
-    program.settle_unions(unions)
-    program.settle_resident()
-    for (i, f) in spans { wanted.push((bloodclaat.emit.SPANS + i, f)) }
-    // Only where a function keeps an address are the callers of all of them read again.
-    if wanted.len() > 0 {
-        let lending: Vec<bloodclaat.emit.LendUses> = []
-        for (batch, _) in planned {
-            let again = std.tasks.par_map_dynamic(batch.clone(), 1) { i => try { open(crates[i], program.krate.files(modules[i].0, modules[i].1), program.krate.type_at, renames)? } }
-            clock.lap("estimate: open again")
-            for o in move again {
-                let (one, _) = o?
-                lending.push(program.world(one).lend_uses(named))
-            }
-            clock.lap("estimate: lend_uses")
-        }
-        program.settle_lent(wanted, lending)
-        clock.lap("estimate: settle_lent")
-    }
-    program.loud = program.world(asked).loud_methods(move facts, claimed)
-    clock.note("estimate")
-    let done_batches = 0u64
-    for (batch, found) in move planned {
-        let loaded = std.tasks.par_map_dynamic(batch, 1) { i => try { open(crates[i], program.krate.files(modules[i].0, modules[i].1), program.krate.type_at, renames)? } }
-        let opens: Vec<bloodclaat.emit.Open> = []
-        for o in move loaded {
-            let (open, hash) = o?
-            let i = batch[opens.len()]
-            inputs[i] = bloodclaat.migrate.hash_pair(hash, doc_hashes[i])
-            opens.push(open)
-        }
-        done_batches += batch.len()
         let parts: Vec<Vec<bloodclaat.emit.Output>> = []
         let next = 0u64
         clock.lap("open crates: load")
-        for claims in move found {
+        for claims in move claimed_by {
             clock.next_crate()
             let n = next
             next += 1
             let (from, to) = modules[batch[n]]
             if alone { announce(crates[batch[n]]) }
-            program.open(opens[n], claims, from, to, mut clock)
+            program.open(these[n], claims, from, to, mut clock)
             let first = bloodclaat.emit.Output.empty()
-            program.assembly(opens[n], from, to, mut first)
+            program.assembly(these[n], from, to, mut first)
             parts.push([first])
             clock.note_crate("open crates: assembly", crates[batch[n]].id)
         }
         let jobs: Vec<(u64, bloodclaat.emit.Job)> = []
         for n in 0..batch.len() {
             let (from, to) = modules[batch[n]]
-            let own = program.world(opens[n]).jobs(from, to)
+            let own = program.world(these[n]).jobs(from, to)
             for job in move own { jobs.push((n, job)) }
         }
         let made: Vec<bloodclaat.emit.Output> = []
         if alone {
             for j in 0..jobs.len() {
                 if j == 0 || jobs[j].0 != jobs[j - 1].0 { announce(crates[batch[jobs[j].0]]) }
-                made.push(program.world(opens[jobs[j].0]).run(jobs[j].1))
+                made.push(program.world(these[jobs[j].0]).run(jobs[j].1))
             }
         } else {
-            made = std.tasks.par_map_dynamic(jobs, 1) { job => program.world(opens[job.0]).run(job.1) }
+            made = std.tasks.par_map_dynamic(jobs, 1) { job => program.world(these[job.0]).run(job.1) }
         }
         clock.note("translate")
         let k = 0u64
@@ -320,9 +306,9 @@ priv fn translate(move crates: Vec<bloodclaat.crates.Crate>, runtime: str, out: 
             tallies.push(Tally { at: i, done: p.done - done, total: p.total - total, from: problems, to: p.problems.len() })
         }
         // Not always the last: a crate nothing asked for depends on may follow it.
-        while opens.len() > 0 {
-            let one = opens.pop() ?? break
-            if batch[opens.len()] == 0 { asked = move one }
+        while these.len() > 0 {
+            let one = these.pop() ?? break
+            if batch[these.len()] == 0 { asked = move one }
         }
     }
     // Every crate has asked for its copies by now.
@@ -449,14 +435,15 @@ priv fn restore_expressions(mut program: bloodclaat.emit.Program, crates: Vec<bl
 }
 
 /// Reads what one crate is translated from: its dump, and those of `files` it has.
-priv fn open(c: bloodclaat.crates.Crate, files: Vec<str>, types: Map<str, u64>, renames: Map<str, str>) -> (bloodclaat.emit.Open, str) needs { std.sys.Fs } fails { Refused } {
+priv fn open(c: bloodclaat.crates.Crate, files: Vec<str>, types: Map<str, u64>, renames: Map<str, str>, check: bool) -> (bloodclaat.emit.Open, str) needs { std.sys.Fs } fails { Refused } {
     let sources: Map<str, Vec<str>> = Map.new()
     for f in files { load(c.root, f, mut sources)? }
     let text = read(c.dump)?
     let hash = bloodclaat.migrate.hash(text)
-    let dump = bloodclaat.thir.Dump.read(bloodclaat.thir.narrowed(bloodclaat.crates.rename(move text, renames))).apart(types)
+    let raw = bloodclaat.thir.Raw.read(bloodclaat.thir.narrowed(bloodclaat.crates.rename(move text, renames))).apart(types)
     // What a macro of another crate wrote says what trait a hidden type's method is of.
-    for path in dump.order { if bloodclaat.thir.block_of(path).is_some() { load(c.root, bloodclaat.emit.body_loc(dump, path).file, mut sources)? } }
+    for path in raw.order { if bloodclaat.thir.block_of(path).is_some() { load(c.root, raw.loc(path).file, mut sources)? } }
+    let dump = bloodclaat.thir.Dump.pack(raw, check)
     (bloodclaat.emit.Open { at: c.key.clone(), root: c.root.clone(), old: c.old, dump, sources }, hash)
 }
 

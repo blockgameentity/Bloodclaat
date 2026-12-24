@@ -831,6 +831,20 @@ code read more than the first word of some objects; nothing moves out of it but 
 - **`pub`.** The choice is made over every crate of the program, so a use in another crate counts
   like one at home.
 
+## Dumps held packed
+
+Each dump is read once (`main.blood`, `open`). `thir.Raw` is its text, taken apart; `thir.Dump.pack`
+parses every body and keeps it as bytes (`thir/pack.blood`), with every name and type once in the
+crate's tables, and drops the text. A body is decoded at each ask (`World.thir`).
+
+- A new variant or field of a body's types is added in `thir/pack.blood`, where it is written and where
+  it is read back. A variant left out does not compile. A field does not either, as long as it has no
+  default, so give the types of `thir/body.blood` none. `Ty` is kept whole.
+- What is asked of a body without reading it is a method of `Dump`, answered when the body was packed
+  (`thir/dump.blood`), from the text (`thir/asks.blood`). Nothing else sees the text.
+- With `BLOODCLAAT_CHECK_PACK` set, a run traps on a body that does not come back from its bytes as it
+  was parsed. `tests/run` sets it.
+
 ## Incremental runs
 
 A run keeps `OUT_DIR.bloodclaat-run` beside the output folder, never inside the package: a key, the
