@@ -43,14 +43,16 @@ pub fn World.raw_slices_in(w: World, b: bloodclaat.thir.Body, mut c: Cx) {
         match b.exprs[e].kind {
             .Index { of, .. } => if w.raw_value(b, of, held) { let _ = c.raw_nodes.insert(e) },
             .Assign { lhs, .. } | .OpAssign { lhs, .. } => if w.raw_element_of(b, lhs, held) is .Some(_) { let _ = c.raw_nodes.insert(e) },
-            .Call { args, .. } => if cut_of(b, e) is .Some((of, _)) && w.raw_value(b, of, held) { let _ = c.raw_nodes.insert(e) } else if args.len() > 0 && (w.raw_value(b, args[0], held) || args.len() > 1 && w.raw_value(b, args[1], held) && call_name(b, e) == "copy_from_slice") { let _ = c.raw_nodes.insert(e) },
+            .Call { args, .. } => if cut_of(b, e) is .Some((of, _)) && w.raw_value(b, of, held) { let _ = c.raw_nodes.insert(e) } else if call_name(b, e) is "len" | "is_empty" | "fill" | "as_ptr" | "as_mut_ptr" | "copy_from_slice" | "split_at_mut" && args.len() > 0 && (w.raw_value(b, args[0], held) || args.len() > 1 && w.raw_value(b, args[1], held)) { let _ = c.raw_nodes.insert(e) },
             _ => {}
         }
     }
 }
 
+/// The name of the method of slices that `e` calls; none for any other call.
 priv fn call_name(b: bloodclaat.thir.Body, e: u64) -> str {
     let .Call { path, .. } = b.exprs[e].kind else { return "" }
+    if !short(path).starts_with("core::slice::") { return "" }
     last_name(short(path))
 }
 
@@ -324,4 +326,83 @@ pub fn slice_names(pat: bloodclaat.thir.Pat, mut into: Vec<u64>) {
         .Leaf { subs, .. } => for s in subs { if s.kind is .Bind { id, .. } { into.push(id) } },
         _ => {}
     }
+}
+
+/// The `slice::from_raw_parts_mut` call that `e` is, or borrows again.
+pub fn raw_slice(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    if e >= b.exprs.len() { return .None }
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Call { path, args, .. } => if args.len() == 2 && short(path) == "core::slice::raw::from_raw_parts_mut" { .Some(at) } else { .None },
+        // `unsafe { .. }` around it.
+        .Block { id } => if b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { raw_slice(b, b.blocks[id].tail) } else { .None },
+        .Borrow { of, .. } => raw_slice(b, of),
+        .Deref { of } => raw_slice(b, of),
+        _ => .None,
+    }
+}
+
+priv fn holds(b: bloodclaat.thir.Body, root: u64, target: u64) -> bool {
+    if root == target { return true }
+    if root >= b.exprs.len() { return false }
+    let under: Vec<u64> = []
+    bloodclaat.emit.children(b, root, mut under)
+    under.any { x => holds(b, x, target) }
+}
+
+/// `let s = slice::from_raw_parts_mut(p, n);` used once, in the statement right after: the call is
+/// written where it is used, where it is lent or written through (`behind.blood`).
+priv fn raw_slices(mut b: bloodclaat.thir.Body) {
+    for k in 0..b.blocks.len() {
+        let gone: Set<u64> = Set.new()
+        let count = b.blocks[k].stmts.len()
+        for at in 0..count {
+            let s = b.blocks[k].stmts[at]
+            let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+            let .Bind { id, by_ref, sub, .. } = pat.kind else { continue }
+            if by_ref || sub.len() > 0 || otherwise != bloodclaat.thir.NONE || init == bloodclaat.thir.NONE { continue }
+            let call = raw_slice(b, init) ?? continue
+            let uses: Vec<u64> = []
+            for e in 0..b.exprs.len() {
+                if b.exprs[e].kind is .Var { id: named } && named == id { uses.push(e) }
+            }
+            if uses.len() != 1 { continue }
+            let next = if at + 1 < count {
+                match b.stmts[b.blocks[k].stmts[at + 1]].kind {
+                    .Eval { expr } => expr,
+                    .Let { init, .. } => init,
+                }
+            } else {
+                b.blocks[k].tail
+            }
+            if !holds(b, next, uses[0]) { continue }
+            let kind = b.exprs[call].kind.clone()
+            b.exprs[uses[0]].kind = kind
+            let _ = gone.insert(s)
+        }
+        if gone.len() > 0 {
+            let kept: Vec<u64> = []
+            for one in b.blocks[k].stmts { if !gone.contains(one) { kept.push(one) } }
+            b.blocks[k].stmts = kept
+        }
+    }
+}
+
+/// `from_raw_parts_mut(p, n).copy_from_slice(src)`: the bytes are put there.
+pub fn World.copy_into_raw(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Option<Out> {
+    let call = bloodclaat.emit.raw_slice(b, args[0]) ?? return .None
+    let .Call { args: parts, .. } = b.exprs[call].kind.clone() else { return .None }
+    let (element, size) = w.raw_element(mut c, b.exprs[call].ty) ?? return .None
+    let p = w.expr(b, mut c, parts[0], false)
+    let n = w.expr(b, mut c, parts[1], true)
+    let from = w.seen(b, mut c, args, 1)
+    .Some(Out { pre: "${p.pre}${n.pre}", s: "${c.rt(w, "copy_into_list")}<$element>(${p.s}, ${n.s}, $from, $size)", p: ATOM })
+}
+
+/// The element of a `&mut [T]` in memory, where `T` is a number or a pointer, with its size.
+pub fn World.raw_element(w: World, mut c: Cx, slice: bloodclaat.thir.Ty) -> Option<(str, u64)> {
+    let of: view bloodclaat.thir.Ty = slice.args[0].args[0]
+    if !(of.kind == .Ptr || of.kind == .Prim && !(of.name is "u128" | "i128" | "f16" | "f128")) { return .None }
+    let .Some((size, _)) = w.layout(of) else { return .None }
+    .Some((w.ty(mut c, of), size))
 }
