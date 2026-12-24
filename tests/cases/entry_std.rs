@@ -59,6 +59,10 @@ pub struct OccupiedEntry<'a, K, V> {
 }
 
 impl<K: Ord, V> Map<K, V> {
+    pub fn remove_entry(&mut self, k: &K) -> Option<(K, V)> {
+        self.map.remove_entry(k)
+    }
+
     pub fn entry<S: Into<K>>(&mut self, key: S) -> Entry<'_, K, V> {
         match self.map.entry(key.into()) {
             btree_map::Entry::Vacant(vacant) => Entry::Vacant(VacantEntry { vacant }),
@@ -150,6 +154,17 @@ fn put(out: &mut String, table: &mut Map<Key, Vec<u32>>, name: &str, at: u32) {
 
 fn run_it(out: &mut String) {
     let mut table: Map<Key, Vec<u32>> = Map::new();
+    let mut other: Map<Key, Vec<u32>> = Map::new();
+    put(out, &mut other, "r", 10);
+    put(out, &mut other, "r", 11);
+    for name in ["r", "r"] {
+        match other.remove_entry(&key(name, 12)) {
+            Some((k, v)) => {
+                let _ = writeln!(out, "took {} {} {v:?}", k.name, k.at);
+            }
+            None => out.push_str("none\n"),
+        }
+    }
     put(out, &mut table, "b", 1);
     put(out, &mut table, "a", 2);
     put(out, &mut table, "b", 3);
