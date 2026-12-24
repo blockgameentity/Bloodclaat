@@ -1,4 +1,3 @@
-// A `Write` of a generic type over its writer: `write` answers how much went, which each writer says.
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 
@@ -45,12 +44,25 @@ fn main() {
     let n = halves.write(b"ijkl").unwrap();
     halves.flush().unwrap();
     println!("{n} {} {}", halves.written, String::from_utf8_lossy(&halves.inner.0));
-    let mut list = Counted { inner: Vec::new(), written: 0 };
-    let n = list.write(b"listed").unwrap();
-    list.flush().unwrap();
-    println!("{n} {} {}", list.written, list.inner.len());
     let mut out = Counted { inner: io::stdout(), written: 0 };
     out.write(b"out\n").unwrap();
     out.flush().unwrap();
+    let mut outer = Outer { under: Counted { inner: Halves(Vec::new()), written: 0 } };
+    let n = outer.write(b"outer!").unwrap();
+    outer.flush().unwrap();
+    println!("{n} {}", outer.under.written);
     std::fs::remove_file(&path).unwrap();
+}
+struct Outer<W> {
+    under: Counted<W>,
+}
+
+impl<W: Write> Write for Outer<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.under.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.under.flush()
+    }
 }
