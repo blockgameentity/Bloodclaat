@@ -799,9 +799,9 @@ child gets and ignoring `SIGPIPE` here as a Rust program does, so a child that s
 `arg0`, `pre_exec`, `uid`, `Stdio::from` and reading a `Command` back are gaps.
 
 `BufReader` and `BufWriter` are runtime structs over a descriptor (`runtime/buffered.blood`), made from a `File`, a standard stream
-or a child's pipe, with Rust's buffer size and flush points; over anything else (a slice, a `Cursor`, `&File`, the program's own
+or a child's pipe, with Rust's buffer size, or the one `with_capacity` asks for, and its flush points; over anything else (a slice, a `Cursor`, `&File`, the program's own
 reader) they are a gap. A `for` over `lines()` closes the descriptor at the end of the enclosing scope, not of the loop. `bytes`,
-`split`, `fill_buf`, `consume`, `with_capacity`, `get_ref` and `into_inner` are gaps.
+`split`, `fill_buf`, `consume`, `get_ref` and `into_inner` are gaps.
 
 `Cursor` is a runtime struct over bytes (`runtime/io.blood`): over a `Vec<u8>` it is given, or over a copy of a slice it only
 reads. A `Cursor` that writes through a borrow (`&mut` of an array, a slice or a `Vec`), and one over anything but bytes, is a gap.
