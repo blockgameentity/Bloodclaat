@@ -52,6 +52,7 @@ pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, fro
             let _ = p.tentative.remove(name)
             p.rejected.insert(name.clone(), why)
         }
+        if !p.world(o).laid_out(name) && p.world(o).borrowed_mutably(name, skipped) { p.loaned.insert(name.clone()) }
     }
 }
 
@@ -62,13 +63,32 @@ pub fn Program.settle_resident(mut p: Program) {
     for i in 0..p.krate.fns.len() {
         for n in 0..p.krate.fns[i].params.len() {
             let t = p.krate.fns[i].params[n].clone()
-            as_address(mut t, p.resident)
+            if !value_ref(t, p.loaned) { as_address(mut t, p.resident) }
             p.krate.fns[i].params[n] = t
         }
         let t = p.krate.fns[i].output.clone()
         as_address(mut t, p.resident)
         p.krate.fns[i].output = t
     }
+    for i in 0..p.krate.types.len() {
+        for v in 0..p.krate.types[i].variants.len() {
+            for f in 0..p.krate.types[i].variants[v].fields.len() {
+                let t = p.krate.types[i].variants[v].fields[f].ty.clone()
+                as_address(mut t, p.loaned)
+                p.krate.types[i].variants[v].fields[f].ty = t
+            }
+        }
+    }
+}
+
+/// Whether a body of the crate borrows, to write it, something reached through a pointer to `name`.
+priv fn World.borrowed_mutably(w: World, name: str, skipped: Set<str>) -> bool {
+    for path in w.dump.order {
+        if skipped.contains(path) { continue }
+        let .Some(span) = w.dump.bodies.lookup(path) else { continue }
+        if w.dump.text[span.from..span.to].contains(last_name(name)) && borrows_through(w.read_body(path), name) { return true }
+    }
+    false
 }
 
 /// The first body of the crate that uses the struct `name` as its pointer cannot stand for.
@@ -101,7 +121,7 @@ fn made_raw(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
 }
 
 /// `e` inside the blocks that only hold it, as `unsafe { .. }` does.
-fn under(b: bloodclaat.thir.Body, e: u64) -> u64 {
+pub fn under(b: bloodclaat.thir.Body, e: u64) -> u64 {
     let at = strip(b, e)
     if b.exprs[at].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { under(b, b.blocks[id].tail) } else { at }
 }
@@ -255,6 +275,7 @@ pub fn World.kept_at_address(w: World, t: bloodclaat.thir.Ty) -> bool {
 pub fn World.lower_resident(w: World, mut b: bloodclaat.thir.Body) {
     if w.resident.len() == 0 { return }
     w.lower_owned(mut b)
+    w.lower_leases(mut b)
     for e in 0..b.exprs.len() {
         if made_raw(b, e) is .Some((_, literal)) && w.resident.contains(b.exprs[literal].ty.name) {
             let how = if w.laid_out(b.exprs[literal].ty.name) { "resident::new" } else { "handle::new" }
@@ -266,13 +287,17 @@ pub fn World.lower_resident(w: World, mut b: bloodclaat.thir.Body) {
     }
     for e in 0..b.exprs.len() {
         // A reference made to the struct is its address.
-        if b.exprs[e].kind is .Borrow { of, .. } && b.exprs[e].ty.args.len() == 1 && b.exprs[e].ty.args[0].kind == .Adt && w.resident.contains(b.exprs[e].ty.args[0].name) {
+        if b.exprs[e].kind is .Borrow { of, .. } && b.exprs[e].ty.args.len() == 1 && b.exprs[e].ty.args[0].kind == .Adt && w.resident.contains(b.exprs[e].ty.args[0].name) && !w.loaned.contains(b.exprs[e].ty.args[0].name) {
             b.exprs[e].kind = .RawBorrow { of }
         }
     }
-    for i in 0..b.exprs.len() { as_address(mut b.exprs[i].ty, w.resident) }
+    for i in 0..b.exprs.len() {
+        // A borrowed value of a lent struct stays one; what is read from where it is stored is its address.
+        if value_ref(b.exprs[i].ty, w.loaned) && !(b.exprs[i].kind is .Field { .. } | .Deref { .. }) { continue }
+        as_address(mut b.exprs[i].ty, w.resident)
+    }
     for i in 0..b.params.len() {
-        as_address(mut b.params[i].ty, w.resident)
+        if !value_ref(b.params[i].ty, w.loaned) { as_address(mut b.params[i].ty, w.resident) }
         w.address_pat(mut b.params[i].pat)
     }
     w.write_handles(mut b)
@@ -306,7 +331,7 @@ priv fn World.read_handles(w: World, mut b: bloodclaat.thir.Body) {
 }
 
 priv fn World.address_pat(w: World, mut p: bloodclaat.thir.Pat) {
-    as_address(mut p.ty, w.resident)
+    if !value_ref(p.ty, w.loaned) { as_address(mut p.ty, w.resident) }
     let subs: Vec<bloodclaat.thir.Pat> = match p.kind {
         .Bind { sub, .. } => sub.clone(),
         .Variant { subs, .. } => subs.clone(),
@@ -419,11 +444,8 @@ priv fn field_under(b: bloodclaat.thir.Body, e: u64, name: str) -> Option<u64> {
 priv fn writes_field(b: bloodclaat.thir.Body, name: str) -> Option<(str, u64)> {
     for e in 0..b.exprs.len() {
         match b.exprs[e].kind {
-            .Assign { lhs, .. } | .OpAssign { lhs, .. } => {
-                let plain = written_through(b, lhs) is .Some((pointer, _)) && b.exprs[pointer].ty.args.len() == 1 && atomic_of(b.exprs[lhs].ty).len() == 0
-                if !plain && field_under(b, lhs, name) is .Some(_) { return .Some(("a field is written other than straight through the pointer", e)) }
-            }
-            .Borrow { unique, of } => if unique && field_under(b, of, name) is .Some(_) { return .Some(("a field is borrowed to be written", e)) },
+            // Any other write is under a lease, see `lease.blood`.
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => if atomic_of(b.exprs[lhs].ty).len() > 0 && field_under(b, lhs, name) is .Some(_) { return .Some(("an atomic field is assigned as a whole", e)) },
             .RawBorrow { of } => if field_under(b, of, name) is .Some(_) { return .Some(("the address of a field is taken", e)) },
             .Coerce { of, .. } | .Cast { of } => if b.exprs[e].ty.kind == .Ptr && b.exprs[under(b, of)].kind is .Borrow { of: place, .. } && field_under(b, place, name) is .Some(_) { return .Some(("the address of a field is taken", e)) },
             _ => {}
@@ -442,6 +464,11 @@ pub fn World.handle_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str
         let v = w.value(b, mut c, arg, true)
         let put = w.cell_op(mut c, of, "put")
         return Out { pre: v.pre.clone(), s: "${c.rt(w, "handle_new")}($put(${v.s}).at, $tag)", p: ATOM }
+    }
+    if path == "handle::lease" {
+        let p = w.expr(b, mut c, arg, false)
+        let take = w.cell_op(mut c, of, "borrow_mut")
+        return Out { pre: p.pre.clone(), s: "$take(${c.rt(w, "Handle")} { at: ${c.rt(w, "handle_at")}(${p.s}, $tag) })", p: ATOM }
     }
     let p = w.expr(b, mut c, arg, false)
     if path == "handle::get" {
@@ -472,7 +499,7 @@ priv fn pattern_by_value(p: bloodclaat.thir.Pat, name: str) -> bool {
 
 /// The place `e` as fields of what a pointer or reference leads to: that pointer, and the
 /// field expressions, the outermost first.
-priv fn written_through(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, Vec<u64>)> {
+pub fn written_through(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, Vec<u64>)> {
     let fields: Vec<u64> = []
     let at = under(b, e)
     while b.exprs[at].kind is .Field { of, .. } {

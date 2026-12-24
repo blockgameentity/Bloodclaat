@@ -672,10 +672,21 @@ of this type stop the program.
 It is chosen once per struct for the whole program (see below), where every use in reached code fits, and then: the struct is not an enum, has no
 parameters; it has no derives and no trait impls but `Send` and `Sync`; each field is an atomic (a
 cell of its own) or a value that nothing changes in place and that has no drop work; it is made only by the literal
-in `into_raw(Box::new(..))` and appears by value nowhere else; a field is written only as above (not an atomic one,
-not an element of one), and none is borrowed to be written or has
-its address taken. Anything else keeps the gap at `into_raw`, which names it. Not yet: `Drop`, `from_raw` whose box
+in `into_raw(Box::new(..))` and appears by value nowhere else; no field has its address taken,
+and a field or the struct is written only as above or under a `&mut` (below), an atomic one not as a whole. Anything else keeps the gap at `into_raw`, which names it. Not yet: `Drop`, `from_raw` whose box
 is kept.
+
+### A `&mut` of a handle struct
+
+Where reached code writes a handle struct through its pointer by borrowing it (`&mut *p`, `(*p).a.bump()`), the
+struct is **loaned**: `&T` and `&mut T` parameters and locals are the value itself (`mut T`), and only `*const T`,
+`*mut T` and references that are stored are the address. Where the address is reached to be written, the value is
+taken out of its slot (`handle::lease`, a guard like `RefCell::borrow_mut`'s) and put back by the guard's drop, on
+every way out. A `&*p` that writes nothing is a copy of the value. A borrow within one statement is leased around that statement, once per pointer however often it
+names it; one a `let` holds is leased to the last use of the local. While it is out the slot is empty and a second
+reach, `(*p).field` included, panics with "already mutably borrowed". Gaps: a reference to a loaned struct
+answered, stored, cast to a pointer or bound by a pattern; a borrow through a pointer that is not a local or a field
+of one; one answered out of the statement that leased it; one a `let` keeps of an element.
 
 ## Structs at their C address
 

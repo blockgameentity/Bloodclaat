@@ -1,0 +1,389 @@
+/// A `&mut` of a handle struct. A loaned struct is its value where Rust has a `&` or `&mut` of it in a
+/// parameter or a local, and its address where a raw pointer or a stored reference names it. Where
+/// that address is reached to be written, the value is taken out of its slot as a guard and put back
+/// by the guard's drop. See `docs/design.md`.
+namespace bloodclaat.emit
+
+/// A place under an address in one scope: the expression that reaches the struct, the pointer's
+/// path, and whether it is borrowed to be written.
+struct Reach { at: u64, path: str, unique: bool }
+
+/// Whether `t` is a `&` or `&mut` of a struct in `loaned`.
+pub fn value_ref(t: bloodclaat.thir.Ty, loaned: Set<str>) -> bool {
+    t.kind is .Ref | .RefMut && t.args.len() == 1 && t.args[0].kind == .Adt && loaned.contains(t.args[0].name)
+}
+
+/// Whether `e`, a pointer or reference, is the address of a struct in `loaned` and no value of it: a
+/// raw pointer, or a reference read from where one is stored.
+priv fn address(b: bloodclaat.thir.Body, e: u64, loaned: Set<str>) -> bool {
+    let t = b.exprs[e].ty
+    if t.args.len() != 1 || t.args[0].kind != .Adt || !loaned.contains(t.args[0].name) { return false }
+    t.kind == .Ptr || t.kind is .Ref | .RefMut && b.exprs[under(b, e)].kind is .Field { .. } | .Deref { .. }
+}
+
+/// What names the pointer `e` alike wherever it is written, or nothing for one that is computed.
+priv fn pointer_path(b: bloodclaat.thir.Body, e: u64) -> Option<str> {
+    match b.exprs[under(b, e)].kind {
+        .Var { id } => .Some("v$id"),
+        .Coerce { of, .. } | .Cast { of } => pointer_path(b, of),
+        .Field { of, index, .. } => .Some("${pointer_path(b, of) ?? return .None}.$index"),
+        .Deref { of } => .Some("${pointer_path(b, of) ?? return .None}*"),
+        // A reborrow of the place the pointer is in.
+        .Borrow { of, .. } => if b.exprs[under(b, of)].kind is .Deref { of: inner } { pointer_path(b, inner) } else { pointer_path(b, of) },
+        _ => .None,
+    }
+}
+
+/// Whether `b` borrows, to write it, a place reached through the address of the struct `name`.
+pub fn borrows_through(b: bloodclaat.thir.Body, name: str) -> bool {
+    let loaned: Set<str> = Set.new()
+    loaned.insert(name.clone())
+    for x in b.exprs {
+        match x.kind {
+            .Borrow { unique: true, of } => if under_address(b, of, loaned) { return true },
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => if written_through(b, lhs) is .None && under_address(b, lhs, loaned) { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the place `e` is, or lies in, what an address of a struct in `loaned` points at.
+priv fn under_address(b: bloodclaat.thir.Body, e: u64, loaned: Set<str>) -> bool {
+    match b.exprs[under(b, e)].kind {
+        .Field { of, .. } | .Index { of, .. } => under_address(b, of, loaned),
+        .Deref { of } => address(b, of, loaned) || under_address(b, of, loaned),
+        _ => false,
+    }
+}
+
+/// Puts the leases into `b`, before the references to lent structs are made addresses.
+pub fn World.lower_leases(w: World, mut b: bloodclaat.thir.Body) {
+    if w.loaned.len() == 0 || b.exprs.len() == 0 { return }
+    let root = b.exprs.len() - 1
+    if value_ref(b.exprs[root].ty, w.loaned) {
+        b.exprs[root].kind = .Unknown { name: "a reference to a loaned struct answered" }
+        return
+    }
+    // A body is walked from its last expression, which is its whole.
+    w.lease_scope(mut b, root)
+    w.copy_shared(mut b)
+    if b.exprs.len() > root + 1 {
+        let x = b.exprs[root].clone()
+        b.exprs.push(move x)
+    }
+}
+
+/// A `&*p` that writes nothing hands on a copy of what the slot holds.
+priv fn World.copy_shared(w: World, mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        let .Borrow { unique, of } = b.exprs[e].kind else { continue }
+        if unique || !value_ref(b.exprs[e].ty, w.loaned) { continue }
+        let at = under(b, of)
+        let .Deref { of: pointer } = b.exprs[at].kind else { continue }
+        if !address(b, pointer, w.loaned) { continue }
+        b.exprs[at].kind = .Call { path: "handle::get", targs: [b.exprs[at].ty.clone()], fun: bloodclaat.thir.NONE, args: [pointer] }
+    }
+}
+
+/// Leases around `e` what it reaches to write, and does the same for the scopes inside it.
+priv fn World.lease_scope(w: World, mut b: bloodclaat.thir.Body, e: u64) {
+    if e >= b.exprs.len() { return }
+    let found: Vec<Reach> = []
+    w.reaches(mut b, e, false, mut found)
+    let leased = w.leased(b, found)
+    if leased.len() == 0 { return }
+    if lends_back(b.exprs[e].ty) {
+        b.exprs[e].kind = .Unknown { name: "a borrow of a loaned struct answered out of its statement" }
+        return
+    }
+    let stmts: Vec<u64> = []
+    // Rust works out the right side of an assignment before the place on the left.
+    let kind = b.exprs[e].kind.clone()
+    if kind is .Assign { lhs, rhs } {
+        let value = fresh_id(b)
+        stmts.push(push_let(mut b, rhs, "value", value, b.exprs[rhs].ty.clone()))
+        let read = push_expr(mut b, e, .Var { id: value }, b.exprs[rhs].ty.clone())
+        b.exprs[e].kind = .Assign { lhs, rhs: read }
+    } else if kind is .OpAssign { op, lhs, rhs } {
+        let value = fresh_id(b)
+        stmts.push(push_let(mut b, rhs, "value", value, b.exprs[rhs].ty.clone()))
+        let read = push_expr(mut b, e, .Var { id: value }, b.exprs[rhs].ty.clone())
+        b.exprs[e].kind = .OpAssign { op: op.clone(), lhs, rhs: read }
+    }
+    for k in 0..leased.len() {
+        let (path, pointer) = leased[k].clone()
+        let (stmt, id) = w.lease(mut b, pointer)
+        stmts.push(stmt)
+        held_for(mut b, found, path, id)
+    }
+    let inner = push_expr(mut b, e, b.exprs[e].kind.clone(), b.exprs[e].ty.clone())
+    b.blocks.push(bloodclaat.thir.Block { stmts, tail: inner, scope: bloodclaat.thir.NONE, labelled: false, loc: bloodclaat.thir.no_loc() })
+    b.exprs[e].kind = .Block { id: b.blocks.len() - 1 }
+}
+
+/// The pointers of `found` that some place borrows to write, each with an expression that reads it.
+priv fn World.leased(w: World, b: bloodclaat.thir.Body, found: Vec<Reach>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for r in found {
+        if !r.unique || (out.any { one => one.0 == r.path }) { continue }
+        let .Deref { of } = b.exprs[r.at].kind else { continue }
+        out.push((r.path.clone(), of))
+    }
+    out
+}
+
+/// `let held = <the value taken out of the slot that `pointer` names>`.
+priv fn World.lease(w: World, mut b: bloodclaat.thir.Body, pointer: u64) -> (u64, u64) {
+    let of = b.exprs[pointer].ty.args[0].clone()
+    let ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::GuardMut", args: [of.clone()] }
+    let id = fresh_id(b)
+    let at = push_expr(mut b, pointer, b.exprs[pointer].kind.clone(), b.exprs[pointer].ty.clone())
+    let call = push_expr(mut b, pointer, .Call { path: "handle::lease", targs: [of], fun: bloodclaat.thir.NONE, args: [at] }, ty.clone())
+    (push_let(mut b, call, "lease", id, ty), id)
+}
+
+/// Makes every reach of `found` through the pointer at `path` one of the guard in local `id`.
+priv fn held_for(mut b: bloodclaat.thir.Body, found: Vec<Reach>, path: str, id: u64) {
+    for r in found {
+        if r.path != path || !(b.exprs[r.at].kind is .Deref { .. }) { continue }
+        // Borrowed, as `deref` takes a guard: the guard itself stays where it is.
+        let guard = push_expr(mut b, r.at, .Var { id }, bloodclaat.thir.Ty { kind: .Adt, name: "std::GuardMut", args: [b.exprs[r.at].ty.clone()] })
+        let lent = push_expr(mut b, guard, .Borrow { unique: true, of: guard }, b.exprs[guard].ty.clone())
+        b.exprs[r.at].kind = .Call { path: "bc::held", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }
+    }
+}
+
+priv fn fresh_id(b: bloodclaat.thir.Body) -> u64 { (1u64 << 44) + b.stmts.len() }
+
+priv fn push_expr(mut b: bloodclaat.thir.Body, like: u64, kind: bloodclaat.thir.Kind, ty: bloodclaat.thir.Ty) -> u64 {
+    let x = b.exprs[like].clone()
+    x.kind = kind.clone()
+    x.ty = ty.clone()
+    b.exprs.push(move x)
+    b.exprs.len() - 1
+}
+
+priv fn push_let(mut b: bloodclaat.thir.Body, init: u64, name: str, id: u64, ty: bloodclaat.thir.Ty) -> u64 {
+    let pat = bloodclaat.thir.Pat { kind: .Bind { name: name.clone(), id, by_ref: false, mutable: true, sub: [] }, ty: ty.clone(), loc: bloodclaat.thir.no_loc() }
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat, init, otherwise: bloodclaat.thir.NONE }, loc: bloodclaat.thir.no_loc() })
+    b.stmts.len() - 1
+}
+
+priv fn lends_back(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind is .Ref | .RefMut { return true }
+    for a in t.args { if lends_back(a) { return true } }
+    false
+}
+
+/// What `e` reaches through an address, the scopes inside it walked on their own. `unique` says
+/// that what `e` names is borrowed to be written.
+priv fn World.reaches(w: World, mut b: bloodclaat.thir.Body, e: u64, unique: bool, mut found: Vec<Reach>) {
+    if e >= b.exprs.len() { return }
+    let kind = b.exprs[e].kind.clone()
+    match kind {
+        .Wrap { of } => w.reaches(mut b, of, unique, mut found),
+        .Coerce { of, .. } | .Cast { of } => if b.exprs[e].ty.kind == .Ptr && value_ref(b.exprs[of].ty, w.loaned) && !address(b, of, w.loaned) {
+            b.exprs[e].kind = .Unknown { name: "a pointer to a loaned struct that is borrowed" }
+        } else {
+            w.reaches(mut b, of, unique, mut found)
+        },
+        .Field { of, .. } => w.reaches(mut b, of, unique, mut found),
+        .Index { of, at } => {
+            w.reaches(mut b, of, unique, mut found)
+            w.reaches(mut b, at, false, mut found)
+        }
+        .Borrow { unique: to_write, of } => w.reaches(mut b, of, to_write, mut found),
+        .RawBorrow { of } => {
+            if under_address(b, of, w.loaned) { b.exprs[e].kind = .Unknown { name: "the address of a field of a loaned struct" } }
+            else { w.reaches(mut b, of, false, mut found) }
+        }
+        // `&mut *unsafe { &mut *p }`: the two cancel, which Blood would take for a copy of the value.
+        .Deref { of } => if b.exprs[e].ty.kind == .Adt && w.loaned.contains(b.exprs[e].ty.name) && b.exprs[under(b, of)].kind is .Borrow { of: inner } {
+            b.exprs[e].kind = b.exprs[under(b, inner)].kind.clone()
+            w.reaches(mut b, e, unique, mut found)
+        } else if address(b, of, w.loaned) {
+            match pointer_path(b, of) {
+                .Some(path) => found.push(Reach { at: e, path, unique }),
+                .None => b.exprs[e].kind = .Unknown { name: "a loaned struct behind a computed pointer" },
+            }
+        } else {
+            w.reaches(mut b, of, unique, mut found)
+        },
+        // A block that only holds an expression, as `unsafe { .. }` does, is no scope of its own.
+        .Block { id } => if b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { w.reaches(mut b, b.blocks[id].tail, unique, mut found) } else { w.lease_block(mut b, id) },
+        .If { cond, yes, no } => {
+            if b.exprs[under(b, cond)].kind is .Is { value } { w.lease_scope(mut b, value) } else { w.lease_scope(mut b, cond) }
+            w.lease_scope(mut b, yes)
+            w.lease_scope(mut b, no)
+        }
+        .Match { on, arms } => {
+            w.lease_scope(mut b, on)
+            for a in arms {
+                w.lease_scope(mut b, b.arms[a].guard)
+                w.lease_scope(mut b, b.arms[a].body)
+            }
+        }
+        .Loop { body } => w.lease_scope(mut b, body),
+        .Call { args } => for a in args {
+            if value_ref(b.exprs[a].ty, w.loaned) && address(b, a, w.loaned) { b.exprs[a].kind = .Unknown { name: "a stored reference to a loaned struct passed on" } }
+            else { w.reaches(mut b, a, false, mut found) }
+        },
+        .Adt { fields, base } => {
+            for f in fields { w.reaches(mut b, f.value, false, mut found) }
+            w.reaches(mut b, base, false, mut found)
+        }
+        .Tuple { items } | .Array { items } => for i in items { w.reaches(mut b, i, false, mut found) },
+        .Binary { lhs, rhs } | .Logic { lhs, rhs } => {
+            w.reaches(mut b, lhs, false, mut found)
+            w.reaches(mut b, rhs, false, mut found)
+        }
+        // A field straight behind the pointer is written by `handle::write`.
+        .Assign { lhs, rhs } | .OpAssign { lhs, rhs } => {
+            w.reaches(mut b, lhs, written_through(b, lhs) is .None, mut found)
+            w.reaches(mut b, rhs, false, mut found)
+        }
+        .Unary { arg } => w.reaches(mut b, arg, false, mut found),
+        .Is { value } => w.reaches(mut b, value, false, mut found),
+        .Break { value } | .Return { value } => w.reaches(mut b, value, false, mut found),
+        .Closure { upvars } => for u in upvars { w.reaches(mut b, u, false, mut found) },
+        .Repeat { value } => w.reaches(mut b, value, false, mut found),
+        .Replace { place, with } => {
+            w.reaches(mut b, place, true, mut found)
+            w.reaches(mut b, with, false, mut found)
+        }
+        _ => {}
+    }
+}
+
+/// The statements of block `id` and its tail, each a scope. A `let` that keeps a borrow of a lent
+/// struct keeps its lease until the local, and what is borrowed through it, is used no more.
+priv fn World.lease_block(w: World, mut b: bloodclaat.thir.Body, id: u64) {
+    let all = b.blocks[id].stmts.clone()
+    let tail = b.blocks[id].tail
+    let out: Vec<u64> = []
+    // Which lease ends after which statement of `all`, and the local that keeps it.
+    let ends: Vec<(u64, u64, u64)> = []
+    for n in 0..all.len() {
+        let s = all[n]
+        match b.stmts[s].kind.clone() {
+            .Eval { expr } => w.lease_scope(mut b, expr),
+            .Let { pat, init, otherwise } => {
+                let keeps = pat.kind is .Bind { .. } && lends_back(pat.ty) && init != bloodclaat.thir.NONE
+                // Through `unsafe { .. }`, whose value is no statement of its own.
+                if keeps && address(b, under(b, init), w.loaned) { b.exprs[init].kind = .Unknown { name: "a reference to a loaned struct copied from where it is stored" } }
+                let found: Vec<Reach> = []
+                if keeps { w.reaches(mut b, under(b, init), false, mut found) }
+                let leased = w.leased(b, found)
+                if leased.len() > 0 && !(b.exprs[under(b, init)].kind is .Borrow { .. }) { b.exprs[init].kind = .Unknown { name: "a borrow of a loaned struct answered out of its statement" } }
+                if leased.len() == 0 || !(b.exprs[under(b, init)].kind is .Borrow { .. }) {
+                    w.lease_scope(mut b, init)
+                } else {
+                    let .Bind { id: local } = pat.kind else { continue }
+                    for k in 0..leased.len() {
+                        let (path, pointer) = leased[k].clone()
+                        let (stmt, guard) = w.lease(mut b, pointer)
+                        out.push(stmt)
+                        held_for(mut b, found, path, guard)
+                        ends.push((last_use(b, all, n, tail, local), guard, pointer))
+                    }
+                    // The local is another name for the place, which Blood would else copy.
+                    name_the_place(mut b, local, under(b, init))
+                    if otherwise == bloodclaat.thir.NONE {
+                        for (after, held, pointer) in ends {
+                            if after == n {
+                                let of = b.exprs[pointer].ty.args[0].clone()
+                                out.push(release(mut b, held, of, b.stmts[s].kind.clone()))
+                            }
+                        }
+                        continue
+                    }
+                }
+                if otherwise != bloodclaat.thir.NONE { w.lease_block(mut b, otherwise) }
+            }
+        }
+        out.push(s)
+        for (after, guard, pointer) in ends {
+            if after == n {
+                let kind = b.stmts[s].kind.clone()
+                let of = b.exprs[pointer].ty.args[0].clone()
+                out.push(release(mut b, guard, of, kind))
+            }
+        }
+    }
+    b.blocks[id].stmts = out
+    w.lease_scope(mut b, tail)
+}
+
+/// Writes the place that `init` borrows wherever local `local`, which held the borrow, is used.
+priv fn name_the_place(mut b: bloodclaat.thir.Body, local: u64, init: u64) {
+    let .Borrow { of } = b.exprs[init].kind else { return }
+    let place = under(b, of)
+    // An index would be worked out anew at each use, and another borrow can be put in the local.
+    let moved = b.exprs.any { x => x.kind is .Assign { lhs } && b.exprs[under(b, lhs)].kind is .Var { id } && id == local }
+    if moved || !only_fields(b, place) {
+        b.exprs[init].kind = .Unknown { name: "a borrow of a loaned struct kept that is not of a field" }
+        return
+    }
+    let through: Set<u64> = Set.new()
+    for e in 0..b.exprs.len() {
+        if !(b.exprs[e].kind is .Deref { of: at } && b.exprs[under(b, at)].kind is .Var { id } && id == local) { continue }
+        if b.exprs[e].kind is .Deref { of: at } { through.insert(under(b, at)) }
+        b.exprs[e].kind = b.exprs[place].kind.clone()
+    }
+    for e in 0..b.exprs.len() {
+        if b.exprs[e].kind is .Var { id } && id == local && !through.contains(e) { b.exprs[e].kind = b.exprs[init].kind.clone() }
+    }
+}
+
+priv fn only_fields(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[under(b, e)].kind {
+        .Field { of, .. } => only_fields(b, of),
+        .Deref { of } => only_fields(b, of),
+        .Borrow { of, .. } => only_fields(b, of),
+        .Call { path, .. } => path == "bc::held",
+        .Var { .. } => true,
+        _ => false,
+    }
+}
+
+/// The last statement of `all`, from `n` on, that uses local `local` or what is borrowed through it;
+/// `all.len()` where the tail does, and the lease then ends with the block.
+priv fn last_use(b: bloodclaat.thir.Body, all: Vec<u64>, n: u64, tail: u64, local: u64) -> u64 {
+    let kept: Set<u64> = Set.new()
+    kept.insert(local)
+    let last = n
+    for k in n + 1..all.len() {
+        let (expr, bound) = match b.stmts[all[k]].kind {
+            .Eval { expr } => (expr, bloodclaat.thir.NONE),
+            .Let { pat, init } => (init, if pat.kind is .Bind { id } && lends_back(pat.ty) { id } else { bloodclaat.thir.NONE }),
+        }
+        if names_any(b, expr, kept) {
+            last = k
+            if bound != bloodclaat.thir.NONE { kept.insert(bound) }
+        }
+    }
+    if tail != bloodclaat.thir.NONE && names_any(b, tail, kept) { all.len() } else { last }
+}
+
+/// Whether `e` names one of the locals of `ids`, by where its source lies.
+priv fn names_any(b: bloodclaat.thir.Body, e: u64, ids: Set<u64>) -> bool {
+    if e >= b.exprs.len() { return false }
+    let at = b.exprs[e].loc
+    b.exprs.any { x => x.kind is .Var { id } && ids.contains(id) && within(x.loc, at) }
+}
+
+/// `drop(guard)`, standing where statement `like` does.
+priv fn release(mut b: bloodclaat.thir.Body, guard: u64, of: bloodclaat.thir.Ty, like: bloodclaat.thir.StmtKind) -> u64 {
+    let e = match like {
+        .Eval { expr } => expr,
+        .Let { init } => init,
+    }
+    let ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::GuardMut", args: [of.clone()] }
+    let held = push_expr(mut b, e, .Var { id: guard }, ty)
+    b.exprs[held].loc.line = 0
+    b.exprs[held].loc.expanded = true
+    let gone = push_expr(mut b, held, .Call { path: "core::mem::drop", targs: [], fun: bloodclaat.thir.NONE, args: [held] }, bloodclaat.thir.Ty { kind: .Tuple })
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: gone }, loc: bloodclaat.thir.no_loc() })
+    b.stmts.len() - 1
+}
