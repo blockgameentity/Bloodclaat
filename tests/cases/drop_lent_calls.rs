@@ -14,6 +14,9 @@ fn table() {
     t.entry(1).or_default().push(Noisy(11));
     t.entry(2).or_insert_with(|| vec![Noisy(12)]).push(Noisy(13));
     println!("held {} {} {}", t.len(), t[&1].len(), t[&2].len());
+    // By key: a hash map ends its values in no order two runs share.
+    drop(t.remove(&1));
+    drop(t.remove(&2));
 }
 
 fn made(n: u32) -> Noisy {
