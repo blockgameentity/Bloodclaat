@@ -743,6 +743,14 @@ exit code, the report, and each Rust source it read with its hash.
 - Nothing is kept per crate. Names, reach and specialisation go across crates, so reusing one
   crate's output needs every fact it took from the others, and none of that is written down yet.
 
+Keeping a crate's output while still making those facts anew would not pay. Of 220 s over 242
+crates (12 threads), reading, reach, the effects estimate and opening the crates take about 145 s,
+and all of them go before the first body can be translated. A run that redoes only what a change
+touches, in seconds, has to read back what each crate gave: `Program.open`, `claims` and `edges`
+would each answer with one value per crate that can be merged, written and read again, and every
+read a crate makes of another's value would be noted. Nothing may then write to `Program` past
+those values, or a kept crate goes stale without anyone seeing it.
+
 ## The span pool (`sharded_slab`)
 
 Decided, not built yet. `sharded_slab` is **mapped, not translated**, as `arc_swap` is: it is a lock-free
