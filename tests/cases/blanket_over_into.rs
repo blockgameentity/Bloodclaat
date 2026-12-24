@@ -87,5 +87,6 @@ fn main() {
     let a = Arg { name: String::new(), id: 0 }.name("file").id("four");
     let b = Arg { name: String::new(), id: 0 }.name(None::<&str>).id(Some("ab"));
     let c = Arg { name: String::new(), id: 0 }.name(Answer::Value(Name::from("given"))).id(Some("abc"));
-    println!("{} {} {} {} {} {}", a.name, a.id, b.name, b.id, c.name, c.id);
+    let d = Arg { name: String::new(), id: 0 }.name(Name::from("own")).id("x");
+    println!("{} {} {} {} {} {} {} {}", a.name, a.id, b.name, b.id, c.name, c.id, d.name, d.id);
 }
