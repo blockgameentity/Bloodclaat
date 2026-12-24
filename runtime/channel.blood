@@ -306,6 +306,72 @@ pub fn channel_recv_timeout(r: view Receiver, d: Duration) -> Result<u64, RecvTi
     }
 }
 
+/// What one arm of a `select!` waits for: a message of channel `n`, and whether the arm only
+/// takes one, not the channel's end; or a time.
+pub enum Source { Receive(u64, bool), After(u64) }
+
+/// The arm of a `sleep` of `d` that begins now.
+pub fn select_after(d: Duration) -> Source needs { std.sys.Clock } {
+    let secs = if d.secs < 9_000_000_000 { d.secs } else { 9_000_000_000 }
+    .After(std.sys.Clock.now() + secs * 1_000_000_000 + d.nanos.to_u64())
+}
+
+/// The arm that wins of those whose bit `skip` does not have, and the slot of its message where one
+/// came; `sources.len()` when no arm is left. An arm whose channel ended without the message it asks
+/// for is left out. The arms are asked in order where `biased`, else from one that changes.
+pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64, Option<u64>) needs { bloodclaat.rt.Chans, std.sys.Clock } {
+    let off = skip
+    let count = sources.len()
+    loop {
+        // Joined before the look: what comes after the look finds the flag and sets it.
+        let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let joined: Vec<u64> = []
+        for i in 0..count {
+            if (off >> i) & 1u64 != 0u64 { continue }
+            if sources[i] is .Receive(n, _) {
+                bloodclaat.rt.Chans.wait(n)
+                joined.push(bloodclaat.rt.Chans.join(n, std.sync.Shared.share(flag)))
+            }
+        }
+        let now = std.sys.Clock.now()
+        let first = if biased || count == 0 { 0u64 } else { (now / 1000u64) % count }
+        let waited = off
+        let won: Option<(u64, Option<u64>)> = .None
+        let due: u64 = 1_000_000_000_000_000
+        let left = false
+        for k in 0..count {
+            let i = (first + k) % count
+            if (off >> i) & 1u64 != 0u64 { continue }
+            match sources[i] {
+                .After(at) => {
+                    if now >= at { won = .Some((i, .None)) } else {
+                        left = true
+                        if at - now < due { due = at - now }
+                    }
+                }
+                .Receive(n, only) => match channel_try_recv(Receiver { n }) {
+                    .Ok(at) => won = .Some((i, .Some(at))),
+                    .Err(why) => if why is .Empty { left = true } else if only { off |= 1u64 << i } else { won = .Some((i, .None)) },
+                },
+            }
+            if won is .Some(_) { break }
+        }
+        if won is .None && left { let _ = flag.with { f => f.wait_timeout(due) } }
+        let at: u64 = 0
+        for i in 0..count {
+            if (waited >> i) & 1u64 != 0u64 { continue }
+            if sources[i] is .Receive(n, _) {
+                bloodclaat.rt.Chans.leave(joined[at])
+                bloodclaat.rt.Chans.stop_waiting(n)
+                at += 1
+            }
+        }
+        end_flag(move flag)
+        if won is .Some(answer) { return answer }
+        if !left { return (count, .None) }
+    }
+}
+
 pub fn beam_try_recv(e: TryRecvError) -> BeamTryRecvError { if e == .Empty { .Empty } else { .Disconnected } }
 pub fn beam_recv_timeout(e: RecvTimeoutError) -> BeamRecvTimeoutError { if e == .Timeout { .Timeout } else { .Disconnected } }
 

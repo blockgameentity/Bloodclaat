@@ -814,6 +814,12 @@ written there, or of a call of an `async fn` with what the task may own, starts 
 a panic in a task ends the program, so there is no `JoinError`; a program's threads are limited by Blood's pool, where `tokio` holds any
 number of tasks; what still runs when `main` returns is ended with the process, not dropped; a `thread_local` is one for each task.
 
+`tokio::select!` of receives (`mpsc`, `oneshot`) and `sleep`s stays in its task: nothing is polled on the side and no future is made. The
+runtime looks at each source without waiting and sleeps until a send, a channel's end or a deadline wakes it (`emit/select.blood`,
+`rt.select_ready`), so only the arm that wins takes a message. Guards are read once, a pattern such as `Some(v)` that the channel's end
+does not match disables its arm, and the arms are asked in source order under `biased`, else from one that changes. Any other future in an
+arm, and a pattern that asks more of the message than to be one, is reported.
+
 ## Channels
 
 An end of an `mpsc` channel is a number, counted and ended where Rust clones and drops it (`runtime/channel.blood`). A message waits in a
