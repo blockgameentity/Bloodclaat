@@ -8,6 +8,17 @@ struct Link<T> {
     value: T,
 }
 
+// Nothing copies a type that an impl of a trait is written for, so this one still cannot be written.
+trait Named {
+    fn name(&self) -> u32;
+}
+
+impl<T> Named for Link<T> {
+    fn name(&self) -> u32 {
+        1
+    }
+}
+
 struct Collector {
     list: Link<u32>,
 }
