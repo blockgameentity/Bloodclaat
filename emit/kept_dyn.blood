@@ -1,0 +1,112 @@
+/// A `&mut dyn Trait` kept in a struct field is a handle to a cell that holds the trait's enum: the
+/// enum cannot hold itself, and every write through the field is then a write in the one cell. The
+/// value goes in as the struct is made and comes back where `holders` hands a held `&mut` back.
+namespace bloodclaat.emit
+
+/// Whether a field of type `t` is kept so: a `&mut dyn` of a trait of the program's own shape.
+pub fn kept_dyn(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind != .RefMut || t.args.len() != 1 || t.args[0].kind != .Dyn { return false }
+    let of: view bloodclaat.thir.Ty = t.args[0]
+    !is_any(of) && !is_error(of) && fmt_trait(of.name).is_none() && !is_boxed_fn(t)
+}
+
+/// Whether struct `i` has such a field.
+pub fn World.keeps_dyn(w: World, i: u64) -> bool {
+    w.krate.types[i].variants.any { v => v.fields.any { f => kept_dyn(f.ty) } }
+}
+
+priv fn kept_handle(dyn_ty: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Adt, name: "std::Handle", args: [dyn_ty.clone()] } }
+
+priv fn kept_node(mut b: bloodclaat.thir.Body, like: u64, kind: bloodclaat.thir.Kind, ty: bloodclaat.thir.Ty) -> u64 {
+    let x = b.exprs[like].clone()
+    x.kind = kind.clone()
+    x.ty = ty.clone()
+    b.exprs.push(move x)
+    b.exprs.len() - 1
+}
+
+/// Rewrites what `b` does with such fields: `*s.field` is the value in the cell, borrowed as a
+/// `RefCell` is, and `&mut place` given to the field puts the place's value in a cell.
+pub fn World.lower_kept_dyn(w: World, mut b: bloodclaat.thir.Body) {
+    if b.exprs.len() == 0 { return }
+    let root = b.exprs.len() - 1
+    for e in 0..root + 1 {
+        match b.exprs[e].kind.clone() {
+            .Deref { of } => {
+                let field = strip(b, of)
+                if !(b.exprs[field].kind is .Field { .. }) || !kept_dyn(b.exprs[field].ty) { continue }
+                let dyn_ty: bloodclaat.thir.Ty = b.exprs[field].ty.args[0].clone()
+                b.exprs[field].ty = kept_handle(dyn_ty)
+                let at = kept_node(mut b, e, .Borrow { unique: false, of: field }, bloodclaat.thir.Ty { kind: .Ref, args: [kept_handle(dyn_ty)] })
+                let guard = bloodclaat.thir.Ty { kind: .Adt, name: "std::GuardMut", args: [dyn_ty.clone()] }
+                let lock = kept_node(mut b, e, .Call { path: "bc::borrow_mut", targs: [], fun: bloodclaat.thir.NONE, args: [at] }, guard.clone())
+                let lent = kept_node(mut b, e, .Borrow { unique: true, of: lock }, bloodclaat.thir.Ty { kind: .RefMut, args: [guard.clone()] })
+                // The place itself, not a dereference of the guard's `&mut`: a `dyn` behind one is copied.
+                b.exprs[e].kind = .Call { path: "bc::held", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }
+            }
+            .Adt { path, fields, .. } => {
+                let i = w.type_def(path)
+                if i == bloodclaat.thir.NONE || !w.keeps_dyn(i) { continue }
+                for f in fields {
+                    if !kept_dyn(w.krate.types[i].variants[0].fields[f.field].ty) { continue }
+                    let given = strip(b, f.value)
+                    // What is not a `&mut` of a place coerced here has no owner to take it back.
+                    let .Coerce { of } = b.exprs[given].kind.clone() else { continue }
+                    if b.exprs[strip(b, of)].kind is .Borrow { .. } {
+                        let dyn_ty: bloodclaat.thir.Ty = w.krate.types[i].variants[0].fields[f.field].ty.args[0].clone()
+                        b.exprs[given].kind = .Call { path: "bc::keep_dyn", targs: [], fun: bloodclaat.thir.NONE, args: [of] }
+                        b.exprs[given].ty = kept_handle(dyn_ty)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // A body's last expression is the whole of it.
+    if b.exprs.len() > root + 1 {
+        let x = b.exprs[root].clone()
+        b.exprs.push(move x)
+    }
+}
+
+/// The variant of the trait's enum that holds a value of type `from`, where one can be taken out and
+/// put back.
+priv fn World.kept_variant(w: World, mut c: Cx, from: bloodclaat.thir.Ty, target: bloodclaat.thir.Ty) -> Option<str> {
+    if from.kind == .Dyn { return .None }
+    let i = if from.kind == .Adt { w.type_def(from.name) } else { bloodclaat.thir.NONE }
+    let own = i != bloodclaat.thir.NONE && w.implementers(target.name).contains(i)
+    let variant = if own { w.variant_of(target.name, i) } else { w.std_held(target.name, from) ?? w.generic_held(mut c, target.name, from) ?? "" }
+    if variant.len() == 0 || w.droppy(from, mut Set.new()) || own && w.site_type(i) { return .None }
+    // Blood keeps no view in a cell.
+    if own && w.views_field(i) { return .None }
+    if !own && variant.starts_with("Std_") { c.uses.insert("dyn ${target.name} $variant") }
+    .Some(variant)
+}
+
+/// `bc::keep_dyn(&mut place)`: a handle to a cell that now holds a copy of the place's value.
+pub fn World.keep_dyn(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, of: u64) -> Out {
+    let target: bloodclaat.thir.Ty = b.exprs[e].ty.args[0].clone()
+    let place = lent_place(b, of)
+    let .Some(variant) = w.kept_variant(mut c, b.exprs[place].ty.peel().to_owned(), target.clone()) else { return c.problem("a `&mut dyn` of a value that no cell can hold and give back") }
+    let value = w.expr(b, mut c, place, false)
+    let put = w.cell_op(mut c, target.clone(), "put")
+    let made = atom("$put(${w.dyn_type(mut c, target)}.$variant(${value.under(ATOM)}.clone()))")
+    Out { pre: value.pre.clone(), s: made.s.clone(), p: made.p }
+}
+
+/// The place behind the `&mut` given to such a field.
+pub fn lent_place(b: bloodclaat.thir.Body, of: u64) -> u64 {
+    match b.exprs[strip(b, of)].kind {
+        .Borrow { of: inner, .. } => place_of(b, inner),
+        _ => place_of(b, of),
+    }
+}
+
+/// The line that takes the value of `place` back out of the cell `slot` holds.
+pub fn World.unkeep_dyn(w: World, b: bloodclaat.thir.Body, mut c: Cx, place: u64, field_ty: bloodclaat.thir.Ty, slot: str, at: str) -> Option<str> {
+    let target: bloodclaat.thir.Ty = field_ty.args[0].clone()
+    let variant = w.kept_variant(mut c, b.exprs[place].ty.peel().to_owned(), target.clone()) ?? return .None
+    let release = w.cell_op(mut c, target, "release")
+    let back = c.fresh("back")
+    .Some("if move $release(move $slot) is .Some(.$variant($back)) { $at = $back }")
+}

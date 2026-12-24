@@ -79,7 +79,7 @@ pub fn World.strays(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> bool {
     let holds = match b.exprs[e].kind {
         .Adt { path, .. } => {
             let i = w.type_def(path)
-            i != bloodclaat.thir.NONE && w.holds_mut(i)
+            i != bloodclaat.thir.NONE && (w.holds_mut(i) || w.keeps_dyn(i))
         }
         .Call { path, .. } => w.fn_at.lookup(path) is .Some(n) && w.holders.contains(n),
         _ => false,
@@ -96,8 +96,8 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
     match b.exprs[at].kind {
         .Adt { path, fields, base, .. } => {
             let i = w.type_def(path)
-            if i == bloodclaat.thir.NONE || !w.holds_mut(i) || base != bloodclaat.thir.NONE { return .None }
-            for x in fields { if w.owned_field(i, x.field) { lent.push((field_name(w.krate.types[i].variants[0], x.field), x.value)) } }
+            if i == bloodclaat.thir.NONE || !(w.holds_mut(i) || w.keeps_dyn(i)) || base != bloodclaat.thir.NONE { return .None }
+            for x in fields { if w.owned_field(i, x.field) || kept_dyn(w.krate.types[i].variants[0].fields[x.field].ty) { lent.push((field_name(w.krate.types[i].variants[0], x.field), x.value)) } }
         }
         .Call { path, args, .. } => {
             let n = w.fn_at.lookup(path) ?? return .None
@@ -111,8 +111,11 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
     let own = c.declare(id, name, pat.ty)
     let back = ""
     for (field, value) in lent {
+        let kept = b.exprs[strip(b, value)].kind is .Call { path: "bc::keep_dyn", .. }
+        if !kept && b.exprs[strip(b, value)].ty.is_std("Handle") { return .Some(c.problem("a `&mut dyn` of a value that no cell can hold and give back").s) }
         if b.exprs[place_of(b, value)].ty.peel().kind is .Str | .Slice | .Dyn && b.exprs[place_of(b, value)].kind is .Borrow { .. } { return .Some(c.problem("a `&mut` of unsized data held in a struct").s) }
-        let .Some(of) = lender(b, value) else { return .Some(c.problem("a `&mut` from a call held in a struct").s) }
+        let found: Option<u64> = if kept { Option.Some(lent_place(b, keeper_arg(b, value))) } else { lender(b, value) }
+        let .Some(of) = found else { return .Some(c.problem("a `&mut` from a call held in a struct").s) }
         // A value made for the struct alone has no owner to hand it back to.
         if !is_place(b, of) && !(b.exprs[of].kind is .Deref { .. }) && b.exprs[of].ty.kind != .RefMut { continue }
         if !is_place(b, of) || w.changing_place(b, of) { return .Some(c.problem("a `&mut` of an element held in a struct").s) }
@@ -128,6 +131,11 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
         let place = w.expr(b, mut c, of, true)
         if place.pre.len() > 0 || place.s.contains("(") || place.s.contains("[") { return .Some(c.problem("a `&mut` of an element held in a struct").s) }
         let line = "${place.s} = move $own.$field"
+        if kept {
+            let target: bloodclaat.thir.Ty = b.exprs[strip(b, value)].ty.clone()
+            let slot = bloodclaat.thir.Ty { kind: .RefMut, args: [target.args[0].clone()] }
+            line = w.unkeep_dyn(b, mut c, of, slot, "$own.$field", place.s.clone()) ?? return .Some(c.problem("a `&mut dyn` of a value that no cell can hold and give back").s)
+        }
         if point is .Some((key, _)) {
             let before: str = c.restores.lookup(key) ?? ""
             c.restores.insert(key.clone(), "$before$line\n")
@@ -138,6 +146,14 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
     c.holding.insert(holder_key(b, at))
     let value = w.value(b, mut c, init, true)
     .Some("${value.pre}let $own = ${value.s}\n$back")
+}
+
+/// What `bc::keep_dyn` was given.
+priv fn keeper_arg(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    match b.exprs[strip(b, e)].kind {
+        .Call { args, .. } => args[0],
+        _ => e,
+    }
 }
 
 /// Whether the place `e` is found through an index, which may answer another element by the time

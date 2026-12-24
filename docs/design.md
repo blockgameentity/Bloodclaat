@@ -226,7 +226,13 @@ a `&mut` field may be made in two places only:
 
 The value goes back through `defer` as the block ends. Where the block uses the owner again, after
 its last use of the struct and with no `return` or `break` between, it goes back before that statement
-instead. A struct made anywhere else, moved, or held while its owner is used is a gap, as is pointing
+instead. A field `&mut dyn Trait` cannot hold the value: the trait's enum would hold itself. It holds an `rt.Handle`
+to a cell with the enum (`emit/kept_dyn.blood`): the value goes in as the struct is made, `*s.field`
+borrows the cell as a `RefCell` is borrowed, and the value comes back at the point above. So receivers
+can be nested in one another. A value with drop work or a view, a `&mut dyn` passed on into the field,
+and a struct made by a function are gaps.
+
+A struct made anywhere else, moved, or held while its owner is used is a gap, as is pointing
 the field at something else. A `&mut [T]` field is a view and hands nothing back. A field whose pointee is text or a trait object has
 no value to hold, a struct C reads holds addresses, and one whose pointee is a type parameter is mostly an
 adapter passed by value, which nothing could hand back: writing through those remains a gap.
