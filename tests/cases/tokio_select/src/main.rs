@@ -94,4 +94,27 @@ async fn main() {
     println!("{}", ticks > 0);
     let quick = tokio::spawn(async move { String::from("quick") });
     println!("{}", timeout(Duration::from_secs(30), quick).await.unwrap().unwrap());
+
+    // An interval: its first tick at once, then one a period, alone and as an arm.
+    let started = tokio::time::Instant::now();
+    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+    ticker.tick().await;
+    println!("{}", started.elapsed() < Duration::from_millis(15));
+    let (tx, mut rx) = mpsc::channel::<u32>(1);
+    let feeder = tokio::spawn(async move {
+        sleep(Duration::from_millis(110)).await;
+        tx.send(9).await.unwrap();
+    });
+    let mut ticked = 0;
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => ticked += 1,
+            Some(v) = rx.recv() => {
+                println!("got {v}");
+                break;
+            }
+        }
+    }
+    feeder.await.unwrap();
+    println!("{} {}", (3..=7).contains(&ticked), started.elapsed() >= Duration::from_millis(100));
 }
