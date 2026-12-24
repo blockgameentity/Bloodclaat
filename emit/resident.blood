@@ -275,6 +275,7 @@ pub fn World.lower_resident(w: World, mut b: bloodclaat.thir.Body) {
         as_address(mut b.params[i].ty, w.resident)
         w.address_pat(mut b.params[i].pat)
     }
+    w.write_handles(mut b)
     w.read_handles(mut b)
     for i in 0..b.arms.len() { w.address_pat(mut b.arms[i].pat) }
     for i in 0..b.stmts.len() {
@@ -288,11 +289,18 @@ pub fn World.lower_resident(w: World, mut b: bloodclaat.thir.Body) {
 
 /// `(*p).field` of a handle struct: a field of a copy of what the slot holds.
 priv fn World.read_handles(w: World, mut b: bloodclaat.thir.Body) {
+    // The fields on the way to one that is written stay the place they are.
+    let written: Set<u64> = Set.new()
+    for x in b.exprs {
+        let .Call { path, args, .. } = x.kind else { continue }
+        if !path.starts_with("handle::write") { continue }
+        if written_through(b, args[1]) is .Some((_, fields)) { for f in fields { let _ = written.insert(f) } }
+    }
     for e in 0..b.exprs.len() {
         let .Field { of, variant, index } = b.exprs[e].kind.clone() else { continue }
         let at = strip(b, of)
         let .Deref { of: pointer } = b.exprs[at].kind else { continue }
-        if !w.kept_at_address(b.exprs[pointer].ty) || w.laid_out(b.exprs[pointer].ty.args[0].name) { continue }
+        if !w.kept_at_address(b.exprs[pointer].ty) || w.laid_out(b.exprs[pointer].ty.args[0].name) || written.contains(e) { continue }
         b.exprs[at].kind = .Call { path: "handle::get", targs: [b.exprs[at].ty.clone()], fun: bloodclaat.thir.NONE, args: [pointer] }
     }
 }
@@ -411,7 +419,10 @@ priv fn field_under(b: bloodclaat.thir.Body, e: u64, name: str) -> Option<u64> {
 priv fn writes_field(b: bloodclaat.thir.Body, name: str) -> Option<(str, u64)> {
     for e in 0..b.exprs.len() {
         match b.exprs[e].kind {
-            .Assign { lhs, .. } | .OpAssign { lhs, .. } => if field_under(b, lhs, name) is .Some(_) { return .Some(("a field is written", e)) },
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => {
+                let plain = written_through(b, lhs) is .Some((pointer, _)) && b.exprs[pointer].ty.args.len() == 1 && atomic_of(b.exprs[lhs].ty).len() == 0
+                if !plain && field_under(b, lhs, name) is .Some(_) { return .Some(("a field is written other than straight through the pointer", e)) }
+            }
             .Borrow { unique, of } => if unique && field_under(b, of, name) is .Some(_) { return .Some(("a field is borrowed to be written", e)) },
             .RawBorrow { of } => if field_under(b, of, name) is .Some(_) { return .Some(("the address of a field is taken", e)) },
             .Coerce { of, .. } | .Cast { of } => if b.exprs[e].ty.kind == .Ptr && b.exprs[under(b, of)].kind is .Borrow { of: place, .. } && field_under(b, place, name) is .Some(_) { return .Some(("the address of a field is taken", e)) },
@@ -426,18 +437,23 @@ pub fn World.handle_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str
     let _ = c.rt(w, "Mem")
     c.need("${w.krate.name}.rt.Mem")
     c.need("std.Unsafe")
-    // Tells the cell of one struct from that of another, and from one whose value is gone.
-    let tag = 7521962890000000000u64 + w.type_def(of.name)
+    let tag = handle_tag(w.type_def(of.name))
     if path == "handle::new" {
         let v = w.value(b, mut c, arg, true)
         let put = w.cell_op(mut c, of, "put")
         return Out { pre: v.pre.clone(), s: "${c.rt(w, "handle_new")}($put(${v.s}).at, $tag)", p: ATOM }
     }
     let p = w.expr(b, mut c, arg, false)
-    let op = if path == "handle::get" { "copy" } else { "release" }
-    let slot = c.rt(w, if path == "handle::get" { "handle_at" } else { "handle_end" })
-    let call = "${w.cell_op(mut c, of, op)}(${c.rt(w, "Handle")} { at: $slot(${p.s}, $tag) })"
-    Out { pre: p.pre.clone(), s: if path == "handle::get" { call } else { "{\nlet _ = $call\n}" }, p: ATOM }
+    if path == "handle::get" {
+        let cell = c.fresh("cell")
+        let got = c.fresh("got")
+        let attempt = w.cell_op(mut c, of, "try_copy")
+        let slot = "${c.rt(w, "Handle")} { at: ${c.rt(w, "handle_at")}($cell, $tag) }"
+        let wait = c.rt(w, "pause")
+        return Out { pre: "${p.pre}let $cell = ${p.s}\nlet $got: ${w.ty(mut c, of)} = loop {\nif $attempt($slot) is .Some(found) { break found }\n$wait()\n}\n", s: got, p: ATOM }
+    }
+    let call = "${w.cell_op(mut c, of, "release")}(${c.rt(w, "Handle")} { at: ${c.rt(w, "handle_end")}(${p.s}, $tag) })"
+    Out { pre: p.pre.clone(), s: "{\nlet _ = $call\n}", p: ATOM }
 }
 
 priv fn pattern_by_value(p: bloodclaat.thir.Pat, name: str) -> bool {
@@ -453,3 +469,75 @@ priv fn pattern_by_value(p: bloodclaat.thir.Pat, name: str) -> bool {
     for i in 0..subs.len() { if pattern_by_value(subs[i], name) { return true } }
     false
 }
+
+/// The place `e` as fields of what a pointer or reference leads to: that pointer, and the
+/// field expressions, the outermost first.
+priv fn written_through(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, Vec<u64>)> {
+    let fields: Vec<u64> = []
+    let at = under(b, e)
+    while b.exprs[at].kind is .Field { of, .. } {
+        fields.push(at)
+        at = under(b, of)
+        if b.exprs[at].kind is .Deref { of: pointer } {
+            return if b.exprs[pointer].ty.kind is .Ref | .RefMut | .Ptr { .Some((pointer, fields)) } else { .None }
+        }
+    }
+    .None
+}
+
+/// `(*p).field = v` and `+= v` of a handle struct, as `handle::write`.
+priv fn World.write_handles(w: World, mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        let (op, lhs, rhs) = match b.exprs[e].kind.clone() {
+            .Assign { lhs, rhs } => ("", lhs, rhs),
+            .OpAssign { op, lhs, rhs } => (op.clone(), lhs, rhs),
+            _ => continue,
+        }
+        let .Some((pointer, fields)) = written_through(b, lhs) else { continue }
+        if !w.kept_at_address(b.exprs[pointer].ty) || w.laid_out(b.exprs[pointer].ty.args[0].name) { continue }
+        let held = b.exprs[pointer].ty.args[0].clone()
+        b.exprs[e].kind = .Call { path: "handle::write$op", targs: [held], fun: bloodclaat.thir.NONE, args: [pointer, lhs, rhs] }
+    }
+}
+
+/// `handle::write`: the value is taken out of its slot, the field changed and the value put
+/// back, so that no other write of it is lost and no reader sees it in between.
+pub fn World.handle_write(w: World, b: bloodclaat.thir.Body, mut c: Cx, op: str, of: bloodclaat.thir.Ty, args: Vec<u64>) -> Out {
+    let _ = c.rt(w, "Mem")
+    c.need("std.Unsafe")
+    let .Some((_, fields)) = written_through(b, args[1]) else { return c.problem("write through a handle") }
+    let path = ""
+    for k in 0..fields.len() {
+        let .Field { of, index, .. } = b.exprs[fields[fields.len() - 1 - k]].kind else { return c.problem("write through a handle") }
+        let on: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
+        if on.kind == .Tuple {
+            path.push(".$index")
+            continue
+        }
+        let i = if on.kind == .Adt { w.type_def(on.name) } else { bloodclaat.thir.NONE }
+        if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || index >= w.krate.types[i].variants[0].fields.len() || w.numbered_field(i, index) || w.cut_field(i, index) || w.omitted(i, index) { return c.problem("write of a field of ${on.name} through a handle") }
+        path.push(".${field_name(w.krate.types[i].variants[0], index)}")
+    }
+    let plain: view str = if op.ends_with("Assign") { op[..op.len() - 6] } else { "" }
+    let (sign, known) = if op.len() == 0 { ("", 1u64) } else { op_text(plain) }
+    if known == 0 || op.len() > 0 && !(b.exprs[args[1]].ty.kind == .Prim && (b.exprs[args[1]].ty.is_int() || b.exprs[args[1]].ty.is_float())) { return c.problem("operator $op through a handle") }
+    if op.len() > 0 && b.exprs[args[1]].ty.is_int() && plain is "Add" | "Sub" | "Mul" | "Shl" | "Shr" { c.wraps = true }
+    // Worked out before the value is taken: it may read the value itself.
+    let v = if plain is "Shl" | "Shr" { w.shift_count(b, mut c, b.exprs[args[1]].ty.clone(), args[2]) } else { w.value(b, mut c, args[2], true) }
+    let p = w.expr(b, mut c, args[0], false)
+    let given = c.fresh("given")
+    let slot = c.fresh("slot")
+    let held = c.fresh("held")
+    let tag = handle_tag(w.type_def(of.name))
+    let attempt = w.cell_op(mut c, of, "try_lock")
+    let back = w.cell_op(mut c, of, "back")
+    let shift = plain is "Shl" | "Shr"
+    let annotated = if shift { "" } else { ": ${w.ty(mut c, b.exprs[args[1]].ty)}" }
+    let wait = c.rt(w, "pause")
+    let lease = "${c.rt(w, "Lease")}<${w.ty(mut c, of)}>"
+    let pre = "${v.pre}let $given$annotated = ${v.s}\n${p.pre}let $slot = ${c.rt(w, "Handle")} { at: ${c.rt(w, "handle_at")}(${p.s}, $tag) }\nlet $held: $lease = loop {\nif $attempt($slot) is .Some(got) { break got }\n$wait()\n}\n$held.value$path $sign= $given\n$back(move $held)\n"
+    Out { pre, s: "()", p: ATOM }
+}
+
+/// Tells the cell of one struct from that of another, and from one whose value is gone.
+priv fn handle_tag(i: u64) -> u64 { 7521962890000000000u64 + i }
