@@ -756,6 +756,10 @@ caller of a marked method is copied for its types; where no implementation is ma
 too many translates the same. A method the estimate missed stays a gap, never a wrong answer, and
 `translate` names those, so that the table of paths can be mended.
 
+A function that ends as a stub still calls what it calls: the copies its body needs are asked for from the dump
+(`World.asked_by`), since little or nothing of it was written, so that what they cannot say is a gap and not
+counted as never used.
+
 The methods of an `impl` for a tuple, an array or a slice are functions of their own (no type of Blood has their
 name), and one that calls a trait method needing effects on an element type is copied per type like any other
 function. The call is
