@@ -120,6 +120,7 @@ pub fn World.call_ptr(w: World, b: bloodclaat.thir.Body, mut c: Cx, home: str, n
     if first.kind != .Ptr && !first.is_std("NonNull") { return c.problem("call to $home::$name on ${first.name}") }
     let of: view bloodclaat.thir.Ty = first.args[0]
     if w.unsized(of) { return c.problem("call to $home::$name on an unsized pointer") }
+    if args.len() == 3 && w.list_copy(b, mut c, name, of, args) is .Some(o) { return o }
     let p = w.expr(b, mut c, args[0], false)
     let r = p.under(ATOM)
     if w.access(b, mut c, name, of, r, args) is .Some(o) { return o }
@@ -629,4 +630,64 @@ pub fn World.call_mem_of(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str
 priv fn World.behind(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
     let place = place_of(b, e)
     if b.exprs[place].kind is .Deref { of } && b.exprs[of].ty.kind == .Ptr { .Some(of) } else { .None }
+}
+
+/// `copy_nonoverlapping` and its method forms with `list.as_ptr()` or `as_mut_ptr()`, perhaps
+/// `.add(n)`, on a side: the elements are read or written in the list itself, one by one, so that
+/// no address of it has to outlive anything.
+priv fn World.list_copy(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, of: view bloodclaat.thir.Ty, args: Vec<u64>) -> Option<Out> {
+    if !(name is "copy_nonoverlapping" | "copy_to_nonoverlapping" | "copy_from_nonoverlapping") { return .None }
+    if !(of.kind == .Prim && (of.is_int() || of.is_float())) || of.name is "u128" | "i128" | "f16" | "f128" { return .None }
+    let (size, _) = w.layout(of) ?? return .None
+    let into = if name.starts_with("copy_from") { 0 } else { 1 }
+    let ends = [args[1 - into], args[into]]
+    let sides = [list_side(b, ends[0], of), list_side(b, ends[1], of)]
+    if sides[0] is .None && sides[1] is .None { return .None }
+    let pre = ""
+    // Each side: the list or the pointer, and the element the copy begins at.
+    let names: Vec<str> = []
+    let starts: Vec<str> = []
+    for k in 0..2 {
+        match sides[k] {
+            .Some((list, offset)) => {
+                let at = w.expr(b, mut c, place_of(b, list), false)
+                pre = "$pre${at.pre}"
+                names.push(at.under(ATOM))
+                if offset == bloodclaat.thir.NONE { starts.push("") } else {
+                    let n = w.value(b, mut c, offset, true)
+                    let first = c.fresh("first")
+                    pre = "$pre${n.pre}let $first = ${n.s}\n"
+                    starts.push("$first + ")
+                }
+            }
+            .None => {
+                let p = w.value(b, mut c, ends[k], true)
+                let held = c.fresh("pointer")
+                pre = "$pre${p.pre}let $held = ${p.s}\n"
+                names.push(held)
+                starts.push("")
+            }
+        }
+    }
+    let n = w.value(b, mut c, args[2], true)
+    let i = c.fresh("i")
+    let got = if sides[0] is .None { "${c.rt(w, "read")}<${w.ty(mut c, of.to_owned())}>(${names[0]}.add($i, $size))" } else { "${names[0]}[${starts[0]}$i]" }
+    let put = if sides[1] is .None { "${c.rt(w, "write")}<${w.ty(mut c, of.to_owned())}>(${names[1]}.add($i, $size), $got)" } else { "${names[1]}[${starts[1]}$i] = $got" }
+    .Some(Out { pre: "$pre${n.pre}for $i in 0..${n.under(ATOM)} {\n$put\n}\n", s: "()", p: ATOM })
+}
+
+/// The list whose elements' address `e` is, and how many elements on from its first it is (or
+/// `NONE`), where the list's elements are `of`.
+priv fn list_side(b: bloodclaat.thir.Body, e: u64, of: view bloodclaat.thir.Ty) -> Option<(u64, u64)> {
+    let at = strip(b, e)
+    let .Call { path, args, .. } = b.exprs[at].kind else { return .None }
+    let home = method_home(short(path))
+    if args.len() == 2 && last_name(short(path)) == "add" && home is "core::ptr::const_ptr" | "core::ptr::mut_ptr" {
+        let (list, offset) = list_side(b, args[0], of) ?? return .None
+        return if offset == bloodclaat.thir.NONE { .Some((list, args[1])) } else { .None }
+    }
+    if args.len() != 1 || !takes_address(home, last_name(short(path))) { return .None }
+    let on: view bloodclaat.thir.Ty = b.exprs[place_of(b, args[0])].ty.peel()
+    if !(on.kind is .Slice | .Array || on.is_std("Vec")) || on.args.len() == 0 || on.args[0].name != of.name { return .None }
+    .Some((args[0], bloodclaat.thir.NONE))
 }
