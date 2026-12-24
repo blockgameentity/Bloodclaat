@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# The translator's work grows with its input and does not jump. Instructions are counted, not
-# seconds, so that the load of the machine does not matter.
+# The translator's work grows with its input and does not jump.
 #
 #     tests/work                     # BLOODCLAAT, if set, is the translator to test
 #
 # A crate of N modules, whose root imports from each and calls into each, is translated at two
-# sizes. Four times the modules may take at most seven times the work, over what a crate of none
-# takes: a pass that walks everything once for each item takes sixteen times. And the larger one
-# may take at most twice the instructions recorded here.
+# sizes. Four times the modules may take at most so many times the work, over what a crate of none
+# takes: a pass that walks everything once for each item takes sixteen times or more.
+#
+# Where perf can count instructions they are what is compared, which the load of the machine does
+# not touch: at most seven times, and the larger may take at most twice what is recorded here.
+# Elsewhere it is CPU time, the least of three runs, which the load does touch: at most ten times.
 set -euo pipefail
 RECORDED=4081          # million instructions for the larger size; 0 records nothing
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -15,9 +17,8 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 perf=(perf)
 command -v perf >/dev/null || perf=(nix shell nixpkgs#perf -c perf)
-if ! "${perf[@]}" stat -x, -e instructions:u -o "$tmp/probe" true 2>/dev/null || ! grep -q '^[0-9].*instructions' "$tmp/probe"; then
-  echo "work: skipped, no perf that counts instructions here"; exit 0
-fi
+counted=1
+"${perf[@]}" stat -x, -e instructions:u -o "$tmp/probe" true >/dev/null 2>&1 && grep -q '^[0-9].*instructions' "$tmp/probe" || counted=
 . "$here/tools/dumps.sh"; translator "$tmp/bloodclaat"
 
 # program N: the source of a crate of N modules.
@@ -49,21 +50,39 @@ EOF
   echo 'pub fn nothing() {}'
 }
 
-# count N: million instructions of a translation of the crate of N modules, on one thread.
+# translate N: one run over the crate of N modules, on one thread, under the command given.
+translate() {
+  local d=$tmp/$1 rc=0; shift
+  BLOOD_THREADS=1 "$@" "$tmp/bloodclaat" "$d/list" "$here/runtime/rt.blood" "$d/out" --fresh --force >"$d/report" 2>"$d/err" || rc=$?
+  [ $rc = 0 ] || [ $rc = 3 ] || { cat "$d/err" >&2; echo "FAIL work: the translator failed ($rc)" >&2; return 1; }
+}
+
+# count N: the work of translating the crate of N modules: million instructions, or else
+# milliseconds of CPU time.
 count() {
-  local d=$tmp/$1 rc=0
+  local d=$tmp/$1 i best= ms
   mkdir -p "$d"; program "$1" > "$d/work.rs"
   local flags=(--edition 2024 --crate-name work --crate-type rlib --cap-lints allow)
   rustc "${flags[@]}" -C debug-assertions=off -Zunpretty=thir-flat "$d/work.rs" -o "$d/dump.thir" 2>"$d/log" || { cat "$d/log" >&2; exit 1; }
   rustdoc "${flags[@]}" -Zunstable-options --output-format json --document-private-items --document-hidden-items -o "$d" "$d/work.rs" 2>"$d/log" || { cat "$d/log" >&2; exit 1; }
   printf 'work\twork\t%s\t%s\t%s\t\t2024\n' "$d/dump.thir" "$d/work.json" "$d" > "$d/list"
-  BLOOD_THREADS=1 "${perf[@]}" stat -x, -e instructions:u -o "$d/count" "$tmp/bloodclaat" "$d/list" "$here/runtime/rt.blood" "$d/out" >"$d/report" 2>"$d/err" || rc=$?
-  [ $rc = 0 ] || [ $rc = 3 ] || { cat "$d/err" >&2; echo "FAIL work: the translator failed ($rc)" >&2; exit 1; }
-  awk -F, '/instructions/ { printf "%d\n", $1 / 1000000 }' "$d/count"
+  if [ -n "$counted" ]; then
+    translate "$1" "${perf[@]}" stat -x, -e instructions:u -o "$d/count"
+    awk -F, '/instructions/ { printf "%d\n", $1 / 1000000 }' "$d/count"
+    return
+  fi
+  local TIMEFORMAT='%3U %3S'
+  for i in 1 2 3; do
+    { time translate "$1"; } 2>"$d/time"
+    ms=$(awk 'END { printf "%d\n", ($1 + $2) * 1000 }' "$d/time")
+    [ -n "$best" ] && [ "$best" -le "$ms" ] || best=$ms
+  done
+  echo "$best"
 }
 
 none=$(count 0); small=$(count 40); large=$(count 160)
 ratio=$(( (large - none) * 10 / (small - none) ))
-echo "work: $none, $small and $large million instructions for 0, 40 and 160 modules: $((ratio / 10)).$((ratio % 10)) times for 4 times the modules"
-[ $ratio -le 70 ] || { echo "FAIL work: a pass does more than its share of the larger crate"; exit 1; }
+if [ -n "$counted" ]; then what="million instructions" most=70; else what="ms of CPU time" most=100 RECORDED=0; fi
+echo "work: $none, $small and $large $what for 0, 40 and 160 modules: $((ratio / 10)).$((ratio % 10)) times for 4 times the modules"
+[ $ratio -le $most ] || { echo "FAIL work: a pass does more than its share of the larger crate"; exit 1; }
 [ $RECORDED = 0 ] || [ $large -le $((RECORDED * 2)) ] || { echo "FAIL work: $large million instructions, more than twice the $RECORDED recorded here"; exit 1; }
