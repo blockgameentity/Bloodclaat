@@ -416,3 +416,15 @@ uint64_t bc_address(const uint8_t *xs, size_t len) {
 
 /* Where the compiler must have its memory accesses in order. */
 void bc_volatile_point(void) { __asm__ __volatile__("" ::: "memory"); }
+
+/* The environment as NUL-ended entries, as far as `room` goes; answers the room all of it takes. */
+extern char **environ;
+uint64_t bc_environment(uint8_t *out, size_t room) {
+    size_t need = 0;
+    for (char **e = environ; e && *e; e++) {
+        size_t len = strlen(*e) + 1;
+        if (need + len <= room) memcpy(out + need, *e, len);
+        need += len;
+    }
+    return need;
+}
