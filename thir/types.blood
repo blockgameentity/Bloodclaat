@@ -438,7 +438,7 @@ pub fn fold_consts(mut t: Ty) {
     let values: Vec<str> = []
     let rest: Vec<Ty> = []
     for a in t.args {
-        if a.kind != .Const { rest.push(a.clone()) } else if is_literal(a.name) { values.push(in_digits(a.name)) } else { return }
+        if a.kind != .Const { rest.push(a.clone()) } else if a.name is "true" | "false" { values.push(a.name.clone()) } else if const_number(a.name, "", Map.new()) is .Some(n) { values.push("$n") } else { return }
     }
     if values.len() == 0 { return }
     t.name = "${t.name}#${std.text.join(values, ",")}"
@@ -447,20 +447,97 @@ pub fn fold_consts(mut t: Ty) {
 
 pub fn is_literal(value: str) -> bool { value.len() > 0 && (value is "true" | "false" || value.byte(0) >= '0' && value.byte(0) <= '9') }
 
-/// A literal as one name has it: a type is written as the source writes it, with `_`, a suffix or
-/// another base, and a body has the number computed.
-priv fn in_digits(value: str) -> str {
-    if value is "true" | "false" { return value.clone() }
-    let base = if value.starts_with("0x") { 16u64 } else if value.starts_with("0o") { 8 } else if value.starts_with("0b") { 2 } else { 10 }
-    let out = 0u64
-    for at in (if base == 10 { 0u64 } else { 2 })..value.len() {
-        let b = value.byte(at).to_u64()
-        if b == 95 { continue }
-        let digit = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 { b - 55 } else { break }
-        if digit >= base { break }
-        out = out * base + digit
+/// What a const argument comes to: a literal with `_`, a suffix or another base, or integer
+/// arithmetic on such and on `numbers`, the constants of `module`. A type is written as the source
+/// writes it and a body has the number computed, and both make one name. `.None` for anything else,
+/// and for arithmetic that leaves `u64`.
+pub fn const_number(value: str, module: str, numbers: Map<str, str>) -> Option<u64> {
+    let at = 0u64
+    let out = arithmetic(value, mut at, 0, module, numbers)?
+    skip_spaces(value, mut at)
+    if at < value.len() { return .None }
+    .Some(out)
+}
+
+/// The operators of level `level`, the loosest first, as Rust binds them.
+priv fn operator(s: str, at: u64, level: u64) -> str {
+    let one = if at < s.len() { s[at..at + 1].clone() } else { "" }
+    let two = if at + 2 <= s.len() { s[at..at + 2].clone() } else { "" }
+    match level {
+        0 => if one == "|" { one } else { "" },
+        1 => if one == "^" { one } else { "" },
+        2 => if one == "&" { one } else { "" },
+        3 => if two is "<<" | ">>" { two } else { "" },
+        4 => if one is "+" | "-" { one } else { "" },
+        _ => if one is "*" | "/" | "%" { one } else { "" },
     }
-    "$out"
+}
+
+priv fn arithmetic(s: str, mut at: u64, level: u64, module: str, numbers: Map<str, str>) -> Option<u64> {
+    if level > 5 { return operand(s, mut at, module, numbers) }
+    let left = arithmetic(s, mut at, level + 1, module, numbers)?
+    loop {
+        skip_spaces(s, mut at)
+        let op = operator(s, at, level)
+        if op.len() == 0 { return .Some(left) }
+        at += op.len()
+        let right = arithmetic(s, mut at, level + 1, module, numbers)?
+        left = applied(op, left, right)?
+    }
+    .Some(left)
+}
+
+priv fn applied(op: str, a: u64, b: u64) -> Option<u64> {
+    let max = 18446744073709551615u64
+    match op {
+        "|" => .Some(a | b),
+        "^" => .Some(a ^ b),
+        "&" => .Some(a & b),
+        "<<" => if b < 64 && (b == 0 || (a >> (64 - b)) == 0) { .Some(a << b) } else { .None },
+        ">>" => if b < 64 { .Some(a >> b) } else { .None },
+        "+" => if a <= max - b { .Some(a + b) } else { .None },
+        "-" => if a >= b { .Some(a - b) } else { .None },
+        "*" => if b == 0 || a <= max / b { .Some(a * b) } else { .None },
+        "/" => if b != 0 { .Some(a / b) } else { .None },
+        _ => if b != 0 { .Some(a % b) } else { .None },
+    }
+}
+
+/// A literal, or arithmetic in parentheses or in the braces a const argument takes.
+priv fn operand(s: str, mut at: u64, module: str, numbers: Map<str, str>) -> Option<u64> {
+    skip_spaces(s, mut at)
+    if at >= s.len() { return .None }
+    if s.byte(at) == 40 || s.byte(at) == 123 {
+        at += 1
+        let inner = arithmetic(s, mut at, 0, module, numbers)?
+        skip_spaces(s, mut at)
+        if at >= s.len() || !(s.byte(at) == 41 || s.byte(at) == 125) { return .None }
+        at += 1
+        return .Some(inner)
+    }
+    if s.byte(at) < 48 || s.byte(at) > 57 {
+        let start = at
+        while at < s.len() && word_byte(s.byte(at)) { at += 1 }
+        if at == start { return .None }
+        let word = s[start..at].clone()
+        let named = numbers.lookup("$module::$word") ?? return .None
+        let n: Option<u64> = try std.num.parse_u64(named)
+        return .Some(n ?? return .None)
+    }
+    let rest = s[at..].clone()
+    let base = if rest.starts_with("0x") { 16u64 } else if rest.starts_with("0o") { 8 } else if rest.starts_with("0b") { 2 } else { 10 }
+    if base != 10 { at += 2 }
+    let out = 0u64
+    while at < s.len() {
+        let b = s.byte(at).to_u64()
+        let digit = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 { b - 55 } else if b == 95 { at += 1; continue } else { break }
+        if digit >= base { break }
+        out = applied("+", applied("*", out, base)?, digit)?
+        at += 1
+    }
+    // A suffix says the type, which the parameter has already.
+    while at < s.len() && (s.byte(at) == 117 || s.byte(at) == 105 || (s.byte(at) >= 48 && s.byte(at) <= 57) || s[at..].starts_with("size")) { at += if s[at..].starts_with("size") { 4 } else { 1 } }
+    .Some(out)
 }
 
 /// What `Box<t>` is in Blood: the value itself, and a `Vec` when its length is only known at run time.
