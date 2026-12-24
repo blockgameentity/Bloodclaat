@@ -758,6 +758,17 @@ priv fn World.owns_args(w: World, path: str, targs: Vec<bloodclaat.thir.Ty>) -> 
     false
 }
 
+/// What the closure `e` captures, where it has no branch that could leave some of it where it was.
+priv fn World.moved_straight(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<Vec<u64>> {
+    let .Closure { upvars, .. } = b.exprs[place_of(b, e)].kind.clone() else { return .None }
+    let path = closure_at(b, place_of(b, e))
+    if path.len() == 0 { return .None }
+    for x in w.body(path).exprs {
+        if x.kind is .If { .. } || x.kind is .Match { .. } || x.kind is .Return { .. } { return .None }
+    }
+    .Some(upvars)
+}
+
 priv fn World.walk_call(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, name: str, args: Vec<u64>) {
     if name is "core::mem::drop" | "core::mem::forget" && w.needs_drop(b.exprs[args[0]].ty) {
         w.walk(mut b, mut p, args[0], true)
@@ -782,6 +793,11 @@ priv fn World.walk_call(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u
             }
             for u in moved { w.walk(mut b, mut p, u, true) }
         }
+        return
+    }
+    // The closure a thread-local is given runs once, where it stands: what it moves is gone to it.
+    if last_name(name) is "with" | "try_with" && args.len() == 2 && b.exprs[args[0]].ty.peel().is_std("LocalKey") && w.moved_straight(b, args[1]) is .Some(upvars) {
+        for u in upvars { w.walk(mut b, mut p, u, true) }
         return
     }
     // `lines` reads through the buffer where it is, which ends with the scope it was in.
@@ -814,6 +830,8 @@ priv fn World.walk_call(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u
 priv fn World.passes_side(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<u64>) -> bool {
     if args.len() == 0 { return false }
     let ty: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+    // `flatten` moves the inner `Option` out of the outer one.
+    if name == "core::option::flatten" { return true }
     if !ty.is_std("Result") || ty.args.len() != 2 { return false }
     if name is "core::result::ok" | "core::result::map_err" | "core::result::or_else" | "core::result::unwrap_or_else" { return !w.needs_drop(ty.args[1]) }
     name is "core::result::err" | "core::result::map" | "core::result::and_then" && !w.needs_drop(ty.args[0])
@@ -844,6 +862,8 @@ priv fn World.handed_on(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<
     if name.starts_with("std::collections::hash::map::") && last_name(name) is "insert" | "remove" | "get" | "get_mut" | "contains_key" | "len" | "is_empty" | "values" | "iter" | "keys" { return true }
     if name.starts_with("core::mem::") || name.starts_with("alloc::boxed::") || name.starts_with("alloc::intrinsics::") || name.starts_with("core::clone::") || name.starts_with("core::convert::") || name.starts_with("core::ops::try_trait::") || name.starts_with("core::ops::deref::") { return true }
     if name is "core::slice::iter" | "core::slice::iter_mut" | "core::option::unwrap" | "core::option::expect" | "core::option::take" | "core::option::replace" | "core::option::is_some" | "core::option::is_none" | "core::option::as_ref" | "core::option::as_mut" | "core::result::unwrap" | "core::result::expect" { return true }
+    // A count given up for a raw pointer is never taken back here.
+    if last_name(name) == "into_raw" && (name.starts_with("alloc::sync::") || name.starts_with("alloc::rc::") || name.starts_with("alloc::rcs::")) { return true }
     // The number goes on owning the descriptor.
     if name.starts_with("std::os::fd::") && last_name(name) == "into_raw_fd" { return true }
     if w.only_moves(b, name, args) { return true }
@@ -862,6 +882,8 @@ priv fn World.handed_on(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<
 priv fn World.only_moves(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<u64>) -> bool {
     let _ = w
     if name is "alloc::collections::vec_deque::push_back" | "alloc::collections::vec_deque::push_front" | "alloc::collections::vec_deque::pop_front" | "alloc::collections::vec_deque::pop_back" { return true }
+    // A cell holds what it is made of.
+    if name == "core::cell::new" { return true }
     // A list's iterator moves an item out; what it still holds is seen to where the `for` is.
     if name == "core::iter::traits::iterator::Iterator::next" && args.len() == 1 && b.exprs[args[0]].ty.peel().is_std("IntoIter") { return true }
     // A list takes every item of another; an iterator of the program's may hold more than it yields.
@@ -902,6 +924,17 @@ priv fn World.walk_assign(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e:
     let ty = b.exprs[lhs].ty.clone()
     if !w.needs_drop(ty) || p.gap.is_some() { return }
     let target = strip(b, lhs)
+    // A `static mut` that is replaced gives up its old value once the new one is in.
+    if w.replaced_static(b, target) is .Some(_) {
+        let (let_at, old) = binding(mut b, mut p, "old", ty, lhs)
+        let copy = b.exprs[e].clone()
+        b.exprs.push(move copy)
+        let stored = statement(mut b, b.exprs.len() - 1)
+        let of = push(mut b, .Var { id: old }, ty, e)
+        let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), e)
+        into_block(mut b, e, [let_at, stored, statement(mut b, gone)], bloodclaat.thir.NONE)
+        return
+    }
     if b.exprs[target].kind is .Deref { of } && b.exprs[of].ty.kind == .Ptr { return p.give_up(e, "writing a value with drop work through a raw pointer") }
     let local: u64 = bloodclaat.thir.NONE
     let id: u64 = 0
@@ -1030,6 +1063,8 @@ priv fn World.walk_match(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on:
     if is_try(b, on) { return w.walk_try(mut b, mut p, on, arms) }
     let scrutinee = strip(b, on)
     let place = lasting(b, on)
+    // A field that is all there is to end moves out whole, as to a name of its own.
+    if place && b.exprs[scrutinee].kind is .Field { .. } && (arms.any { i => w.takes_drop(b.arms[i].pat) }) && w.only_part(b, p, scrutinee) is .Some(_) { place = false }
     let guarded = !b.exprs[on].ty.is_std("Option") && (arms.any { i => b.arms[i].guard != bloodclaat.thir.NONE && w.takes_drop(b.arms[i].pat) })
     // A `for` over a list by value binds each item, which ends with its turn of the loop.
     let taken: Option<u64> = if for_loop { w.items_taken(b, on) } else { .None }
