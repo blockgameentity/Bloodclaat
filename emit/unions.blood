@@ -1,6 +1,7 @@
-/// Unions whose fields are integers, floats and thin pointers: the fields share their low bytes, so
-/// one is a struct of the widest of them as an unsigned integer, `bits`. A field is read out of the
-/// bits and written into them. A union of anything else is not translated.
+/// Unions. Those whose fields are integers, floats and thin pointers share their low bytes, so
+/// one is a struct of the widest of them as an unsigned integer, `bits`: a field is read out of the
+/// bits and written into them. One with C structs or arrays is its words (`overlays.blood`). Any
+/// other is an enum of its fields, unless the program reads a field it never writes.
 namespace bloodclaat.emit
 
 /// The bits a member of type `t` takes, or 0 for one that no integer holds.
@@ -35,17 +36,30 @@ pub fn Program.find_unions(mut p: Program) {
                 p.krate.types[i].variants[0].fields[0].ty = bloodclaat.thir.Ty { kind: .Array, name: "$words", args: [bloodclaat.thir.Ty.prim("u64")] }
                 continue
             }
-            let _ = p.krate.type_at.remove(p.krate.types[i].path)
+            if p.krate.types[i].generics.len() > 0 {
+                let _ = p.krate.type_at.remove(p.krate.types[i].path)
+                continue
+            }
+            p.krate.types[i].is_enum = true
+            let variants: Vec<bloodclaat.krate.Variant> = []
+            for m in p.krate.types[i].members {
+                let held = bloodclaat.krate.Field { name: "0", ty: m.ty.clone(), docs: "", public: m.public, lasting: m.lasting }
+                let bare = holds_nothing_at_all(m.ty)
+                variants.push(bloodclaat.krate.Variant { name: variant_of_member(m.name), docs: m.docs.clone(), shape: if bare { .Unit } else { .Tuple }, fields: if bare { [] } else { [held] }, discriminant: "" })
+            }
+            p.krate.types[i].variants = variants
             continue
         }
         p.krate.types[i].variants[0].fields[0].ty = bloodclaat.thir.Ty.prim("u$widest")
     }
 }
 
+priv fn holds_nothing_at_all(t: bloodclaat.thir.Ty) -> bool { t.kind == .Tuple && t.args.len() == 0 }
+
 /// Whether type `i` is a union, and one that was forgotten.
 pub fn World.is_union(w: World, i: u64) -> bool { w.krate.types[i].members.len() > 0 }
 
-pub fn World.lost_union(w: World, i: u64) -> bool { w.is_union(i) && w.krate.types[i].variants[0].fields[0].ty.is_unit() }
+pub fn World.lost_union(w: World, i: u64) -> bool { w.is_union(i) && !w.krate.types[i].is_enum && w.krate.types[i].variants[0].fields[0].ty.is_unit() }
 
 /// The union `ty` is, when it is one that was translated.
 pub fn World.union_of(w: World, ty: bloodclaat.thir.Ty) -> Option<u64> {
@@ -65,6 +79,11 @@ priv fn World.own_bits(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: Out) -
 
 /// The `bits` of union `i` made of `value` for its member `n`.
 pub fn World.union_bits(w: World, mut c: Cx, i: u64, n: u64, value: Out) -> str {
+    if w.is_tagged(i) {
+        let head = w.ty(mut c, bloodclaat.thir.Ty { kind: .Adt, name: w.krate.types[i].path.clone() })
+        let m: view bloodclaat.krate.Field = w.krate.types[i].members[n]
+        return if holds_nothing_at_all(m.ty) { "$head.${variant_of_member(m.name)}" } else { "$head.${variant_of_member(m.name)}(${value.s})" }
+    }
     if w.is_overlay(i) {
         let head = w.ty(mut c, bloodclaat.thir.Ty { kind: .Adt, name: w.krate.types[i].path.clone() })
         return "$head.of_${w.krate.types[i].members[n].name}(${value.s})"
@@ -78,7 +97,7 @@ pub fn World.union_bits(w: World, mut c: Cx, i: u64, n: u64, value: Out) -> str 
 
 /// Member `n` of union `i`, whose value is `of`.
 pub fn World.union_read(w: World, mut c: Cx, i: u64, n: u64, of: str) -> Out {
-    if w.is_overlay(i) {
+    if w.is_overlay(i) || w.is_tagged(i) {
         let head = w.ty(mut c, bloodclaat.thir.Ty { kind: .Adt, name: w.krate.types[i].path.clone() })
         return atom("$head.read_${w.krate.types[i].members[n].name}($of)")
     }
@@ -107,6 +126,7 @@ pub fn World.union_write(w: World, b: bloodclaat.thir.Body, mut c: Cx, lhs: u64,
         let head = w.ty(mut c, b.exprs[of].ty.peel().to_owned())
         return .Some(Out { pre, s: "$head.write_${w.krate.types[i].members[index].name}(mut ${place.under(ATOM)}, ${value.s})", p: ATOM })
     }
+    if w.is_tagged(i) { return .Some(Out { pre, s: "${place.under(ATOM)} = ${w.union_bits(mut c, i, index, atom(value.s.clone()))}", p: 0 }) }
     let width = w.krate.types[i].variants[0].fields[0].ty.bits()
     let own = member_bits(w.krate.types[i].members[index].ty)
     let new = w.union_bits(mut c, i, index, atom(value.s.clone()))
@@ -115,4 +135,101 @@ pub fn World.union_write(w: World, b: bloodclaat.thir.Body, mut c: Cx, lhs: u64,
     // The bytes above the member, with its new ones below them.
     let mask = (1u64 << own) - 1
     .Some(Out { pre, s: "$at.bits = ($at.bits - ($at.bits & $mask)) | ($new)", p: 0 })
+}
+
+/// Whether type `i` is a union that became an enum, one variant for each field.
+pub fn World.is_tagged(w: World, i: u64) -> bool { w.is_union(i) && w.krate.types[i].is_enum }
+
+/// The members of tagged unions that bodies read, and those they write, as `type.member`.
+pub struct UnionUses {
+    pub read: Set<str> = Set.new()
+    pub written: Set<str> = Set.new()
+}
+
+/// What the bodies of a crate, whose modules are `from..to`, do with its tagged unions.
+pub fn World.union_uses(w: World, from: u64, to: u64) -> UnionUses {
+    let uses = UnionUses {}
+    let any = false
+    for m in from..to {
+        for i in w.types_in.lookup(w.krate.modules[m].path) ?? [] { if w.is_tagged(i) { any = true } }
+    }
+    if !any { return uses }
+    for path in w.dump.order {
+        let b = w.read_body(path)
+        let targets: Set<u64> = Set.new()
+        for x in b.exprs {
+            match x.kind {
+                .Assign { lhs, .. } => { let _ = targets.insert(strip(b, lhs)) }
+                .RawBorrow { of } => { let _ = targets.insert(strip(b, of)) }
+                _ => {}
+            }
+        }
+        for n in 0..b.exprs.len() {
+            match b.exprs[n].kind {
+                .Field { of, index, .. } => if w.union_of(b.exprs[of].ty.peel()) is .Some(i) && w.is_tagged(i) {
+                    if targets.contains(n) { let _ = uses.written.insert("$i.$index") } else { let _ = uses.read.insert("$i.$index") }
+                },
+                .Adt { path: of, fields, .. } => if w.type_def(of) != bloodclaat.thir.NONE && w.is_tagged(w.type_def(of)) && fields.len() == 1 {
+                    let _ = uses.written.insert("${w.type_def(of)}.${fields[0].field}")
+                },
+                _ => {}
+            }
+        }
+    }
+    uses
+}
+
+/// Gives up the enum for a union with a field that is read and never written: its bytes are meant to
+/// be seen as another field's, which an enum would only stop.
+pub fn Program.settle_unions(mut p: Program, uses: Vec<UnionUses>) {
+    for i in 0..p.krate.types.len() {
+        if p.krate.types[i].members.len() == 0 || !p.krate.types[i].is_enum { continue }
+        let reinterpreted = false
+        for n in 0..p.krate.types[i].members.len() {
+            let key = "$i.$n"
+            if (uses.any { u => u.read.contains(key) }) && !(uses.any { u => u.written.contains(key) }) { reinterpreted = true }
+        }
+        if !reinterpreted { continue }
+        p.krate.types[i].is_enum = false
+        p.krate.types[i].variants = [bloodclaat.krate.Variant { name: "", docs: "", shape: .Named, fields: [bloodclaat.krate.Field { name: "bits", ty: bloodclaat.thir.Ty { kind: .Tuple }, docs: "", public: true, lasting: false }], discriminant: "" }]
+        let _ = p.krate.type_at.remove(p.krate.types[i].path)
+    }
+}
+
+/// The functions that read the members of tagged union `i`, each of which stops the program where
+/// another was written.
+pub fn World.tagged_functions(w: World, i: u64, mut uses: Set<str>) -> str {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let c = Cx.new(d.module, d.name.clone())
+    let name: str = d.name.clone()
+    let out = ""
+    for m in d.members {
+        let ty = w.ty(mut c, m.ty)
+        let held = variant_of_member(m.name)
+        let answer = if holds_nothing_at_all(m.ty) { "" } else if w.copies(m.ty) { " -> $ty" } else { " -> view $ty from { this }" }
+        let own = if answer.len() == 0 { ".$held => {}" } else { ".$held(held) => held" }
+        out.push("\npub fn $name.read_${m.name}(this: $name)$answer {\nmatch this {\n$own,\n")
+        for other in d.members {
+            if other.name == m.name { continue }
+            let there = if holds_nothing_at_all(other.ty) { ".${variant_of_member(other.name)}" } else { ".${variant_of_member(other.name)}(_)" }
+            out.push("$there => ${c.rt(w, "panic")}(\"$name: `${m.name}` read where `${other.name}` was written\"),\n")
+        }
+        out.push("}\n}\n")
+    }
+    for u in c.uses.items_view() { uses.insert(u.clone()) }
+    out
+}
+
+/// The variant for member `name`. Blood reads a variant in small letters, written with its type, as
+/// a function.
+pub fn variant_of_member(name: str) -> str {
+    let out = ""
+    let first = true
+    for part in std.text.split(name, "_") {
+        if part.len() == 0 { continue }
+        let head: str = part[..1].clone()
+        out.push("${std.text.upper(head)}${part[1..]}")
+        first = false
+    }
+    if first { "Field" } else { out }
 }
