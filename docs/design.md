@@ -244,6 +244,13 @@ things (`emit/lent.blood`, `lent_as_it_lies`, which `as_ptr` of a parameter uses
 - Blood does not free the list after its last visible use: `defer rt.keep(list)` in the function that owns
   it, as for `as_ptr`. Rust moves no owner while it is lent, and moving a `Vec` leaves its buffer where it is.
 
+## A trait method given a view by value
+
+Blood refuses every call of a trait method that takes a struct with a view in a field by `move`, whatever the
+argument is, as `tracing_subscriber`'s `Context` (`Option<view S>`) is given to every method of `Layer`. Such a
+parameter is a read one in the trait and its impls, and a body that gives it on clones it first. Passing it on
+from there to a plain function that takes it by value is refused by `blood check`.
+
 ## Statics with atomics
 
 Such a static is one value that never moves, is never copied and is never freed. It is a field of the generated
