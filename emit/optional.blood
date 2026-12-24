@@ -406,3 +406,157 @@ pub fn writes_taken_out(b: bloodclaat.thir.Body, on: u64, arms: Vec<u64>) -> boo
     }
     false
 }
+
+// `Option<&T>` whose payload only says where the struct is, as a chain's `p_next` asks: it is an
+// `Option<*const T>`, and whoever lends a value takes `&raw` of it. Blood has a copy in an `Option`,
+// so the address of what is in one would be of nothing the caller has.
+
+/// Notes the parameters of the crate's functions that are only an address.
+pub fn Program.scan_addressed(mut p: Program, o: Open, named: Map<str, u64>) {
+    for path in o.dump.order {
+        let (called, _) = o.dump.calls(path)
+        if !(called.any { c => c.ends_with("::from_ref") || c.ends_with("::from_mut") }) { continue }
+        let i = named.lookup(path) ?? continue
+        for k in p.world(o).only_addresses(path, i) {
+            let _ = p.addressed_options.insert("$i $k")
+            let t = p.krate.fns[i].params[k].clone()
+            t.args[0] = as_raw_type(t.args[0])
+            p.krate.fns[i].params[k] = t
+        }
+    }
+}
+
+/// The reference type `t` as a raw pointer.
+priv fn as_raw_type(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    let ptr = t.clone()
+    ptr.name = if ptr.kind == .RefMut { "mut" } else { "const" }
+    ptr.kind = .Ptr
+    ptr
+}
+
+priv fn World.only_addresses(w: World, path: str, i: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if f.of_trait.len() > 0 || f.foreign || f.abi.len() > 0 || f.generics.len() > 0 { return found }
+    let b = w.read_body(path)
+    for k in 0..b.params.len() {
+        let t: view bloodclaat.thir.Ty = b.params[k].ty
+        if !(t.is_std("Option") && t.args.len() == 1 && t.args[0].kind is .Ref | .RefMut && t.args[0].args.len() == 1) { continue }
+        let of: view bloodclaat.thir.Ty = t.args[0].args[0]
+        if of.kind != .Adt || w.type_def(of.name) == bloodclaat.thir.NONE || !w.c_laid(w.type_def(of.name)) { continue }
+        let .Bind { id, .. } = b.params[k].pat.kind else { continue }
+        if only_address(b, id) { found.push(k) }
+    }
+    found
+}
+
+/// The names that `if let Some(x) = id` gives its payload, if every use of `id` is such a test.
+priv fn payloads(b: bloodclaat.thir.Body, id: u64) -> Option<Set<u64>> {
+    let names: Set<u64> = Set.new()
+    let tests = 0u64
+    for x in b.exprs {
+        let .Is { value, pat } = x.kind else { continue }
+        if !(b.exprs[strip(b, value)].kind is .Var { id: own } && own == id) { continue }
+        let .Variant { subs, .. } = pat.kind else { return .None }
+        if subs.len() != 1 { return .None }
+        let .Bind { id: name, by_ref, sub, .. } = subs[0].kind else { return .None }
+        if by_ref || sub.len() > 0 { return .None }
+        let _ = names.insert(name)
+        tests += 1
+    }
+    let uses = 0u64
+    for x in b.exprs { if x.kind is .Var { id: own } && own == id { uses += 1 } }
+    if tests > 0 && uses == tests { .Some(names) } else { .None }
+}
+
+/// Whether the payload of parameter `id` is only given to `ptr::from_ref` or `from_mut`.
+priv fn only_address(b: bloodclaat.thir.Body, id: u64) -> bool {
+    let names = payloads(b, id) ?? return false
+    let uses = 0u64
+    let asked = 0u64
+    for x in b.exprs {
+        if x.kind is .Var { id: own } && names.contains(own) { uses += 1 }
+        let .Call { path, args, .. } = x.kind else { continue }
+        if args.len() == 1 && short(path) is "core::ptr::from_ref" | "core::ptr::from_mut" && b.exprs[passed(b, args[0])].kind is .Var { id: own } && names.contains(own) { asked += 1 }
+    }
+    uses > 0 && uses == asked
+}
+
+/// Writes the body `b` for the parameters that are addresses, its own and those of what it calls.
+pub fn World.lower_addressed(w: World, path: str, mut b: bloodclaat.thir.Body) {
+    if w.addressed_options.len() == 0 { return }
+    if w.fn_at.lookup(path) is .Some(i) {
+        for k in 0..b.params.len() {
+            if !w.addressed_options.contains("$i $k") { continue }
+            let .Bind { id, .. } = b.params[k].pat.kind else { continue }
+            let names = payloads(b, id) ?? continue
+            let option = b.params[k].ty.clone()
+            option.args[0] = as_raw_type(option.args[0])
+            b.params[k].ty = option.clone()
+            b.params[k].pat.ty = option.clone()
+            for e in 0..b.exprs.len() {
+                match b.exprs[e].kind.clone() {
+                    .Var { id: own } => if own == id { b.exprs[e].ty = option.clone() } else if names.contains(own) { b.exprs[e].ty = as_raw_type(b.exprs[e].ty) },
+                    .Is { value, pat } => if b.exprs[strip(b, value)].kind is .Var { id: own } && own == id {
+                        let held = pat.clone()
+                        held.ty = option.clone()
+                        if held.kind is .Variant { path: of, index, subs, fields } {
+                            let payload = subs[0].clone()
+                            payload.ty = as_raw_type(payload.ty)
+                            held.kind = .Variant { path: of.clone(), index, subs: [payload], fields: fields.clone() }
+                        }
+                        b.exprs[e].kind = .Is { value, pat: held }
+                    },
+                    _ => {},
+                }
+            }
+            for e in 0..b.exprs.len() {
+                let .Call { path: of, args, .. } = b.exprs[e].kind.clone() else { continue }
+                if !(args.len() == 1 && short(of) is "core::ptr::from_ref" | "core::ptr::from_mut") { continue }
+                let at = passed(b, args[0])
+                if b.exprs[at].kind is .Var { id: own } && names.contains(own) {
+                    let kind = b.exprs[at].kind.clone()
+                    b.exprs[e].kind = kind
+                }
+            }
+        }
+    }
+    for e in 0..b.exprs.len() {
+        let .Call { path: of, args, .. } = b.exprs[e].kind.clone() else { continue }
+        let i = w.fn_at.lookup(of) ?? continue
+        for k in 0..args.len() {
+            if w.addressed_options.contains("$i $k") { w.give_address(mut b, args[k]) }
+        }
+    }
+}
+
+/// `Some(&x)` as `Some(&raw x)`: the argument `a` of a parameter that is only an address.
+priv fn World.give_address(w: World, mut b: bloodclaat.thir.Body, a: u64) {
+    let _ = w
+    let at = strip(b, a)
+    let option = b.exprs[at].ty.clone()
+    if !(option.is_std("Option") && option.args.len() == 1) { return }
+    option.args[0] = as_raw_type(option.args[0])
+    if b.exprs[at].kind.clone() is .Adt { fields, .. } {
+        if fields.len() == 1 {
+            let v = strip(b, fields[0].value)
+            if b.exprs[v].kind.clone() is .Borrow { of, .. } {
+                b.exprs[v].kind = .RawBorrow { of }
+                b.exprs[v].ty = as_raw_type(b.exprs[v].ty)
+                b.exprs[fields[0].value].ty = b.exprs[v].ty.clone()
+            } else {
+                b.exprs[at].kind = .Unknown { name: "an address of what a reference leads to, given on in an Option" }
+            }
+        }
+        b.exprs[at].ty = option.clone()
+        b.exprs[a].ty = option
+        return
+    }
+    b.exprs[at].kind = .Unknown { name: "an Option that was made elsewhere, given to where only its address is used" }
+}
+
+/// `x` in `&*x`, which is how a reference is passed on.
+priv fn passed(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = strip(b, e)
+    if b.exprs[at].kind is .Borrow { of, .. } && b.exprs[strip(b, of)].kind is .Deref { of: x } { strip(b, x) } else { at }
+}
