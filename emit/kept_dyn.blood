@@ -25,6 +25,56 @@ priv fn kept_node(mut b: bloodclaat.thir.Body, like: u64, kind: bloodclaat.thir.
     b.exprs.len() - 1
 }
 
+/// A call that answers nothing which could hold a writer, given one made for it from a `&mut`, as
+/// `format_event(.., Writer::new(&mut buf), ..)`: the value goes into its cell around the call and is
+/// back as the call is done.
+priv fn World.lend_temporary(w: World, mut b: bloodclaat.thir.Body, e: u64) {
+    let .Call { path, args } = b.exprs[e].kind.clone() else { return }
+    if path.starts_with("bc::") || !holds_nothing(b.exprs[e].ty) { return }
+    for a in args {
+        if w.temporary_writer(b, a) is .Some((kept, made)) {
+            let call = kept_node(mut b, e, b.exprs[e].kind.clone(), b.exprs[e].ty.clone())
+            b.exprs[e].kind = .Call { path: "bc::lent_for", targs: [], fun: bloodclaat.thir.NONE, args: [kept, made, call] }
+            return
+        }
+    }
+}
+
+/// The `keep_dyn` of a writer and the call that makes the struct around it, where `e` is such a
+/// struct just made, or what its methods made of it.
+priv fn World.temporary_writer(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
+    let at = strip(b, e)
+    let .Call { path, args } = b.exprs[at].kind.clone() else { return .None }
+    if w.fn_at.lookup(path) is .Some(n) && w.holders.contains(n) {
+        for a in args { if w.keeps_writer(b.exprs[strip(b, a)]) { return .Some((strip(b, a), at)) } }
+        return .None
+    }
+    let of: view bloodclaat.thir.Ty = b.exprs[at].ty
+    let i = if of.kind == .Adt { w.type_def(of.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !w.keeps_dyn(i) { return .None }
+    for a in args { if w.temporary_writer(b, a) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+/// `bc::lent_for(kept, made, call)`: the call, the writer's value in a cell for as long.
+pub fn World.lent_for(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Out {
+    let kept = args[0]
+    let .Call { args: given } = b.exprs[kept].kind.clone() else { return c.problem("a temporary writer of this shape") }
+    let place = lent_place(b, given[0])
+    let _ = c.hints.remove("lent:$kept")
+    let made = w.keep_dyn(b, mut c, kept, given[0])
+    let owner = w.expr(b, mut c, place, true)
+    let cell = c.fresh("cell")
+    let target: bloodclaat.thir.Ty = b.exprs[kept].ty.args[0].clone()
+    let slot = bloodclaat.thir.Ty { kind: .RefMut, args: [target] }
+    let back = w.unkeep_dyn(b, mut c, place, slot, cell, owner.s.clone()) ?? return c.problem("a `&mut dyn` of a value that no cell can hold and give back")
+    c.hints.insert("lent:$kept", cell.clone())
+    c.holding.insert(holder_key(b, args[1]))
+    let call = w.value(b, mut c, args[2], true)
+    let _ = c.hints.remove("lent:$kept")
+    atom("{\n${made.pre}let $cell = ${made.s}\ndefer { $back }\n${call.pre}${call.s}\n}")
+}
+
 /// Makes `e`, which derefs such a field, the value in its cell.
 priv fn lend_cell(mut b: bloodclaat.thir.Body, e: u64, field: u64) {
     let dyn_ty: bloodclaat.thir.Ty = b.exprs[field].ty.args[0].clone()
@@ -116,6 +166,7 @@ pub fn World.lower_kept_dyn(w: World, mut b: bloodclaat.thir.Body) {
         let stmts: Vec<u64> = b.blocks[id].stmts.clone()
         for i in 0..stmts.len() { w.close_after_holder(mut b, id, stmts[stmts.len() - 1 - i]) }
     }
+    for e in 0..root + 1 { w.lend_temporary(mut b, e) }
     // A body's last expression is the whole of it.
     if b.exprs.len() > root + 1 {
         let x = b.exprs[root].clone()
@@ -258,6 +309,9 @@ priv fn World.kept_variant(w: World, mut c: Cx, from: bloodclaat.thir.Ty, target
 
 /// `bc::keep_dyn(&mut place)`: a handle to a cell that now holds a copy of the place's value.
 pub fn World.keep_dyn(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, of: u64) -> Out {
+    // Made ahead of the call it is for, by `lent_for`.
+    // Another handle to the slot, so that the one the value is taken back by stays.
+    if c.hints.lookup("lent:$e") is .Some(cell) { return atom("${c.rt(w, "Handle")} { at: $cell.at }") }
     let target: bloodclaat.thir.Ty = b.exprs[e].ty.args[0].clone()
     let place = lent_place(b, of)
     let .Some(variant) = w.kept_variant(mut c, b.exprs[place].ty.peel().to_owned(), target.clone()) else { return c.problem("a `&mut dyn` of a value that no cell can hold and give back") }
