@@ -45,6 +45,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `Box<T>` | `T`; `Box<[T]>` is `Vec<T>` |
 | `Arc<T>`, `Rc<T>` | `T`, a copy per holder, when nothing in `T` changes through a shared reference or has a `Drop`; a type parameter is a gap |
 | any other `Arc<T>`, `Rc<T>`, and their `Weak` | a handle to a slot of `T`'s slab, as a shared cell's: clones and drops are counted there, and reaching through it reads a copy of the value, which is a gap where the value holds an atomic or a cell. The type is rewritten as the program is read. One made and at once seen as `dyn` or a slice is made as that; seeing one so later, or putting one inside another, is a gap A `dyn` is counted where a declaration holds a `Weak` of it or an implementation of its trait changes through a shared reference, since a copy for each holder would not be shared |
+| `Arc::as_ptr`, `Rc::as_ptr` of such a handle, cast to a number at once | a number made of the slot and of which slab it is in: never 0, the same for clones. A pointer kept or followed, and an `Arc` of a type parameter, are gaps |
 | `Rc<RefCell<T>>`, `Arc<Mutex<T>>` | `rt.Handle`, a slot in a generated slab of `T` held by the `Cells` service; see Shared cells |
 | `RefCell::try_borrow_mut` on such a slot | the loan `borrow_mut` makes, or `Err(rt.BorrowMutError)` where that would panic |
 | `Mutex<T>`, `RwLock<T>`, std's and `lock_api`'s, owned by one value | a slot of their own in the same slab, so what holds one can sit in an `Arc` as a plain value |
