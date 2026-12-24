@@ -12,7 +12,9 @@ pub fn World.needs_drop(w: World, t: bloodclaat.thir.Ty) -> bool {
 }
 
 pub fn World.droppy(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
-    if is_slot(t) { return w.droppy(t.args[0], mut seen) }
+    // A slot that one value owns is given back when that value ends. `""` in `seen`, which names no
+    // type, asks what has drop work without that: see `only_a_slot`.
+    if is_slot(t) { return !seen.contains("") || w.droppy(t.args[0], mut seen) }
     if w.any_param && t.kind == .Param { return true }
     if is_pool_ref(t) { return true }
     if is_handle(t) || is_guard(t) || is_weak(t) { return true }
@@ -50,6 +52,11 @@ pub fn World.dispose(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> 
     if w.end_object(mut c, t, place) is .Some(lines) { return lines }
     if is_pool_ref(t) { return w.dispose_pool_ref(mut c, t, place) }
     if is_handle(t) || is_guard(t) || is_weak(t) { return w.dispose_cell(mut c, t, place) }
+    // Each thread's value has a slot of its own.
+    if t.is_std("ThreadValues") && t.args.len() == 1 {
+        let own = c.fresh("own")
+        return "while $place.at.len() > 0 {\nif ($place.at.pop() ?? .None) is .Some($own) {\n${w.dispose(mut c, t.args[0], own)}}\n}\n"
+    }
     if t.is_std("RefCell") && t.args.len() == 1 { return w.dispose(mut c, t.args[0], "$place.value") }
     if t.kind == .Dyn { return w.dyn_dispose(mut c, t, place) }
     if t.is_std("VecDeque") {
@@ -436,8 +443,9 @@ pub fn World.insert_drops(w: World, mut b: bloodclaat.thir.Body, owned: Vec<(u64
     w.after(mut b, mut p, root, drops)
     w.start_flags(mut b, mut p, root)
     if p.gap is .Some((what, at)) {
+        let named = if w.over_a_lock(b, at) { "a lock whose slot nobody frees here: $what" } else { what.clone() }
         let x = b.exprs[root].clone()
-        x.kind = .Unknown { name: what.clone() }
+        x.kind = .Unknown { name: named }
         x.loc = b.exprs[at].loc.clone()
         b.exprs.push(move x)
     } else if b.exprs.len() > root + 1 {
@@ -902,6 +910,8 @@ priv fn World.walk_call(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u
         into_block(mut b, e, move stmts, bloodclaat.thir.NONE)
         return
     }
+    // `into_iter().map(into_inner).collect()`: each lock ends its own slot and hands on its value.
+    if unlocked_list(b, e, name, args) is .Some(list) { return w.walk(mut b, mut p, list, true) }
     // A new thread takes what its closure moves.
     if name is "std::thread::functions::spawn" | "std::thread::builder::spawn" {
         for a in args {
@@ -1537,4 +1547,30 @@ priv fn World.start_flags(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, ro
     b.exprs.push(move copy)
     let inner = b.exprs.len() - 1
     into_block(mut b, root, move params, inner)
+}
+
+/// The list of locks that `e` takes apart, where it collects `into_inner` of each into a `Vec`, which
+/// leaves none of them behind.
+priv fn unlocked_list(b: bloodclaat.thir.Body, e: u64, name: str, args: Vec<u64>) -> Option<u64> {
+    if name != "core::iter::traits::iterator::Iterator::collect" || !b.exprs[e].ty.is_std("Vec") || args.len() != 1 { return .None }
+    let .Call { path: mapped, args: each, .. } = b.exprs[strip(b, args[0])].kind else { return .None }
+    if short(mapped) != "core::iter::traits::iterator::Iterator::map" || each.len() != 2 { return .None }
+    let f: view bloodclaat.thir.Ty = b.exprs[each[1]].ty
+    if f.kind != .FnDef || !(short(f.name) is "lock_api::mutex::into_inner" | "lock_api::rwlock::into_inner") { return .None }
+    let .Call { path: iter, args: list, .. } = b.exprs[strip(b, each[0])].kind else { return .None }
+    if short(iter) != "core::iter::traits::collect::IntoIterator::into_iter" || list.len() != 1 || !b.exprs[list[0]].ty.is_std("Vec") { return .None }
+    .Some(list[0])
+}
+
+/// Whether what `e` or one of its arguments holds has drop work only because it owns a slot.
+priv fn World.over_a_lock(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let types: Vec<bloodclaat.thir.Ty> = [b.exprs[e].ty.clone()]
+    if b.exprs[e].kind is .Call { args, .. } { for a in args { types.push(b.exprs[a].ty.peel().to_owned()) } }
+    types.any { t => w.only_a_slot(t) }
+}
+
+priv fn World.only_a_slot(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let aside: Set<str> = Set.new()
+    aside.insert("")
+    w.needs_drop(t) && !w.droppy(t, mut aside)
 }
