@@ -794,6 +794,11 @@ A future does nothing until it is awaited, and runs once, so one awaited where i
 written is that block, and `futures::executor::block_on` runs what it is given (`emit/asynchronous.blood`). Nothing is started early: a
 future kept to be awaited later, and an async closure, are reported.
 
+`tokio` is a mapped crate. `#[tokio::main]` makes no runtime: the block it would run runs in `main`. `tokio::spawn` of an async block
+written there starts a thread (below), `.await` on its handle joins it, and `tokio::time::sleep` sleeps the thread. Known differences:
+a panic in a task ends the program, so there is no `JoinError`; a program's threads are limited by Blood's pool, where `tokio` holds any
+number of tasks; what still runs when `main` returns is ended with the process, not dropped; a `thread_local` is one for each task.
+
 ## Channels
 
 An end of an `mpsc` channel is a number, counted and ended where Rust clones and drops it (`runtime/channel.blood`). A message waits in a

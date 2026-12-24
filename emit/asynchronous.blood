@@ -11,38 +11,125 @@ pub fn World.coroutine_of(w: World, b: bloodclaat.thir.Body) -> Option<str> {
     .None
 }
 
-/// Makes each `.await` and `block_on` in `b` what it runs, and a gap of every future that is not run
-/// where it is made.
+/// Makes each `.await` and `block_on` in `b` what it runs, a spawned block a spawned thread, and a
+/// gap of every future that is not run where it is made.
 pub fn World.lower_awaits(w: World, mut b: bloodclaat.thir.Body) {
+    // What polls an async block is not there: the block is a closure of no parameters.
+    let params: Vec<bloodclaat.thir.Param> = []
+    for p in b.params { if p.ty.name != "std::ResumeTy" { params.push(p.clone()) } }
+    b.params = params
     let run: Set<u64> = Set.new()
     let size = b.exprs.len()
     for e in 0..size {
         let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
-        let made = bloodclaat.thir.NONE
-        // The `match` that polls is read as `bc::await` of `into_future(x)`.
-        if path == "bc::await" {
-            let .Call { args: of, .. } = b.exprs[strip(b, args[0])].kind.clone() else { continue }
-            if of.len() != 1 { continue }
-            made = strip(b, of[0])
-        } else if path == "futures::executor::block_on" || path == "futures_executor::local_pool::block_on" {
-            if args.len() != 1 { continue }
-            made = strip(b, args[0])
-        } else {
-            continue
-        }
-        if w.makes_future(b, made) {
-            let _ = run.insert(made)
-            b.exprs[made].ty = b.exprs[e].ty.clone()
-            b.exprs[e].kind = .Wrap { of: made }
-        } else if b.exprs[made].kind is .Closure { .. } {
-            let _ = run.insert(made)
-            b.exprs[e].kind = .Call { path: "bc::block", targs: [], fun: made, args: [made] }
-        } else {
-            b.exprs[e].kind = .Unknown { name: "`.await` of a future made earlier" }
+        match short(path) {
+            // The `match` that polls is read as `bc::await` of `into_future(x)`.
+            "bc::await" => {
+                let .Call { args: of, .. } = b.exprs[strip(b, args[0])].kind.clone() else { continue }
+                if of.len() != 1 { continue }
+                w.lower_run(mut b, mut run, e, strip(b, of[0]))
+            }
+            "futures::executor::block_on" | "futures_executor::local_pool::block_on" => {
+                if args.len() == 1 { w.lower_run(mut b, mut run, e, strip(b, args[0])) }
+            }
+            // What `#[tokio::main]` expands to. The runtime is not made: what it would run runs here.
+            "tokio::runtime::runtime::block_on" => {
+                if args.len() != 2 { continue }
+                let held = strip(b, args[1])
+                let made = taken_block(mut b, held)
+                w.lower_run(mut b, mut run, e, made)
+            }
+            "tokio::task::spawn::spawn" => {
+                if args.len() != 1 { continue }
+                let made = strip(b, args[0])
+                if b.exprs[made].kind is .Closure { .. } {
+                    let _ = run.insert(made)
+                    b.exprs[e].kind = .Call { path: "std::thread::functions::spawn", targs: [], fun: bloodclaat.thir.NONE, args: [made] }
+                } else {
+                    b.exprs[e].kind = .Unknown { name: "`tokio::spawn` of what is no async block written there" }
+                }
+            }
+            _ => {}
         }
     }
     for e in 0..size {
         if !run.contains(e) && w.makes_future(b, e) { b.exprs[e].kind = .Unknown { name: "a future kept to be awaited later" } }
+    }
+}
+
+/// Makes `e` run the future `made`, where `e` awaits it.
+priv fn World.lower_run(w: World, mut b: bloodclaat.thir.Body, mut run: Set<u64>, e: u64, made: u64) {
+    if w.makes_future(b, made) {
+        let _ = run.insert(made)
+        b.exprs[made].ty = b.exprs[e].ty.clone()
+        b.exprs[e].kind = .Wrap { of: made }
+        return
+    }
+    match b.exprs[made].kind.clone() {
+        .Closure { .. } => {
+            let _ = run.insert(made)
+            b.exprs[e].kind = .Call { path: "bc::block", targs: [], fun: made, args: [made] }
+        }
+        .Call { path, args, .. } if short(path) == "tokio::time::sleep::sleep" => {
+            b.exprs[e].kind = .Call { path: "std::thread::functions::sleep", targs: [], fun: bloodclaat.thir.NONE, args }
+        }
+        // A spawned task is a thread here, and awaiting its handle joins it.
+        _ if b.exprs[made].ty.name == "std::JoinHandle" => {
+            b.exprs[e].kind = .Call { path: "std::thread::join_handle::join", targs: [], fun: bloodclaat.thir.NONE, args: [made] }
+        }
+        _ => b.exprs[e].kind = .Unknown { name: "`.await` of a future made earlier" },
+    }
+}
+
+/// The async block that the variable `e` names, taken out of the `let`s that hold it, which leaves
+/// it where it is used, as `#[tokio::main]` does at once; or `e` itself. Between the block and its
+/// use, the macro has `let body = { if false { .. } body };`, whose statements only check types.
+priv fn taken_block(mut b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let .Var { id } = b.exprs[e].kind else { return e }
+    for k in 0..b.blocks.len() {
+        for at in 0..b.blocks[k].stmts.len() {
+            let this_let = b.blocks[k].stmts[at]
+            let .Let { pat, init, .. } = b.stmts[this_let].kind.clone() else { continue }
+            let .Bind { id: bound, .. } = pat.kind else { continue }
+            if bound != id || init == bloodclaat.thir.NONE { continue }
+            let made = strip(b, init)
+            let held = match b.exprs[made].kind {
+                .Closure { .. } => made,
+                .Block { id: inner } if b.blocks[inner].tail != bloodclaat.thir.NONE => {
+                    let tail = strip(b, b.blocks[inner].tail)
+                    let taken = taken_block(mut b, tail)
+                    if taken == tail { return e }
+                    b.blocks[inner].stmts = []
+                    if b.exprs[tail].kind is .Var { id: inside } { drop_checks(mut b, inside) }
+                    taken
+                }
+                _ => return e,
+            }
+            let kept: Vec<u64> = []
+            for i in 0..b.blocks[k].stmts.len() { if b.blocks[k].stmts[i] != this_let { kept.push(b.blocks[k].stmts[i]) } }
+            b.blocks[k].stmts = kept
+            return held
+        }
+    }
+    e
+}
+
+/// Makes nothing of the coercions of `&v` that the discarded check of a block's type holds: they are
+/// found by what looks at every expression, run or not.
+priv fn drop_checks(mut b: bloodclaat.thir.Body, v: u64) {
+    for e in 0..b.exprs.len() {
+        let .Coerce { of, .. } = b.exprs[e].kind.clone() else { continue }
+        // The source is `&body`, reborrowed.
+        let at = strip(b, of)
+        loop {
+            match b.exprs[at].kind.clone() {
+                .Borrow { of: from, .. } => at = strip(b, from),
+                .Deref { of: from } => at = strip(b, from),
+                _ => break,
+            }
+        }
+        let .Var { id } = b.exprs[at].kind.clone() else { continue }
+        if id == v { b.exprs[e].kind = .Tuple { items: [] } }
     }
 }
 
