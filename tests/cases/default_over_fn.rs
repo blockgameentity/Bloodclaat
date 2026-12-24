@@ -22,7 +22,8 @@ struct Builder<W = fn() -> io::Stdout> {
 
 impl Default for Builder {
     fn default() -> Self {
-        Builder { make: io::stdout, format: Default::default() }
+        let level = std::env::var("NO_SUCH_VARIABLE").is_err();
+        Builder { make: io::stdout, format: Format { format: Full, level } }
     }
 }
 
