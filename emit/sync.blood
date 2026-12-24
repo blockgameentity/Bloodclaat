@@ -432,3 +432,144 @@ pub fn World.has_pointers(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -
     for v in w.krate.types[i].variants { for f in v.fields { if w.has_pointers(f.ty, mut seen) { return true } } }
     false
 }
+
+// `thread_local::ThreadLocal<RefCell<T>>` as `runtime/cells.blood`'s, in a slot of its own as a lock
+// is. Each thread's value is a cell of `T`'s slab, so that a borrow of it is a copy of its handle. A `RefCell<T>`
+// is then such a handle wherever the program names it.
+
+/// The `std` name of `ThreadLocal`.
+pub fn thread_values_type(path: str, args: Vec<bloodclaat.thir.Ty>) -> Option<bloodclaat.thir.Ty> {
+    if !(path is "thread_local::ThreadLocal") || args.len() != 1 || !(args[0].is_std("RefCell") || args[0].is_std("Slot")) || args[0].args.len() != 1 { return .None }
+    let held = bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [args[0].args[0].clone()] }
+    .Some(bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [bloodclaat.thir.Ty { kind: .Adt, name: "std::ThreadValues", args: [held] }] })
+}
+
+priv fn is_thread_values(t: bloodclaat.thir.Ty) -> bool { t.is_std("Slot") && t.args.len() == 1 && t.args[0].is_std("ThreadValues") }
+
+/// The `bc::` operation that `name`, called on a value of type `on` or answering `ty`, is of a `ThreadLocal`.
+pub fn thread_op(name: str, on: bloodclaat.thir.Ty, ty: bloodclaat.thir.Ty) -> str {
+    if is_thread_values(ty) && name is "thread_local::new" | "core::default::Default::default" { return "thread_new" }
+    if !is_thread_values(on) { return "" }
+    match name {
+        "thread_local::get" => "thread_get",
+        "thread_local::get_or_default" => "thread_get_or_default",
+        _ => "thread_other",
+    }
+}
+
+/// The `T` of every `ThreadLocal<RefCell<T>>` that a struct holds.
+pub fn Program.find_thread_cells(mut p: Program) {
+    p.find_local_cells()
+    for d in p.krate.types {
+        for v in d.variants {
+            for f in v.fields {
+                if is_thread_values(f.ty) { let _ = p.thread_cells.insert(cell_key(f.ty.args[0].args[0].args[0])) }
+            }
+        }
+    }
+}
+
+/// The structs of the program that are a thread-local's value and are not cloned.
+priv fn Program.thread_roots(p: Program) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in p.krate.consts {
+        if !k.ty.is_std("LocalKey") || k.ty.args.len() != 1 || k.ty.args[0].kind != .Adt { continue }
+        if p.krate.type_at.lookup(k.ty.args[0].name) is .Some(i) && p.rewritable(i) { out.push(i) }
+    }
+    out
+}
+
+priv fn Program.rewritable(p: Program, i: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = p.krate.types[i]
+    !d.is_enum && d.repr.kind == "rust" && d.generics.len() == 0 && !d.derives.contains("std::Clone")
+}
+
+/// The struct at `root` and those it holds by value, if none derives anything: what a derive makes
+/// would read a slot where it means the value.
+priv fn Program.plain_tree(p: Program, root: u64) -> Vec<u64> {
+    let found: Vec<u64> = [root]
+    let seen: Set<u64> = Set.new()
+    let _ = seen.insert(root)
+    let next: u64 = 0
+    while next < found.len() {
+        let i = found[next]
+        next += 1
+        if p.krate.types[i].derives.len() > 0 { return [] }
+        for f in p.krate.types[i].variants[0].fields {
+            if f.ty.kind == .Adt && p.krate.type_at.lookup(f.ty.name) is .Some(inner) && p.rewritable(inner) && seen.insert(inner) { found.push(inner) }
+        }
+    }
+    found
+}
+
+/// The structs kept per thread whose `RefCell`s and `Cell`s of numbers become cells of their own.
+pub fn Program.thread_structs(p: Program) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for root in p.thread_roots() {
+        if seen.insert(root) { out.push(root) }
+        for i in p.plain_tree(root) { if seen.insert(i) { out.push(i) } }
+    }
+    out
+}
+
+/// The cells of a struct kept per thread that are no plain numbers, and those in its arrays: each
+/// becomes a slot, which every copy of the struct reaches. Such a type is then a slot wherever the
+/// program names it, so one that a struct deriving `Clone` has is left as it is: a clone would share.
+priv fn Program.find_local_cells(mut p: Program) {
+    let found: Set<str> = Set.new()
+    for root in p.thread_roots() {
+        for i in p.plain_tree(root) {
+            for f in p.krate.types[i].variants[0].fields {
+            let ty: view bloodclaat.thir.Ty = f.ty
+            if ty.is_std("Cell") && ty.args.len() == 1 && ty.args[0].kind != .Prim { let _ = found.insert(cell_key(ty)) }
+            if ty.kind == .Array && ty.args.len() == 1 && ty.args[0].is_std("Cell") { let _ = found.insert(cell_key(ty.args[0])) }
+            }
+        }
+    }
+    for d in p.krate.types {
+        if !d.derives.contains("std::Clone") { continue }
+        for v in d.variants { for f in v.fields { forget_cells(f.ty, mut found) } }
+    }
+    for key in found.items_view() { let _ = p.thread_cells.insert(key.clone()) }
+}
+
+priv fn forget_cells(t: bloodclaat.thir.Ty, mut found: Set<str>) {
+    if t.is_std("Cell") { let _ = found.remove(cell_key(t)) }
+    for a in t.args { forget_cells(a, mut found) }
+}
+
+/// A `bc::thread_` call.
+pub fn World.call_thread_values(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op: str, args: Vec<u64>) -> Out {
+    if op == "thread_new" {
+        let values = b.exprs[e].ty.args[0].clone()
+        if w.needs_drop(values.args[0].args[0].clone()) { return c.problem("a ThreadLocal of values with drop work") }
+        return atom("${w.cell_op(mut c, values, "put")}(${c.rt(w, "ThreadValues")}.empty())")
+    }
+    if op == "thread_other" { return c.problem("a method of ThreadLocal that is not translated") }
+    let on = b.exprs[place_of(b, args[0])].ty.peel().to_owned()
+    let first = w.expr(b, mut c, args[0], true)
+    let a = first.bare(ATOM)
+    let values = on.args[0].clone()
+    let get = w.cell_op(mut c, values.clone(), "thread_get")
+    let index = "${c.rt(w, "Mem")}.thread_index()"
+    c.need("${w.krate.name}.rt.Mem")
+    if op == "thread_get" { return Out { pre: first.pre.clone(), s: "$get($a, $index)", p: ATOM } }
+    let set = w.cell_op(mut c, values.clone(), "thread_set")
+    let t = values.args[0].args[0].clone()
+    let put = w.cell_op(mut c, t.clone(), "put")
+    let made = w.default_of(mut c, t).s.clone()
+    let values_at = c.fresh("values")
+    let at = c.fresh("at")
+    let own = c.fresh("own")
+    Out { pre: first.pre.clone(), s: "{\nlet $values_at = $a\nlet $at = $index\nmatch $get($values_at, $at) {\n.Some(held) => held,\n.None => {\nlet $own = $put($made)\n$set($values_at, $at, $own)\n$own\n}\n}\n}", p: ATOM }
+}
+
+/// What [`Program.find_thread_cells`] knows a type by: a `RefCell<Vec<u8>>` kept per thread does not make
+/// a handle of every `RefCell<Vec<_>>`.
+pub fn cell_key(t: bloodclaat.thir.Ty) -> str {
+    let key: str = "${t.name}"
+    // A body names the allocator that a declaration leaves out.
+    for a in t.args { if !a.name.ends_with("::Global") { key = "$key<${cell_key(a)}" } }
+    key
+}
