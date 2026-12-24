@@ -733,3 +733,24 @@ exit code, the report, and each Rust source it read with its hash.
   that leaves empty (`migrate.place`).
 - Nothing is kept per crate. Names, reach and specialisation go across crates, so reusing one
   crate's output needs every fact it took from the others, and none of that is written down yet.
+
+## The span pool (`sharded_slab`)
+
+Decided, not built yet. `sharded_slab` is **mapped, not translated**, as `arc_swap` is: it is a lock-free
+allocator on raw pointers, and `tracing_subscriber`'s `Registry` keeps its spans in one.
+
+- `Pool<T>` is a slot of its own, as a `Mutex` is, holding a slab of the runtime: the entries, a generation for
+  each, how many guards each has, which are waiting to be cleared, and the free ones. Every holder of the handle
+  sees one pool. `Slab<T>` follows the same way if something reaches it.
+- What `Registry` uses: `new`, `create_with` (`T::default()`, or a freed value as `Clear` left it, then the
+  closure, outside the lock), `get`, `clear`, and the guard's `key` and deref. The type parameter for the
+  configuration is dropped.
+- A key holds the index and its generation, so a key used again does not answer for the old value.
+- A guard (`Ref`) has drop work. `clear` with guards held only marks the entry: `get` then answers `None`, and the
+  last guard to end runs `Clear::clear`, outside the lock, since clearing a span closes its parent in the same pool.
+  The case for it closes a span while a guard is held.
+- A guard reads a copy of the value. That is only right where all that changes through a shared reference is shared
+  by copies (atomics of a struct's fields, locks); anything else in the value is a gap.
+
+`Registry` also keeps its span stack in the `thread_local` crate's `ThreadLocal`, which is raw pointers as well and
+needs the same treatment: one value per instance and thread.
