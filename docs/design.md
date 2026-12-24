@@ -112,7 +112,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `&raw` of a reference parameter, or a field of it, that the body answers or stores (a builder linking its own nodes into a `p_next` chain), or holds in a struct it builds | the parameter lends, found in a pass over every crate before any is written (`emit/held.blood`): callers keep what they pass where it is, and the address is that of their value. A function that hands its parameter on to one that keeps it, and has a pointer of its own that leaves, lends too. A caller that cannot keep it is a gap |
 | `&raw` of a number or pointer local, or parameter read only, passed to C | a list of one holding it, read back where C writes; C that keeps the pointer is not seen |
 | `size_of`, `align_of` | the number Rust gives, only where `repr` or the language fixes it |
-| `asm!` | a C function of GNU extended `asm` per block; the translator picks the registers and writes their names into the template; blocks naming `rsp` or `rbp` are gaps |
+| `asm!` | a C function of GNU extended `asm` per block; the translator picks the registers and writes their names into the template; blocks naming `rsp` or `rbp` are gaps. The address of a local number or field (`in(reg) &mut x87`) is that of a list of one the block is given, read back where it may write |
 | `global_asm!`, naked functions | generated `.S`; a naked function is called like a foreign one, and calls into the assembly pass the Rust functions it names, so Blood keeps them |
 | raw pointers across the C boundary | the address, as `u64` |
 | x86 vector types and intrinsics | `rt.V128` and `rt.V256`; each intrinsic is a C function that runs the real one, built for its feature |
