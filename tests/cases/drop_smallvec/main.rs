@@ -1,13 +1,65 @@
-use smallvec::{IntoIter, SmallVec};
+use smallvec::{smallvec, SmallVec};
 
-pub fn taken(s: SmallVec<u64>) -> u64 {
-    s.0.len() as u64
+struct Loud(u64);
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+struct Holder {
+    inline: SmallVec<[Loud; 4]>,
+    spilled: SmallVec<[Loud; 2]>,
+}
+
+fn held() -> u64 {
+    let mut h = Holder {
+        inline: SmallVec::new(),
+        spilled: smallvec![Loud(10), Loud(11), Loud(12)],
+    };
+    h.inline.push(Loud(1));
+    h.inline.push(Loud(2));
+    h.inline.insert(1, Loud(3));
+    let gone = h.inline.remove(0);
+    h.spilled.push(Loud(13));
+    let last = h.spilled.pop();
+    let dropped = h.spilled.remove(2);
+    println!("held {} {} {}", h.inline.len(), h.spilled.len(), h.inline.inline_size());
+    let popped = match &last {
+        Some(l) => l.0,
+        None => 0,
+    };
+    gone.0 + dropped.0 + popped
+}
+
+fn numbers() {
+    let mut a: SmallVec<[u32; 3]> = smallvec![5, 6];
+    a.push(7);
+    a.push(8);
+    a.extend_from_slice(&[9, 10]);
+    a.extend(vec![11, 12]);
+    a.retain(|x| *x % 2 == 0);
+    a.swap_remove(0);
+    a[0] += 100;
+    let b: SmallVec<[u32; 3]> = SmallVec::from_slice(&[12, 8, 110]);
+    let c: SmallVec<[u32; 3]> = a.iter().copied().collect();
+    println!("{:?} {} {} {} {:?}", a, a == b, c == a, a.contains(&8), b.first());
+    let v: Vec<u32> = a.clone().into_vec();
+    for x in b {
+        print!("{x};");
+    }
+    println!(" {:?} {}", v, a.iter().sum::<u32>());
 }
 
 fn main() {
-    let mut s = SmallVec(Vec::new());
-    s.0.push(3u64);
-    let i = IntoIter(vec![1u32, 2]);
-    let both = Some(i).and(Some(7u8));
-    println!("{} {}", taken(s), both.unwrap_or(0));
+    println!("{}", held());
+    let mut small: SmallVec<[Loud; 2]> = SmallVec::new();
+    small.push(Loud(20));
+    small.push(Loud(21));
+    small.push(Loud(22));
+    for x in small {
+        println!("item {}", x.0);
+    }
+    numbers();
 }
