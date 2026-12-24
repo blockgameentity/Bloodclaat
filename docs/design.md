@@ -881,7 +881,7 @@ What `borrow` of a `watch` channel answers is a clone of the value, not a guard 
 A `broadcast` channel gives each receiver a queue of its own: a message is cloned for it as it is
 sent, not as it is received, and the oldest is dropped from a queue over the capacity.
 `mpsc`, `oneshot`, `Mutex` and `RwLock` are `std`'s channels and locks, whose calls wait by blocking the thread (a `RwLock` that need not prefer a waiting writer, as `tokio`'s does). Known differences:
-a panic in a task ends the program, so there is no `JoinError`; a program's threads are limited by Blood's pool, where `tokio` holds any
+a panic in a task ends the program, so the only `JoinError` is that of an aborted task; a program's threads are limited by Blood's pool, where `tokio` holds any
 number of tasks; what still runs when `main` returns is ended with the process, not dropped; a `thread_local` is one for each task.
 
 `tokio::select!` of receives (`mpsc`, `oneshot`), `JoinHandle`s and `sleep`s stays in its task: nothing is polled on the side and no future is made. The
@@ -912,6 +912,10 @@ on to the one around it; no code of the program sees it. Such a function called 
 caller says with a `panic` that would be a fault of the translator. Nothing is read, and nothing of a program changes, where no
 `timeout` is round such code. Reported: a trait's method, `reqwest`, a `tokio` `RwLock` or a `send` waiting for room under a
 composite, and a `timeout` of a future made earlier.
+
+`JoinHandle::abort` is the same watch with one arm, that the task was aborted: where a program calls it, each spawned future that
+waits runs under one, leaves no value when it is ended, and its handle answers `.Err`. Differences from `tokio`: a task aborted before
+it starts runs to its first wait, the `JoinError` says nothing and prints as `()`, and `AbortHandle` is reported.
 
 ## Channels
 
