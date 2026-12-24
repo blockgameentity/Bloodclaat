@@ -302,6 +302,11 @@ such handles may be given to a call whose answer can hold nothing. A writer made
 failed. Known difference: a `Display` that fails inside one panics ("a formatting trait implementation returned
 an error when the underlying stream did not"), where Rust's `write!` answers `Err`.
 
+A generic function given such a struct by value, as a visitor is given a `MapAccess`, has a copy of its
+own for that type, which takes it as `mut` (`emit/holders.blood`): the caller names it, lends it and
+hands the value back as for any local. The copy must only use it as a local holder may be used:
+keeping it, dropping it or answering it is a gap, as is a trait's default method given one.
+
 A struct made anywhere else, moved, or held while its owner is used is a gap, as is pointing
 the field at something else. A `&mut [T]` field is a view and hands nothing back. A field whose pointee is text has
 no value to hold, a struct C reads holds addresses, and one whose pointee is a type parameter is mostly an
