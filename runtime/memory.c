@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <limits.h>
@@ -95,15 +96,54 @@ uint64_t bc_thread_id(void) {
     return own_thread;
 }
 
+/* The index `ThreadLocal` keeps this thread's value at. One ended is handed to the next thread, value
+ * and all, as the `thread_local` crate does, so that there are only as many as ran at once. */
+static _Thread_local uint64_t own_index; /* one more than the index, 0 before it has one */
+static pthread_mutex_t index_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t *free_indices, free_count, free_room, next_index;
+
+uint64_t bc_thread_index(void) {
+    if (!own_index) {
+        pthread_mutex_lock(&index_lock);
+        own_index = 1 + (free_count ? free_indices[--free_count] : next_index++);
+        pthread_mutex_unlock(&index_lock);
+    }
+    return own_index - 1;
+}
+
+static void end_index(void) {
+    if (!own_index) return;
+    pthread_mutex_lock(&index_lock);
+    if (free_count == free_room) {
+        uint64_t room = free_room * 2 + 16, *grown = realloc(free_indices, room * sizeof *grown);
+        if (grown) free_indices = grown, free_room = room;
+    }
+    if (free_count < free_room) free_indices[free_count++] = own_index - 1;
+    pthread_mutex_unlock(&index_lock);
+}
+
 /* A spawned thread runs as a task on a thread of the pool, which is that Rust thread until it
  * leaves. A task may be run inside another on one OS thread, so leaving puts the old one back. */
+struct outer { uint64_t index; struct outer *up; };
+static _Thread_local struct outer *outers;
+
 uint64_t bc_enter_thread(uint64_t id) {
+    struct outer *o = malloc(sizeof *o);
+    if (!o) abort();
+    *o = (struct outer){ own_index, outers };
+    outers = o, own_index = 0;
     uint64_t before = own_thread;
     own_thread = id;
     return before;
 }
 
-void bc_leave_thread(uint64_t before) { own_thread = before; }
+void bc_leave_thread(uint64_t before) {
+    end_index();
+    struct outer *o = outers;
+    own_index = o->index, outers = o->up;
+    free(o);
+    own_thread = before;
+}
 
 /* Rust's `available_parallelism`: the processors this thread may run on, no more than the
  * version 2 control group's quota over it and its parents. */

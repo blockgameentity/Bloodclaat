@@ -786,5 +786,16 @@ those values, or a kept crate goes stale without anyone seeing it.
 Not translated, so each is a gap: `Slab`, the other methods of `Pool`, a pool of values with drop work, and a pool
 of a type that is not a struct or an enum without type parameters.
 
-`Registry` also keeps its span stack in the `thread_local` crate's `ThreadLocal`, which is raw pointers as well and
-needs the same treatment: one value per instance and thread.
+## A value per thread (`thread_local::ThreadLocal`)
+
+The `thread_local` crate is mapped too: `Registry` keeps its span stack in a `ThreadLocal<RefCell<SpanStack>>`.
+
+- `ThreadLocal<RefCell<T>>` is a slot of its own, as a `Mutex` is, holding the handle of each thread's value. A
+  value is a cell of `T`'s slab, made of `T::default()` by the first `get_or_default` of its thread.
+- What a thread is given of its value must be the value, not a copy, so a `RefCell<T>` of such a `T` is a handle
+  wherever the program names it. A `clone` of one is a gap.
+- Threads are told apart by an index that the next thread takes over, value and all, once one has ended, as the
+  crate does: only as many values are made as threads ran at once.
+
+Not translated, so each is a gap: `get_or`, `get_or_try`, iterating, `clear`, a `ThreadLocal` of anything but a
+`RefCell`, and one of values with drop work.
