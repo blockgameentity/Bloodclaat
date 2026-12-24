@@ -9,6 +9,8 @@ pub struct ThreadValue {
     pub module: str
     /// It is declared as a `Cell` or `RefCell`, so it changes through the shared reference Rust lends.
     pub cell: bool
+    /// Its value has drop work, which the thread does as it ends.
+    pub ends: bool
     /// The initialiser, and the argument of `new` for a cell.
     pub body: str
     pub maker: u64
@@ -30,8 +32,60 @@ pub fn Program.find_local(mut p: Program, o: Open, i: u64, path: str, body: bloo
     }
     let w = p.world(o)
     // A raw pointer is an address, whatever what it points at does.
-    if value.kind != .Ptr && w.changes(value, 0) || w.needs_drop(value) { return }
-    p.locals.insert(path.clone(), ThreadValue { value, module, cell, body: body.path.clone(), maker })
+    if value.kind != .Ptr && w.changes(value, 0) { return }
+    let ends = w.needs_drop(value)
+    p.locals.insert(path.clone(), ThreadValue { value, module, cell, ends, body: body.path.clone(), maker })
+}
+
+/// What the C variable of a thread-local holds once its value has ended.
+const ENDED: str = "18446744073709551615u64"
+
+/// Whether some thread-local's value has drop work, so that every way a thread ends calls
+/// `locals_end`.
+pub fn World.has_ending(w: World) -> bool {
+    let found = false
+    w.locals.for_each { _, l => if l.ends { found = true } }
+    found
+}
+
+/// The call of `locals_end`, which the caller then needs.
+pub fn World.ends_call(w: World, mut c: Cx) -> str {
+    c.called(w.krate.name, "locals_end")
+    "${w.spell(mut c, w.krate.name, "locals_end")}()"
+}
+
+/// The thread-locals the program touches whose values end, in the order of their numbers in C.
+priv fn World.ending_locals(w: World, uses: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in w.used_locals(uses) {
+        if w.locals.lookup(path) is .Some(l) { if l.ends { out.push(path.clone()) } }
+    }
+    out
+}
+
+/// `locals_end`, which ends this thread's values, the last made first, until none is left: a
+/// `Drop` may make another. Empty when no thread-local has drop work.
+pub fn World.locals_end(w: World, mut out: Output) -> str {
+    if !w.has_ending() { return "" }
+    let c = w.root_cx("locals_end")
+    let k = w.krate.name
+    let arms = ""
+    let number = 0u64
+    for path in w.ending_locals(out.uses) {
+        let .Some(l) = w.locals.lookup(path) else { continue }
+        number += 1u64
+        let get = w.local_op(mut c, path, "get")
+        let set = w.local_op(mut c, path, "set")
+        let handle = c.rt(w, "Handle")
+        let held = c.fresh("held")
+        let end = w.dispose_cell(mut c, bloodclaat.thir.Ty { kind: .Adt, name: "std::Handle", args: [l.value.clone()] }, held)
+        arms.push("${number}u64 => {\nlet $held = $handle { at: $get() - 1u64 }\n$set($ENDED)\n$end},\n")
+    }
+    let body = if number == 0u64 { "" } else { "loop {\nlet kind = $k.$SERVICE.locals_ending()\nif kind == 0u64 { break }\nmatch kind {\n${arms}_ => {},\n}\n}\n" }
+    out.effects.insert("$k::locals_end", c.effect.clone())
+    for u in c.uses.items_view() { out.uses.insert(u.clone()) }
+    for p in c.problems { out.problems.push(p.clone()) }
+    "\n/// Drops this thread's thread-local values.\npub fn locals_end()${slot("$k::locals_end")} {\n$body}\n"
 }
 
 /// The function of the `Statics` service doing `op` for the thread-local at `path`.
@@ -64,11 +118,25 @@ pub fn World.local_text(w: World, mut c: Cx, path: str, l: ThreadValue) -> str {
     let handle = c.rt(w, "Handle")
     let get = w.local_op(mut c, path, "get")
     let set = w.local_op(mut c, path, "set")
-    let reap = w.local_op(mut c, path, "reap")
     let put = w.cell_op(mut c, l.value, "put")
-    let release = w.cell_op(mut c, l.value, "release")
+    // A value with drop work is ended by its own thread. The slots of the others are let go by the
+    // next thread that makes one.
+    let before = if l.ends {
+        "if held == $ENDED { ${c.rt(w, "panic")}<()>(\"cannot access a Thread Local Storage value during or after destruction\") }\nif held != 0u64 { return $handle { at: held - 1u64 } }\n"
+    } else {
+        let reap = w.local_op(mut c, path, "reap")
+        let release = w.cell_op(mut c, l.value, "release")
+        "if held != 0u64 { return $handle { at: held - 1u64 } }\nloop {\nlet gone = $reap()\nif gone == 0u64 { break }\nlet _ = $release($handle { at: gone - 1u64 })\n}\n"
+    }
     let name = force_name(l.module, path)
-    "fn $name() -> $handle ${slot("${l.module}::$name")} {\nlet held = $get()\nif held != 0u64 { return $handle { at: held - 1u64 } }\nloop {\nlet gone = $reap()\nif gone == 0u64 { break }\nlet _ = $release($handle { at: gone - 1u64 })\n}\nlet given: $ty = {\n${value.trim()}\n}\nlet made = $put(given)\n$set(made.at + 1u64)\nmade\n}\n"
+    "fn $name() -> $handle ${slot("${l.module}::$name")} {\nlet held = $get()\n${before}let given: $ty = {\n${value.trim()}\n}\nlet made = $put(given)\n$set(made.at + 1u64)\nmade\n}\n"
+}
+
+/// `try_with` on a thread-local whose value ends: `Err` once it has, and `done` otherwise.
+pub fn World.try_ending(w: World, mut c: Cx, path: str, done: Out, ty: bloodclaat.thir.Ty) -> Out {
+    let get = w.local_op(mut c, path, "get")
+    let result = c.fresh("tried")
+    atom("{\nlet $result: ${w.ty(mut c, ty)} = if $get() == $ENDED { .Err(()) } else {\n${done.pre}.Ok(${done.s})\n}\n$result\n}")
 }
 
 /// A copy of the value in the slot `held`.
@@ -84,6 +152,8 @@ pub fn World.call_slot_local(w: World, b: bloodclaat.thir.Body, mut c: Cx, path:
     let held = w.local_slot(mut c, path)
     // `LOCAL.with(Cell::get)` is `LOCAL.get()`.
     if name == "with" && l.cell && passes_cell_get(b, args[1]) { return atom(w.slot_copy(mut c, l.value, held)) }
+    // A value with drop work is lent where it is: a copy would be a second one to drop.
+    if name == "with" && l.ends && !l.cell { return w.borrow_slot(b, mut c, path, l, held, args[1], false) }
     if name == "with" { return w.with_slot(b, mut c, path, l, held, args[1]) }
     if name is "with_borrow" | "with_borrow_mut" { return w.borrow_slot(b, mut c, path, l, held, args[1], name == "with_borrow_mut") }
     if !l.cell { return c.problem("call to $name on a thread-local") }
@@ -98,7 +168,10 @@ pub fn World.call_slot_local(w: World, b: bloodclaat.thir.Body, mut c: Cx, path:
         return c.problem("call to $name on a thread-local")
     }
     let replace = w.cell_op(mut c, l.value, "replace")
-    atom(if name == "set" { "{\nlet _ = $replace($held, $new)\n}" } else { "$replace($held, $new)" })
+    if name != "set" { return atom("$replace($held, $new)") }
+    if !w.needs_drop(l.value) { return atom("{\nlet _ = $replace($held, $new)\n}") }
+    let old = c.fresh("old")
+    atom("{\nlet $old = $replace($held, $new)\n${w.dispose(mut c, l.value, old)}}")
 }
 
 /// `with`: the closure's parameter is the handle of a cell, or a copy of a value that never changes.
@@ -140,7 +213,7 @@ priv fn passes_on(b: bloodclaat.thir.Body, id: u64) -> bool {
 /// `with_borrow` and `with_borrow_mut`: the closure works on what a guard of the slot holds, so a
 /// borrow that Rust would refuse panics.
 priv fn World.borrow_slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, l: ThreadValue, held: str, f: u64, unique: bool) -> Out {
-    if !l.cell { return c.problem("call to with_borrow on a thread-local") }
+    if !l.cell && !l.ends { return c.problem("call to with_borrow on a thread-local") }
     let closure = closure_at(b, f)
     if closure.len() == 0 { return c.problem("function passed as a value") }
     let body = w.body(closure)
@@ -211,20 +284,35 @@ pub fn World.local_decls(w: World, uses: Set<str>) -> str {
         out.push("fn enter_own() -> u64 = \"bc_${w.krate.name}_enter_own\"\nfn leave_own(saved: u64) = \"bc_${w.krate.name}_leave_own\"\n")
     }
     for path in w.used_locals(uses) {
+        let ends = w.locals.lookup(path) is .Some(l) && l.ends
         for (op, params, result) in [("get", "", " -> u64"), ("set", "v: u64", ""), ("reap", "", " -> u64")] {
+            if ends && op == "reap" { continue }
             let name = w.operation(path, op)
             out.push("fn $name($params)$result = \"bc_${w.krate.name}_$name\"\n")
         }
     }
+    if w.ending_locals(uses).len() > 0 { out.push("fn locals_ending() -> u64 = \"bc_${w.krate.name}_locals_ending\"\n") }
     out
 }
 
 /// The C side of the thread-locals: which slot is this thread's, and the slots of ended threads.
 pub fn World.local_c(w: World, uses: Set<str>) -> str {
     let out = ""
+    let k = w.krate.name
+    let ending = w.ending_locals(uses)
+    if ending.len() > 0 {
+        // The values this thread has made and not ended, by number. Each is made once.
+        out.push("\nstatic _Thread_local uint32_t bc_${k}_made[${ending.len()}];\nstatic _Thread_local uint32_t bc_${k}_made_len;\nuint64_t bc_${k}_locals_ending(void) { return bc_${k}_made_len ? bc_${k}_made[--bc_${k}_made_len] : 0; }\n")
+    }
+    let number = 0u64
     for path in w.used_locals(uses) {
-        let id = "bc_${w.krate.name}_${w.short_name(path)}"
-        out.push(bloodclaat.layout.swap(THREAD_C, "ID", id))
+        let id = "bc_${k}_${w.short_name(path)}"
+        if ending.contains(path) {
+            number += 1u64
+            out.push("\nstatic _Thread_local uint64_t $id;\nuint64_t ${id}_get(void) { return $id; }\nvoid ${id}_set(uint64_t v) {\n    if (!$id) bc_${k}_made[bc_${k}_made_len++] = $number;\n    $id = v;\n}\n")
+        } else {
+            out.push(bloodclaat.layout.swap(THREAD_C, "ID", id))
+        }
     }
     out
 }
@@ -290,10 +378,22 @@ pub fn World.own_c(w: World, uses: Set<str>) -> str {
     let fields = ""
     let enter = ""
     let leave = ""
+    let ending = w.ending_locals(uses)
+    if ending.len() > 0 {
+        let made = "bc_${w.krate.name}_made"
+        fields.push("    uint32_t made[${ending.len()}];\n    uint32_t made_len;\n")
+        enter.push("    memcpy(s->made, $made, sizeof $made);\n    s->made_len = ${made}_len;\n    ${made}_len = 0;\n")
+        leave.push("    memcpy($made, s->made, sizeof $made);\n    ${made}_len = s->made_len;\n")
+    }
+    let ends: Set<str> = Set.new()
+    for path in ending { let _ = ends.insert("bc_${w.krate.name}_${w.short_name(path)}") }
     for (id, slot) in w.own_variables(uses) {
         fields.push("    __typeof__($id) $id;\n")
         enter.push("    memcpy(&s->$id, &$id, sizeof $id);\n")
-        if slot {
+        if ends.contains(id) {
+            enter.push("    $id = 0;\n")
+            leave.push("    memcpy(&$id, &s->$id, sizeof $id);\n")
+        } else if slot {
             enter.push("    $id = 0;\n    pthread_once(&${id}_once, ${id}_make);\n    pthread_setspecific(${id}_key, 0);\n")
             leave.push("    if ($id) ${id}_end((void *)(uintptr_t)$id);\n    memcpy(&$id, &s->$id, sizeof $id);\n    pthread_setspecific(${id}_key, (void *)(uintptr_t)$id);\n")
         } else {
