@@ -2,10 +2,9 @@
 /// every value of one is made by `M::entry(&mut self, ..)`, or a function that only hands that on,
 /// and is used where it is made, the `&mut M` leaves the type: the methods that reach it take the
 /// owner as their last parameter, and the caller, which sees the owner, passes it. What then answers
-/// a `&mut` into the owner is a getter like any other. This is the one place that decides which types
-/// lose the field: a type it leaves keeps it everywhere.
-/// Here too is the order the calls of functions that pick a `&mut` are lowered in, and what they are
-/// found by (`way.blood`).
+/// a `&mut` into the owner is a getter like any other. A type that holds std's entry of a map that is
+/// a field of its maker is passed the owner in the same way and holds the key instead. This is the
+/// one place that decides which types lose the field: a type it leaves keeps it everywhere.
 namespace bloodclaat.emit
 
 /// What one function has to do with such a type.
@@ -16,6 +15,30 @@ pub struct EntryRole {
     pub takes: Vec<bloodclaat.thir.Ty> = []
     /// It makes the type as this constructor does, from a field of its first argument.
     pub hands: Vec<Handed> = []
+    /// Set where the type holds std's entry of a map instead: where that map is.
+    pub std: Vec<HeldMap> = []
+    /// What a method answers is the key of the element it would answer a reference to: 1 for a
+    /// `&`, 2 for a `&mut`, which the caller looks up; 3 for a `&` of the key itself.
+    pub answers: u64 = 0
+}
+
+/// The map std's entry was asked of, as fields of the constructor's first argument.
+pub struct HeldMap {
+    pub steps: Vec<GetterStep>
+    /// `BTreeMap<K, V>`, as the constructor writes it.
+    pub map: bloodclaat.thir.Ty
+}
+
+pub fn held_copy(h: HeldMap) -> HeldMap {
+    let steps: Vec<GetterStep> = []
+    for p in h.steps { steps.push(GetterStep { field: p.field, index: p.index, ty: p.ty.clone() }) }
+    HeldMap { steps, map: h.map.clone() }
+}
+
+priv fn held_copies(all: Vec<HeldMap>) -> Vec<HeldMap> {
+    let out: Vec<HeldMap> = []
+    for h in all { out.push(held_copy(h)) }
+    out
 }
 
 pub struct Handed {
@@ -35,13 +58,16 @@ priv fn entry_owner(t: bloodclaat.thir.Ty) -> str { if t.kind == .RefMut && t.ar
 
 /// The types a candidate constructor answers: the enum, where it is one, then the structs that hold
 /// the `&mut`, each with the number of that field.
-struct Family {
-    types: Vec<u64>
-    held: Vec<(u64, u64)>
-    owner: str
+pub struct Family {
+    pub types: Vec<u64>
+    pub held: Vec<(u64, u64)>
+    pub owner: str
+    pub std: bool
 }
 
-priv fn World.entry_family(w: World, output: bloodclaat.thir.Ty, owner: str) -> Option<Family> {
+priv fn is_std_entry(t: bloodclaat.thir.Ty) -> bool { (t.is_std("VacantEntry") || t.is_std("OccupiedEntry")) && t.args.len() == 2 }
+
+priv fn World.entry_family(w: World, output: bloodclaat.thir.Ty, owner: str, std: bool) -> Option<Family> {
     if output.kind != .Adt { return .None }
     let top = w.local_type(output)
     if top == bloodclaat.thir.NONE { return .None }
@@ -64,8 +90,8 @@ priv fn World.entry_family(w: World, output: bloodclaat.thir.Ty, owner: str) -> 
         let fields = w.krate.types[s].variants[0].fields.len()
         for k in 0..fields {
             let t: view bloodclaat.thir.Ty = w.krate.types[s].variants[0].fields[k].ty
-            if t.kind != .RefMut { continue }
-            if at.is_some() || t.args.len() != 1 || t.args[0].kind != .Adt || t.args[0].name != owner { return .None }
+            if std && !is_std_entry(t) || !std && t.kind != .RefMut { continue }
+            if at.is_some() || !std && (t.args.len() != 1 || t.args[0].kind != .Adt || t.args[0].name != owner) { return .None }
             at = .Some(k)
         }
         held.push((s, at ?? return .None))
@@ -75,7 +101,7 @@ priv fn World.entry_family(w: World, output: bloodclaat.thir.Ty, owner: str) -> 
     for t in types {
         if w.krate.types[t].derives.len() > 0 || (w.trait_fns.lookup(w.krate.types[t].path) ?? []).len() > 0 { return .None }
     }
-    .Some(Family { types, held, owner: owner.clone() })
+    .Some(Family { types, held, owner: owner.clone(), std })
 }
 
 /// The field a literal or a field access of struct `s` means, if it is one that held the `&mut`.
@@ -152,11 +178,26 @@ priv fn World.entry_used_where_made(w: World, b: bloodclaat.thir.Body, f: Family
     let used: Set<u64> = Set.new()
     let called: Set<u64> = Set.new()
     for x in b.exprs { if x.kind is .Call { fun, .. } { let _ = called.insert(fun) } }
+    // With std's entry it may be matched on where it is made, the arms using what they bind.
+    let bound: Vec<u64> = []
+    for x in b.exprs {
+        let .Match { on, arms, .. } = x.kind.clone() else { continue }
+        let made = strip(b, on)
+        if !f.std || !(b.exprs[made].kind.clone() is .Call { path, .. } && w.fn_at.lookup(path) is .Some(n) && makers.contains(n)) { continue }
+        used.insert(on)
+        used.insert(made)
+        for a in arms { held_bound(b.arms[a].pat, mut bound) }
+    }
     for x in b.exprs {
         let .Call { path, args, .. } = x.kind.clone() else { continue }
         if args.len() == 0 || !(w.fn_at.lookup(path) is .Some(n) && methods.contains(n)) { continue }
         let at = args[0]
-        while b.exprs[at].kind is .Wrap { of } { used.insert(at); at = of }
+        loop {
+            match b.exprs[at].kind {
+                .Wrap { of } | .Borrow { of, .. } | .Deref { of } => { used.insert(at); at = of }
+                _ => break,
+            }
+        }
         used.insert(at)
     }
     for e in 0..b.exprs.len() {
@@ -168,8 +209,9 @@ priv fn World.entry_used_where_made(w: World, b: bloodclaat.thir.Body, f: Family
         }
         if !w.entry_of_family(b.exprs[e].ty, f) { continue }
         let made = b.exprs[e].kind.clone() is .Call { path, .. } && w.fn_at.lookup(path) is .Some(n) && makers.contains(n)
-        let wrapped = b.exprs[e].kind is .Wrap { .. }
-        if !(made || wrapped) || !used.contains(e) { return false }
+        let wrapped = b.exprs[e].kind is .Wrap { .. } | .Borrow { .. } | .Deref { .. }
+        let arm_bound = b.exprs[e].kind is .Var { id } && bound.contains(id)
+        if !(made || wrapped || arm_bound) || !used.contains(e) { return false }
     }
     true
 }
@@ -184,16 +226,20 @@ pub fn Program.find_entry_held(mut p: Program, o: Open, from: u64, to: u64) {
         if f.params.len() == 0 || f.of_trait.len() > 0 { continue }
         let owner = entry_owner(f.params[0])
         if owner.len() == 0 { continue }
-        let family = w.entry_family(f.output, owner) ?? continue
         let src = w.fn_body.lookup(c) ?? continue
-        if !w.has_body(src) || p.entry_held.roles.contains(c) || !w.entry_built(w.body(src), family) { continue }
-        p.entry_hold(o, fns, c, family)
+        if !w.has_body(src) || p.entry_held.roles.contains(c) { continue }
+        if w.entry_family(f.output, owner, false) is .Some(family) && w.entry_built(w.body(src), family) {
+            p.entry_hold(o, fns, c, family, [])
+        } else if w.entry_family(f.output, owner, true) is .Some(family) && w.entry_asks_std(w.read_body(src), family) is .Some(h) {
+            // Read without the rewrite of std's `entry` (`entries.blood`), which would hide it.
+            p.entry_hold(o, fns, c, family, [h])
+        }
     }
 }
 
 /// Gives each function its part for the family that constructor `c` makes, unless some function
 /// uses the type another way.
-priv fn Program.entry_hold(mut p: Program, o: Open, fns: Vec<u64>, c: u64, family: Family) {
+priv fn Program.entry_hold(mut p: Program, o: Open, fns: Vec<u64>, c: u64, family: Family, std: Vec<HeldMap>) {
     let w = p.world(o)
     let makers: Vec<u64> = [c]
     let hands: Map<u64, Handed> = Map.new()
@@ -202,25 +248,26 @@ priv fn Program.entry_hold(mut p: Program, o: Open, fns: Vec<u64>, c: u64, famil
         if n == c || f.params.len() == 0 || entry_owner(f.params[0]).len() == 0 || !w.entry_of_family(f.output, family) { continue }
         let src = w.fn_body.lookup(n) ?? continue
         if !w.has_body(src) { continue }
-        if w.entry_hands_on(w.body(src), [c]) is .Some(h) {
+        if std.len() == 0 && w.entry_hands_on(w.body(src), [c]) is .Some(h) {
             hands.insert(n, h)
             makers.push(n)
         }
     }
-    // The methods: what takes a value of the type by value first.
+    // The methods: what takes a value of the type first, which with std's entry may be a reference.
     let methods: Vec<u64> = []
     let takes: Vec<u64> = []
     for n in fns {
         let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
-        if f.params.len() == 0 || f.params[0].kind != .Adt || makers.contains(n) { continue }
-        let t = w.local_type(f.params[0])
+        if f.params.len() == 0 || !family.std && f.params[0].kind != .Adt || makers.contains(n) { continue }
+        let t = w.local_type(f.params[0].peel().to_owned())
         if t == bloodclaat.thir.NONE || !family.types.contains(t) { continue }
         methods.push(n)
         let src = w.fn_body.lookup(n) ?? return
         if !w.has_body(src) { return }
         let b = w.body(src)
+        // With std's entry, any method may come to need the map, so all of them take it.
         for e in 0..b.exprs.len() {
-            if w.entry_reaches(b, e, family) {
+            if family.std || w.entry_reaches(b, e, family) {
                 takes.push(n)
                 break
             }
@@ -233,24 +280,40 @@ priv fn Program.entry_hold(mut p: Program, o: Open, fns: Vec<u64>, c: u64, famil
         let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
         if w.entry_of_family(f.output, family) || (f.params.any { t => w.entry_of_family(t, family) }) { return }
         let src = w.fn_body.lookup(n) ?? continue
-        if w.has_body(src) && !w.entry_used_where_made(w.body(src), family, makers, methods) { return }
+        if w.has_body(src) && !w.entry_used_where_made(if family.std { w.read_body(src) } else { w.body(src) }, family, makers, methods) { return }
     }
     for t in 0..w.krate.types.len() {
         if family.types.contains(t) { continue }
         for v in w.krate.types[t].variants { if (v.fields.any { x => w.entry_of_family(x.ty, family) }) { return } }
     }
-    let owner_ty: bloodclaat.thir.Ty = w.krate.types[family.held[0].0].variants[0].fields[family.held[0].1].ty.clone()
+    let owner_ty: bloodclaat.thir.Ty = if family.std { w.krate.fns[c].params[0].clone() } else { w.krate.types[family.held[0].0].variants[0].fields[family.held[0].1].ty.clone() }
+    let answers = if family.std { w.entry_answers(takes, family) } else { Map.new() }
     for (s, k) in family.held {
         p.entry_held.fields.insert(p.krate.types[s].path.clone(), k)
-        p.krate.types[s].variants[0].fields[k].ty = bloodclaat.thir.Ty { kind: .Tuple }
+        // Std's entry is its key, the map's own.
+        let held = if family.std { p.krate.types[s].variants[0].fields[k].ty.args[0].clone() } else { bloodclaat.thir.Ty { kind: .Tuple } }
+        p.krate.types[s].variants[0].fields[k].ty = held
     }
-    p.entry_held.roles.insert(c, EntryRole { makes: true })
+    p.entry_held.roles.insert(c, EntryRole { makes: true, std: held_copies(std) })
     for n in makers {
         if hands.lookup(n) is .Some(h) { p.entry_held.roles.insert(n, EntryRole { hands: [Handed { path: h.path.clone(), steps: h.steps.clone() }] }) }
     }
     for n in takes {
-        p.entry_held.roles.insert(n, EntryRole { takes: [owner_ty.clone()] })
-        p.krate.fns[n].params.push(owner_ty.clone())
+        let answered = answers.get(n) ?? 0
+        if answered > 0 {
+            let of: view Vec<bloodclaat.thir.Ty> = p.krate.fns[n].params[0].peel().args
+            let key = if of.len() > 0 { of[0].clone() } else { std[0].map.args[0].clone() }
+            p.krate.fns[n].output = key
+        }
+        let held: Vec<HeldMap> = held_copies(std)
+        // The owner in the names the method's own `impl` gives the parameters.
+        let owner = owner_ty.clone()
+        if family.std {
+            let of: view Vec<bloodclaat.thir.Ty> = p.krate.fns[n].params[0].peel().args
+            if of.len() == 2 && owner.args.len() == 1 && owner.args[0].args.len() == 2 { owner.args[0].args = of.to_owned() }
+        }
+        p.entry_held.roles.insert(n, EntryRole { takes: [owner.clone()], std: held, answers: answered })
+        p.krate.fns[n].params.push(owner)
         p.krate.fns[n].param_names.push("owner")
     }
 }
@@ -258,11 +321,16 @@ priv fn Program.entry_hold(mut p: Program, o: Open, fns: Vec<u64>, c: u64, famil
 /// What a body read from the dump becomes where types of the program lost their `&mut`.
 pub fn World.apply_entry_held(w: World, path: str, mut b: bloodclaat.thir.Body) {
     if w.entry_held.roles.len() == 0 { return }
-    if w.fn_at.lookup(path) is .Some(n) && w.entry_held.roles.lookup(n) is .Some(role) {
-        if role.makes { w.entry_leave_out(mut b) }
-        if role.takes.len() > 0 { w.entry_take_owner(mut b, role.takes[0].clone()) }
-    }
     let whole = b.exprs.len()
+    if w.fn_at.lookup(path) is .Some(n) && w.entry_held.roles.lookup(n) is .Some(role) {
+        if role.std.len() > 0 {
+            if role.makes { entry_keys_std(mut b) } else { w.entry_std_method(mut b, role.takes[0].clone(), role.std[0], role.answers > 0) }
+        } else {
+            if role.makes { w.entry_leave_out(mut b) }
+            if role.takes.len() > 0 { w.entry_take_owner(mut b, role.takes[0].clone(), true) }
+        }
+    }
+    for e in 0..whole { if b.exprs[e].kind is .Match { .. } { w.entry_std_match(mut b, e) } }
     for e in 0..whole { if b.exprs[e].kind is .Call { .. } { w.entry_pass_owner(mut b, e) } }
     // The body's value stays the last expression.
     if b.exprs.len() > whole {
@@ -289,11 +357,12 @@ priv fn World.entry_leave_out(w: World, mut b: bloodclaat.thir.Body) {
     }
 }
 
-priv fn World.entry_take_owner(w: World, mut b: bloodclaat.thir.Body, ty: bloodclaat.thir.Ty) {
+priv fn World.entry_take_owner(w: World, mut b: bloodclaat.thir.Body, ty: bloodclaat.thir.Ty, instead: bool) {
     let id = 9u64 << 44
     let loc: bloodclaat.thir.Loc = b.exprs[b.exprs.len() - 1].loc.clone()
     b.params.push(bloodclaat.thir.Param { pat: bloodclaat.thir.Pat { kind: .Bind { name: "owner", id, by_ref: false, mutable: false, sub: [] }, ty: ty.clone(), loc }, ty: ty.clone() })
     for e in 0..b.exprs.len() {
+        if !instead { break }
         let .Field { of, index, .. } = b.exprs[e].kind.clone() else { continue }
         if !(w.entry_field(b.exprs[of].ty) is .Some(k) && k == index) { continue }
         b.exprs[e].kind = .Var { id }
@@ -302,7 +371,7 @@ priv fn World.entry_take_owner(w: World, mut b: bloodclaat.thir.Body, ty: bloodc
 }
 
 /// A `&mut` of the place the constructor was given, made again from the call's argument `from`.
-priv fn entry_owner_again(mut b: bloodclaat.thir.Body, from: u64, steps: Vec<GetterStep>) -> u64 {
+pub fn entry_owner_again(mut b: bloodclaat.thir.Body, from: u64, steps: Vec<GetterStep>) -> u64 {
     let at = push_node(mut b, from, .Deref { of: from }, b.exprs[from].ty.args[0].clone())
     for p in steps {
         let .Some((variant, index)) = p.field else { continue }
@@ -316,8 +385,9 @@ priv fn entry_owner_again(mut b: bloodclaat.thir.Body, from: u64, steps: Vec<Get
 priv fn World.entry_pass_owner(w: World, mut b: bloodclaat.thir.Body, e: u64) {
     let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { return }
     let n = w.fn_at.lookup(path) ?? return
-    if !(w.entry_held.roles.lookup(n) is .Some(role) && role.takes.len() > 0) || args.len() == 0 { return }
-    let made = strip(b, args[0])
+    let role: view EntryRole = w.entry_held.roles.lookup(n) ?? return
+    if role.takes.len() == 0 || args.len() == 0 { return }
+    let made = below_refs(b, args[0])
     let .Call { path: maker, targs: of, fun: by, args: given } = b.exprs[made].kind.clone() else { return }
     // Inside the type's own methods the owner is at hand already.
     if given.len() == 0 { return }
@@ -354,95 +424,148 @@ priv fn World.entry_pass_owner(w: World, mut b: bloodclaat.thir.Body, e: u64) {
     for a in args { all.push(a) }
     all.push(again)
     b.exprs[e].kind = .Call { path: path.clone(), targs, fun, args: all }
-}
-
-/// The way getter function `n` is, when it is one.
-pub fn World.way_getter(w: World, n: u64, path: str) -> Option<WayGetter> {
-    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
-    if !w.has_body(path) { return .None }
-    let b = w.body(path)
-    if b.exprs.len() == 0 { return .None }
-    finding_ways(b, f.params, f.output)
-}
-
-/// Lowers the calls of way getters, the last first: what one writes once for each place then holds
-/// the later ones already lowered.
-pub fn World.lower_ways(w: World, mut b: bloodclaat.thir.Body) {
-    for e in 0..b.exprs.len() {
-        if b.exprs[e].kind.clone() is .Zst { path, .. } && w.fn_at.lookup(path) is .Some(f) && w.ways.contains(f) { b.exprs[e].kind = .Unknown { name: "a function that picks a `&mut`, named as a value" } }
-    }
-    let calls: Vec<u64> = []
-    for e in 0..b.exprs.len() { if b.exprs[e].kind is .Call { .. } { calls.push(e) } }
-    let done: Set<u64> = Set.new()
-    let n = calls.len()
-    while n > 0 {
-        n -= 1
-        let e = calls[n]
-        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
-        let .Some(f) = w.called_getter(b, path, args) else { continue }
-        let .Some(g) = w.ways.lookup(f) else { continue }
-        if !w.lower_way(mut b, e, g, args, mut done) { b.exprs[e].kind = .Unknown { name: "a `&mut` that a function picks, used other than by `let`, `?`, `unwrap`, `match` or `if let`" } }
+    if role.answers > 0 {
+        let of = b.exprs[made].ty.clone()
+        w.entry_look_up(mut b, e, given[0], role.std[0], role.answers, of)
     }
 }
 
-/// Whether the tree of `e` names one of `ids`.
-priv fn way_names(b: bloodclaat.thir.Body, e: u64, ids: Vec<u64>) -> bool {
-    if e == bloodclaat.thir.NONE { return false }
-    for x in within_tree(b, e) { if b.exprs[x].kind is .Var { id } && ids.contains(id) { return true } }
-    false
-}
-
-/// The last statement of `stmts` that the `let` at `at` has to hold: the last that names what it
-/// binds, or what a `let` up to there binds. `stmts.len()` where the tail does.
-priv fn way_reach(b: bloodclaat.thir.Body, stmts: Vec<u64>, at: u64, tail: u64) -> u64 {
-    let last = at
-    let k = at
-    while k <= last && k < stmts.len() {
-        if b.stmts[stmts[k]].kind.clone() is .Let { pat, .. } {
-            let ids: Vec<u64> = []
-            bound_by_value(pat, mut ids)
-            if way_names(b, tail, ids) { return stmts.len() }
-            for j in last + 1..stmts.len() {
-                let named = match b.stmts[stmts[j]].kind.clone() {
-                    .Eval { expr } => way_names(b, expr, ids),
-                    .Let { init, otherwise, .. } => way_names(b, init, ids) || way_names(b, otherwise, ids),
+/// Which of the methods answer a reference into the map, by what their tails are.
+priv fn World.entry_answers(w: World, methods: Vec<u64>, f: Family) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    let again = true
+    while again {
+        again = false
+        for n in methods {
+            if out.contains(n) { continue }
+            let src = w.fn_body.lookup(n) ?? continue
+            let b = w.read_body(src)
+            for e in entry_tails(b) {
+                let how: u64 = if entry_std_call(b, e) is .Some((name, _, vacant)) {
+                    match name { "get" => 1, "get_mut" | "into_mut" => 2, "insert" => if vacant { 2 } else { 0 }, "key" => 3, _ => 0 }
+                } else if b.exprs[e].kind.clone() is .Call { path, .. } && w.fn_at.lookup(path) is .Some(m) {
+                    out.get(m) ?? 0
+                } else { 0 }
+                if how > 0 {
+                    out.insert(n, how)
+                    again = true
+                    break
                 }
-                if named { last = j }
             }
         }
-        k += 1
     }
-    last
+    out
 }
 
-/// Whether all that is done with the `Option` of the call `e` is to ask whether there is one.
-priv fn way_only_asked(b: bloodclaat.thir.Body, e: u64) -> bool {
-    for x in b.exprs {
-        let .Call { path, args, .. } = x.kind.clone() else { continue }
-        if short(path) is "core::option::is_some" | "core::option::is_none" && args.len() == 1 && way_leads(b, args[0], e) { return true }
+/// Makes the call `e`, which answers a key, the element at that key of the map of `owner`: the key is
+/// named first, and the element is what `get_mut` of the map answers, as anywhere else.
+priv fn World.entry_look_up(w: World, mut b: bloodclaat.thir.Body, e: u64, owner: u64, h: HeldMap, how: u64, held: bloodclaat.thir.Ty) {
+    let _ = w
+    let args = if held.peel().args.len() == 2 { held.peel().args.clone() } else { h.map.args.clone() }
+    let key = args[0].clone()
+    if dropped(b, e) {
+        b.exprs[e].ty = key
+        return
     }
-    false
+    // The key itself, which is only lent on: no view of it could leave the method.
+    if how == 3 {
+        let call = push_node(mut b, e, b.exprs[e].kind.clone(), key)
+        b.exprs[e].kind = .Borrow { unique: false, of: call }
+        return
+    }
+    let call = push_node(mut b, e, b.exprs[e].kind.clone(), key.clone())
+    let id = (12u64 << 44) + e
+    let named = push_let(mut b, call, "key", id, key.clone())
+    let var = push_node(mut b, e, .Var { id }, key)
+    let of = entry_map(mut b, owner, h, args, var)
+    let found = entry_found(mut b, e, of, how == 2)
+    before(mut b, e, [named], found)
 }
 
-/// A type whose value can borrow nothing.
-priv fn way_plain(t: bloodclaat.thir.Ty) -> bool {
-    t.kind == .Prim || t.is_unit() || t.is_std("String")
-}
-
-priv fn way_statement_exprs(b: bloodclaat.thir.Body, s: u64, mut into: Vec<u64>) {
-    match b.stmts[s].kind.clone() {
-        .Eval { expr } => into.push(expr),
-        .Let { init, otherwise, .. } => {
-            if init != bloodclaat.thir.NONE { into.push(init) }
-            if otherwise != bloodclaat.thir.NONE { into.push(otherwise) }
+/// A method of a type that held std's entry: it takes the owner, asks its map what it asked the
+/// entry, and passes the owner on to the other methods.
+priv fn World.entry_std_method(w: World, mut b: bloodclaat.thir.Body, owner: bloodclaat.thir.Ty, h: HeldMap, answers: bool) {
+    let tails: Vec<u64> = if answers { entry_tails(b) } else { [] }
+    let whole = b.exprs.len()
+    let receiver = b.params[0].ty.peel().to_owned()
+    let key = if receiver.args.len() == 2 { receiver.args[0].clone() } else { h.map.args[0].clone() }
+    w.entry_take_owner(mut b, owner.clone(), false)
+    for e in 0..whole {
+        if entry_std_call(b, e) is .Some(op) {
+            entry_std_op(mut b, e, op, owner.clone(), h, tails.contains(e))
+            continue
+        }
+        let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { continue }
+        let n = w.fn_at.lookup(path) ?? continue
+        let role: view EntryRole = w.entry_held.roles.lookup(n) ?? continue
+        if role.std.len() == 0 || role.makes || args.len() == 0 { continue }
+        let held = b.exprs[args[0]].ty.clone()
+        let all = args.clone()
+        all.push(owner_var(mut b, e, owner.clone()))
+        b.exprs[e].kind = .Call { path, targs, fun, args: all }
+        if role.answers > 0 && !tails.contains(e) {
+            let from = owner_var(mut b, e, owner.clone())
+            w.entry_look_up(mut b, e, from, h, role.answers, held)
+        }
+    }
+    for e in tails {
+        b.exprs[e].ty = key.clone()
+        match b.exprs[e].kind {
+            .Deref { of } | .Borrow { of, .. } => b.exprs[e].kind = .Wrap { of },
+            _ => {}
         }
     }
 }
 
-/// Whether the trees of `roots` hold statements already written once for each place.
-priv fn way_nests(b: bloodclaat.thir.Body, done: Set<u64>, roots: Vec<u64>) -> bool {
-    for r in roots {
-        for x in within_tree(b, r) { if done.contains(x) { return true } }
+/// `match m.entry(k)` of a type that held std's entry: what an arm does with what it binds is passed
+/// the owner.
+priv fn World.entry_std_match(w: World, mut b: bloodclaat.thir.Body, e: u64) {
+    let .Match { on, arms, .. } = b.exprs[e].kind.clone() else { return }
+    let made = strip(b, on)
+    let .Call { path: maker, args: given, .. } = b.exprs[made].kind.clone() else { return }
+    let n = w.fn_at.lookup(maker) ?? return
+    let role: view EntryRole = w.entry_held.roles.lookup(n) ?? return
+    if !role.makes || role.std.len() == 0 || given.len() == 0 { return }
+    if !inert(b, given[0]) {
+        b.exprs[e].kind = .Unknown { name: "an entry of a map that cannot be named twice" }
+        return
     }
-    false
+    let held = b.exprs[made].ty.clone()
+    for a in arms {
+        let ids: Vec<u64> = []
+        held_bound(b.arms[a].pat, mut ids)
+        // A block of its own, so that what the arm's calls name has a statement to go before.
+        let body = b.arms[a].body
+        let kept = push_node(mut b, body, b.exprs[body].kind.clone(), b.exprs[body].ty.clone())
+        make_block(mut b, body, [], kept)
+        for x in within_tree(b, body) {
+            let .Call { path, targs, fun, args } = b.exprs[x].kind.clone() else { continue }
+            let m = w.fn_at.lookup(path) ?? continue
+            let method: view EntryRole = w.entry_held.roles.lookup(m) ?? continue
+            if method.std.len() == 0 || method.makes || args.len() == 0 { continue }
+            if !(b.exprs[below_refs(b, args[0])].kind is .Var { id } && ids.contains(id)) { continue }
+            let all = args.clone()
+            all.push(push_node(mut b, given[0], b.exprs[given[0]].kind.clone(), b.exprs[given[0]].ty.clone()))
+            b.exprs[x].kind = .Call { path, targs, fun, args: all }
+            if method.answers > 0 { w.entry_look_up(mut b, x, given[0], role.std[0], method.answers, held.clone()) }
+        }
+    }
+}
+
+/// `map.get_mut(&key).unwrap()`, or `get` where a `&` is answered.
+pub fn entry_found(mut b: bloodclaat.thir.Body, like: u64, of: EntryOf, unique: bool) -> u64 {
+    if unique { return element(mut b, like, of) }
+    let value = bloodclaat.thir.Ty { kind: .Ref, name: "", args: [of.ty.args[1].clone()] }
+    let given = key_lent(mut b, like, of)
+    let found = asked(mut b, like, of, "get", [of.map, given], bloodclaat.thir.Ty { kind: .Adt, name: "std::Option", args: [value.clone()] })
+    push_node(mut b, like, .Call { path: "core::option::unwrap", targs: [], fun: bloodclaat.thir.NONE, args: [found] }, value)
+}
+
+/// What an arm binds of the entry it matched: the pattern's own name, or the variant's.
+priv fn held_bound(p: bloodclaat.thir.Pat, mut into: Vec<u64>) {
+    match p.kind {
+        .Bind { id, .. } => into.push(id),
+        .Variant { subs, .. } => for s in subs { held_bound(s, mut into) },
+        _ => {}
+    }
 }

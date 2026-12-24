@@ -287,7 +287,13 @@ Types that hold a `&mut` of what made them, as a map's own `Entry`, lose that fi
 is made by `M::entry(&mut self, ..)`, or a function that only hands it on, and is used where it is made
 (`emit/entry_held.blood`, the one place that decides it): the methods that reach it take the owner as
 their last parameter, the caller names the entry first and passes the owner, and what answers a `&mut`
-of the owner is a getter as above. A type with a trait or derive, or used any other way, keeps the
+of the owner is a getter as above. A type that holds std's `btree_map` entry of a map that is a field
+of `M`, as toml's `Map::entry` does, holds the key instead: the map's own where it has one, since a
+key may carry more than it is ordered by. All its methods take the owner and ask its map. One that
+would answer a `&` or `&mut` into the map answers the key, and its caller names it and takes the
+element by `get` or `get_mut`, as any element of a `BTreeMap` (the key is copied, never a value).
+Such an entry is matched on, or has a method called, where it is made; one kept on its own is a gap.
+A type with a trait or derive, or used any other way, keeps the
 field and the gaps it had.
 
 One that chooses among fields of its argument, as a tally's `counter(t, stage, k)`, has its references
