@@ -38,6 +38,10 @@ fn main() {
     println!("{:?} {}", into, cmd.about().map_or("", |h| h.0.as_str()));
     let hooks = lent::Hooks { first: Some(lent::Hook("hook".to_string(), None)) };
     println!("{}", hooks.name_len());
+    let all = picked::All { here: vec![picked::Seen("a".to_string(), 2), picked::Seen("b".to_string(), 1)], parent: vec![picked::Seen("c".to_string(), 3)] };
+    let mut kept = Vec::new();
+    all.update(&mut kept);
+    println!("{} {} {}", kept[0].0, kept[1].0, all.here.len() + all.parent.len());
 }
 
 // One that holds a function is left as `clone` alone has it: Blood lends what is copied of it.
@@ -63,5 +67,39 @@ mod lent {
                 None => 0,
             }
         }
+    }
+}
+
+// And one picked by a branch between two lent ones, cloned at the end, as clap's global values.
+mod picked {
+    #[derive(Clone, Default)]
+    pub struct Seen(pub String, pub u64);
+
+    pub struct All {
+        pub here: Vec<Seen>,
+        pub parent: Vec<Seen>,
+    }
+
+    impl All {
+        pub fn update(&self, into: &mut Vec<Seen>) {
+            for i in 0..2 {
+                let Some(mine) = self.here.get(i) else { continue };
+                let chosen = if let Some(theirs) = self.parent.get(i) {
+                    if theirs.1 > mine.1 {
+                        theirs
+                    } else {
+                        mine
+                    }
+                } else {
+                    mine
+                }
+                .clone();
+                keep(into, chosen);
+            }
+        }
+    }
+
+    fn keep(into: &mut Vec<Seen>, seen: Seen) {
+        into.push(seen);
     }
 }
