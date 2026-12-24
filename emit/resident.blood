@@ -21,7 +21,9 @@ pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, fro
     // The bodies are looked at on all threads, and what they show is noted in their order.
     let numbers: Vec<u64> = []
     for i in 0..o.dump.order.len() { numbers.push(i) }
-    let boxed = std.tasks.par_map_dynamic(numbers.clone(), 8) { i => p.world(o).boxed_raw(o.dump.order[i]) }
+    let mine: Map<str, u64> = Map.new()
+    bodies.for_each { n, path => mine.insert(path.clone(), n) }
+    let boxed = std.tasks.par_map_dynamic(numbers.clone(), 8) { i => p.world(o).boxed_raw(o.dump.order[i], mine) }
     let made: Vec<str> = []
     for one in boxed { for name in one { if !made.contains(name) { made.push(name.clone()) } } }
     for name in made {
@@ -102,15 +104,43 @@ pub fn Program.settle_resident(mut p: Program) {
     }
 }
 
-/// The structs the body at `path` boxes and makes raw.
-priv fn World.boxed_raw(w: World, path: str) -> Vec<str> {
+/// The structs the body at `path` boxes and makes raw, or makes raw or takes back as a box.
+priv fn World.boxed_raw(w: World, path: str, mine: Map<str, u64>) -> Vec<str> {
     let out: Vec<str> = []
-    if !w.dump.calls_like(path, "::into_raw") { return out }
+    let (called, _) = w.dump.calls(path)
+    if !w.boxes_raw(path) && !(called.any { c => w.dump.has(c) && w.boxes_raw(c) }) { return out }
     let b = w.read_body(path)
     for e in 0..b.exprs.len() {
         if made_raw(b, e) is .Some((_, literal)) { out.push(b.exprs[literal].ty.name.clone()) }
+        let .Call { path: how, targs, args, .. } = b.exprs[e].kind else { continue }
+        // A generic function may make raw, or take back, a box of a type that only its caller names.
+        if targs.len() > 0 && mine.lookup(how) is .Some(g) { w.boxed_by(how, g, targs, mut out) }
+        // A box that was made elsewhere, as one handed to a function is.
+        if args.len() != 1 { continue }
+        let t: view bloodclaat.thir.Ty = if short(how) == "alloc::boxed::into_raw" && b.exprs[e].ty.kind == .Ptr { b.exprs[e].ty.args[0] }
+            else if short(how) == "alloc::boxed::from_raw" && b.exprs[args[0]].ty.kind == .Ptr { b.exprs[args[0]].ty.args[0] } else { continue }
+        if t.kind == .Adt && w.type_def(t.name) != bloodclaat.thir.NONE { out.push(t.name.clone()) }
     }
     out
+}
+priv fn World.boxes_raw(w: World, path: str) -> bool { w.dump.calls_like(path, "::into_raw") || w.dump.calls_like(path, "::from_raw") }
+
+
+/// The structs among `targs` whose box the generic function at `path` makes raw or takes back.
+priv fn World.boxed_by(w: World, path: str, g: u64, targs: Vec<bloodclaat.thir.Ty>, mut out: Vec<str>) {
+    if !w.boxes_raw(path) { return }
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[g]
+    let b = w.read_body(path)
+    for x in b.exprs {
+        let .Call { path: how, args, .. } = x.kind else { continue }
+        if !(args.len() == 1 && short(how) is "alloc::boxed::into_raw" | "alloc::boxed::from_raw") { continue }
+        let pointer: view bloodclaat.thir.Ty = if short(how) == "alloc::boxed::into_raw" { x.ty } else { b.exprs[args[0]].ty }
+        if !(pointer.kind == .Ptr && pointer.args[0].kind == .Param) { continue }
+        for i in 0..f.generics.len() {
+            if i >= targs.len() || !pointer.args[0].name.starts_with("${f.generics[i].name}/") && pointer.args[0].name != f.generics[i].name { continue }
+            if targs[i].kind == .Adt && w.type_def(targs[i].name) != bloodclaat.thir.NONE { out.push(targs[i].name.clone()) }
+        }
+    }
 }
 
 /// What one body does with one of the chosen structs.
@@ -264,6 +294,8 @@ priv fn World.misfit(w: World, b: bloodclaat.thir.Body, name: str, handle: bool)
             _ => continue,
         }
         if casts.contains(e) || b.exprs[e].kind is .Call { path, .. } && reads_nothing(path) || b.exprs[e].kind is .Zst { path, .. } && reads_nothing(path) { continue }
+        // One that makes raw or takes back a box of what it is given has a copy for this struct.
+        if b.exprs[e].kind is .Call { path, .. } && w.dump.has(path) && w.boxes_raw(path) || b.exprs[e].kind is .Zst { path, .. } && w.dump.has(path) && w.boxes_raw(path) { continue }
         for t in targs {
             if by_value(t, name) || !handle && t.kind is .Ref | .RefMut | .Ptr && t.args.len() == 1 && t.args[0].kind == .Adt && t.args[0].name == name {
                 return .Some(("a generic function is given it", e))
