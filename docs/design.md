@@ -705,7 +705,12 @@ An `impl` Blood cannot hold beside another (a second one of a trait for what it 
 `Pow<u16>` beside `Pow<u8>` for `u64`, or one for a reference) has its methods as plain functions, and
 a call whose types are known goes to its own (`emit/generic_types.blood`). A trait's one impl for text, written for `&str`, is an `impl` for `str`, which a generic caller finds. Where one for `str` or `String` stands beside it, a generic caller would find that one, so the pair is a gap.
 
-Reported, not translated: blanket impls, and impls for references or second ones with parameters,
+A blanket `impl<M: Bound> Trait for M` of the program with a method of its own is written once for each
+struct without parameters that satisfies the bounds, as an `impl` of its own (`emit/bound_blocks.blood`,
+tracing-subscriber's `FormatFields`). A generic method of it is reached through a bound, not by a direct
+call. One bounded by its own trait is for a `Box<M>` or an `Arc<M>` and is not written.
+
+Reported, not translated: other blanket impls, and impls for references or second ones with parameters,
 constants or generic methods (unless a second one translates to the same code as the first).
 Blood itself refuses a generic `impl` whose method stores a type parameter into `Self`.
 
