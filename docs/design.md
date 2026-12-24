@@ -575,6 +575,11 @@ generic function. A call that cannot name such a type, as from generic code or w
 the parameters to be copied, is a reported gap. A drop function handed in as an argument would need the
 same knowledge at every caller and change every signature on the way, so it is not used.
 
+A method of a trait of the program owns what it is given, like any other function of the program's. Given a
+type argument with drop work (`Take<Noisy>`, `Module<Button>`), only a body written for concrete types knows
+to end it, so the call translates when every `impl` of the method has no type parameter and the trait has no
+default for it.
+
 A value of a generic type that is dropped from outside has a drop function for its arguments, written
 where they are known (`Guard.dispose_u64`): what its fields hold depends on them. Inside generic code
 this is a gap.
