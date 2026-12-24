@@ -233,6 +233,7 @@ and stopping early runs no more of them. Nothing proves a closure pure to list a
   the drop pass calls it. A chain that owns such items and has an adapter that can pass one over is a gap.
 - Passed by `&mut`, it is the struct as `mut`. A function taking `impl Iterator` or `I: Iterator` is copied for each such struct, by
   the copier of free functions (`emit/type_copies.blood`).
+- An adapter may name a function of the program instead of writing a closure, as `map(Tag::new)`: it captures nothing.
 - So far (`emit/iter_object.blood`): a chain held in a local, stepped with `next` there or in a closure, or walked by `for` over
   `by_ref`, or given to an `impl Iterator` or `I: Iterator` parameter of a function, which is then copied for that struct, also where a local kept the chain until the call. Stepped chains that only a list and a position are needed for stay as above.
 
