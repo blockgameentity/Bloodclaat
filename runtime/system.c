@@ -178,34 +178,6 @@ int32_t bc_wait(int32_t pid, bool no_hang, int32_t *status, size_t len) {
 
 int32_t bc_kill(int32_t pid, int32_t signal) { return kill(pid, signal) ? -errno : 0; }
 
-/* Waits until one of the two descriptors has something to read or has ended: bit 0 for the
-   first, bit 1 for the second. A negative descriptor is left out. */
-int32_t bc_ready(int32_t first, int32_t second) {
-    struct pollfd both[2] = {{first, POLLIN, 0}, {second, POLLIN, 0}};
-    int got;
-    do got = poll(both, 2, -1);
-    while (got < 0 && errno == EINTR);
-    if (got < 0) return -errno;
-    return (both[0].revents != 0) | (both[1].revents != 0) << 1;
-}
-
-/* Waits until `fd` can be read, or written when `write` is not 0, for `most_ms` at most. 0 when
- * ready, 1 when the time passed, or the negated errno; a closed or failed socket counts as ready, and
- * the call that follows answers why. */
-static _Thread_local uint64_t bc_polled;
-
-/* How often this thread has slept in a wait for a socket: what an idle wait costs. */
-uint64_t bc_polls(void) { return bc_polled; }
-
-int32_t bc_wait_fd(int32_t fd, int32_t write, int32_t most_ms) {
-    bc_polled++;
-    struct pollfd one = {fd, write ? POLLOUT : POLLIN, 0};
-    int got;
-    do got = poll(&one, 1, most_ms);
-    while (got < 0 && errno == EINTR);
-    return got < 0 ? -errno : got == 0;
-}
-
 /* A C string of `len` bytes, or 0 where one of them is a NUL or there is no memory. */
 static char *terminated(const uint8_t *at, size_t len) {
     char *s = memchr(at, 0, len) ? 0 : malloc(len + 1);
@@ -563,32 +535,54 @@ int64_t bc_udp_receive(int32_t fd, uint8_t *into, size_t size, uint8_t *text, si
     memcpy(length, &short_length, sizeof short_length);
     return n;
 }
+/* `CommandExt::exec`: this program becomes the other one. Comes back only if it could not, with
+   the `errno`. A piped stream is a pipe whose other end closes as the program starts. */
+int32_t bc_exec(const uint8_t *program, size_t program_len, const uint8_t *args, size_t args_len,
+                const uint8_t *edits, size_t edits_len, const uint8_t *dir, size_t dir_len, int32_t modes,
+                int32_t flags, int32_t group) {
+    char *text = malloc(program_len + args_len + edits_len + dir_len + 2);
+    if (!text) return ENOMEM;
+    char *name = text, *argt = name + program_len + 1, *envt = argt + args_len, *cwd = envt + edits_len;
+    memcpy(name, program, program_len);
+    name[program_len] = 0;
+    memcpy(argt, args, args_len);
+    memcpy(envt, edits, edits_len);
+    memcpy(cwd, dir, dir_len);
+    cwd[dir_len] = 0;
 
-/* Signals a program listens for: each arrival is counted, and a listener waits for the count to
- * pass the one it saw. */
-static volatile uint32_t signals_seen[65];
-
-static void count_signal(int sig) { __atomic_add_fetch(&signals_seen[sig], 1, __ATOMIC_SEQ_CST); }
-
-/* The arrivals of `sig` so far, listening for it from now on. Negative when it cannot be caught. */
-int64_t bc_signal_listen(int32_t sig) {
-    if (sig <= 0 || sig > 64 || sig == SIGKILL || sig == SIGSTOP || sig == SIGILL || sig == SIGFPE ||
-        sig == SIGSEGV)
-        return -1;
-    struct sigaction action;
-    memset(&action, 0, sizeof action);
-    action.sa_handler = count_signal;
-    action.sa_flags = SA_RESTART;
-    if (sigaction(sig, &action, NULL) != 0) return -1;
-    return __atomic_load_n(&signals_seen[sig], __ATOMIC_SEQ_CST);
+    size_t argc = 0, envc = 0;
+    char **rest = listed(argt, args_len, &argc), **changed = listed(envt, edits_len, &envc);
+    char **argv = calloc(argc + 2, sizeof *argv);
+    char **envp = changed ? environment(flags & 1, changed, envc) : NULL;
+    int failed = !rest || !argv || !envp ? ENOMEM : 0;
+    for (int fd = 0; fd < 3 && !failed; fd++) {
+        int mode = modes >> (2 * fd) & 3, ends[2] = {-1, -1}, to = -1;
+        if (mode == 1) to = open("/dev/null", fd ? O_WRONLY : O_RDONLY);
+        else if (mode == 2 && !pipe2(ends, O_CLOEXEC)) to = ends[fd ? 1 : 0];
+        if (mode && (to < 0 || dup2(to, fd) < 0)) failed = errno;
+        else if (mode && to != fd) close(to);
+    }
+    if (!failed && (flags & 2) && chdir(cwd)) failed = errno;
+    if (!failed && group >= 0 && setpgid(0, group)) failed = errno;
+    if (!failed) {
+        argv[0] = name;
+        memcpy(argv + 1, rest, argc * sizeof *rest);
+        sigset_t none;
+        sigemptyset(&none);
+        pthread_sigmask(SIG_SETMASK, &none, NULL);
+        void (*was)(int) = signal(SIGPIPE, SIG_DFL);
+        /* The search goes over the `PATH` of the new environment. */
+        char **ours = environ;
+        environ = envp;
+        execvp(name, argv);
+        failed = errno;
+        environ = ours;
+        signal(SIGPIPE, was);
+    }
+    free(envp);
+    free(argv);
+    free(changed);
+    free(rest);
+    free(text);
+    return failed;
 }
-
-int64_t bc_signal_count(int32_t sig) { return __atomic_load_n(&signals_seen[sig], __ATOMIC_SEQ_CST); }
-
-/* The watch of the running task: what its waits ask besides what they wait for (runtime/tokio.blood).
- * A task is a thread. 0 is none. */
-static _Thread_local uint64_t bc_watched;
-
-uint64_t bc_watch(void) { return bc_watched; }
-
-void bc_set_watch(uint64_t id) { bc_watched = id; }

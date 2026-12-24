@@ -481,3 +481,61 @@ static _Thread_local uint64_t bc_turned;
 uint64_t bc_turn(void) { return bc_turned; }
 
 void bc_set_turn(uint64_t n) { bc_turned = n; }
+
+/* Waits until one of the two descriptors has something to read or has ended: bit 0 for the
+   first, bit 1 for the second. A negative descriptor is left out. */
+int32_t bc_ready(int32_t first, int32_t second) {
+    struct pollfd both[2] = {{first, POLLIN, 0}, {second, POLLIN, 0}};
+    int got;
+    do got = poll(both, 2, -1);
+    while (got < 0 && errno == EINTR);
+    if (got < 0) return -errno;
+    return (both[0].revents != 0) | (both[1].revents != 0) << 1;
+}
+
+/* Waits until `fd` can be read, or written when `write` is not 0, for `most_ms` at most. 0 when
+ * ready, 1 when the time passed, or the negated errno; a closed or failed socket counts as ready, and
+ * the call that follows answers why. */
+static _Thread_local uint64_t bc_polled;
+
+/* How often this thread has slept in a wait for a socket: what an idle wait costs. */
+uint64_t bc_polls(void) { return bc_polled; }
+
+int32_t bc_wait_fd(int32_t fd, int32_t write, int32_t most_ms) {
+    bc_polled++;
+    struct pollfd one = {fd, write ? POLLOUT : POLLIN, 0};
+    int got;
+    do got = poll(&one, 1, most_ms);
+    while (got < 0 && errno == EINTR);
+    return got < 0 ? -errno : got == 0;
+}
+
+
+/* Signals a program listens for: each arrival is counted, and a listener waits for the count to
+ * pass the one it saw. */
+static volatile uint32_t signals_seen[65];
+
+static void count_signal(int sig) { __atomic_add_fetch(&signals_seen[sig], 1, __ATOMIC_SEQ_CST); }
+
+/* The arrivals of `sig` so far, listening for it from now on. Negative when it cannot be caught. */
+int64_t bc_signal_listen(int32_t sig) {
+    if (sig <= 0 || sig > 64 || sig == SIGKILL || sig == SIGSTOP || sig == SIGILL || sig == SIGFPE ||
+        sig == SIGSEGV)
+        return -1;
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = count_signal;
+    action.sa_flags = SA_RESTART;
+    if (sigaction(sig, &action, NULL) != 0) return -1;
+    return __atomic_load_n(&signals_seen[sig], __ATOMIC_SEQ_CST);
+}
+
+int64_t bc_signal_count(int32_t sig) { return __atomic_load_n(&signals_seen[sig], __ATOMIC_SEQ_CST); }
+
+/* The watch of the running task: what its waits ask besides what they wait for (runtime/tokio.blood).
+ * A task is a thread. 0 is none. */
+static _Thread_local uint64_t bc_watched;
+
+uint64_t bc_watch(void) { return bc_watched; }
+
+void bc_set_watch(uint64_t id) { bc_watched = id; }
