@@ -26,6 +26,10 @@ fn passed() {
 fn picked() {
     let odd: Vec<Noisy> = list(30).into_iter().filter_map(|n| if n.0 % 2 == 1 { Some(n) } else { None }).collect();
     println!("picked {}", odd.len());
+    let big: Vec<Noisy> = list(70).into_iter().filter(|n| n.0 != 71).collect();
+    println!("big {}", big.len());
+    let none: Vec<Noisy> = list(80).into_iter().map(|n| n).filter(|n| n.0 > 100).collect();
+    println!("none {}", none.len());
 }
 
 fn parted() {
