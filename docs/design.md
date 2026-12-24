@@ -1161,13 +1161,17 @@ fit, nothing changes, and the gap at `into_raw` names the first such use.
 Uses that fit now:
 
 - the struct is `repr(C)`, without parameters, derives or trait impls (`Send`, `Sync` and
-  `Drop` aside), with fields that are numbers, thin pointers and atomics;
+  `Drop` aside), with fields that are numbers, thin pointers, atomics, and arrays of these;
 - it is made only as `Box::into_raw(Box::new(T { .. }))`, each atomic field by its `new`, and ended
   only as `drop(Box::from_raw(p))`, which runs `Drop::drop` on the memory and then frees it;
 - its fields are read, written and borrowed through a reference or pointer; a pointer to it is
   stored, passed, returned, cast and asked whether it is null;
 - it appears nowhere by value: not as a local, parameter, pattern, field, constant or generic
   argument.
+
+An array lies in line, element after element: one element is read and written at its place, the index checked
+against the length, the whole is a copy, `&mut` of it handed to a function is what a raw slice is, and `as_ptr`
+of it is its address in the struct.
 
 What each field becomes: a number or pointer is that at its `repr(C)` offset; an atomic is the
 number at its offset, read and changed atomically by `rt.Mem` on the address, so threads and C see
