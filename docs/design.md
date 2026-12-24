@@ -202,6 +202,30 @@ the field at something else. A `&mut [T]` field is a view and hands nothing back
 no value to hold, a struct C reads holds addresses, and one whose pointee is a type parameter is mostly an
 adapter passed by value, which nothing could hand back: writing through those remains a gap.
 
+## Spans: a list lent into a struct that moves
+
+Not built yet; this is the rule the steps below follow.
+
+A field `&'a [T]`, `T` a number of a layout Rust fixes (later a struct C can lay out), stays a Blood view
+where all uses of its struct allow one. Where a value of the struct goes where Blood takes no view (into a
+`Vec`, `Option`, map or other value that outlives the statement, out through `unwrap` or another generic
+by value, or moved into what a function answers), the field is a span in the whole program: `rt.Span<T>`,
+an address and a length. Reading it gives a view of the memory itself (`rt.view`), a part of it
+(`rec.packed[2..]`) is another span, and a copy of the struct copies two numbers. The bytes are never
+copied instead: a parser would pay for its whole input at every record. A span is `Copy` and compares
+nothing of its own; where Rust compares the slices, the contents are compared, and a derived trait that
+would look at the two numbers is a gap. `&str` and `Option<&[T]>` fields stay what they are now.
+
+Rust has proved that the list outlives the span and is not changed meanwhile. The translator adds two
+things (`emit/lent.blood`, `lent_as_it_lies`, which `as_ptr` of a parameter uses too):
+
+- the list is lent **as it lies**: a heap list (`Vec`, `Box<[T]>`) that is a local, a field or a static, or
+  a parameter that every reached caller lends as it lies (a fixed point over the call graph). Never a copy
+  the translator made (out of a slot, cell, handle or `dyn`, or a temporary), and not a fixed array, which
+  lies in its owner and moves with it. Anything else is a gap that names the place;
+- Blood does not free the list after its last visible use: `defer rt.keep(list)` in the function that owns
+  it, as for `as_ptr`. Rust moves no owner while it is lent, and moving a `Vec` leaves its buffer where it is.
+
 ## Statics with atomics
 
 Such a static is one value that never moves, is never copied and is never freed. It is a field of the generated
