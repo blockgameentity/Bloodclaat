@@ -27,4 +27,8 @@ fn main() {
     println!("{c} {c:>6}|");
     println!("{}", c.joined());
     println!("{}", format!("{}", &c));
+    println!("{}", c.to_string());
+    let held = vec![Counted { text: "b" }];
+    let names: Vec<String> = held.iter().map(|x| x.to_string()).collect();
+    println!("{names:?} {}", held[0].text);
 }
