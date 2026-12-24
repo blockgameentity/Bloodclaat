@@ -290,7 +290,11 @@ pub layer Chans.Store: Chans {
     }
     fn sem_leave(n: u64, turn: u64) {
         permits.with_mutex { mut all =>
-            if all[n].serving == turn { sem_advance(mut all, n) } else { all[n].gone.push(turn) }
+            if all[n].serving == turn { sem_advance(mut all, n) } else if turn > all[n].serving {
+                let known = false
+                for i in 0..all[n].gone.len() { if all[n].gone[i] == turn { known = true } }
+                if !known { all[n].gone.push(turn) }
+            }
         }
         wake_at(waiters, sem_source(n))
     }
@@ -560,7 +564,7 @@ pub fn channel_recv_timeout(r: view Receiver, d: Duration) -> Result<u64, RecvTi
 
 /// What one arm of a `select!` waits for: a message of channel `n`, and whether the arm only
 /// takes one, not the channel's end; or a time; or thread `t` to have ended.
-pub enum Source { Receive(u64, bool), After(u64), Thread(u64), Signal(i32, i64), Notify(u64, u64, u64), Cast(u64), Watched(u64, u64) }
+pub enum Source { Receive(u64, bool), After(u64), Thread(u64), Signal(i32, i64), Notify(u64, u64, u64), Cast(u64), Watched(u64, u64), Acquire(u64, u64, u64) }
 
 /// The arm of a `sleep` of `d` that begins now.
 pub fn select_after(d: Duration) -> Source needs { std.sys.Clock } {
@@ -574,6 +578,13 @@ pub fn select_after(d: Duration) -> Source needs { std.sys.Clock } {
 pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64, Option<u64>) needs { bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
     let off = skip
     let count = sources.len()
+    for i in 0..count {
+        if (off >> i) & 1u64 == 0u64 { continue }
+        match sources[i] {
+            .Acquire(n, turn, _) => bloodclaat.rt.Chans.sem_leave(n, turn),
+            _ => {}
+        }
+    }
     loop {
         // Joined before the look: what comes after the look finds the flag and sets it.
         let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
@@ -581,6 +592,7 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
         for i in 0..count {
             if (off >> i) & 1u64 != 0u64 { continue }
             match sources[i] {
+                .Acquire(n, _, _) => joined.push(bloodclaat.rt.Chans.join(sem_source(n), std.sync.Shared.share(flag))),
                 .Cast(n) => {
                     bloodclaat.rt.Chans.wait(n)
                     joined.push(bloodclaat.rt.Chans.join(n, std.sync.Shared.share(flag)))
@@ -619,6 +631,10 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
                     }
                 }
                 .Notify(n, ticket, epoch) => if bloodclaat.rt.Chans.notify_poll(n, ticket, epoch) { won = .Some((i, .None)) } else { left = true },
+                .Acquire(n, turn, permits) => {
+                    let got = bloodclaat.rt.Chans.sem_take(n, turn, permits)
+                    if got == 1 { left = true } else { won = .Some((i, if got == 0 { .Some(permits) } else { .None })) }
+                }
                 .Watched(n, seen) => {
                     let (_, version, senders, _, _) = bloodclaat.rt.Chans.watched_read(n)
                     if version > seen || senders == 0 { won = .Some((i, .None)) } else { left = true }
@@ -642,6 +658,10 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
         for i in 0..count {
             if (waited >> i) & 1u64 != 0u64 { continue }
             match sources[i] {
+                .Acquire(_, _, _) => {
+                    bloodclaat.rt.Chans.leave(joined[at])
+                    at += 1
+                }
                 .Watched(_, _) => {
                     bloodclaat.rt.Chans.leave(joined[at])
                     at += 1
@@ -670,10 +690,12 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
         }
         end_flag(move flag)
         if won is .Some(answer) {
+            turns_over(sources, answer.0)
             notify_over(sources)
             return answer
         }
         if !left {
+            turns_over(sources, count)
             notify_over(sources)
             return (count, .None)
         }
@@ -1180,3 +1202,26 @@ pub fn watchreceiver_changed(mut r: WatchReceiver) -> Result<(), AsyncRecvError>
 }
 
 pub fn watched_change<T>(mut value: T, change: (mut T) -> ()) { change(mut value) }
+
+/// The arm of an `acquire`, which takes its turn now.
+pub fn semaphore_arm(s: Semaphore, count: u32) -> Source needs { bloodclaat.rt.Chans } { .Acquire(s.n, bloodclaat.rt.Chans.sem_turn(s.n), count.to_u64()) }
+
+/// Gives up the turns of a `select!` that is over, but that of the arm `won`, which has taken it. A
+/// disabled arm gave its turn up as it was passed over.
+fn turns_over(sources: Vec<Source>, won: u64) needs { bloodclaat.rt.Chans } {
+    for i in 0..sources.len() {
+        if i == won { continue }
+        match sources[i] {
+            .Acquire(n, turn, _) => bloodclaat.rt.Chans.sem_leave(n, turn),
+            _ => {}
+        }
+    }
+}
+
+/// What an `acquire` that won a `select!` answers: its permits, or none where the semaphore closed.
+pub fn semaphore_taken(s: Semaphore, got: Option<u64>) -> Result<Permit, AcquireError> {
+    match got {
+        .Some(count) => .Ok(Permit { n: s.n, count }),
+        .None => .Err(AcquireError {}),
+    }
+}

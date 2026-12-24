@@ -120,6 +120,18 @@ async fn main() {
     println!("{} {}", waited.is_ok(), small.available_permits());
     drop(waited);
     println!("{}", small.available_permits());
+    let busy = Arc::new(tokio::sync::Semaphore::new(1));
+    let held = busy.try_acquire().unwrap();
+    tokio::select! {
+        _ = busy.acquire() => println!("in"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => println!("busy"),
+    }
+    drop(held);
+    tokio::select! {
+        permit = busy.acquire() => println!("{} {}", permit.is_ok(), busy.available_permits()),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => println!("late"),
+    }
+    println!("{}", busy.available_permits());
     let most = tokio::sync::Semaphore::new(3.min(tokio::sync::Semaphore::MAX_PERMITS));
     println!("{}", most.available_permits());
 }
