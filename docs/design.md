@@ -777,6 +777,10 @@ reader) they are a gap. A `for` over `lines()` closes the descriptor at the end 
 `Cursor` is a runtime struct over bytes (`runtime/io.blood`): over a `Vec<u8>` it is given, or over a copy of a slice it only
 reads. A `Cursor` that writes through a borrow (`&mut` of an array, a slice or a `Vec`), and one over anything but bytes, is a gap.
 
+`UnixStream`, `UnixListener`, `TcpStream` and `TcpListener` are runtime structs over a descriptor (`runtime/net.blood`,
+`memory.c`), closed where Rust drops them, with the addresses of their ends as they were when they were made. A `SocketAddr` is
+its text and port. Gaps: `incoming`, a `(host, port)` pair as an address, the parts of a `SocketAddr` other than its port, UDP.
+
 ## Threads
 
 The translator works in stages, and each hands the next something that no longer changes:

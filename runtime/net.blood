@@ -1,0 +1,280 @@
+/// Sockets: a stream or a listener is its descriptor with the addresses of its ends, as they were
+/// when it was made, which is what `{:?}` prints. `memory.c` makes them.
+namespace bloodclaat.rt
+
+pub struct UnixStream { pub fd: i32, pub local: str, pub peer: str }
+pub struct UnixListener { pub fd: i32, pub local: str }
+pub struct TcpStream { pub fd: i32, pub local: str, pub local_port: u16, pub peer: str, pub peer_port: u16 }
+pub struct TcpListener { pub fd: i32, pub local: str, pub local_port: u16 }
+pub struct SocketAddr { pub text: str, pub port: u16 }
+
+pub enum Shutdown {
+    Read
+    Write
+    Both
+}
+
+priv fn failed(code: i32) -> IoError { io_error_from_raw_os_error(code) }
+
+priv fn done(code: i32) -> Result<(), IoError> { if code == 0 { .Ok(()) } else { .Err(failed(code)) } }
+
+/// One end's address; an empty one where there is none.
+priv fn end(fd: i32, peer: bool) -> SocketAddr needs { bloodclaat.rt.Mem } {
+    let text: Vec<u8> = []
+    for _ in 0..300 { text.push(0) }
+    let port: Vec<u8> = [0, 0]
+    let got = bloodclaat.rt.Mem.socket_name(fd, peer, mut text[0..text.len()], mut port[0..port.len()])
+    if got < 0 { return SocketAddr { text: "", port: 0 } }
+    SocketAddr { text: std.text.from_utf8_lossy(text[0..got.to_u64()]), port: port[0].to_u16() + port[1].to_u16() * 256 }
+}
+
+priv fn unix_stream(fd: i32) -> UnixStream needs { bloodclaat.rt.Mem } {
+    UnixStream { fd, local: end(fd, false).text.clone(), peer: end(fd, true).text.clone() }
+}
+
+priv fn tcp_stream(fd: i32) -> TcpStream needs { bloodclaat.rt.Mem } {
+    let here = end(fd, false)
+    let there = end(fd, true)
+    TcpStream { fd, local: here.text.clone(), local_port: here.port, peer: there.text.clone(), peer_port: there.port }
+}
+
+priv fn unix_made(path: str, listens: bool) -> Result<i32, IoError> needs { bloodclaat.rt.Mem } {
+    let got = bloodclaat.rt.Mem.unix_socket(std.bytes.of_str(path), listens)
+    if got == -2000 { return .Err(std_error(.InvalidInput, "paths must be shorter than SUN_LEN")) }
+    if got < 0 { .Err(failed(-got)) } else { .Ok(got) }
+}
+
+pub fn unixstream_connect(path: str) -> Result<UnixStream, IoError> needs { bloodclaat.rt.Mem } {
+    match unix_made(path, false) {
+        .Ok(fd) => .Ok(unix_stream(fd)),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn unixlistener_bind(path: str) -> Result<UnixListener, IoError> needs { bloodclaat.rt.Mem } {
+    match unix_made(path, true) {
+        .Ok(fd) => .Ok(UnixListener { fd, local: end(fd, false).text.clone() }),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn unixstream_pair() -> Result<(UnixStream, UnixStream), IoError> needs { bloodclaat.rt.Mem } {
+    let out: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let code = bloodclaat.rt.Mem.socket_pair(mut out[0..out.len()])
+    if code < 0 { return .Err(failed(-code)) }
+    let a = out[0].to_i32() + out[1].to_i32() * 256
+    let b = out[4].to_i32() + out[5].to_i32() * 256
+    .Ok((unix_stream(a), unix_stream(b)))
+}
+
+/// `"host:port"`, the host of a version 6 address in brackets.
+priv fn tcp_made(address: str, listens: bool) -> Result<i32, IoError> needs { bloodclaat.rt.Mem } {
+    let bytes = std.bytes.of_str(address)
+    let colon = bytes.len()
+    for i in 0..bytes.len() { if bytes[i] == 58 { colon = i } }
+    if colon == bytes.len() { return .Err(std_error(.InvalidInput, "invalid socket address")) }
+    let port: u64 = 0
+    for i in colon + 1..bytes.len() {
+        if bytes[i] < 48 || bytes[i] > 57 || port > 65535 { return .Err(std_error(.InvalidInput, "invalid port value")) }
+        port = port * 10 + (bytes[i] - 48).to_u64()
+    }
+    if colon + 1 == bytes.len() || port > 65535 { return .Err(std_error(.InvalidInput, "invalid port value")) }
+    let host = if colon >= 2 && bytes[0] == 91 && bytes[colon - 1] == 93 { bytes[1..colon - 1] } else { bytes[0..colon] }
+    let got = bloodclaat.rt.Mem.tcp_socket(host, port.to_u16(), listens)
+    if got <= -1000 {
+        let text: Vec<u8> = []
+        for _ in 0..200 { text.push(0) }
+        let n = bloodclaat.rt.Mem.socket_resolve_error(got + 1000, mut text[0..text.len()])
+        let why = "failed to lookup address information: ${std.text.from_utf8_lossy(text[0..n.to_u64()])}"
+        return .Err(std_error(.Other, why))
+    }
+    if got < 0 { .Err(failed(-got)) } else { .Ok(got) }
+}
+
+pub fn tcpstream_connect(address: str) -> Result<TcpStream, IoError> needs { bloodclaat.rt.Mem } {
+    match tcp_made(address, false) {
+        .Ok(fd) => .Ok(tcp_stream(fd)),
+        .Err(e) => .Err(e),
+    }
+}
+pub fn tcpstream_connect_addr(address: SocketAddr) -> Result<TcpStream, IoError> needs { bloodclaat.rt.Mem } { tcpstream_connect(address.text) }
+
+pub fn tcplistener_bind(address: str) -> Result<TcpListener, IoError> needs { bloodclaat.rt.Mem } {
+    match tcp_made(address, true) {
+        .Ok(fd) => {
+            let here = end(fd, false)
+            .Ok(TcpListener { fd, local: here.text.clone(), local_port: here.port })
+        }
+        .Err(e) => .Err(e),
+    }
+}
+pub fn tcplistener_bind_addr(address: SocketAddr) -> Result<TcpListener, IoError> needs { bloodclaat.rt.Mem } { tcplistener_bind(address.text) }
+
+pub fn unixlistener_accept(l: UnixListener) -> Result<(UnixStream, SocketAddr), IoError> needs { bloodclaat.rt.Mem } {
+    let got = bloodclaat.rt.Mem.socket_accept(l.fd)
+    if got < 0 { return .Err(failed(-got)) }
+    let from = end(got, true)
+    .Ok((unix_stream(got), from))
+}
+
+pub fn tcplistener_accept(l: TcpListener) -> Result<(TcpStream, SocketAddr), IoError> needs { bloodclaat.rt.Mem } {
+    let got = bloodclaat.rt.Mem.socket_accept(l.fd)
+    if got < 0 { return .Err(failed(-got)) }
+    let from = end(got, true)
+    .Ok((tcp_stream(got), from))
+}
+
+pub fn tcplistener_local_addr(l: TcpListener) -> Result<SocketAddr, IoError> { .Ok(SocketAddr { text: l.local.clone(), port: l.local_port }) }
+pub fn tcpstream_local_addr(s: TcpStream) -> Result<SocketAddr, IoError> { .Ok(SocketAddr { text: s.local.clone(), port: s.local_port }) }
+pub fn tcpstream_peer_addr(s: TcpStream) -> Result<SocketAddr, IoError> { .Ok(SocketAddr { text: s.peer.clone(), port: s.peer_port }) }
+pub fn socketaddr_port(a: SocketAddr) -> u16 { a.port }
+
+pub fn tcpstream_set_nodelay(s: TcpStream, on: bool) -> Result<(), IoError> needs { bloodclaat.rt.Mem } { done(bloodclaat.rt.Mem.socket_nodelay(s.fd, on)) }
+
+priv fn timed(fd: i32, sends: bool, after: Option<Duration>) -> Result<(), IoError> needs { bloodclaat.rt.Mem } {
+    match after {
+        .None => done(bloodclaat.rt.Mem.socket_timeout(fd, sends, 0, 0)),
+        .Some(d) => {
+            if d.secs == 0 && d.nanos == 0 { return .Err(std_error(.InvalidInput, "cannot set a 0 duration timeout")) }
+            done(bloodclaat.rt.Mem.socket_timeout(fd, sends, d.secs, d.nanos))
+        }
+    }
+}
+
+priv fn how_of(how: Shutdown) -> i32 {
+    match how {
+        .Read => 0,
+        .Write => 1,
+        .Both => 2,
+    }
+}
+
+pub fn unixstream_shutdown(s: UnixStream, how: Shutdown) -> Result<(), IoError> needs { bloodclaat.rt.Mem } { done(bloodclaat.rt.Mem.socket_shutdown(s.fd, how_of(how))) }
+pub fn tcpstream_shutdown(s: TcpStream, how: Shutdown) -> Result<(), IoError> needs { bloodclaat.rt.Mem } { done(bloodclaat.rt.Mem.socket_shutdown(s.fd, how_of(how))) }
+pub fn unixstream_set_read_timeout(s: UnixStream, after: Option<Duration>) -> Result<(), IoError> needs { bloodclaat.rt.Mem } { timed(s.fd, false, after) }
+pub fn unixstream_set_write_timeout(s: UnixStream, after: Option<Duration>) -> Result<(), IoError> needs { bloodclaat.rt.Mem } { timed(s.fd, true, after) }
+pub fn tcpstream_set_read_timeout(s: TcpStream, after: Option<Duration>) -> Result<(), IoError> needs { bloodclaat.rt.Mem } { timed(s.fd, false, after) }
+pub fn tcpstream_set_write_timeout(s: TcpStream, after: Option<Duration>) -> Result<(), IoError> needs { bloodclaat.rt.Mem } { timed(s.fd, true, after) }
+pub fn unixstream_set_nonblocking(s: UnixStream, on: bool) -> Result<(), IoError> needs { bloodclaat.rt.Mem } { done(bloodclaat.rt.Mem.socket_nonblocking(s.fd, on)) }
+pub fn tcpstream_set_nonblocking(s: TcpStream, on: bool) -> Result<(), IoError> needs { bloodclaat.rt.Mem } { done(bloodclaat.rt.Mem.socket_nonblocking(s.fd, on)) }
+pub fn unixlistener_set_nonblocking(l: UnixListener, on: bool) -> Result<(), IoError> needs { bloodclaat.rt.Mem } { done(bloodclaat.rt.Mem.socket_nonblocking(l.fd, on)) }
+pub fn tcplistener_set_nonblocking(l: TcpListener, on: bool) -> Result<(), IoError> needs { bloodclaat.rt.Mem } { done(bloodclaat.rt.Mem.socket_nonblocking(l.fd, on)) }
+
+pub fn unixstream_try_clone(s: UnixStream) -> Result<UnixStream, IoError> needs { bloodclaat.rt.Mem } {
+    let got = bloodclaat.rt.Mem.socket_dup(s.fd)
+    if got < 0 { .Err(failed(-got)) } else { .Ok(UnixStream { fd: got, local: s.local.clone(), peer: s.peer.clone() }) }
+}
+pub fn tcpstream_try_clone(s: TcpStream) -> Result<TcpStream, IoError> needs { bloodclaat.rt.Mem } {
+    let got = bloodclaat.rt.Mem.socket_dup(s.fd)
+    if got < 0 { .Err(failed(-got)) } else { .Ok(TcpStream { fd: got, local: s.local.clone(), local_port: s.local_port, peer: s.peer.clone(), peer_port: s.peer_port }) }
+}
+
+pub fn unixstream_write(mut s: UnixStream, bytes: [u8]) -> Result<u64, IoError> needs { std.os.Libc } {
+    let f = File { fd: s.fd }
+    file_write(mut f, bytes)
+}
+pub fn unixstream_write_all(mut s: UnixStream, bytes: [u8]) -> Result<(), IoError> needs { std.os.Libc } { write_fd(s.fd, bytes) }
+pub fn unixstream_write_fmt(mut s: UnixStream, text: str) -> Result<(), IoError> needs { std.os.Libc } { write_fd(s.fd, std.bytes.of_str(text)) }
+pub fn unixstream_flush(mut s: UnixStream) -> Result<(), IoError> { .Ok(()) }
+pub fn unixstream_read(mut s: UnixStream, mut into: [u8]) -> Result<u64, IoError> needs { std.os.Libc } { read_fd(s.fd, mut into) }
+pub fn unixstream_read_to_end(mut s: UnixStream, mut into: Vec<u8>) -> Result<u64, IoError> needs { std.os.Libc } { drain_fd(s.fd, mut into) }
+pub fn unixstream_read_exact(mut s: UnixStream, mut into: [u8]) -> Result<(), IoError> needs { std.os.Libc } {
+    let f = File { fd: s.fd }
+    file_read_exact(mut f, mut into)
+}
+pub fn unixstream_read_to_string(mut s: UnixStream, mut into: str) -> Result<u64, IoError> needs { std.os.Libc } {
+    let f = File { fd: s.fd }
+    file_read_to_string(mut f, mut into)
+}
+
+pub fn tcpstream_write(mut s: TcpStream, bytes: [u8]) -> Result<u64, IoError> needs { std.os.Libc } {
+    let f = File { fd: s.fd }
+    file_write(mut f, bytes)
+}
+pub fn tcpstream_write_all(mut s: TcpStream, bytes: [u8]) -> Result<(), IoError> needs { std.os.Libc } { write_fd(s.fd, bytes) }
+pub fn tcpstream_write_fmt(mut s: TcpStream, text: str) -> Result<(), IoError> needs { std.os.Libc } { write_fd(s.fd, std.bytes.of_str(text)) }
+pub fn tcpstream_flush(mut s: TcpStream) -> Result<(), IoError> { .Ok(()) }
+pub fn tcpstream_read(mut s: TcpStream, mut into: [u8]) -> Result<u64, IoError> needs { std.os.Libc } { read_fd(s.fd, mut into) }
+pub fn tcpstream_read_to_end(mut s: TcpStream, mut into: Vec<u8>) -> Result<u64, IoError> needs { std.os.Libc } { drain_fd(s.fd, mut into) }
+pub fn tcpstream_read_exact(mut s: TcpStream, mut into: [u8]) -> Result<(), IoError> needs { std.os.Libc } {
+    let f = File { fd: s.fd }
+    file_read_exact(mut f, mut into)
+}
+pub fn tcpstream_read_to_string(mut s: TcpStream, mut into: str) -> Result<u64, IoError> needs { std.os.Libc } {
+    let f = File { fd: s.fd }
+    file_read_to_string(mut f, mut into)
+}
+
+impl AsFd for UnixStream { fn fd_number(this: UnixStream) -> i32 { this.fd } }
+pub fn unixstream_as_raw_fd(s: UnixStream) -> i32 { s.fd }
+pub fn unixstream_as_fd(s: UnixStream) -> i32 { s.fd }
+pub fn unixstream_into_raw_fd(move s: UnixStream) -> i32 { s.fd }
+pub fn unixstream_close(move s: UnixStream) needs { std.os.Libc } { close_fd(s.fd) }
+pub fn ownedfd_from_unixstream(move s: UnixStream) -> OwnedFd { OwnedFd { fd: s.fd } }
+impl AsFd for TcpStream { fn fd_number(this: TcpStream) -> i32 { this.fd } }
+pub fn tcpstream_as_raw_fd(s: TcpStream) -> i32 { s.fd }
+pub fn tcpstream_as_fd(s: TcpStream) -> i32 { s.fd }
+pub fn tcpstream_into_raw_fd(move s: TcpStream) -> i32 { s.fd }
+pub fn tcpstream_close(move s: TcpStream) needs { std.os.Libc } { close_fd(s.fd) }
+pub fn ownedfd_from_tcpstream(move s: TcpStream) -> OwnedFd { OwnedFd { fd: s.fd } }
+impl AsFd for UnixListener { fn fd_number(this: UnixListener) -> i32 { this.fd } }
+pub fn unixlistener_as_raw_fd(s: UnixListener) -> i32 { s.fd }
+pub fn unixlistener_as_fd(s: UnixListener) -> i32 { s.fd }
+pub fn unixlistener_into_raw_fd(move s: UnixListener) -> i32 { s.fd }
+pub fn unixlistener_close(move s: UnixListener) needs { std.os.Libc } { close_fd(s.fd) }
+pub fn ownedfd_from_unixlistener(move s: UnixListener) -> OwnedFd { OwnedFd { fd: s.fd } }
+impl AsFd for TcpListener { fn fd_number(this: TcpListener) -> i32 { this.fd } }
+pub fn tcplistener_as_raw_fd(s: TcpListener) -> i32 { s.fd }
+pub fn tcplistener_as_fd(s: TcpListener) -> i32 { s.fd }
+pub fn tcplistener_into_raw_fd(move s: TcpListener) -> i32 { s.fd }
+pub fn tcplistener_close(move s: TcpListener) needs { std.os.Libc } { close_fd(s.fd) }
+pub fn ownedfd_from_tcplistener(move s: TcpListener) -> OwnedFd { OwnedFd { fd: s.fd } }
+pub fn unixstream_from_ownedfd(move o: OwnedFd) -> UnixStream needs { bloodclaat.rt.Mem } {
+    unix_stream(o.fd)
+}
+pub fn tcpstream_from_ownedfd(move o: OwnedFd) -> TcpStream needs { bloodclaat.rt.Mem } {
+    tcp_stream(o.fd)
+}
+pub fn unixlistener_from_ownedfd(move o: OwnedFd) -> UnixListener needs { bloodclaat.rt.Mem } {
+    UnixListener { fd: o.fd, local: end(o.fd, false).text.clone() }
+}
+pub fn tcplistener_from_ownedfd(move o: OwnedFd) -> TcpListener needs { bloodclaat.rt.Mem } {
+    let here = end(o.fd, false)
+    TcpListener { fd: o.fd, local: here.text.clone(), local_port: here.port }
+}
+
+impl Debug for UnixStream {
+    fn fmt_debug(this: UnixStream, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.out.push("UnixStream { fd: FileDesc(OwnedFd { fd: ${this.fd} }), local: ${this.local}, peer: ${this.peer} }")
+        .Ok(())
+    }
+}
+impl Debug for TcpStream {
+    fn fmt_debug(this: TcpStream, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.out.push("TcpStream { addr: ${this.local}, peer: ${this.peer}, fd: ${this.fd} }")
+        .Ok(())
+    }
+}
+impl Debug for UnixListener {
+    fn fmt_debug(this: UnixListener, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.out.push("UnixListener { fd: FileDesc(OwnedFd { fd: ${this.fd} }), local: ${this.local} }")
+        .Ok(())
+    }
+}
+impl Debug for TcpListener {
+    fn fmt_debug(this: TcpListener, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.out.push("TcpListener { addr: ${this.local}, fd: ${this.fd} }")
+        .Ok(())
+    }
+}
+impl Debug for SocketAddr {
+    fn fmt_debug(this: SocketAddr, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.out.push("${this.text}")
+        .Ok(())
+    }
+}
+impl Display for SocketAddr {
+    fn fmt_display(this: SocketAddr, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.pad(this.text)
+    }
+}
