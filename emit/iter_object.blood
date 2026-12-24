@@ -109,24 +109,6 @@ priv fn written_in(b: bloodclaat.thir.Body, id: u64) -> bool {
     false
 }
 
-/// `text` with the name `word`, where it stands alone, read as `it.word`.
-priv fn in_it(text: str, word: str) -> str {
-    let out = ""
-    let from: u64 = 0
-    loop {
-        let .Some(at) = (try text.find_from(word, from)).ok() else { break }
-        let end = at + word.len()
-        out.push(text[from..at])
-        if (at == 0 || !word_byte(text.byte(at - 1)) && text.byte(at - 1) != '.') && (end == text.len() || !word_byte(text.byte(end))) { out.push("it.") }
-        out.push(word)
-        from = end
-    }
-    out.push(text[from..])
-    out
-}
-
-priv fn word_byte(x: u8) -> bool { x == '_' || x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' || x >= '0' && x <= '9' }
-
 /// Writes `let it = chain` as an object. Nothing when the local takes none.
 pub fn World.object(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, at: u64, p: Pipe) -> Option<str> {
     let coded = p.stages.any { s => runs_code(s.kind) }
@@ -143,7 +125,7 @@ pub fn World.object(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name:
 priv fn kind_type(kind: str, item: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Adt, name: "$OBJECT$kind", args: [item.clone()] } }
 
 /// What each step of chain `p` answers, where the last closure that makes items says.
-priv fn World.item_made(w: World, b: bloodclaat.thir.Body, stages: Vec<Stage>, source: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
+pub fn World.item_made(w: World, b: bloodclaat.thir.Body, stages: Vec<Stage>, source: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
     let item = if source.is_std("Range") && source.args.len() == 1 { .Some(source.args[0].clone()) } else { cursor_item(source.clone()) }
     for s in stages {
         if s.kind == "enumerate" {
@@ -151,7 +133,14 @@ priv fn World.item_made(w: World, b: bloodclaat.thir.Body, stages: Vec<Stage>, s
             item = .Some(bloodclaat.thir.Ty { kind: .Tuple, args: [bloodclaat.thir.Ty { kind: .Prim, name: "usize" }, of] })
             continue
         }
-        if !(s.kind is "map" | "filter_map" | "map_while") { continue }
+        if s.kind == "flatten_some" {
+            let of = item ?? return .None
+            if of.args.len() != 1 { return .None }
+            item = .Some(of.args[0].clone())
+            continue
+        }
+        if s.kind is "filter" | "inspect" | "take_while" | "skip_while" | "take" | "skip" | "step_by" | "cloned" | "copied" { continue }
+        if !(s.kind is "map" | "filter_map" | "map_while") { return .None }
         let path = closure_at(b, s.arg)
         if path.len() == 0 { return .None }
         let body = w.body(path)
@@ -159,6 +148,24 @@ priv fn World.item_made(w: World, b: bloodclaat.thir.Body, stages: Vec<Stage>, s
         if s.kind == "map" { item = .Some(out.to_owned()) } else if out.args.len() == 1 { item = .Some(out.args[0].clone()) } else { return .None }
     }
     item
+}
+
+/// Whether the chain `of` with `stages` yields options, as far as its source and closures say.
+pub fn World.yields_options(w: World, b: bloodclaat.thir.Body, of: u64, stages: Vec<Stage>) -> bool {
+    if stages.len() == 0 { return false }
+    let source = w.chain_source(b, of)
+    let item = w.item_made(b, stages, b.exprs[source].ty.peel().to_owned()) ?? return false
+    item.peel().is_std("Option")
+}
+
+/// Whether `e` can be read after what follows it has run: a literal, or a place lent without
+/// calling or writing anything.
+priv fn read_later(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[e].kind {
+        .Int { .. } | .Float { .. } | .Bool { .. } | .Text { .. } | .Char { .. } | .Const { .. } | .Var { .. } => true,
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } | .Field { of, .. } => read_later(b, of),
+        _ => false,
+    }
 }
 
 /// Builds the arguments of a call that are chains running closures, given to an `impl Iterator` of
@@ -170,6 +177,8 @@ pub fn World.objects_passed(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64
     let out: Option<bloodclaat.thir.Body> = .None
     let types = targs.clone()
     let lines = ""
+    // How many of the arguments have run: what is built for one runs after all those before it.
+    let taken_first: u64 = 0
     for j in 0..args.len() {
         let k = generic_of(f, j) ?? continue
         let taken = takes_iterator(f.generics[k])
@@ -185,10 +194,27 @@ pub fn World.objects_passed(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64
         let made = w.build_object(b, mut c, at, p, item) ?? continue
         let (first, kind, init) = made
         if kind.len() == 0 { continue }
+        let body = out ?? b.clone()
+        for n in taken_first..j {
+            let e = args[n]
+            let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+            let literal = b.exprs[place_of(b, e)].kind is .Int { .. } | .Float { .. } | .Bool { .. } | .Text { .. } | .Char { .. } | .Const { .. }
+            if literal { continue }
+            // A borrow is read where the call is, which is the same when it runs nothing.
+            if ty.kind is .Ref | .RefMut {
+                if !read_later(b, e) { let _ = c.problem("a borrowed argument made before an iterator held as a value") }
+                continue
+            }
+            let v = w.value(b, mut c, e, false)
+            let kept = (1u64 << 44) + e
+            let own = c.declare(kept, c.fresh("arg"), ty.to_owned())
+            lines.push("${v.pre}let $own = ${v.s}\n")
+            body.exprs[e].kind = .Var { id: kept }
+        }
+        taken_first = j + 1
         let id = (1u64 << 43) + at
         let own = c.declare(id, c.fresh("chain"), kind_type(kind, item))
         lines.push("${first}let $own = $init\n")
-        let body = out ?? b.clone()
         body.exprs[args[j]].kind = .Var { id }
         out = .Some(body)
         types[k] = kind_type(kind, item)
@@ -227,6 +253,13 @@ priv fn World.build_object(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64
     sub.callables = c.callables.clone()
     sub.lifted = c.lifted.clone()
     sub.declared = c.declared.clone()
+    sub.object = true
+    // What an adapter is given is kept in the struct, so it is read where the struct is made.
+    sub.storing = true
+    let counted = p.stages.all { s => !(s.kind is "take" | "skip" | "step_by") || b.exprs[place_of(b, s.arg)].kind is .Int { .. } }
+    if !counted { return .None }
+    let written = p.stages.all { s => s.kind is "map" | "filter" | "filter_map" | "inspect" | "take_while" | "skip_while" | "map_while" | "cloned" | "flatten_some" | "enumerate" | "take" | "skip" | "step_by" }
+    if !written { return .None }
     for top in w.tops { sub.roots.insert(top.clone()) }
     let x = sub.fresh("item")
     let stages: Vec<Stage> = []
@@ -265,7 +298,7 @@ priv fn World.build_object(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64
     let muts: Vec<bool> = []
     for s in stages {
         let path = closure_at(b, s.arg)
-        if path.len() > 0 { w.captures(c, w.body(path), mut caps, mut muts) } else if !(s.kind is "take" | "skip" | "step_by" | "enumerate" | "cloned") { return .None }
+        if path.len() > 0 { w.captures(c, w.body(path), mut caps, mut muts) } else if !(s.kind is "take" | "skip" | "step_by" | "enumerate" | "cloned" | "flatten_some") { return .None }
     }
     for i in 0..caps.len() {
         let ty = c.tys.lookup(caps[i]) ?? return .None
@@ -287,17 +320,16 @@ priv fn World.build_object(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64
         if line.len() == 0 { continue }
         if !line.starts_with("let ") { return .Some((c.problem("iterator held as a value with a count made in steps").s, "", "")) }
         let .Some(is) = (try line.find(" = ")).ok() else { return .None }
-        let left = line[4..is].clone()
+        // "let it.name: T = value"
+        if !line.starts_with("let it.") { return .Some((c.problem("iterator held as a value with a value kept outside it").s, "", "")) }
+        let left = line[7..is].clone()
         let value = line[is + 3..].clone()
         let colon = (try left.find(": ")).ok() ?? left.len()
         let count = left[..colon].clone()
         let of = if colon < left.len() { left[colon + 2..].clone() } else if value is "true" | "false" { "bool" } else { "u64" }
         fields.push("$count: $of")
         made.push("$count: $value")
-        body = in_it(body, count)
     }
-    // `take` leaves the loop.
-    if body.contains("break") { body.push(".None\n") }
     let item = w.ty(mut c, answered)
     c.lifted_text.push("pub struct $kind {\n${std.text.join(fields, "\n")}\n}\n")
     let wrap = if sub.wraps { "@overflow(wrap)\n" } else { "" }
