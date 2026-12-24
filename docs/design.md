@@ -163,6 +163,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | `if let Some(x) = o.as_mut() && more`, without an `else` | the chain is written as one `if` in another, so the first `let` stores back as a lone one does |
 | `ref mut` into an enum variant, or a variant within one | the arm binds copies and stores the variant back through `defer`; refused where the arm could reach the matched place another way or let the reference out, which what a call through a closure is given does not |
 | such an arm that matches on a call, which alone is handed what was taken | the copy is stored back once the call has answered, before its answer is taken apart, so the arm may write the matched place |
+| such an arm that assigns the matched place a new value, as a state machine does | the copy is stored back on the ways out that have not assigned it; refused where the old value has drop work |
 | `*(if c { &mut a } else { &mut b }) = v` | the assignment goes into each branch |
 | `f(if c { &mut a } else { &mut b }, x)`, a method of such a choice, and `match` alike | the call is written in each branch; its other arguments must be inert, and those before the chosen one literals or shared references |
 | `let x = if c { &mut a } else { &mut b }`, or a `match` of places | the number of the branch is kept; `x` is a copy of the value there, stored back through `defer` |
