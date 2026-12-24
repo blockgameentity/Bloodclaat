@@ -243,6 +243,7 @@ pub fn World.address_of_elements(w: World, b: bloodclaat.thir.Body, mut c: Cx, n
     let laid = of.kind == .Adt && w.type_def(of.name) != bloodclaat.thir.NONE && w.c_laid(w.type_def(of.name))
     let pointers = of.kind == .Ptr && !w.unsized(of.args[0])
     if !laid && !pointers && !(of.kind == .Prim && !(of.name is "u128" | "i128" | "f16" | "f128")) { return c.problem("$lost: which are not numbers") }
+    if name == "as_ptr" && of.kind == .Prim && w.fixed_data(b, arg) is .Some(what) { return w.address_of_fixed(b, mut c, what, of, arg) }
     let id = root(b, arg) ?? return c.problem("$lost: of a value nothing keeps")
     if !c.addressed.contains("${b.path} $id") { return c.problem("$lost: the pointer could outlive the list") }
     let ty = if laid {
@@ -439,4 +440,32 @@ pub fn World.element_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u
     let i = w.expr(b, mut c, index, true)
     let len = if on.kind == .Array { on.name.clone() } else { "${w.expr(b, mut c, place_of(b, list), false).under(ATOM)}.len()" }
     .Some(Out { pre: "${start.pre}${i.pre}", s: "${start.s}.add(${c.rt(w, "index_in")}(${i.s}, $len), $size)", p: ATOM })
+}
+
+/// What a shim is named after when `e` is data that nothing ever writes: a constant, a literal,
+/// or a `static` that is not `static mut`.
+priv fn World.fixed_data(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<str> {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Borrow { of, .. } | .Coerce { of, .. } | .Deref { of } => if b.exprs[at].ty.kind == .Ptr { .None } else { w.fixed_data(b, of) },
+        .Const { path, .. } => .Some(path.clone()),
+        .Text { .. } | .Bytes { .. } => .Some("literal"),
+        .Static { path } => {
+            let i = w.const_at.lookup(path) ?? return .None
+            if w.krate.consts[i].mutable { .None } else { .Some(path.clone()) }
+        }
+        _ => .None,
+    }
+}
+
+/// `as_ptr()` of data nothing writes, which lives for ever: a copy kept in C memory, one for
+/// each different content, so that it has one address however often it is asked for.
+priv fn World.address_of_fixed(w: World, b: bloodclaat.thir.Body, mut c: Cx, what: str, of: view bloodclaat.thir.Ty, arg: u64) -> Out {
+    let (size, _) = w.layout(of) ?? return c.problem("address of a list's elements: of a value nothing keeps")
+    let ty = w.ty(mut c, of.to_owned())
+    let shim = w.shim_name(unraw("fixed_${what.replace("::", "_").replace("#", "_")}_${ty.replace(".", "_")}"))
+    let code = "uint64_t $shim(const void *elements, unsigned long count) {\n    static struct kept { struct kept *next; unsigned long size; _Alignas(16) unsigned char data[]; } *all;\n    unsigned long size = count * $size;\n    for (struct kept *k = __atomic_load_n(&all, 5); k; k = k->next) if (k->size == size && !__builtin_memcmp(k->data, elements, size)) return (uint64_t)k->data;\n    struct kept *made = __builtin_malloc(sizeof *made + size);\n    made->size = size;\n    __builtin_memcpy(made->data, elements, size);\n    made->next = __atomic_load_n(&all, 5);\n    while (!__atomic_compare_exchange_n(&all, &made->next, made, 0, 5, 5)) {}\n    return (uint64_t)made->data;\n}\n"
+    let call = w.shim(mut c, shim, ["elements: [$ty]"], "u64", code)
+    let list = w.expr(b, mut c, place_of(b, arg), false)
+    Out { pre: list.pre.clone(), s: "${c.rt(w, "Ptr")} { addr: $call(${list.s}) }", p: ATOM }
 }
