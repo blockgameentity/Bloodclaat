@@ -465,21 +465,76 @@ priv fn lock(t: str, held: str, result: str, body: str) -> str {
     "std.sync.Shared.with_mutex<$t, $result>($held, |mut slot: $t| -> $result {\n$body\n})\n"
 }
 
+/// A handle of the `Globals` or `Cells` layer: its name, the type its mutex holds, and that value at first.
+pub struct Handle {
+    pub name: str
+    pub of: str
+    pub first: str
+}
+
+/// How many handles one record of the layer's state has.
+const STATE_PART: u64 = 32
+
+/// Where the layer finds the handle `name`, the `at`th of its state.
+pub fn held_at(at: u64, name: str) -> str { "state.p${at / STATE_PART + 1u64}.$name" }
+
+/// The layer's state: the handles in records of `STATE_PART`, each made and ended by a function of its
+/// own, and one record of those. A layer's own `let` for each handle is more than Blood takes: the
+/// record it keeps of the layer grows with the handles times the functions and it refuses one over
+/// 16 MiB, and a function with hundreds of them overflows its stack. It is also a value that can be
+/// handed on.
+pub fn state_text(k: str, service: str, held: Vec<Handle>) -> str {
+    let text = ""
+    let parts = (held.len() + STATE_PART - 1u64) / STATE_PART
+    let fields = ""
+    let made = ""
+    let taken = ""
+    let ends = ""
+    for p in 0..parts {
+        let n = p + 1u64
+        let decls = ""
+        let inits = ""
+        let names: Vec<str> = []
+        let releases = ""
+        for i in p * STATE_PART..std.num.min(held.len(), n * STATE_PART) {
+            let h: view Handle = held[i]
+            decls.push("pub ${h.name}: std.sync.Shared<std.sync.Mutex<${h.of}>>\n")
+            inits.push("${h.name}: std.sync.Shared.new_mutex<${h.of}>(${h.first}),\n")
+            names.push(h.name.clone())
+            releases.push("std.sync.Shared.release_mutex(move ${h.name})\n")
+        }
+        let record = "$service${n}"
+        text.push("\npub struct $record {\n$decls}\n\npriv fn $service.make_${n}() -> $record {\n$record {\n$inits}\n}\n\npriv fn $service.end_${n}(move part: $record) {\nlet $record { ${std.text.join(names, ", ")} } = part\n$releases}\n")
+        fields.push("pub p$n: $record\n")
+        made.push("p$n: $k.$service.make_${n}(),\n")
+        taken.push("${if p > 0u64 { ", " } else { "" }}p$n")
+        ends.push("$k.$service.end_${n}(move p$n)\n")
+    }
+    let state = "${service}State"
+    "$text\n/// What `$service.Store` holds.\npub struct $state {\n$fields}\n\npub fn $state.new() -> $state {\n$state {\n$made}\n}\n\npub fn $state.end(move state: $state) {\nlet $state { $taken } = state\n$ends}\n"
+}
+
+/// The layer's own lines: it makes its state and ends it.
+pub fn state_lines(k: str, service: str) -> str {
+    "let state: ${service}State = $k.${service}State.new();\ndefer $k.${service}State.end(move state);\n"
+}
+
 /// The `Globals` service and the layer behind it, empty when the program touches none.
 pub fn World.global_service(w: World, mut c: Cx, uses: Set<str>) -> str {
     let decls = ""
-    let fields = ""
+    let fields: Vec<Handle> = []
     let ops = ""
     let (tables, held_tables, table_ops) = w.identity_tables(mut c, uses)
     decls.push(tables)
-    fields.push(held_tables)
+    for h in held_tables { fields.push(h.clone()) }
     ops.push(table_ops)
     for path in w.used_globals(uses) {
         let .Some(g) = w.globals.lookup(path) else { continue }
         let t = w.ty(mut c, g.value)
-        let held = "held_${w.short_name(path)}"
+        let name = "held_${w.short_name(path)}"
+        let held = held_at(fields.len(), name.clone())
         if g.once {
-            fields.push("let $held: std.sync.Shared<std.sync.Mutex<u8>> = std.sync.Shared.new_mutex<u8>(0u8);\n")
+            fields.push(Handle { name, of: "u8", first: "0u8" })
             let begin = w.operation(path, "begin")
             decls.push("fn $begin() -> u8\n")
             ops.push("fn $begin() -> u8 {\n${lock("u8", held, "u8", "let was = slot\nif was == 0u8 { slot = 1u8 }\nwas")}}\n")
@@ -491,14 +546,15 @@ pub fn World.global_service(w: World, mut c: Cx, uses: Set<str>) -> str {
             ops.push("fn $done() -> bool {\n${lock("u8", held, "bool", "slot == 2u8")}}\n")
             continue
         }
-        fields.push("let $held: std.sync.Shared<std.sync.Mutex<Option<$t>>> = std.sync.Shared.new_mutex<Option<$t>>(.None);\n")
+        fields.push(Handle { name, of: "Option<$t>", first: ".None" })
         let get = w.operation(path, "get")
         decls.push("fn $get() -> Option<$t>\n")
         ops.push("fn $get() -> Option<$t> {\n${lock("Option<$t>", held, "Option<$t>", "slot.clone()")}}\n")
         if g.body.len() > 0 {
             // One thread makes a lazy value.
-            let claimed = "claimed_${w.short_name(path)}"
-            fields.push("let $claimed: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false);\n")
+            let claimed_name = "claimed_${w.short_name(path)}"
+            let claimed = held_at(fields.len(), claimed_name.clone())
+            fields.push(Handle { name: claimed_name, of: "bool", first: "false" })
             let claim = w.operation(path, "claim")
             decls.push("fn $claim() -> bool\n")
             ops.push("fn $claim() -> bool {\n${lock("bool", claimed, "bool", "let first = !slot\nslot = true\nfirst")}}\n")
@@ -513,7 +569,9 @@ pub fn World.global_service(w: World, mut c: Cx, uses: Set<str>) -> str {
         }
     }
     if decls.len() == 0 { return "" }
-    "\n/// The statics whose values are made while the program runs.\npub ${shareable(uses)}service $GLOBALS {\n$decls}\n\npub layer $GLOBALS.Store: $GLOBALS {\n$fields$ops}\n"
+    let k = w.krate.name
+    let state = state_lines(k.clone(), GLOBALS)
+    "${state_text(k.clone(), GLOBALS, fields)}\n/// The statics whose values are made while the program runs.\npub ${shareable(uses)}service $GLOBALS {\n$decls}\n\npub layer $GLOBALS.Store: $GLOBALS {\n$state$ops}\n"
 }
 
 /// Whether the program needs the `Globals` service.
