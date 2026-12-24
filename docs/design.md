@@ -611,7 +611,7 @@ name for the whole package. Tuples, arrays, slices, `()` and `str` are named so 
 
 An `impl` Blood cannot hold beside another (a second one of a trait for what it has as one type, as
 `Pow<u16>` beside `Pow<u8>` for `u64`, or one for a reference) has its methods as plain functions, and
-a call whose types are known goes to its own (`emit/apart.blood`).
+a call whose types are known goes to its own (`emit/apart.blood`). A trait's one impl for text, written for `&str`, is an `impl` for `str`, which a generic caller finds.
 
 Reported, not translated: blanket impls, and impls for references or second ones with parameters,
 constants or generic methods (unless a second one translates to the same code as the first).
