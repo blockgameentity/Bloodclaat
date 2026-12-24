@@ -265,14 +265,25 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
     }
 }
 
-/// Binds each guard that no `let` names around the chain of places and calls that uses it, so it
-/// ends with that chain.
+/// Binds each guard that no `let` names. One that a `let` borrows from lives as long as the block
+/// does, as in Rust, and is bound before that `let`; any other goes around the chain of places and
+/// calls that uses it, and ends with the chain. A `&mut` that would outlive such a guard is refused:
+/// it would write to a copy.
 priv fn name_temporaries(mut b: bloodclaat.thir.Body, guards: Vec<u64>) {
+    let all: Set<u64> = Set.new()
+    for g in guards { all.insert(g) }
+    let extended: Set<u64> = Set.new()
+    extend_guards(mut b, all, mut extended)
+    let n = extended.len()
     let parents: Map<u64, u64> = Map.new()
     for e in 0..b.exprs.len() {
         let child = match b.exprs[e].kind.clone() {
             .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Deref { of } | .Field { of, .. } | .Index { of, .. } => of,
-            .Call { args, .. } => if args.len() > 0 { args[0] } else { bloodclaat.thir.NONE },
+            .Call { args, .. } => {
+                // A guard under a later argument that is written through outlasts the call too.
+                for i in 1..args.len() { if b.exprs[args[i]].ty.kind is .RefMut { parents.insert(args[i], e) } }
+                if args.len() > 0 { args[0] } else { bloodclaat.thir.NONE }
+            },
             .Assign { lhs, .. } | .OpAssign { lhs, .. } => lhs,
             // A scrutinee's temporaries last as long as the `match` or the `if let` does.
             .Match { on, .. } => on,
@@ -284,16 +295,24 @@ priv fn name_temporaries(mut b: bloodclaat.thir.Body, guards: Vec<u64>) {
     }
     let bound: Set<u64> = Set.new()
     for s in b.stmts { if s.kind is .Let { init, .. } && init != bloodclaat.thir.NONE { bound.insert(strip(b, init)) } }
-    let n = 0u64
     for g in guards {
-        if bound.contains(g) { continue }
+        if bound.contains(g) || extended.contains(g) { continue }
         let top = g
         let above = g
+        let lent = bloodclaat.thir.NONE
         while parents.lookup(above) is .Some(p) {
             above = p
             // A borrow at the end applies to what the chain answers.
-            if !(b.exprs[p].kind is .Borrow { .. } | .Coerce { .. } | .Wrap { .. }) { top = p }
+            if b.exprs[p].kind is .Borrow { unique: true, .. } { lent = p }
+            if !(b.exprs[p].kind is .Borrow { .. } | .Coerce { .. } | .Wrap { .. }) {
+                top = p
+                lent = bloodclaat.thir.NONE
+            }
             if b.exprs[p].kind is .Match { .. } | .If { .. } { break }
+        }
+        if lent != bloodclaat.thir.NONE && is_part(b, top) {
+            let .Borrow { of, .. } = b.exprs[lent].kind.clone() else { continue }
+            b.exprs[lent].kind = .Call { path: "bc::escaped", targs: [], fun: bloodclaat.thir.NONE, args: [of] }
         }
         n += 1
         let name = if n == 1 { "held" } else { "held_$n" }
@@ -319,6 +338,71 @@ priv fn name_temporaries(mut b: bloodclaat.thir.Body, guards: Vec<u64>) {
         b.exprs[top].kind = .Block { id: b.blocks.len() - 1 }
         // A later guard in the same chain goes around this block.
         if parents.lookup(top) is .Some(p) { parents.insert(inner, p) }
+    }
+}
+
+/// Whether `e` names a part of something, rather than a value of its own.
+priv fn is_part(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[strip(b, e)].kind.clone() {
+        .Deref { .. } | .Field { .. } | .Index { .. } => true,
+        .Call { path, .. } => path == "bc::held",
+        _ => false,
+    }
+}
+
+/// Binds before a `let` each of `guards` that what it borrows is reached through: Rust keeps such a
+/// temporary for the rest of the block. Puts those it binds in `bound`.
+priv fn extend_guards(mut b: bloodclaat.thir.Body, guards: Set<u64>, mut bound: Set<u64>) {
+    let n = 0u64
+    for k in 0..b.blocks.len() {
+        let stmts: Vec<u64> = []
+        for s in b.blocks[k].stmts.clone() {
+            if b.stmts[s].kind.clone() is .Let { pat, init, .. } && init != bloodclaat.thir.NONE {
+                let found = borrowed_guards(b, init, pattern_borrows(pat), guards)
+                for i in 0..found.len() {
+                    // The one the others are reached through is taken first.
+                    let g = found[found.len() - 1 - i]
+                    bound.insert(g)
+                    n += 1
+                    let id = (1u64 << 41) + g
+                    let lease = add_node(mut b, g, b.exprs[g].kind.clone(), b.exprs[g].ty.clone())
+                    b.exprs[g].kind = .Var { id }
+                    stmts.push(named_let(mut b, lease, if n == 1 { "held" } else { "held_$n" }, id))
+                }
+            }
+            stmts.push(s)
+        }
+        b.blocks[k].stmts = stmts
+    }
+}
+
+/// Those of `guards` that the place `init` borrows is reached through, the outermost first.
+/// `by_reference`: the pattern binds into the place, so `init` need not borrow it itself.
+priv fn borrowed_guards(b: bloodclaat.thir.Body, init: u64, by_reference: bool, guards: Set<u64>) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let at = strip(b, init)
+    if !by_reference && !(b.exprs[at].kind is .Borrow { .. }) { return found }
+    loop {
+        if guards.contains(at) { found.push(at) }
+        let next = match b.exprs[at].kind.clone() {
+            .Borrow { of, .. } | .Deref { of } | .Field { of, .. } | .Wrap { of } | .Coerce { of, .. } => of,
+            .Index { of, .. } => of,
+            .Call { path, args, .. } => if args.len() > 0 && (path.starts_with("bc::") || is_deref(short(path)) || path.ends_with("::index") || path.ends_with("::index_mut")) { args[0] } else { break },
+            _ => break,
+        }
+        at = strip(b, next)
+    }
+    found
+}
+
+/// Whether `p` binds into what it takes apart.
+priv fn pattern_borrows(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind.clone() {
+        .Bind { by_ref, sub, .. } => by_ref || (sub.any { s => pattern_borrows(s) }),
+        .Variant { subs, .. } | .Leaf { subs, .. } => subs.any { s => pattern_borrows(s) },
+        .Or { pats } => pats.any { s => pattern_borrows(s) },
+        .Deref { sub } => sub.any { s => pattern_borrows(s) },
+        _ => false,
     }
 }
 
@@ -438,6 +522,7 @@ pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op
         }
 
         "same" => "$a.at == ${w.expr(b, mut c, args[1], true).flat()}.at",
+        "escaped" => return c.problem("`&mut` into a temporary guard that ends before it is used"),
         "owned" => "$a.value",
         "unlocked_value" => return atom(w.into_value(mut c, on.args[0].clone(), a.clone())),
         "timed_lock" | "timed_lock_read" => {

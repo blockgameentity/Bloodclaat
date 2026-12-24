@@ -319,7 +319,10 @@ owner (the `Drop` rewrite) counts down. A writing guard is `rt.Lease` with the v
 put back where Rust drops the guard, on every way out; finding the slot empty panics. A reading guard is a
 copy, counted so that a writer panics. A temporary guard is named by a body pass around the chain that uses
 it (or the whole `match` or `if let`), so it ends there and not at the end of the statement: a second
-conflicting borrow later in that statement goes through here and panics in Rust. A `Mutex` is taken the same
+conflicting borrow later in that statement goes through here and panics in Rust. A guard that a `let`
+borrows from (`let t = &mut *rc.borrow_mut();`, a `ref mut` pattern) is instead named before that `let` and
+lives as long as the block, as in Rust, so a second borrow meanwhile panics. A `&mut` that would leave a
+temporary guard any other way, as in a tuple, is a gap: it would write to a copy. A `Mutex` is taken the same
 way, but where the slot is held it waits, pausing between tries, since another thread may hold it; one that
 locks what it already holds waits for ever, as in Rust. A `RwLock` is read as `RefCell::borrow` is and
 written as a `Mutex` is taken, waiting likewise. A lock that one value owns is released, and its value dropped, only where
