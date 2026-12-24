@@ -63,7 +63,7 @@ priv fn World.agrees(w: World, want: bloodclaat.thir.Ty, got: bloodclaat.thir.Ty
         .Adt => {
             let i = w.type_def(want.name)
             if i != w.type_def(got.name) { return false }
-            if i == bloodclaat.thir.NONE && last_name(want.name) != last_name(got.name) && !(got.name == "std::Atomic" && want.name.starts_with("std::Atomic")) { return false }
+            if i == bloodclaat.thir.NONE && last_name(want.name) != last_name(got.name) && !is_atomic_of(want.name, got) { return false }
         }
         .Array => {
             let a = std.text.parse_u64(want.name) ?? 0
@@ -75,6 +75,14 @@ priv fn World.agrees(w: World, want: bloodclaat.thir.Ty, got: bloodclaat.thir.Ty
     }
     for i in 0..std.num.min(want.args.len(), got.args.len()) { if !w.agrees(want.args[i], got.args[i], on) { return false } }
     true
+}
+
+/// Whether `name`, as `std::AtomicU32`, is what the dump calls `Atomic<u32>`.
+priv fn is_atomic_of(name: str, got: bloodclaat.thir.Ty) -> bool {
+    if got.name != "std::Atomic" || !name.starts_with("std::Atomic") { return false }
+    if got.args.len() == 0 { return true }
+    let of: str = std.text.lower(name["std::Atomic".len()..].clone())
+    if got.args[0].kind == .Prim { of == got.args[0].name } else { of == "ptr" || of.len() == 0 }
 }
 
 /// Whether the constant at `path` can be the one rustdoc prints as `text`: `false` only for two literals that differ.
@@ -208,7 +216,7 @@ pub fn World.join_blocks(w: World, from: u64, to: u64, mut own: Claims) {
             items[n].types.push(bloodclaat.thir.Ty { kind: .FnPtr, args })
             items[n].items.push(i)
             // `impl Add<Newtype> for u16` is listed under the newtype.
-            let receiver = if !f.has_self { "" } else if f.on.peel().kind == .Prim { f.on.peel().name.clone() } else { f.owner.clone() }
+            let receiver = if !f.has_self || f.on.peel().kind is .Tuple | .Array | .Slice { "" } else if f.on.peel().kind == .Prim { f.on.peel().name.clone() } else if f.on.peel().name.starts_with("std::Atomic") { "std::Atomic" } else { f.owner.clone() }
             add(mut named, "${f.name}|$receiver", n)
         }
         for i in w.consts_in.lookup(module) ?? [] {
@@ -256,13 +264,14 @@ pub fn World.join_blocks(w: World, from: u64, to: u64, mut own: Claims) {
     // An item's own body is always among those that fit it, so a block only one body fits is that body's.
     let next: Vec<u64> = []
     for n in 0..items.len() { if items[n].fits.len() == 1 { next.push(n) } }
-    let done: Set<u64> = Set.new()
+    let done: Map<u64, u64> = Map.new()
     while next.len() > 0 {
         let n = next[next.len() - 1]
         next.truncate(next.len() - 1)
         if items[n].fits.len() != 1 { continue }
         let i = items[n].fits[0]
-        if !done.insert(i) { continue }
+        if done.contains(i) { continue }
+        done.insert(i, n)
         own.pair(bodies[i], items[n])
         for other in bodies[i].fits {
             if other == n { continue }
@@ -274,6 +283,7 @@ pub fn World.join_blocks(w: World, from: u64, to: u64, mut own: Claims) {
         items[n].fits = []
     }
     own.pair_formats(bodies, items)
+    own.pair_neighbours(bodies, items, owners, done)
     w.pair_empty(mut own, bodies, items)
 }
 
@@ -322,6 +332,54 @@ priv fn Claims.pair_formats(mut own: Claims, bodies: Vec<Block>, items: Vec<Bloc
         if !together { continue }
         std.slice.sort_by(mut blocks) { a, b => items[a].order.cmp(items[b].order) }
         std.slice.sort_by(mut fits) { a, b => impl_at(bodies[a].paths[0]).1.cmp(impl_at(bodies[b].paths[0]).1) }
+        for i in 0..fits.len() { own.pair(bodies[fits[i]], items[blocks[i]]) }
+    }
+}
+
+/// Blocks with nothing in their signatures that tells them apart, as the `peek` and `display` of `syn`'s
+/// tokens: as many bodies as blocks pair off in the order of the source, as in `pair_formats`, but only
+/// where the block just before or just after each body, one that was matched by what it says, is for
+/// the very type its item is for. A macro writes the blocks of one type together.
+priv fn Claims.pair_neighbours(mut own: Claims, bodies: Vec<Block>, items: Vec<Block>, owners: Vec<bloodclaat.thir.Ty>, done: Map<u64, u64>) {
+    let sets: Map<str, Vec<u64>> = Map.new()
+    for n in 0..items.len() {
+        if items[n].fits.len() < 2 || items[n].names.len() == 1 && items[n].names[0] == "fmt" { continue }
+        let key = ""
+        for i in items[n].fits { key.push("$i ") }
+        add(mut sets, key, n)
+    }
+    if sets.len() == 0 { return }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..bodies.len() {
+        let (parent, number) = impl_at(bodies[i].paths[0])
+        at.insert("$parent $number", i)
+    }
+    for key in sets.keys_view() {
+        let blocks = sets.lookup(key) ?? continue
+        let fits = items[blocks[0]].fits.clone()
+        if fits.len() != blocks.len() { continue }
+        let (parent, _) = impl_at(bodies[fits[0]].paths[0])
+        std.slice.sort_by(mut blocks) { a, b => items[a].order.cmp(items[b].order) }
+        std.slice.sort_by(mut fits) { a, b => impl_at(bodies[a].paths[0]).1.cmp(impl_at(bodies[b].paths[0]).1) }
+        let sure = true
+        for i in 0..fits.len() {
+            let (module, number) = impl_at(bodies[fits[i]].paths[0])
+            let of: view bloodclaat.thir.Ty = owners[blocks[i]].peel()
+            if module != parent || of.kind != .Adt { sure = false }
+            if !sure { break }
+            let beside = false
+            for up in [false, true] {
+                // Blocks without a body in the dump, as of markers, leave holes in the numbers.
+                for step in 1..5u64 {
+                    if !up && step > number { break }
+                    let near = at.lookup("$parent ${if up { number + step } else { number - step }}") ?? continue
+                    if done.lookup(near) is .Some(n) && owners[n].peel().kind == .Adt && owners[n].peel().name == of.name { beside = true }
+                    break
+                }
+            }
+            sure = beside
+        }
+        if !sure { continue }
         for i in 0..fits.len() { own.pair(bodies[fits[i]], items[blocks[i]]) }
     }
 }
