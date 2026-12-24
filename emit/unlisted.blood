@@ -1,0 +1,316 @@
+/// Trait impls that rustdoc leaves out: an external trait's for a type alias, and those inside a
+/// body. Such a block is read off its methods' bodies and the `impl` line above them. One without a
+/// method has no body in the dump and is not found here.
+namespace bloodclaat.emit
+
+/// The header of an `impl Trait for Type` block, as written.
+struct Header {
+    line: u64
+    of: str
+    on: str
+}
+
+/// Adds the blocks of crate `o` whose `Self` is a type the JSON has.
+pub fn Program.unlisted(mut p: Program, o: Open) {
+    let order: Vec<str> = []
+    let consts = block_consts(o, o.dump.order)
+    let blocks: Map<str, Vec<str>> = Map.new()
+    for path in o.dump.order {
+        if path.contains("{closure") || path.contains("{constant") || !o.dump.is_fn(path) { continue }
+        let .Some(cut) = block_end(path) else { continue }
+        let key = path[..cut].clone()
+        if !blocks.contains(key) { order.push(key.clone()) }
+        blocks.push_entry(key, path.clone())
+    }
+    for key in order {
+        let paths = blocks.lookup(key) ?? []
+        let .Some(head) = p.header_above(o, paths[0]) else { continue }
+        if p.listed_block(o, paths[0]) { continue }
+        let module = p.module_around(key)
+        let .Some(of_trait) = p.written_trait(module, head.of) else { continue }
+        let on: Option<bloodclaat.thir.Ty> = self_in(p.world(o), paths)
+        let .Some(on) = on else { continue }
+        if on.kind != .Adt || !p.krate.type_at.contains(on.name) { continue }
+        p.add_block(o, of_trait, on, module, head.line, paths, consts.lookup(key) ?? [])
+    }
+}
+
+/// Where the `{impl#N}` of `path` ends, for a method right in such a block.
+priv fn block_end(path: str) -> Option<u64> {
+    let cut = path.rfind("::") ?? return .None
+    if !path[..cut].ends_with("}") { return .None }
+    let from = path[..cut].rfind("::") ?? 0
+    if path[from..cut].contains("{impl#") { .Some(cut) } else { .None }
+}
+
+/// The module a body at `path` stands in: the longest leading part that is one.
+priv fn Program.module_around(p: Program, path: str) -> str {
+    let at = path.clone()
+    while !p.names.modules.contains(at) {
+        let cut = at.rfind("::") ?? break
+        at = at[..cut].clone()
+    }
+    at
+}
+
+priv fn Program.header_above(p: Program, o: Open, path: str) -> Option<Header> {
+    let w: view World = p.world(o)
+    let loc = body_loc(o.dump, path)
+    let n = loc.line
+    while n > 0 {
+        let first = w.line(loc.file, n).trim()
+        if first.starts_with("macro_rules!") { return .None }
+        if first.starts_with("impl") || first.starts_with("unsafe impl") {
+            let text = first.clone()
+            let k = n + 1
+            while !text.contains("{") && k <= n + 12 {
+                text.push(" ${w.line(loc.file, k).trim()}")
+                k += 1
+            }
+            return split_header(text, n)
+        }
+        n -= 1
+    }
+    .None
+}
+
+/// Nothing for an inherent block, one a macro fills in, or one generic over more than lifetimes.
+priv fn split_header(text: str, line: u64) -> Option<Header> {
+    if text.contains("$$") { return .None }
+    let rest: str = text[(text.find("impl") ?? return .None) + 4..].trim().clone()
+    if rest.starts_with("<") {
+        let close = closing(rest) ?? return .None
+        let named: str = rest[1..close].clone()
+        if !lifetimes_alone(named) { return .None }
+        rest = rest[close + 1..].trim().clone()
+    }
+    let split = rest.find(" for ") ?? return .None
+    let of: str = rest[..split].trim().clone()
+    let at: u64 = of.find("<") ?? of.len()
+    if at < of.len() {
+        let args: str = of[at + 1..of.len() - 1].clone()
+        if !lifetimes_alone(args) { return .None }
+        of = of[..at].clone()
+    }
+    let tail: str = rest[split + 5..].clone()
+    let end = tail.find(" where") ?? tail.find("{") ?? tail.len()
+    .Some(Header { line, of, on: tail[..end].trim().clone() })
+}
+
+priv fn lifetimes_alone(list: str) -> bool {
+    for g in std.text.split(list, ",") {
+        let one = g.trim()
+        if one.len() > 0 && !one.starts_with("'") { return false }
+    }
+    true
+}
+
+/// The `>` that closes the `<` which `s` starts with.
+priv fn closing(s: str) -> Option<u64> {
+    let depth = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == '<' { depth += 1 }
+        if s.byte(i) == '>' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Whether the JSON has a trait block around the method at `path`.
+priv fn Program.listed_block(p: Program, o: Open, path: str) -> bool {
+    let loc = body_loc(o.dump, path)
+    p.krate.trait_impls.any { b => b.at.line <= loc.line && loc.line <= b.at.end && (b.at.file.ends_with(loc.file.clone()) || loc.file.ends_with(b.at.file.clone())) }
+}
+
+/// The trait that `written` names in `module`, one of the program or one of std's that a method is
+/// told by.
+priv fn Program.written_trait(p: Program, module: str, written: str) -> Option<str> {
+    let named: str = if written.starts_with("::") { written[2..].clone() } else { written.clone() }
+    let found = p.names.identity(module, named)
+    if p.trait_places.contains(found) { return .Some(found) }
+    .None
+}
+
+/// `Self` of the block, by `self` or else by what an associated function makes.
+priv fn self_in(w: World, paths: Vec<str>) -> Option<bloodclaat.thir.Ty> {
+    for path in paths {
+        let body = w.read_body(path)
+        if body.exprs.len() == 0 { continue }
+        if body.params.len() > 0 && body.params[0].pat.kind is .Bind { name: "self", .. } { return .Some(body.params[0].ty.peel().to_owned()) }
+        let output = body.exprs[body.exprs.len() - 1].ty.clone()
+        if output.args.len() > 0 && output.name is "std::Option" | "std::Result" { return .Some(output.args[0].clone()) }
+    }
+    .None
+}
+
+/// What each `Self::Name` of the declared type `decl` is in `given`.
+priv fn bind_assoc(decl: bloodclaat.thir.Ty, given: bloodclaat.thir.Ty, mut out: Map<str, bloodclaat.thir.Ty>) {
+    if decl.kind == .Param && decl.name.starts_with("Self::") {
+        let name = decl.name[6..].clone()
+        if !out.contains(name) { out.insert(name, given.clone()) }
+        return
+    }
+    if decl.args.len() != given.args.len() { return }
+    for i in 0..decl.args.len() { bind_assoc(decl.args[i].clone(), given.args[i].clone(), mut out) }
+}
+
+/// Reads the methods at `paths` into one block of `of_trait` for `on`. Nothing is added where an
+/// associated type cannot be read off their signatures.
+pub fn Program.add_block(mut p: Program, o: Open, of_trait: str, on: bloodclaat.thir.Ty, module: str, line: u64, paths: Vec<str>, consts: Vec<str>) {
+    let at_trait = p.trait_places.lookup(of_trait) ?? return
+    let t: view bloodclaat.krate.Trait = p.krate.traits[at_trait]
+    if t.generics.len() > 0 { return }
+    if !p.krate.type_at.contains(on.name) { return }
+    let owner = on.name.clone()
+    let types: Map<str, bloodclaat.thir.Ty> = Map.new()
+    let made: Vec<bloodclaat.krate.FnDef> = []
+    let id = 0x8000_0000u64 + p.krate.trait_impls.len()
+    let file = ""
+    let end = line
+    for path in paths {
+        let body = p.world(o).read_body(path)
+        if body.exprs.len() == 0 { return }
+        let cut = path.rfind("::") ?? return
+        let name = path[cut + 2..].clone()
+        let output = body.exprs[body.exprs.len() - 1].ty.clone()
+        let params: Vec<bloodclaat.thir.Ty> = []
+        let param_names: Vec<str> = []
+        for x in body.params {
+            params.push(x.ty.clone())
+            param_names.push(if x.pat.kind is .Bind { name: n, .. } { n.clone() } else { "_" })
+        }
+        let generics: Vec<bloodclaat.krate.Generic> = []
+        let found = false
+        for m in t.methods {
+            if m.name != name || m.params.len() != params.len() { continue }
+            found = true
+            generics = m.generics.clone()
+            for k in 0..params.len() { bind_assoc(m.params[k].clone(), params[k].clone(), mut types) }
+            bind_assoc(m.output.clone(), output.clone(), mut types)
+        }
+        if !found { return }
+        let loc = body_loc(o.dump, path)
+        file = loc.file.clone()
+        if loc.end_line > end { end = loc.end_line }
+        let has_self = param_names.len() > 0 && param_names[0] == "self"
+        made.push(bloodclaat.krate.FnDef {
+            module: module.clone(), owner: owner.clone(), of_trait: of_trait.clone(), trait_args: [], name, docs: "", public: true,
+            generics, outer: 0, unread_generics: false, has_self, params, param_names, output, abi: "", foreign: false, symbol: "", variadic: false, libs: [],
+            at: bloodclaat.krate.Where { file: loc.file.clone(), line: loc.line, end: loc.end_line, id: o.dump.place(path) },
+        })
+    }
+    for name in t.types { if !types.contains(name) { return } }
+    for f in made {
+        let n = p.krate.fns.len()
+        let own = f.clone()
+        own.block = id
+        own.on = on.clone()
+        add(mut p.fns_in, module, n)
+        add(mut p.fns_named, own.name, n)
+        add(mut p.trait_fns, owner, n)
+        p.krate.fns.push(move own)
+    }
+    let _ = p.add_consts(o, consts, of_trait, on, module, id)
+    p.push_block(bloodclaat.krate.Impl {
+        of_trait: of_trait.clone(), trait_args: [], self_ty: on.clone(), module: module.clone(), generics: [], types,
+        at: bloodclaat.krate.Where { file, line, end, id },
+    })
+}
+
+/// Gives the methods that `hidden` read for a type declared in a body their trait's block.
+pub fn Program.list_hidden(mut p: Program, o: Open, left: Vec<str>) {
+    let consts = block_consts(o, left)
+    let order: Vec<str> = []
+    let blocks: Map<str, Vec<u64>> = Map.new()
+    for path in left {
+        let .Some(cut) = block_end(path) else { continue }
+        let .Some(n) = p.fn_at.lookup(path) else { continue }
+        if p.krate.fns[n].of_trait.len() == 0 { continue }
+        let key = path[..cut].clone()
+        if !blocks.contains(key) { order.push(key.clone()) }
+        blocks.push_entry(key, n)
+    }
+    for key in order {
+        let fns = blocks.lookup(key) ?? []
+        let of_trait = p.krate.fns[fns[0]].of_trait.clone()
+        let .Some(at_trait) = p.trait_places.lookup(of_trait) else { continue }
+        let t: view bloodclaat.krate.Trait = p.krate.traits[at_trait]
+        if t.generics.len() > 0 { continue }
+        let types: Map<str, bloodclaat.thir.Ty> = Map.new()
+        let declared: Vec<Vec<bloodclaat.krate.Generic>> = []
+        for n in fns {
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[n]
+            let generics: Vec<bloodclaat.krate.Generic> = []
+            for m in t.methods {
+                if m.name != f.name || m.params.len() != f.params.len() { continue }
+                generics = m.generics.clone()
+                for k in 0..f.params.len() { bind_assoc(m.params[k].clone(), f.params[k].clone(), mut types) }
+                bind_assoc(m.output.clone(), f.output.clone(), mut types)
+            }
+            declared.push(generics)
+        }
+        if (t.types.any { name => !types.contains(name) }) { continue }
+        let first: view bloodclaat.krate.FnDef = p.krate.fns[fns[0]]
+        let on = bloodclaat.thir.Ty { kind: .Adt, name: first.owner.clone() }
+        let module = first.module.clone()
+        let at = first.at.clone()
+        let id = 0x8000_0000u64 + p.krate.trait_impls.len()
+        for k in 0..fns.len() {
+            p.krate.fns[fns[k]].block = id
+            p.krate.fns[fns[k]].on = on.clone()
+            p.krate.fns[fns[k]].generics = declared[k].clone()
+        }
+        for (path, k) in p.add_consts(o, consts.lookup(key) ?? [], of_trait, on, module, id) {
+            p.const_at.insert(path.clone(), k)
+            p.const_body.insert(k, path.clone())
+        }
+        p.push_block(bloodclaat.krate.Impl {
+            of_trait, trait_args: [], self_ty: on, module, generics: [], types,
+            at: bloodclaat.krate.Where { file: at.file.clone(), line: at.line, end: at.end, id },
+        })
+    }
+}
+
+/// The associated constants among `paths`, by their blocks.
+priv fn block_consts(o: Open, paths: Vec<str>) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for path in paths {
+        if path.contains("{closure") || path.contains("{constant") || o.dump.is_fn(path) { continue }
+        let .Some(cut) = block_end(path) else { continue }
+        out.push_entry(path[..cut].clone(), path.clone())
+    }
+    out
+}
+
+/// Adds the constants at `paths` to block `id`, and answers where each went. Without them the
+/// trait's own default would stand for what the block gives.
+priv fn Program.add_consts(mut p: Program, o: Open, paths: Vec<str>, of_trait: str, on: bloodclaat.thir.Ty, module: str, id: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for path in paths {
+        let body = p.world(o).read_body(path)
+        if body.exprs.len() == 0 { continue }
+        let cut = path.rfind("::") ?? continue
+        let name = path[cut + 2..].clone()
+        let loc = body_loc(o.dump, path)
+        let k = p.krate.consts.len()
+        add(mut p.consts_in, module, k)
+        add(mut p.consts_named, name, k)
+        p.krate.consts.push(bloodclaat.krate.ConstDef {
+            module: module.clone(), owner: on.name.clone(), name, docs: "", public: true,
+            ty: body.exprs[body.exprs.len() - 1].ty.clone(),
+            at: bloodclaat.krate.Where { file: loc.file.clone(), line: loc.line, end: loc.end_line, id: o.dump.place(path) },
+            block: id, on: on.clone(),
+        })
+        out.push((path.clone(), k))
+    }
+    out
+}
+
+/// Adds `block` to what `index` and `index_blocks` noted of the JSON's.
+priv fn Program.push_block(mut p: Program, move block: bloodclaat.krate.Impl) {
+    add(mut p.impls_of, block.of_trait, p.krate.trait_impls.len())
+    p.block_tags.push(type_tag(block))
+    p.krate.trait_impls.push(move block)
+}

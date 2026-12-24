@@ -765,6 +765,12 @@ bodies belong to the item block whose names, signatures, `Self` type, lines and 
 well, the items stay gaps, except for `fmt` blocks on one type, which both sides number in source order,
 and methods whose candidate bodies are all empty, which are all alike.
 
+rustdoc leaves some blocks out altogether: an external trait's for a type alias, and those inside a body. `emit/unlisted.blood` reads such a
+block off its bodies: the trait and lifetimes off the `impl` line above them, `Self` off the signatures, the associated types off the
+methods' signatures against the trait's, and the associated constants off their own bodies. A block with no body, one a macro fills in, one
+generic over more than lifetimes and one of a generic trait are not read, and neither is one whose associated type no signature names; a use
+of such an impl is a gap or fails `blood check`.
+
 ## Spawned threads
 
 `thread::spawn` and `Builder::spawn` outlive their caller, which Blood's tasks cannot. A program that spawns runs its `main` inside one
