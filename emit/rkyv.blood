@@ -1,0 +1,147 @@
+/// `rkyv`, a mapped crate: `to_bytes` and `from_bytes` are written out for the type they are given,
+/// byte for byte the format of rkyv 0.8 as its default features have it. Read off a struct whose
+/// fields are lists of unsigned numbers or of tuples of them; anything else is a gap. What the
+/// derive writes, the `Archived` type and the resolver among it, is left out.
+///
+/// Each list's items are written first, in the order of the fields, aligned and with zeros between.
+/// The struct stands last: per list where it starts, relative to there, and its length. Reading
+/// checks what `bytecheck` does: that the struct fits and is aligned, and that each list lies behind
+/// the one before and in front of the struct.
+namespace bloodclaat.emit
+
+pub fn World.archive_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
+    let writes = path == "rkyv::api::high::to_bytes"
+    if !writes && path != "rkyv::api::high::checked::from_bytes" { return .None }
+    let out: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if args.len() != 1 || out.args.len() == 0 { return .None }
+    let of = if writes { b.exprs[args[0]].ty.peel().to_owned() } else { out.args[0].clone() }
+    let name = if writes { "to_bytes" } else { "from_bytes" }
+    let .Some(fields) = w.archived_fields(of) else { return .Some(c.problem("$name of ${of.name}, whose archive is not written here")) }
+    let given = w.expr(b, mut c, args[0], false)
+    let pre: str = given.pre.clone()
+    let value: str = given.bare(ATOM)
+    if value.contains("(") {
+        let held = c.fresh("value")
+        pre = "${pre}let $held = $value\n"
+        value = held
+    }
+    let answer = w.ty(mut c, out.clone())
+    let refused = "$answer.Err(${c.rt(w, "ArchiveError")} {})"
+    let root = fields.len() * 8
+    if writes {
+        let into = c.fresh("archive")
+        let text = "let $into: Vec<u8> = []\n"
+        let firsts: Vec<(str, str)> = []
+        for f in fields {
+            let first = c.fresh("first")
+            let n = c.fresh("n")
+            let list = "$value.${f.name}"
+            text = "$text${c.rt(w, "pad_to")}(mut $into, ${f.align})\nlet $first = $into.len()\nfor $n in 0..$list.len() {\n"
+            for k in 0..f.parts.len() {
+                let part = if f.tuple { "$list[$n].$k" } else { "$list[$n]" }
+                let bits = f.parts[k] * 8
+                if f.tuple { text = "$text${c.rt(w, "pad_to")}(mut $into, ${f.parts[k]})\n" }
+                text = "$text${if bits == 8 { "$into.push($part)" } else { "${c.rt(w, "put_u$bits")}(mut $into, $part)" }}\n"
+            }
+            if f.tuple { text = "$text${c.rt(w, "pad_to")}(mut $into, ${f.align})\n" }
+            text = "$text}\n"
+            firsts.push((first, "$list.len()"))
+        }
+        text = "$text${c.rt(w, "pad_to")}(mut $into, 4)\n"
+        for (first, len) in firsts { text = "$text${c.rt(w, "put_archived_vec")}(mut $into, $first, $len)\n" }
+        // Past what an `i32` reaches back, Rust refuses too.
+        return .Some(Out { pre: "$pre$text", s: "if $into.len() > 0x7fff_ffff {\n$refused\n} else {\n$answer.Ok($into)\n}", p: 0 })
+    }
+    let bytes = c.fresh("given")
+    pre = "${pre}let $bytes = $value\n"
+    let at = c.fresh("root")
+    let spans: Vec<(str, str)> = []
+    for _ in fields { spans.push((c.fresh("first"), c.fresh("len"))) }
+    let made = ""
+    let parts: Vec<str> = []
+    for i in 0..fields.len() {
+        let f: view Listed = fields[i]
+        let list = c.fresh("list")
+        let n = c.fresh("n")
+        let place = "${spans[i].0} + $n * ${f.size}"
+        let items: Vec<str> = []
+        let offset = 0u64
+        for size in f.parts {
+            offset = round_up(offset, size)
+            let from = if offset == 0 { place.clone() } else { "$place + $offset" }
+            items.push(if size == 1 { "$bytes[$from]" } else { "${c.rt(w, "le_u${size * 8}")}($bytes, $from)" })
+            offset += size
+        }
+        let item = if f.tuple { "(${std.text.join(items, ", ")})" } else { items[0].clone() }
+        made = "${made}let $list: ${f.ty} = []\nfor $n in 0..${spans[i].1} {\n$list.push($item)\n}\n"
+        parts.push("${f.name}: $list")
+    }
+    let text = "$made$answer.Ok(${w.ty(mut c, of)} { ${std.text.join(parts, ", ")} })"
+    for k in 0..fields.len() {
+        let i = fields.len() - 1 - k
+        let start = if i == 0 { "0" } else { "${spans[i - 1].0} + ${spans[i - 1].1} * ${fields[i - 1].size}" }
+        text = "match ${c.rt(w, "archived_vec")}($bytes, $at + ${i * 8}, $start, $at, ${fields[i].size}, ${fields[i].align}) {\n.None => $refused,\n.Some((${spans[i].0}, ${spans[i].1})) => {\n$text\n}\n}"
+    }
+    .Some(Out { pre, s: "if $bytes.len() < $root || ($bytes.len() - $root) % 4 != 0 {\n$refused\n} else {\nlet $at = $bytes.len() - $root\n$text\n}", p: 0 })
+}
+
+/// A field that is a list, as its archive holds it.
+struct Listed {
+    name: str
+    /// The list's type as the translation writes it.
+    ty: str
+    /// The bytes of each number of an item: one, or those of a tuple.
+    parts: Vec<u64>
+    tuple: bool
+    size: u64
+    align: u64
+}
+
+/// The fields of `t`, if its archive is one written here.
+priv fn World.archived_fields(w: World, t: bloodclaat.thir.Ty) -> Option<Vec<Listed>> {
+    if t.kind != .Adt { return .None }
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE { return .None }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || d.generics.len() != 0 || d.variants[0].shape != .Named || d.variants[0].fields.len() == 0 { return .None }
+    // Without the derive's own type, the impls are written by hand, and may write anything.
+    let derived = (w.types_in.lookup(d.module) ?? []).any { k => w.krate.types[k].name == "Archived${d.name}" }
+    if !derived { return .None }
+    // `#[rkyv(..)]` can change what a field is written as.
+    for line in d.at.line..d.at.end + 1 { if w.line(d.at.file, line).contains("rkyv(") { return .None } }
+    let quiet = Cx.new(d.module, "")
+    let fields: Vec<Listed> = []
+    for n in 0..d.variants[0].fields.len() {
+        if w.numbered_field(i, n) || w.cut_field(i, n) || w.omitted(i, n) { return .None }
+        let f: view bloodclaat.thir.Ty = d.variants[0].fields[n].ty
+        if !f.is_std("Vec") || f.args.len() == 0 { return .None }
+        let item: view bloodclaat.thir.Ty = f.args[0]
+        let tuple = item.kind == .Tuple
+        let parts: Vec<u64> = []
+        let numbers: Vec<bloodclaat.thir.Ty> = []
+        if tuple { for a in item.args { numbers.push(a.clone()) } } else { numbers.push(item.to_owned()) }
+        for part in numbers {
+            if part.kind != .Prim || !(part.name is "u8" | "u16" | "u32" | "u64") { return .None }
+            parts.push(part.bits() / 8)
+        }
+        if parts.len() == 0 { return .None }
+        let size = 0u64
+        let align = 1u64
+        for part in parts {
+            size = round_up(size, part) + part
+            align = std.num.max(align, part)
+        }
+        fields.push(Listed { name: field_name(d.variants[0], n), ty: w.ty(mut quiet, f.to_owned()), parts, tuple, size: round_up(size, align), align })
+    }
+    .Some(fields)
+}
+
+/// Whether type `i` is one that `#[derive(Archive)]` writes beside the type it is derived for.
+pub fn World.archive_type(w: World, i: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let of: str = if d.name.starts_with("Archived") { d.name[8..].clone() } else if d.name.ends_with("Resolver") { d.name[..d.name.len() - 8].clone() } else { return false }
+    (w.types_in.lookup(d.module) ?? []).any { k =>
+        let s: view bloodclaat.krate.TypeDef = w.krate.types[k]
+        s.name == of && s.at.file == d.at.file && d.at.line + 3 >= s.at.line && d.at.line <= s.at.end
+    }
+}
