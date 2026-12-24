@@ -2,7 +2,9 @@
 namespace bloodclaat.rt
 
 pub shareable extern service Https {
-    fn perform(client: u64, method: [u8], url: [u8], headers: [u8], body: [u8], has_body: i32, timeout_ms: i64, connect_ms: i64, redirects: i32, https_only: i32, roots: [u8], identity: [u8], trust: i32, mut result: [i32]) -> i64 = "bc_http_perform";
+    fn perform(client: u64, method: [u8], url: [u8], headers: [u8], body: [u8], has_body: i32, timeout_ms: i64, connect_ms: i64, redirects: i32, https_only: i32, roots: [u8], identity: [u8], trust: i32, mut result: [i32], stepped: i32) -> i64 = "bc_http_perform";
+    fn step(h: i64, ms: i32) -> i32 = "bc_http_step";
+    fn end(h: i64, given_up: i32, mut result: [i32]) = "bc_http_end";
     fn length(h: i64, part: i32) -> u64 = "bc_http_length";
     fn copy(h: i64, part: i32, mut into: [u8]) = "bc_http_copy";
     fn free(h: i64) = "bc_http_free";
@@ -374,8 +376,8 @@ fn millis(d: Option<Duration>) -> i64 {
     }
 }
 
-pub fn httprequest_send(move r: HttpRequest) -> Result<HttpResponse, HttpError> needs { bloodclaat.rt.Https } {
-    if r.bad || !is_url(r.url) { return .Err(builder_error()) }
+/// Puts the request to libcurl: run whole, or only begun where `stepped`. `result` as `perform`'s.
+fn begin_request(mut r: HttpRequest, stepped: bool, mut result: Vec<i32>) -> i64 needs { bloodclaat.rt.Https } {
     if r.has_body && !r.typed {
         // libcurl would call it a form.
         for byte in std.bytes.of_str("Content-Type:") { r.headers.push(byte) }
@@ -385,15 +387,44 @@ pub fn httprequest_send(move r: HttpRequest) -> Result<HttpResponse, HttpError> 
     let (timeout, connect) = (millis(r.limits.timeout), millis(r.limits.connect))
     // Handles are kept for the next request that trusts and shows the same.
     let trust: i32 = (if r.tls.only { 1i32 } else { 0i32 }) + (if r.tls.unchecked { 2i32 } else { 0i32 })
+    bloodclaat.rt.Https.perform(trust_key(r.tls), std.bytes.of_str(r.method), std.bytes.of_str(r.url), r.headers.view_of(), r.body.view_of(), if r.has_body { 1i32 } else { 0i32 }, timeout, connect, r.limits.redirects, if r.limits.https_only { 1i32 } else { 0i32 }, std.bytes.of_str(r.tls.roots), std.bytes.of_str(r.tls.identity), trust, mut result.items.slice_mut(0, 2), if stepped { 1i32 } else { 0i32 })
+}
+
+pub fn httprequest_send(move r: HttpRequest) -> Result<HttpResponse, HttpError> needs { bloodclaat.rt.Https } {
+    if r.bad || !is_url(r.url) { return .Err(builder_error()) }
     let result: Vec<i32> = [0i32, 0i32]
-    let h = bloodclaat.rt.Https.perform(trust_key(r.tls), std.bytes.of_str(r.method), std.bytes.of_str(r.url), r.headers.view_of(), r.body.view_of(), if r.has_body { 1i32 } else { 0i32 }, timeout, connect, r.limits.redirects, if r.limits.https_only { 1i32 } else { 0i32 }, std.bytes.of_str(r.tls.roots), std.bytes.of_str(r.tls.identity), trust, mut result.items.slice_mut(0, 2))
-    let (status, code) = (result[0], result[1])
-    if h == 0i64 { return .Err(HttpError { kind: .Request, url: .Some(shown_url(r.url)), status: .None, timed: false, connect: false }) }
+    let h = begin_request(mut r, false, mut result)
+    response_of(h, r.url.clone(), result[0], result[1])
+}
+
+/// As `send`, run in steps with the watch asked between them: a request given up ends its transfer.
+pub fn httprequest_send_watched(move r: HttpRequest) -> Result<HttpResponse, HttpError> needs { bloodclaat.rt.Https, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } fails { Cancelled } {
+    if r.bad || !is_url(r.url) { return .Err(builder_error()) }
+    let result: Vec<i32> = [0i32, 0i32]
+    let h = begin_request(mut r, true, mut result)
+    while h != 0i64 && bloodclaat.rt.Https.step(h, 5i32) == 0i32 {
+        let over = try {
+            watch_check()?
+            false
+        } catch { Cancelled => true }
+        if over {
+            bloodclaat.rt.Https.end(h, 1i32, mut result.items.slice_mut(0, 2))
+            bloodclaat.rt.Https.free(h)
+            fail Cancelled {}
+        }
+    }
+    if h != 0i64 { bloodclaat.rt.Https.end(h, 0i32, mut result.items.slice_mut(0, 2)) }
+    response_of(h, r.url.clone(), result[0], result[1])
+}
+
+/// What the transfer `h` came to, and lets go of it.
+fn response_of(h: i64, asked: str, status: i32, code: i32) -> Result<HttpResponse, HttpError> needs { bloodclaat.rt.Https } {
+    if h == 0i64 { return .Err(HttpError { kind: .Request, url: .Some(shown_url(asked)), status: .None, timed: false, connect: false }) }
     let body = answered(h, 0i32)
     let headers = headers_of(answered(h, 1i32).view_of())
     let at = answered(h, 2i32)
     bloodclaat.rt.Https.free(h)
-    let url = shown_url(if at.len() > 0 { std.text.from_utf8_lossy(at.view_of()) } else { r.url.clone() })
+    let url = shown_url(if at.len() > 0 { std.text.from_utf8_lossy(at.view_of()) } else { asked.clone() })
     if code != 0i32 {
         // libcurl's codes: what it cannot read as a URL, too many redirects, no connection, out of time.
         let kind: HttpKind = if code == 1i32 || code == 3i32 { .Builder } else if code == 47i32 { .Redirect } else { .Request }

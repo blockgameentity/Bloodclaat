@@ -22,6 +22,16 @@ CURLcode curl_easy_perform(CURL *curl);
 CURLcode curl_easy_getinfo(CURL *curl, int info, ...);
 void curl_easy_reset(CURL *curl);
 void curl_easy_cleanup(CURL *curl);
+/* The multi interface runs a transfer in steps, between which it can be given up. */
+typedef void CURLM;
+struct CURLMsg { int msg; CURL *easy; union { void *whatever; CURLcode result; } data; };
+CURLM *curl_multi_init(void);
+int curl_multi_add_handle(CURLM *multi, CURL *curl);
+int curl_multi_remove_handle(CURLM *multi, CURL *curl);
+int curl_multi_perform(CURLM *multi, int *running);
+int curl_multi_poll(CURLM *multi, void *fds, unsigned int count, int timeout_ms, int *ready);
+struct CURLMsg *curl_multi_info_read(CURLM *multi, int *left);
+int curl_multi_cleanup(CURLM *multi);
 struct curl_slist *curl_slist_append(struct curl_slist *list, const char *line);
 void curl_slist_free_all(struct curl_slist *list);
 struct curl_blob { void *data; size_t len; unsigned int flags; };
@@ -30,7 +40,7 @@ enum {
     ONLY_ROOTS = 1, UNCHECKED = 2,
     GLOBAL_DEFAULT = 3, OUT_OF_MEMORY = 27, TLS_1_2 = 6, FOLLOW_BY_CODE = 2,
     OPT_WRITEDATA = 10001, OPT_URL = 10002, OPT_PROXY = 10004, OPT_WRITEFUNCTION = 20011,
-    OPT_POSTFIELDS = 10015, OPT_HTTPHEADER = 10023, OPT_HEADERDATA = 10029, OPT_SSLVERSION = 32,
+    OPT_COPYPOSTFIELDS = 10165, OPT_HTTPHEADER = 10023, OPT_HEADERDATA = 10029, OPT_SSLVERSION = 32,
     OPT_CUSTOMREQUEST = 10036, OPT_NOBODY = 44, OPT_FOLLOWLOCATION = 52, OPT_SSL_VERIFYPEER = 64,
     OPT_MAXREDIRS = 68, OPT_HEADERFUNCTION = 20079, OPT_SSL_VERIFYHOST = 81, OPT_NOSIGNAL = 99,
     OPT_POSTFIELDSIZE_LARGE = 30120, OPT_TIMEOUT_MS = 155, OPT_PROTOCOLS_STR = 10318,
@@ -41,7 +51,16 @@ enum {
 enum { BODY, HEADERS, URL, PARTS };
 
 struct text { char *at; size_t len, room; };
-struct answer { struct text part[PARTS]; };
+/* What a transfer run in steps still holds is in `multi` and the fields after it. */
+struct answer {
+    struct text part[PARTS];
+    CURLM *multi;
+    CURL *curl;
+    struct curl_slist *list;
+    uint64_t client;
+    CURLcode code;
+    long status;
+};
 
 static int add(struct text *t, const char *from, size_t n) {
     if (t->len + n + 1 > t->room) {
@@ -73,20 +92,22 @@ static size_t on_header(char *from, size_t size, size_t n, void *into) {
 /* Handles not in use, with what they keep: open connections, names looked up, TLS sessions. Each is
    used by one thread at a time, and only for clients of the same settings (`client`). */
 #define IDLE 32
-static struct { CURL *curl; uint64_t client; } idle[IDLE];
+static struct { CURL *curl; CURLM *multi; uint64_t client; } idle[IDLE];
 static size_t idles;
 static pthread_mutex_t held = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 static void start_curl(void) { curl_global_init(GLOBAL_DEFAULT); }
 
-static CURL *take(uint64_t client) {
+static CURL *take(uint64_t client, CURLM **multi) {
     CURL *out = NULL;
+    *multi = NULL;
     pthread_once(&once, start_curl);
     pthread_mutex_lock(&held);
     for (size_t i = idles; i-- > 0;)
         if (idle[i].client == client) {
             out = idle[i].curl;
+            *multi = idle[i].multi;
             idle[i] = idle[--idles];
             break;
         }
@@ -95,18 +116,22 @@ static CURL *take(uint64_t client) {
     return out ? out : curl_easy_init();
 }
 
-static void put(CURL *curl, uint64_t client) {
+static void put(CURL *curl, CURLM *multi, uint64_t client) {
     CURL *gone = NULL;
+    CURLM *held_by_gone = NULL;
     pthread_mutex_lock(&held);
     if (idles == IDLE) {
         gone = idle[0].curl;
+        held_by_gone = idle[0].multi;
         memmove(idle, idle + 1, (IDLE - 1) * sizeof *idle);
         idles--;
     }
     idle[idles].curl = curl;
+    idle[idles].multi = multi;
     idle[idles++].client = client;
     pthread_mutex_unlock(&held);
     if (gone) curl_easy_cleanup(gone);
+    if (held_by_gone) curl_multi_cleanup(held_by_gone);
 }
 
 static char *copied(const uint8_t *from, size_t len) {
@@ -143,32 +168,59 @@ static int trust_roots(CURL *curl, const uint8_t *roots, size_t len, int only) {
     return ok;
 }
 
+/* Reads what the transfer came to and lets go of its handle. One given up is cleaned up: its connection
+   is in the middle of an answer and cannot be used again. */
+static void finish(struct answer *a, int given_up) {
+    if (!a->curl) return;
+    if (!given_up) {
+        curl_easy_getinfo(a->curl, INFO_RESPONSE_CODE, &a->status);
+        char *at = NULL;
+        curl_easy_getinfo(a->curl, INFO_EFFECTIVE_URL, &at);
+        if (at && !add(&a->part[URL], at, strlen(at))) a->code = OUT_OF_MEMORY;
+    }
+    if (a->multi) curl_multi_remove_handle(a->multi, a->curl);
+    if (given_up) {
+        curl_easy_cleanup(a->curl);
+        if (a->multi) curl_multi_cleanup(a->multi);
+    } else {
+        put(a->curl, a->multi, a->client);
+    }
+    a->curl = NULL;
+    a->multi = NULL;
+    curl_slist_free_all(a->list);
+    a->list = NULL;
+}
+
 /* Sends the request and answers the response, or NULL where there is no memory for one. `result`
-   holds the status, then libcurl's code. `headers` are lines that each end with a NUL. */
+   holds the status, then libcurl's code. `headers` are lines that each end with a NUL. Where `stepped`,
+   nothing is waited for: `bc_http_step` runs the transfer and `bc_http_end` ends it. */
 int64_t bc_http_perform(uint64_t client, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
                         const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len, int32_t has_body,
                         int64_t timeout_ms, int64_t connect_ms, int32_t redirects, int32_t https_only, const uint8_t *roots,
                         size_t roots_len, const uint8_t *identity, size_t identity_len, int32_t trust, int32_t *result,
-                        size_t result_len) {
+                        size_t result_len, int32_t stepped) {
     struct answer *a = calloc(1, sizeof *a);
     char *verb = copied(method, method_len), *to = copied(url, url_len), *lines = copied(headers, headers_len);
     struct curl_slist *list = NULL;
     CURL *curl = NULL;
-    CURLcode code = OUT_OF_MEMORY;
-    long status = 0;
+    CURLM *multi = NULL;
+    if (a) a->code = OUT_OF_MEMORY;
     if (!a || !verb || !to || !lines || result_len < 2) goto done;
-    curl = take(client);
+    curl = take(client, &multi);
+    a->curl = curl;
+    a->multi = multi;
+    a->client = client;
     if (!curl) goto done;
     for (size_t i = 0; i < headers_len; i += strlen(lines + i) + 1) {
         struct curl_slist *next = curl_slist_append(list, lines + i);
         if (!next) goto done;
-        list = next;
+        a->list = list = next;
     }
     /* libcurl would wait for a `100 Continue` before a large body; reqwest does not. */
     {
         struct curl_slist *next = curl_slist_append(list, "Expect:");
         if (!next) goto done;
-        list = next;
+        a->list = list = next;
     }
     curl_easy_setopt(curl, OPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, OPT_URL, to);
@@ -194,7 +246,7 @@ int64_t bc_http_perform(uint64_t client, const uint8_t *method, size_t method_le
     }
     if (has_body) {
         curl_easy_setopt(curl, OPT_POSTFIELDSIZE_LARGE, (curl_off)body_len);
-        curl_easy_setopt(curl, OPT_POSTFIELDS, body_len ? (const char *)body : "");
+        curl_easy_setopt(curl, OPT_COPYPOSTFIELDS, body_len ? (const char *)body : "");
     }
     if (!strcmp(verb, "HEAD")) curl_easy_setopt(curl, OPT_NOBODY, 1L);
     else if (strcmp(verb, "GET") ? !(has_body && !strcmp(verb, "POST")) : has_body) curl_easy_setopt(curl, OPT_CUSTOMREQUEST, verb);
@@ -205,24 +257,49 @@ int64_t bc_http_perform(uint64_t client, const uint8_t *method, size_t method_le
     curl_easy_setopt(curl, OPT_HEADERDATA, a);
     if (timeout_ms >= 0) curl_easy_setopt(curl, OPT_TIMEOUT_MS, (long)(timeout_ms > 0 ? timeout_ms : 1));
     if (connect_ms >= 0) curl_easy_setopt(curl, OPT_CONNECTTIMEOUT_MS, (long)(connect_ms > 0 ? connect_ms : 1));
-    code = curl_easy_perform(curl);
-    curl_easy_getinfo(curl, INFO_RESPONSE_CODE, &status);
-    {
-        char *at = NULL;
-        curl_easy_getinfo(curl, INFO_EFFECTIVE_URL, &at);
-        if (at && !add(&a->part[URL], at, strlen(at))) code = OUT_OF_MEMORY;
+    if (stepped) {
+        if (!a->multi) a->multi = curl_multi_init();
+        if (!a->multi || curl_multi_add_handle(a->multi, curl)) goto done;
+        a->code = -1;
+    } else {
+        a->code = curl_easy_perform(curl);
     }
 done:
-    if (curl) put(curl, client);
-    curl_slist_free_all(list);
+    if (a && a->code >= 0) finish(a, 0);
     free(verb);
     free(to);
     free(lines);
     if (result_len >= 2) {
-        result[0] = (int32_t)status;
-        result[1] = (int32_t)code;
+        result[0] = a ? (int32_t)a->status : 0;
+        result[1] = a ? (int32_t)a->code : OUT_OF_MEMORY;
     }
     return (int64_t)(intptr_t)a;
+}
+
+/* Runs a transfer for up to `ms` milliseconds; 1 once it is over. */
+int32_t bc_http_step(int64_t h, int32_t ms) {
+    struct answer *a = (struct answer *)(intptr_t)h;
+    if (!a->curl) return 1;
+    int running = 0, left = 0;
+    if (!curl_multi_perform(a->multi, &running) && running) {
+        curl_multi_poll(a->multi, NULL, 0, ms, NULL);
+        return 0;
+    }
+    struct CURLMsg *m;
+    a->code = OUT_OF_MEMORY;
+    while ((m = curl_multi_info_read(a->multi, &left)))
+        if (m->msg == 1 && m->easy == a->curl) a->code = m->data.result;
+    return 1;
+}
+
+/* Ends a transfer run in steps, `given_up` before its end or not; `result` as `bc_http_perform`. */
+void bc_http_end(int64_t h, int32_t given_up, int32_t *result, size_t result_len) {
+    struct answer *a = (struct answer *)(intptr_t)h;
+    finish(a, given_up);
+    if (result_len >= 2) {
+        result[0] = (int32_t)a->status;
+        result[1] = (int32_t)a->code;
+    }
 }
 
 uint64_t bc_http_length(int64_t h, int32_t part) { return ((struct answer *)(intptr_t)h)->part[part].len; }

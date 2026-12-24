@@ -1016,7 +1016,9 @@ on to the one around it; no code of the program sees it. Such a function called 
 caller says with a `panic` that would be a fault of the translator. Nothing is read, and nothing of a program changes, where no
 `timeout` is round such code. A lock of a `tokio` `Mutex` or `RwLock` asks the watch between its turns, and a bounded `send` under it looks for room in
 turns (`rt.channel_send_watched`) and, given up, takes its message back and drops it. A `timeout` straight round one of these
-sets the same watch. Reported: a trait's method, `reqwest` under a composite, and a `timeout` of a future made earlier.
+sets the same watch. `reqwest`'s `send` under it runs its transfer in steps of libcurl's multi interface and
+drops the handle if given up (`rt.httprequest_send_watched`); `send` reads the whole answer, so `text`, `bytes`, `chunk` and
+`json` wait for nothing. Reported: a trait's method under a composite, and a `timeout` of a future made earlier.
 
 `join!` and `try_join!` are one task in `tokio`, so here each future is a thread of a scope and they share a lock: one runs at a
 time, they begin in the order written, and a wait gives the lock up only when it sleeps. The first error of a `try_join!` aborts the
