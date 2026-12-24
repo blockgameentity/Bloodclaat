@@ -1,0 +1,489 @@
+/// A function that answers a `&mut` of one of several places of its `&mut` argument, which one being
+/// found as it runs: a lookup by a loop, a field or an element by a test. It answers which of the
+/// places, and the element's number, and its caller writes the statements that use the `&mut` once
+/// for each place, where the place is named as any other is.
+namespace bloodclaat.emit
+
+pub struct WayGetter {
+    pub from: u64
+    /// The places, each the steps from the argument. The last step of one with no field is an element.
+    pub shapes: Vec<Vec<GetterStep>>
+    /// Whether it answers an `Option` of them.
+    pub optional: bool
+}
+
+const MOST_WAYS: u64 = 4
+
+priv fn way_usize() -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Prim, name: "usize" } }
+
+priv fn way_ty() -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Tuple, args: [way_usize(), way_usize()] } }
+
+priv fn way_option(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Adt, name: "std::Option", args: [t.clone()] } }
+
+/// The type the function answers once it answers ways.
+pub fn way_output(g: WayGetter) -> bloodclaat.thir.Ty { if g.optional { way_option(way_ty()) } else { way_ty() } }
+
+/// The places a body can answer, and the nodes that lead to them.
+priv fn way_answers_of(b: bloodclaat.thir.Body, mut leaves: Vec<u64>, mut way: Vec<u64>) -> bool {
+    let found: Vec<u64> = []
+    if !every_answer(b, mut found, mut way) { return false }
+    let next: u64 = 0
+    while next < found.len() {
+        let leaf = found[next]
+        next += 1
+        // A reborrow of a block or branch: what it answers is inside.
+        let under = below_refs(b, leaf)
+        if under != leaf && b.exprs[under].kind is .Block { .. } | .If { .. } | .Match { .. } {
+            let at = leaf
+            while at != under {
+                way.push(at)
+                match b.exprs[at].kind {
+                    .Wrap { of } | .Coerce { of, .. } | .Deref { of } | .Borrow { of, .. } => at = of,
+                    _ => return false,
+                }
+            }
+            if !answers(b, under, mut found, mut way) { return false }
+            continue
+        }
+        let x: view bloodclaat.thir.Expr = b.exprs[leaf]
+        if !x.ty.is_std("Option") {
+            leaves.push(leaf)
+            continue
+        }
+        match x.kind {
+            // `Some(&mut place)`, and `None`, which is answered as it is.
+            .Adt { fields, base, .. } => {
+                if base != bloodclaat.thir.NONE || fields.len() > 1 { return false }
+                way.push(leaf)
+                if fields.len() == 1 && !answers(b, fields[0].value, mut leaves, mut way) { return false }
+            }
+            _ => return false,
+        }
+    }
+    leaves.len() > 0
+}
+
+/// The argument and the steps of the place `leaf` borrows, and the expression that numbers its
+/// element, where it has one.
+priv fn way_shape(b: bloodclaat.thir.Body, leaf: u64) -> Option<(u64, Vec<GetterStep>, Option<Option<u64>>)> {
+    let steps: Vec<GetterStep> = []
+    let index: Option<Option<u64>> = .None
+    let ty: bloodclaat.thir.Ty = b.exprs[leaf].ty.peel().to_owned()
+    let at = below_refs(b, leaf)
+    if element_of(b, leaf) is .Some((list, i)) {
+        steps.push(GetterStep { field: .None, index: bloodclaat.thir.NONE, ty })
+        index = .Some(i)
+        at = below_refs(b, list)
+    }
+    loop {
+        match b.exprs[at].kind {
+            .Field { of, variant, index: n } => {
+                steps.push(GetterStep { field: .Some((variant, n)), index: bloodclaat.thir.NONE, ty: b.exprs[at].ty.peel().to_owned() })
+                at = below_refs(b, of)
+            }
+            .Var { id } => {
+                let k = argument(b, id) ?? return .None
+                if steps.len() == 0 { return .None }
+                steps.reverse()
+                return .Some((k, steps, index))
+            }
+            _ => return .None,
+        }
+    }
+}
+
+priv fn shape_number(shapes: Vec<Vec<GetterStep>>, steps: Vec<GetterStep>) -> u64 {
+    for n in 0..shapes.len() {
+        if shapes[n].len() != steps.len() { continue }
+        let same = true
+        for i in 0..steps.len() { if shapes[n][i].field != steps[i].field { same = false } }
+        if same { return n }
+    }
+    shapes.len()
+}
+
+/// The way getter `b` is, where `output` is what it declares: `&mut T`, or an `Option` of one.
+pub fn finding_ways(b: bloodclaat.thir.Body, params: Vec<bloodclaat.thir.Ty>, output: bloodclaat.thir.Ty) -> Option<WayGetter> {
+    let optional = output.is_std("Option") && output.args.len() == 1 && output.args[0].kind == .RefMut
+    if !optional && output.kind != .RefMut { return .None }
+    // A slice or text is a view, which writes reach the owner through as it is.
+    let answered = if optional { output.args[0].args[0].clone() } else { output.args[0].clone() }
+    if answered.kind == .Slice || answered.kind == .Str || answered.kind == .Dyn { return .None }
+    let leaves: Vec<u64> = []
+    let way: Vec<u64> = []
+    if !way_answers_of(b, mut leaves, mut way) { return .None }
+    let from: u64 = 0
+    let shapes: Vec<Vec<GetterStep>> = []
+    for n in 0..leaves.len() {
+        let (k, steps, _) = way_shape(b, leaves[n]) ?? return .None
+        if n > 0 && k != from || k >= params.len() || params[k].kind != .RefMut { return .None }
+        from = k
+        if shape_number(shapes, steps) == shapes.len() { shapes.push(steps) }
+    }
+    // One place with no test is named by the other getters.
+    if shapes.len() > MOST_WAYS || shapes.len() < 2 && !optional { return .None }
+    .Some(WayGetter { from, shapes, optional })
+}
+
+/// Makes the body of a way getter answer the numbers of the place and of its element.
+pub fn answer_ways(mut b: bloodclaat.thir.Body, g: WayGetter) {
+    let leaves: Vec<u64> = []
+    let way: Vec<u64> = []
+    let size = b.exprs.len()
+    if !way_answers_of(b, mut leaves, mut way) { return }
+    for leaf in leaves {
+        let (_, steps, index) = way_shape(b, leaf) ?? return
+        let which = push_node(mut b, leaf, .Int { digits: "${shape_number(g.shapes, steps)}", neg: false }, way_usize())
+        let element = match index {
+            .Some(.Some(i)) => i,
+            .Some(.None) => {
+                // `last_mut().unwrap()`: the length less one.
+                let (list, _) = element_of(b, leaf) ?? return
+                let lent = push_node(mut b, leaf, .Borrow { unique: false, of: below_refs(b, list) }, b.exprs[below_refs(b, list)].ty.clone())
+                let length = push_node(mut b, leaf, .Call { path: "alloc::vec::len", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }, way_usize())
+                let one = push_node(mut b, leaf, .Int { digits: "1", neg: false }, way_usize())
+                push_node(mut b, leaf, .Binary { op: "Sub", lhs: length, rhs: one }, way_usize())
+            }
+            .None => push_node(mut b, leaf, .Int { digits: "0", neg: false }, way_usize()),
+        }
+        b.exprs[leaf].kind = .Tuple { items: [which, element] }
+        b.exprs[leaf].ty = way_ty()
+    }
+    for x in way {
+        // A reborrow of a number is the number.
+        if b.exprs[x].kind.clone() is .Borrow { of, .. } { b.exprs[x].kind = .Wrap { of } }
+        if b.exprs[x].kind.clone() is .Deref { of } { b.exprs[x].kind = .Wrap { of } }
+        let ty = if b.exprs[x].ty.is_std("Option") { way_option(way_ty()) } else { way_ty() }
+        b.exprs[x].ty = ty
+    }
+    // The body's value stays the last expression.
+    if b.exprs.len() > size {
+        let value = b.exprs[size - 1].clone()
+        b.exprs.push(value)
+    }
+}
+
+/// `e` under the reborrows and scopes around it, from the outside in: whether `e` leads to `to`.
+priv fn way_leads(b: bloodclaat.thir.Body, e: u64, to: u64) -> bool {
+    let at = e
+    loop {
+        if at == to { return true }
+        match b.exprs[at].kind {
+            .Wrap { of } | .Coerce { of, .. } | .Deref { of } | .Borrow { of, .. } => at = of,
+            _ => return false,
+        }
+    }
+}
+
+/// The node around the call `e` whose value is the `&mut` itself: an `unwrap`, `expect` or `?`.
+priv fn way_opened(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    for x in 0..b.exprs.len() {
+        match b.exprs[x].kind {
+            .Call { path, args, .. } => if short(path) is "core::option::unwrap" | "core::option::expect" && args.len() > 0 && way_leads(b, args[0], e) { return .Some(x) },
+            .Match { on, .. } => if is_try(b, on) && b.exprs[strip(b, on)].kind is .Call { args, .. } && args.len() == 1 && way_leads(b, args[0], e) { return .Some(x) },
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Gives the value of the opened `Option` the type of a way: the arms of a `?` bind it.
+priv fn way_retype(mut b: bloodclaat.thir.Body, u: u64) {
+    b.exprs[u].ty = way_ty()
+    let .Match { on, arms, .. } = b.exprs[u].kind.clone() else {
+        let .Call { args, .. } = b.exprs[u].kind.clone() else { return }
+        way_retype_call(mut b, args[0])
+        return
+    }
+    let on = strip(b, on)
+    let .Call { args, .. } = b.exprs[on].kind.clone() else { return }
+    way_retype_call(mut b, args[0])
+    b.exprs[on].ty = bloodclaat.thir.Ty { kind: .Adt, name: b.exprs[on].ty.name.clone(), args: [b.exprs[on].ty.args[0].clone(), way_ty()] }
+    for a in arms {
+        let pat = b.arms[a].pat.clone()
+        let .Variant { path, index, subs, fields } = pat.kind.clone() else { continue }
+        if subs.len() != 1 || subs[0].kind.clone() is .Wild { continue }
+        let .Bind { id, name, by_ref, mutable, sub } = subs[0].kind.clone() else { continue }
+        if subs[0].ty.kind != .RefMut { continue }
+        let bound = subs[0].clone()
+        bound.ty = way_ty()
+        let next = pat.clone()
+        next.kind = .Variant { path: path.clone(), index, subs: [bound], fields: fields.clone() }
+        b.arms[a].pat = next
+        for x in 0..b.exprs.len() { if b.exprs[x].kind is .Var { id: v } && v == id { b.exprs[x].ty = way_ty() } }
+        let body = b.arms[a].body
+        b.exprs[body].ty = way_ty()
+    }
+}
+
+/// The call and what reborrows it answer an `Option` of a way now.
+priv fn way_retype_call(mut b: bloodclaat.thir.Body, e: u64) {
+    let at = e
+    loop {
+        b.exprs[at].ty = way_option(way_ty())
+        match b.exprs[at].kind {
+            .Wrap { of } | .Coerce { of, .. } => at = of,
+            _ => return,
+        }
+    }
+}
+
+priv fn way_block(mut b: bloodclaat.thir.Body, like: u64, stmts: Vec<u64>, tail: u64, ty: bloodclaat.thir.Ty, loc: bloodclaat.thir.Loc) -> u64 {
+    b.blocks.push(bloodclaat.thir.Block { stmts: stmts.clone(), tail, labelled: false, scope: bloodclaat.thir.NONE, loc: loc.clone() })
+    push_node(mut b, like, .Block { id: b.blocks.len() - 1 }, ty)
+}
+
+/// The place shape `n` names, from the argument `base`, the element numbered by `way`.
+priv fn way_place(mut b: bloodclaat.thir.Body, like: u64, base: u64, steps: Vec<GetterStep>, way: u64) -> u64 {
+    let at = push_node(mut b, like, .Deref { of: base }, b.exprs[base].ty.args[0].clone())
+    for p in steps {
+        let kind: bloodclaat.thir.Kind = if p.field is .Some((variant, index)) {
+            .Field { of: at, variant, index }
+        } else {
+            let held = push_node(mut b, like, .Var { id: way }, way_ty())
+            let number = push_node(mut b, like, .Field { of: held, variant: 0, index: 1 }, way_usize())
+            .Index { of: at, at: number }
+        }
+        at = push_node(mut b, like, kind, p.ty.clone())
+    }
+    let ty = bloodclaat.thir.Ty { kind: .RefMut, args: [b.exprs[at].ty.clone()] }
+    push_node(mut b, like, .Borrow { unique: true, of: at }, ty)
+}
+
+/// `if way.0 == 0 { .. } else if way.0 == 1 { .. } else { .. }`, the block of each shape made by `made`.
+priv fn way_choose(mut b: bloodclaat.thir.Body, like: u64, way: u64, ty: bloodclaat.thir.Ty, blocks: Vec<u64>) -> u64 {
+    let n = blocks.len() - 1
+    let out = blocks[n]
+    while n > 0 {
+        n -= 1
+        let held = push_node(mut b, like, .Var { id: way }, way_ty())
+        let which = push_node(mut b, like, .Field { of: held, variant: 0, index: 0 }, way_usize())
+        let number = push_node(mut b, like, .Int { digits: "$n", neg: false }, way_usize())
+        let asked = push_node(mut b, like, .Binary { op: "Eq", lhs: which, rhs: number }, bloodclaat.thir.Ty { kind: .Prim, name: "bool" })
+        out = push_node(mut b, like, .If { cond: asked, yes: blocks[n], no: out }, ty.clone())
+    }
+    out
+}
+
+
+/// Writes what uses the `&mut` of the call `e` of a way getter once for each place.
+pub fn World.lower_way(w: World, mut b: bloodclaat.thir.Body, e: u64, g: WayGetter, args: Vec<u64>) -> bool {
+    if g.from >= args.len() || b.exprs[args[g.from]].ty.args.len() == 0 || !inert(b, args[g.from]) { return false }
+    let base = args[g.from]
+    let used = e
+    if g.optional {
+        if way_only_asked(b, e) {
+            way_retype_call(mut b, e)
+            return true
+        }
+        if way_opened(b, e) is .Some(u) {
+            used = u
+        } else {
+            return w.lower_way_match(mut b, e, g, base)
+        }
+    }
+    // The right side of an assignment comes before the place.
+    let rights: Vec<u64> = []
+    let (n, at) = first_statement(b, used, true, mut rights) ?? return false
+    let blk: view bloodclaat.thir.Block = b.blocks[n]
+    let count = blk.stmts.len()
+    if at > count || at == count && blk.tail == bloodclaat.thir.NONE { return false }
+    let loc: bloodclaat.thir.Loc = blk.loc.clone()
+    let block_stmts: Vec<u64> = blk.stmts.clone()
+    let tail = blk.tail
+    // The `let` that names the `&mut` keeps it for the rest of the block, and any other statement
+    // uses it for itself alone.
+    let named: Option<bloodclaat.thir.Pat> = .None
+    let held = false
+    if at < count && b.stmts[block_stmts[at]].kind.clone() is .Let { pat, init, otherwise } && otherwise == bloodclaat.thir.NONE && init != bloodclaat.thir.NONE && way_leads(b, init, used) && pat.kind.clone() is .Bind { by_ref, sub, .. } && !by_ref && sub.len() == 0 {
+        named = .Some(pat.clone())
+        held = true
+    }
+    let way = (5u64 << 44) + b.stmts.len()
+    let like = used
+    let found = push_node(mut b, used, b.exprs[used].kind.clone(), b.exprs[used].ty.clone())
+    if g.optional { way_retype(mut b, found) } else { b.exprs[found].ty = way_ty() }
+    let first = push_let(mut b, found, "way", way, way_ty())
+    let lent_ty = bloodclaat.thir.Ty { kind: .RefMut, args: [g.shapes[0][g.shapes[0].len() - 1].ty.clone()] }
+    let id = (5u64 << 44) + b.stmts.len()
+    if named.is_none() {
+        b.exprs[used].kind = .Var { id }
+        b.exprs[used].ty = lent_ty.clone()
+    }
+    let blocks: Vec<u64> = []
+    // The last statement written for each place, `count` for the tail.
+    let reach = if at < count && b.stmts[block_stmts[at]].kind is .Let { .. } { way_reach(b, block_stmts, at, tail) } else { at }
+    let takes_tail = reach == count && tail != bloodclaat.thir.NONE
+    let ty = if takes_tail { b.exprs[tail].ty.clone() } else { bloodclaat.thir.Ty { kind: .Tuple } }
+    for steps in g.shapes {
+        let place = way_place(mut b, like, base, steps, way)
+        let stmts: Vec<u64> = []
+        let last = if takes_tail && at < count { tail } else { bloodclaat.thir.NONE }
+        if named is .Some(pat) {
+            b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat: pat.clone(), init: place, otherwise: bloodclaat.thir.NONE }, loc: b.stmts[block_stmts[at]].loc.clone() })
+            stmts.push(b.stmts.len() - 1)
+            for k in at + 1..count { if k <= reach { stmts.push(block_stmts[k]) } }
+        } else {
+            stmts.push(push_let(mut b, place, "lent", id, lent_ty.clone()))
+            if at == count { last = tail } else { for k in at..count { if k <= reach { stmts.push(block_stmts[k]) } } }
+        }
+        blocks.push(way_block(mut b, like, stmts, last, ty.clone(), loc.clone()))
+    }
+    let chosen = way_choose(mut b, like, way, ty.clone(), blocks)
+    let kept: Vec<u64> = []
+    for k in 0..at { kept.push(block_stmts[k]) }
+    for r in rights {
+        let value_ty = b.exprs[r].ty.clone()
+        let value = push_node(mut b, r, b.exprs[r].kind.clone(), value_ty.clone())
+        let name = (5u64 << 44) + b.stmts.len()
+        kept.push(push_let(mut b, value, "by", name, value_ty))
+        b.exprs[r].kind = .Var { id: name }
+    }
+    kept.push(first)
+    let new_tail = tail
+    if takes_tail {
+        new_tail = chosen
+    } else {
+        b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: chosen }, loc: b.stmts[block_stmts[at]].loc.clone() })
+        kept.push(b.stmts.len() - 1)
+        for k in reach + 1..count { kept.push(block_stmts[k]) }
+    }
+    b.blocks[n].stmts = kept
+    b.blocks[n].tail = new_tail
+    true
+}
+
+/// `match f(..) { Some(x) => .., None => .. }`, and `if let Some(x) = f(..)`: the arm that binds `x`
+/// binds the way, and its body is written once for each place.
+priv fn World.lower_way_match(w: World, mut b: bloodclaat.thir.Body, e: u64, g: WayGetter, base: u64) -> bool {
+    let asked: Option<(u64, bloodclaat.thir.Pat, u64)> = .None
+    for x in 0..b.exprs.len() {
+        match b.exprs[x].kind.clone() {
+            .Match { on, arms, .. } => if way_leads(b, on, e) {
+                for a in arms {
+                    let pat = b.arms[a].pat.clone()
+                    if way_binding(pat) is .Some(_) {
+                        if asked.is_some() { return false }
+                        asked = .Some((x, pat, a))
+                    }
+                }
+            },
+            .Is { value, pat } => if way_leads(b, value, e) {
+                if way_binding(pat.clone()) is .None { return false }
+                asked = .Some((x, pat.clone(), bloodclaat.thir.NONE))
+            },
+            _ => {}
+        }
+    }
+    let .Some((x, pat, arm)) = asked else { return false }
+    let bound = way_binding(pat.clone()) ?? return false
+    let yes = if arm != bloodclaat.thir.NONE { b.arms[arm].body } else {
+        let found = bloodclaat.thir.NONE
+        for y in 0..b.exprs.len() { if b.exprs[y].kind is .If { cond, yes, .. } && way_leads(b, cond, x) { found = yes } }
+        found
+    }
+    if yes == bloodclaat.thir.NONE || arm != bloodclaat.thir.NONE && b.arms[arm].guard != bloodclaat.thir.NONE { return false }
+    let way = (5u64 << 44) + b.stmts.len()
+    let held = bound.clone()
+    held.kind = .Bind { name: "way", id: way, by_ref: false, mutable: false, sub: [] }
+    held.ty = way_ty()
+    let .Variant { path, index, fields, .. } = pat.kind.clone() else { return false }
+    let next = pat.clone()
+    next.kind = .Variant { path: path.clone(), index, subs: [held], fields: fields.clone() }
+    next.ty = way_option(way_ty())
+    if arm != bloodclaat.thir.NONE { b.arms[arm].pat = next } else {
+        let .Is { value, .. } = b.exprs[x].kind.clone() else { return false }
+        b.exprs[x].kind = .Is { value, pat: next }
+    }
+    way_retype_call(mut b, e)
+    // The body keeps its node, so that what points at it still does.
+    let body = push_node(mut b, yes, b.exprs[yes].kind.clone(), b.exprs[yes].ty.clone())
+    let ty = b.exprs[yes].ty.clone()
+    let loc: bloodclaat.thir.Loc = b.exprs[yes].loc.clone()
+    let blocks: Vec<u64> = []
+    for steps in g.shapes {
+        let place = way_place(mut b, e, base, steps, way)
+        b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat: bound.clone(), init: place, otherwise: bloodclaat.thir.NONE }, loc: loc.clone() })
+        let stmts: Vec<u64> = [b.stmts.len() - 1]
+        blocks.push(way_block(mut b, yes, stmts, body, ty.clone(), loc.clone()))
+    }
+    let chosen = way_choose(mut b, yes, way, ty.clone(), blocks)
+    b.exprs[yes].kind = b.exprs[chosen].kind.clone()
+    true
+}
+
+/// The pattern `x` of `Some(x)`, where `x` is bound to a `&mut`.
+priv fn way_binding(p: bloodclaat.thir.Pat) -> Option<bloodclaat.thir.Pat> {
+    let .Variant { path, subs, .. } = p.kind.clone() else { return .None }
+    if !path.ends_with("Option") || subs.len() != 1 { return .None }
+    let .Bind { by_ref, sub, .. } = subs[0].kind.clone() else { return .None }
+    if by_ref || sub.len() > 0 || subs[0].ty.kind != .RefMut { return .None }
+    .Some(subs[0].clone())
+}
+
+/// The way getter function `n` is, when it is one.
+pub fn World.way_getter(w: World, n: u64, path: str) -> Option<WayGetter> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if !w.has_body(path) { return .None }
+    let b = w.body(path)
+    if b.exprs.len() == 0 { return .None }
+    finding_ways(b, f.params, f.output)
+}
+
+/// Lowers the calls of way getters, the last first: what one writes once for each place then holds
+/// the later ones already lowered.
+pub fn World.lower_ways(w: World, mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        if b.exprs[e].kind.clone() is .Zst { path, .. } && w.fn_at.lookup(path) is .Some(f) && w.ways.contains(f) { b.exprs[e].kind = .Unknown { name: "a function that picks a `&mut`, named as a value" } }
+    }
+    let calls: Vec<u64> = []
+    for e in 0..b.exprs.len() { if b.exprs[e].kind is .Call { .. } { calls.push(e) } }
+    let n = calls.len()
+    while n > 0 {
+        n -= 1
+        let e = calls[n]
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        let .Some(f) = w.called_getter(b, path, args) else { continue }
+        let .Some(g) = w.ways.lookup(f) else { continue }
+        if !w.lower_way(mut b, e, g, args) { b.exprs[e].kind = .Unknown { name: "a `&mut` that a function picks, used other than by `let`, `?`, `unwrap`, `match` or `if let`" } }
+    }
+}
+
+/// Whether the tree of `e` names one of `ids`.
+priv fn way_names(b: bloodclaat.thir.Body, e: u64, ids: Vec<u64>) -> bool {
+    if e == bloodclaat.thir.NONE { return false }
+    for x in within_tree(b, e) { if b.exprs[x].kind is .Var { id } && ids.contains(id) { return true } }
+    false
+}
+
+/// The last statement of `stmts` that the `let` at `at` has to hold: the last that names what it
+/// binds, or what a `let` up to there binds. `stmts.len()` where the tail does.
+priv fn way_reach(b: bloodclaat.thir.Body, stmts: Vec<u64>, at: u64, tail: u64) -> u64 {
+    let last = at
+    let k = at
+    while k <= last && k < stmts.len() {
+        if b.stmts[stmts[k]].kind.clone() is .Let { pat, .. } {
+            let ids: Vec<u64> = []
+            bound_by_value(pat, mut ids)
+            if way_names(b, tail, ids) { return stmts.len() }
+            for j in last + 1..stmts.len() {
+                let named = match b.stmts[stmts[j]].kind.clone() {
+                    .Eval { expr } => way_names(b, expr, ids),
+                    .Let { init, otherwise, .. } => way_names(b, init, ids) || way_names(b, otherwise, ids),
+                }
+                if named { last = j }
+            }
+        }
+        k += 1
+    }
+    last
+}
+
+/// Whether all that is done with the `Option` of the call `e` is to ask whether there is one.
+priv fn way_only_asked(b: bloodclaat.thir.Body, e: u64) -> bool {
+    for x in b.exprs {
+        let .Call { path, args, .. } = x.kind.clone() else { continue }
+        if short(path) is "core::option::is_some" | "core::option::is_none" && args.len() == 1 && way_leads(b, args[0], e) { return true }
+    }
+    false
+}

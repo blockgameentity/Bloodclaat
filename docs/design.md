@@ -265,6 +265,13 @@ it runs (find the thread, or add it and answer the last), is translated to answe
 element. The right side of an assignment is taken before that, as Rust takes it; a statement that does
 anything else first is a gap. Such a function used as a value is not handled.
 
+One that answers a `&mut`, or an `Option` of one, of one of several places of its `&mut` argument
+(fields, and elements found by a loop or a test) answers which place and the element's number
+(`emit/way.blood`). Its caller writes what uses the `&mut` once for each place, where the place is
+named as any other: the statement, or for a `let` the statements up to the last that names it, or the
+arm of a `match` or `if let`. Nothing is copied or taken out of the owner. Used any other way
+(`let else`, a method of the `Option` beside `is_some` and `is_none`, the function as a value) is a gap.
+
 One that chooses among fields of its argument, as a tally's `counter(t, stage, k)`, has its references
 made the fields' numbers, types and all (`emit/chosen.blood`): arrays, `match` and `nth` move
 numbers as they moved references. The caller names the field by an `if` for each. Only a body that does
