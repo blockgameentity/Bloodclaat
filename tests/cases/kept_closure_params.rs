@@ -2,6 +2,7 @@
 //! closure, and what it captured is still written.
 
 use std::collections::VecDeque;
+use std::sync::mpsc;
 
 type Job = Box<dyn Fn(u32) -> String>;
 
@@ -56,6 +57,50 @@ fn renamed(make: impl FnMut() -> u32) -> u32 {
     a * 100 + make()
 }
 
+struct Held {
+    job: Box<dyn Fn(u32) -> u32>,
+}
+
+fn boxed<F: Fn(u32) -> u32 + 'static>(f: F) -> Held {
+    Held { job: Box::new(f) }
+}
+
+fn pushed(list: &mut Vec<Box<dyn Fn(u32) -> u32>>, f: impl Fn(u32) -> u32 + 'static) {
+    list.push(Box::new(f));
+}
+
+fn handed(f: impl Fn(u32) -> u32 + 'static) -> Held {
+    boxed(f)
+}
+
+fn bump(f: impl FnOnce(&mut u64, &mut u64)) -> (u64, u64) {
+    let mut f = Some(f);
+    let (mut a, mut b) = (1, 2);
+    if let Some(f) = f.take() {
+        f(&mut a, &mut b);
+    }
+    (a, b)
+}
+
+fn plus(n: u32) -> u32 {
+    n + 100
+}
+
+fn wrapped(f: impl Fn(u32) -> u32 + 'static) -> Box<dyn Fn(u32) -> u32> {
+    Box::new(move |n| f(n) + 1)
+}
+
+fn sent(f: Box<dyn Fn() -> u32 + Send>) -> u32 {
+    let (tx, rx) = mpsc::channel();
+    let _ = tx.send(f);
+    let Ok(got) = rx.recv() else { return 0 };
+    got()
+}
+
+fn spawned(f: impl Fn() -> u32 + Send + 'static) -> u32 {
+    std::thread::spawn(move || f()).join().unwrap_or(0)
+}
+
 pub fn run() -> String {
     let base = 10;
     let teller = Teller::new(Box::new(move |n| format!("t{}", n + base)));
@@ -69,11 +114,22 @@ pub fn run() -> String {
         count += 1;
         count
     });
+    let step = 3;
+    let mut list = Vec::new();
+    pushed(&mut list, move |n| n * step);
+    pushed(&mut list, plus);
+    let third = handed(move |n| n - step);
+    let (a, b) = bump(|_, g| *g = g.saturating_add(40));
+    let listed: u32 = list.iter().map(|job| job(10)).sum();
     format!(
-        "{} {} {} {} {got} {count}",
+        "{} {} {} {} {got} {count} {} {listed} {a} {b} {} {} {}",
         teller.say(1),
         queue.run(),
         kept.map(|job| job(5)).unwrap_or_default(),
         held.say(2),
+        (third.job)(9),
+        wrapped(move |n| n * step)(2),
+        sent(Box::new(move || step)),
+        spawned(move || step + 1),
     )
 }
