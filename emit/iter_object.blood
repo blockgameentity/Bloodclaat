@@ -22,14 +22,14 @@ pub fn takes_iterator(g: bloodclaat.krate.Generic) -> bool {
 /// The generic that parameter `j` of `f` is all of: the one it names, or for the `n`th `impl Trait`
 /// parameter the `n`th generic rustc made up.
 pub fn generic_of(f: bloodclaat.krate.FnDef, j: u64) -> Option<u64> {
-    let name = f.params[j].name.clone()
+    let name = f.params[j].peel().name.clone()
     if !name.starts_with("impl ") {
-        if f.params[j].kind != .Param { return .None }
+        if f.params[j].peel().kind != .Param { return .None }
         for k in 0..f.generics.len() { if f.generics[k].name == name { return .Some(k) } }
         return .None
     }
     let nth: u64 = 0
-    for i in 0..j { if f.params[i].name.starts_with("impl ") { nth += 1 } }
+    for i in 0..j { if f.params[i].peel().name.starts_with("impl ") { nth += 1 } }
     for k in 0..f.generics.len() {
         if !f.generics[k].synthetic { continue }
         if nth == 0 { return .Some(k) }
@@ -43,9 +43,9 @@ pub fn generic_of(f: bloodclaat.krate.FnDef, j: u64) -> Option<u64> {
 pub fn object_at(b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Option<str> {
     let .Var { id } = b.exprs[place_of(b, e)].kind else { return .None }
     let .Some(t) = c.tys.lookup(id) else { return .None }
-    if !is_object(t) { return .None }
+    if !is_object(t.peel()) { return .None }
     let local = c.names.lookup(id) ?? return .None
-    let full = object_name(t)
+    let full = object_name(t.peel())
     let dot = (try full.rfind(".")).ok() ?? return .None
     c.called(full[..dot].clone(), "${full[dot + 1..]}.next")
     .Some(local)
@@ -57,8 +57,9 @@ priv fn steps_it(path: str) -> bool {
 }
 
 /// The `next` of local `id` in `b`, when stepping and looping is all that is done with it there.
-priv fn only_stepped(b: bloodclaat.thir.Body, id: u64, mut next: u64) -> bool {
+priv fn only_stepped(b: bloodclaat.thir.Body, id: u64, lent: Vec<u64>, mut next: u64) -> bool {
     let taken: Set<u64> = Set.new()
+    for at in lent { let _ = taken.insert(at) }
     for i in 0..b.exprs.len() {
         // A closure that captures it lends it, which its own body is looked at for.
         if b.exprs[i].kind is .Closure { upvars, .. } {
@@ -80,7 +81,7 @@ priv fn only_stepped(b: bloodclaat.thir.Body, id: u64, mut next: u64) -> bool {
 /// else is done with it.
 priv fn World.wants_object(w: World, b: bloodclaat.thir.Body, id: u64, stages: Vec<Stage>) -> Option<bloodclaat.thir.Ty> {
     let next = bloodclaat.thir.NONE
-    if !only_stepped(b, id, mut next) { return .None }
+    if !only_stepped(b, id, [], mut next) { return .None }
     let inside: Option<bloodclaat.thir.Ty> = .None
     for x in b.exprs {
         let .Closure { path, .. } = x.kind else { continue }
@@ -88,13 +89,46 @@ priv fn World.wants_object(w: World, b: bloodclaat.thir.Body, id: u64, stages: V
         let used = body.exprs.any { e => e.kind is .Var { id: v } && v == id }
         if !used { continue }
         let at = bloodclaat.thir.NONE
-        if !only_stepped(body, id, mut at) || at == bloodclaat.thir.NONE { return .None }
+        if !only_stepped(body, id, [], mut at) || at == bloodclaat.thir.NONE { return .None }
         inside = .Some(body.exprs[at].ty.clone())
     }
     if inside.is_some() { return inside }
     let stateless = stages.all { s => s.kind is "map" | "filter" | "filter_map" | "map_while" | "inspect" | "cloned" }
     if next == bloodclaat.thir.NONE || stateless { return .None }
     .Some(b.exprs[next].ty.clone())
+}
+
+/// Where local `id` is lent to be stepped, to a parameter that asks only for an iterator. The object
+/// is then made where the local is, so that what the call takes is gone for what follows.
+priv fn World.lent_on(w: World, b: bloodclaat.thir.Body, id: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for x in b.exprs {
+        let .Call { path, args, .. } = x.kind else { continue }
+        let .Some(i) = w.fn_at.lookup(path) else { continue }
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if f.params.len() != args.len() { continue }
+        for j in 0..args.len() {
+            let given = strip(b, args[j])
+            let .Borrow { unique: true, of } = b.exprs[given].kind else { continue }
+            let at = place_of(b, of)
+            if !(b.exprs[at].kind is .Var { id: v } && v == id) { continue }
+            let .Some(k) = generic_of(f, j) else { continue }
+            if takes_iterator(f.generics[k]) { found.push(at) }
+        }
+    }
+    found
+}
+
+/// What the object that local `id`, the chain at `at`, is to be yields, if it takes one.
+priv fn World.wanted_item(w: World, b: bloodclaat.thir.Body, id: u64, at: u64, stages: Vec<Stage>) -> Option<bloodclaat.thir.Ty> {
+    let lent = w.lent_on(b, id)
+    if lent.len() == 0 {
+        let answer = w.wants_object(b, id, stages) ?? return .None
+        return if answer.args.len() == 1 { .Some(answer.args[0].clone()) } else { .None }
+    }
+    let next = bloodclaat.thir.NONE
+    if !only_stepped(b, id, lent, mut next) { return .None }
+    w.item_made(b, stages, b.exprs[w.chain_source(b, at)].ty.peel().to_owned())
 }
 
 /// Whether `b` writes local `id`, or lends it to be written.
@@ -113,14 +147,15 @@ priv fn written_in(b: bloodclaat.thir.Body, id: u64) -> bool {
 
 /// Writes `let it = chain` as an object. Nothing when the local takes none.
 pub fn World.object(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, at: u64, p: Pipe) -> Option<str> {
+    // One that is lent is an object whatever it runs, as what the call takes is gone from it.
     let coded = p.stages.any { s => runs_code(s.kind) }
-    if !coded { return .None }
-    let .Some(answer) = w.wants_object(b, id, p.stages) else { return .None }
-    if answer.args.len() != 1 || is_generic(answer) { return .None }
-    let made = w.build_object(b, mut c, at, p, answer.args[0]) ?? return .None
+    if !coded && w.lent_on(b, id).len() == 0 { return .None }
+    let item: bloodclaat.thir.Ty = w.wanted_item(b, id, at, p.stages) ?? return .None
+    if is_generic(item) { return .None }
+    let made = w.build_object(b, mut c, at, p, item) ?? return .None
     let (lines, kind, init, left) = made
     if kind.len() == 0 { return .Some(lines) }
-    let it = c.declare(id, name, kind_type(kind, answer.args[0], left))
+    let it = c.declare(id, name, kind_type(kind, item, left))
     .Some("${lines}let $it = $init\n")
 }
 
@@ -230,6 +265,13 @@ pub fn World.objects_passed(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64
         let taken = takes_iterator(f.generics[k])
         if !taken { continue }
         let given = strip(b, args[j])
+        // An object already, by value or lent: the function is copied for it.
+        let held = if b.exprs[given].kind is .Borrow { of, .. } { of } else { given }
+        if b.exprs[place_of(b, held)].kind is .Var { id: v } && c.tys.lookup(v) is .Some(t) && is_object(t.peel()) {
+            types[k] = t.peel().to_owned()
+            if out is .None { out = .Some(b.clone()) }
+            continue
+        }
         // A chain kept in a local until here is read where its `let` made it.
         let at = kept_chain(b, c, given) ?? given
         if !(b.exprs[at].kind is .Call { .. }) { continue }
