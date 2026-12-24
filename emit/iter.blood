@@ -282,6 +282,7 @@ pub fn World.pipe(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Pipe 
         return p
     }
     if x.kind is .Adt { path, fields, .. } && path == "std::Range" { return w.range_source(b, mut c, fields[0].value, fields[1].value, false) }
+    if x.kind is .Call { path: callee, args, .. } && args.len() == 2 && calls_closure(callee) && b.exprs[place_of(b, args[0])].kind is .Var { id } && c.chain_closures.lookup(id) is .Some(path) && b.exprs[place_of(b, args[1])].kind is .Tuple { items } { return w.closure_chain(b, mut c, path, items) }
     if x.kind is .Call { path: callee, args, .. } {
         let name = short(callee)
         if name.ends_with("::RangeInclusive::new") || name.ends_with("ops::range::new") { return w.range_source(b, mut c, args[0], args[1], true) }
@@ -1848,6 +1849,62 @@ pub fn World.retain_entries(w: World, b: bloodclaat.thir.Body, mut c: Cx, map: s
     }
     let gone = c.fresh("gone")
     atom("{\nlet $keys = $map.keys()\nlet $gone: Vec<${w.ty(mut c, params[0].ty.peel().to_owned())}> = []\n{\nlet $values: [${w.ty(mut c, params[1].ty.peel().to_owned())}] = $map.values_view_mut()\nfor $i in 0..$values.len() {\nlet $key = $keys[$i].clone()\n${bound.pre}if !(${bound.flat()}) {\n$gone.push($key.clone())\n}\n}\n}\nfor $key in $gone {\nlet _ = $map.remove($key)\n}\n}")
+}
+
+/// The chain a closure's body ends in, in braces or not.
+priv fn chain_root(body: bloodclaat.thir.Body) -> u64 {
+    let at = strip(body, body.exprs.len() - 1)
+    loop {
+        let .Block { id } = body.exprs[at].kind else { return at }
+        if body.blocks[id].stmts.len() > 0 || body.blocks[id].tail == bloodclaat.thir.NONE { return at }
+        at = strip(body, body.blocks[id].tail)
+    }
+}
+
+priv fn calls_closure(path: str) -> bool {
+    short(path) is "core::ops::function::Fn::call" | "core::ops::function::FnMut::call_mut" | "core::ops::function::FnOnce::call_once"
+}
+
+/// Whether local `id`, the closure at `path`, answers one chain and is only ever called, where it
+/// stands, so that each call can be written as that chain.
+pub fn World.answers_chain(w: World, b: bloodclaat.thir.Body, id: u64, path: str) -> bool {
+    let body = w.body(path)
+    if body.exprs.len() == 0 { return false }
+    let root = chain_root(body)
+    if !(body.exprs[root].kind is .Call { .. }) || !is_iterator(body.exprs[root].ty) { return false }
+    for p in closure_params(body) { if !(p.pat.kind is .Bind { sub, .. } && sub.len() == 0) { return false } }
+    let called: Set<u64> = Set.new()
+    for x in b.exprs {
+        if x.kind is .Call { path: callee, args, .. } && args.len() == 2 && calls_closure(callee) { let _ = called.insert(place_of(b, args[0])) }
+        // Another closure that calls it is another body.
+        if x.kind is .Closure { upvars, .. } {
+            for u in upvars { if b.exprs[place_of(b, u)].kind is .Var { id: v } && v == id { return false } }
+        }
+    }
+    for i in 0..b.exprs.len() { if b.exprs[i].kind is .Var { id: v } && v == id && !called.contains(i) { return false } }
+    true
+}
+
+/// A call of such a closure, as the chain it answers.
+priv fn World.closure_chain(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, args: Vec<u64>) -> Pipe {
+    let body = w.body(path)
+    let params = closure_params(body)
+    if params.len() != args.len() { return bad(mut c, "call through a closure value") }
+    let pre = ""
+    let values: Vec<str> = []
+    for a in args {
+        let v = w.value(b, mut c, a, true)
+        pre.push(v.pre)
+        values.push(v.s.clone())
+    }
+    for i in 0..params.len() {
+        let .Bind { name, id, .. } = params[i].pat.kind else { continue }
+        pre.push("let ${c.declare(id, name, params[i].ty)} = ${values[i]}\n")
+    }
+    let p = w.pipe(body, mut c, chain_root(body))
+    pre.push(p.pre)
+    p.pre = pre
+    anchored(move p, path)
 }
 
 /// A chain over whatever `next` answers until it answers `.None`, each item in the local `m`.
