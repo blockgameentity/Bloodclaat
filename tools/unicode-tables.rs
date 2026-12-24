@@ -1,6 +1,7 @@
-//! Writes `runtime/unicode.blood` from the Unicode data of the Rust toolchain translated code came from.
+//! Writes `runtime/unicode.blood` and, for `case`, `runtime/unicode_case.blood` from the Unicode data of the Rust toolchain translated code came from.
 //!
 //!     rustc tools/unicode-tables.rs -o /tmp/unicode-tables && /tmp/unicode-tables > runtime/unicode.blood
+//!     /tmp/unicode-tables case > runtime/unicode_case.blood
 
 /// Inclusive ranges of the code points `test` holds for.
 fn ranges(test: impl Fn(char) -> bool) -> Vec<u32> {
@@ -54,6 +55,9 @@ fn table(name: &str, values: &[u32]) {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("case") {
+        return case_tables();
+    }
     let (major, minor, patch) = char::UNICODE_VERSION;
     println!("/// Unicode {major}.{minor}.{patch} tables for `char` and `str`, made by `tools/unicode-tables.rs`.");
     println!("namespace bloodclaat.rt");
@@ -61,6 +65,11 @@ fn main() {
     table("ALPHABETIC", &ranges(char::is_alphabetic));
     table("NUMERIC", &ranges(char::is_numeric));
     table("LOWERCASE", &ranges(char::is_lowercase));
+}
+
+fn case_tables() {
+    println!("/// Unicode's tables of upper and lower case, made by `tools/unicode-tables.rs case`, and what reads all the tables.");
+    println!("namespace bloodclaat.rt");
     table("UPPERCASE", &ranges(char::is_uppercase));
     // What the final-sigma rule asks about, read back from `to_lowercase` itself.
     let cased = |c: char| format!("{c}\u{3a3}").to_lowercase().ends_with('\u{3c2}');

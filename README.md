@@ -76,15 +76,16 @@ translator: `blood build -o bloodclaat`.
 ## Layout
 
 - `thir/`: reads rustc's typed, macro-expanded function bodies
-- `krate.blood`: reads rustdoc JSON (items, docs, visibility)
-- `crates.blood`, `crates.blood`: several crates into one package, and which item a path names
+- `krate.blood`, `krate_read.blood`, `krate_types.blood`: read rustdoc JSON (items, docs, visibility)
+- `crates.blood`: several crates into one package, and which item a path names
 - `emit/`: writes Blood
 - `runtime/`: helpers joined into the `rt` namespace of every translated package
 - `migrate/`: the manifest, writing over an earlier translation, and `bloodclaat migrate`
 - `tools/rustc-dump`, `tools/census`: dump every crate of a cargo build, and count which constructs it uses
 - `tools/coverage`: translate every dumped crate, run `blood check` on each and group its errors by kind
 - `tools/next-blood`: what breaks with another Blood version
-- `tests/cases/`: one small Rust crate per feature; `tests/all` runs every check
+- `runs.blood`: what a run keeps for the next one, its times, and the layout of generated code
+- `tests/cases/`: one small Rust crate per feature; `tests/all` runs every check, `tests/sizes` the rule that a file has 400 to 600 lines
 - `tests/migrations/`: small Blood packages before and after `migrate` (`tests/migrate`)
 - `docs/design.md`: how each Rust feature maps to Blood
 
