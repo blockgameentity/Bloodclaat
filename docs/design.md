@@ -523,6 +523,8 @@ takes, over an enum other than `Option`, that is a gap: Blood lends what such an
 ### Traits
 
 - Methods are called through the trait, `Shape.area(x)`; a dot call is ambiguous when names are shared.
+- A struct or enum that keeps a value of an associated type of its parameter (`bits: T::Bits`) takes
+  that type as a further parameter too, with derives or without, and every mention fills it in.
 - An associated type is a further parameter of the trait (`trait Shape<Unit>`), and a function
   bounded by the trait declares one too (`<S: Shape<S_Unit>, S_Unit>`). Its calls spell it, because
   Blood does not work it out from `S`. Blood takes no bound on a trait's parameter, so an associated
