@@ -780,6 +780,22 @@ the other trait's method, and seeing such a value as `dyn` keeps what it writes,
 `Rendered(str)` variant: nothing else can be asked of it. An `impl Display for dyn Trait` that only
 calls that method is found by its body.
 
+### A blanket over what converts
+
+Blood has one `impl` of a trait per type, whatever the trait's arguments (`overlapping_impl`), so clap's
+`impl<I: Into<Str>> IntoResettable<Str> for I`, one of several such blankets, cannot be written for `str`. It is written
+at the calls instead (`emit/blankets.blood`): where an `impl Tr<X>` parameter is given such a type, it is given what the
+method answers, `Resettable::Value(x.into())`, which has `Tr<X>` itself. So is a type whose impl of `Tr<X>` is set apart,
+with a call of that impl. This is the same program only where all of these hold, and each other case is a named gap:
+
+- the trait has one method, taking `self` by value, and the answered type has an impl of it whose body answers `self`;
+- the parameter is an `impl Tr<X>` with no other bound, and the callee's only use of it is as the receiver of that method;
+- the callee calls the method before anything else runs, and no later argument of the call does anything, so converting at
+  the call moves nothing that can be seen;
+- the impl is the one rustc resolved: one that names the type before the blanket, of which coherence leaves at most one.
+
+The method of such a trait hands `self` back in the answer's own impl, so its row is `from { this }`.
+
 ### Std traits written by hand
 
 `PartialEq` of a type with itself, `Ord` and `Hash` are Blood's `std.Eq`, `std.Ord` and `std.Hash`, so

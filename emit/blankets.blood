@@ -1,0 +1,401 @@
+/// Blanket impls, of which Blood has none: one is written once for each type that needs it, or what
+/// its method answers is given at the call instead.
+namespace bloodclaat.emit
+
+/// Where `type_blocks` holds these, which have no type's name.
+pub const BOUND: str = "#for"
+
+/// The traits of the program that bound the `Self` of blanket `block`.
+priv fn World.self_bounds(w: World, block: bloodclaat.krate.Impl) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in block.generics {
+        if g.name != block.self_ty.name { continue }
+        for b in g.bounds { if w.trait_at(b.name).is_some() { out.push(b.name.clone()) } }
+    }
+    out
+}
+
+/// Whether `block` is such an impl: `Self` is its only parameter, and it writes a method.
+pub fn World.over_bound(w: World, block: bloodclaat.krate.Impl) -> bool {
+    if block.self_ty.kind != .Param || block.generics.len() != 1 { return false }
+    let n = w.trait_at(block.of_trait) ?? return false
+    if w.renderer(block.of_trait).is_some() || w.is_extension(block, w.krate.traits[n]) { return false }
+    let bounds = w.self_bounds(block.clone())
+    // One bounded by its own trait is for a `Box<M>` or an `Arc<M>`, which are read as `M`.
+    if bounds.len() == 0 || (bounds.any { b => w.trait_at(b) == .Some(n) }) { return false }
+    (w.fns_in.lookup(block.module) ?? []).any { k => w.krate.fns[k].of_trait == block.of_trait && w.krate.fns[k].block == block.at.id }
+}
+
+/// Whether the struct named `name` has the program's trait `path`, by an impl of its own or by a
+/// blanket over traits that it has.
+priv fn World.satisfies(w: World, name: str, path: str, depth: u64) -> bool {
+    let n = w.trait_at(path) ?? return false
+    for j in w.blocks_of(w.krate.traits[n].path) {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if block.self_ty.kind == .Adt && block.self_ty.name == name { return true }
+        if block.self_ty.kind == .Param && depth < 3 {
+            let bounds = w.self_bounds(block.clone())
+            if bounds.len() > 0 && (bounds.all { b => w.satisfies(name, b, depth + 1) }) { return true }
+        }
+    }
+    false
+}
+
+/// Asks for these impls of the struct `of`, which has no arguments.
+pub fn World.ask_bound_blocks(w: World, mut c: Cx, of: bloodclaat.thir.Ty) {
+    if of.kind != .Adt || of.args.len() != 0 || w.type_def(of.name) == bloodclaat.thir.NONE { return }
+    for j in w.type_blocks.lookup(BOUND) ?? [] {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if w.self_bounds(block.clone()).all({ b => w.satisfies(of.name, b, 0) }) { c.uses.insert("#I $j ${written(of.clone())}") }
+    }
+}
+
+/// Where `type_blocks` holds the blanket impls over what can be called, which have no type's name.
+pub const CALLED: str = "#fn"
+
+/// Whether `block` is for every type that can be called so, as `impl<F: Fn() -> W, W> Make for F`.
+pub fn World.over_callables(w: World, block: bloodclaat.krate.Impl) -> bool {
+    block.self_ty.kind == .Param && w.trait_at(block.of_trait).is_some()
+        && (block.generics.any { g => g.name == block.self_ty.name && (g.bounds.any { b => b.name is "std::Fn" | "std::FnMut" | "std::FnOnce" }) })
+}
+
+/// Asks for the impls of a trait over what can be called that `of`'s arguments are bounded by: each
+/// is written for the pointer type given, which is then a struct that the impl can name.
+pub fn World.ask_callable_blocks(w: World, mut c: Cx, of: bloodclaat.thir.Ty) {
+    if w.type_def(of.name) == bloodclaat.thir.NONE { return }
+    for n in 0..of.args.len() {
+        let given: bloodclaat.thir.Ty = without_refs(of.args[n])
+        if given.kind != .FnPtr || !closed(given) { continue }
+        for j in w.type_blocks.lookup(CALLED) ?? [] {
+            let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+            if w.returned_of(block, given).is_none() || !w.bounds_argument(of.name, n, block.of_trait) { continue }
+            c.uses.insert("#I $j ${written(given)}")
+            w.pointer_as_struct(mut c, given)
+        }
+    }
+}
+
+/// Whether some impl for the type `name` bounds its `n`th argument by the trait `path`.
+pub fn World.bounds_argument(w: World, name: str, n: u64, path: str) -> bool {
+    for block in w.krate.trait_impls {
+        if block.self_ty.kind != .Adt || block.self_ty.name != name || n >= block.self_ty.args.len() || block.self_ty.args[n].kind != .Param { continue }
+        for g in block.generics {
+            if g.name == block.self_ty.args[n].name && (g.bounds.any { b => w.trait_at(b.name) == w.trait_at(path) }) { return true }
+        }
+    }
+    false
+}
+
+/// What a parameter that can be given its method's answer asks for.
+struct Answered {
+    /// The parameter's place among the callee's.
+    at: u64
+    /// The trait, in the program's list.
+    of: u64
+    args: Vec<bloodclaat.thir.Ty>
+}
+
+pub fn World.lower_blankets(w: World, mut b: bloodclaat.thir.Body) {
+    let whole = b.exprs.len()
+    for e in 0..whole {
+        let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { continue }
+        if w.calls_the_blanket(path, targs) {
+            b.exprs[e].kind = .Unknown { name: "call of a method on a type only a blanket impl gives it" }
+            continue
+        }
+        let .Some(n) = w.fn_at.lookup(path) else { continue }
+        let changed = args.clone()
+        let types = targs.clone()
+        let any = false
+        for wanted in w.answered_params(n) {
+            if wanted.at >= args.len() { continue }
+            // The conversion moves ahead of the arguments written after this one.
+            let last = true
+            for k in wanted.at + 1..args.len() { if !inert(b, args[k]) { last = false } }
+            if !last { continue }
+            let given = b.exprs[args[wanted.at]].ty.clone()
+            let .Some(to) = w.answer_at(mut b, args[wanted.at], wanted.of, wanted.args) else { continue }
+            changed[wanted.at] = to
+            for k in 0..types.len() { if types[k] == given { types[k] = b.exprs[to].ty.clone() } }
+            any = true
+        }
+        if w.still_needs_blanket(b, n, changed) {
+            b.exprs[e].kind = .Unknown { name: "argument whose type has the trait by a blanket impl only, where its answer cannot stand for it" }
+            continue
+        }
+        if any { b.exprs[e].kind = .Call { path: path.clone(), targs: types, fun, args: changed } }
+    }
+    // The body's value stays the last expression.
+    if b.exprs.len() > whole {
+        let value = b.exprs[whole - 1].clone()
+        b.exprs.push(value)
+    }
+}
+
+/// Whether impl block `j` is a blanket that is written at the calls that need it: of a trait of one
+/// method, taking `self` by value, which answers `self.into()` wrapped in a type that answers itself.
+pub fn World.written_at_calls(w: World, j: u64) -> bool {
+    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+    if block.self_ty.kind != .Param || block.generics.len() != 1 || block.trait_args.len() != 1 { return false }
+    let i = w.trait_at(block.of_trait) ?? return false
+    let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+    if t.methods.len() != 1 || t.generics.len() != 1 { return false }
+    let m: view bloodclaat.krate.FnDef = t.methods[0]
+    if !m.has_self || m.params.len() != 1 || m.params[0].kind is .Ref | .RefMut { return false }
+    if wraps_converted(w.method_of_block(j) ?? return false) is .None { return false }
+    w.answers_in_place(i, block.trait_args)
+}
+
+/// Whether what trait `i` with `targs` answers has an impl of it that answers itself.
+priv fn World.answers_in_place(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> bool {
+    let answer = w.answered_type(i, targs)
+    if answer.kind != .Adt { return false }
+    let (own, _) = w.impls_for(i, answer, targs)
+    if own.len() != 1 || w.set_apart_blocks.contains(own[0]) { return false }
+    answers_itself(w.method_of_block(own[0]) ?? return false)
+}
+
+priv fn World.answered_type(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> bloodclaat.thir.Ty {
+    let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    for k in 0..targs.len() { if k < t.generics.len() { with.insert(t.generics[k].name.clone(), targs[k].clone()) } }
+    substituted(t.methods[0].output.clone(), with)
+}
+
+/// Whether `on` has trait `i` with `targs` by a blanket written at the calls, and no impl of its own.
+priv fn World.only_blanket(w: World, i: u64, on: bloodclaat.thir.Ty, targs: Vec<bloodclaat.thir.Ty>) -> bool {
+    if on.kind == .Param { return false }
+    let (named, blanket) = w.impls_for(i, on, targs)
+    named.len() == 0 && blanket.len() == 1 && w.written_at_calls(blanket[0])
+}
+
+/// Whether `path` calls the method of such a trait on a type that only the blanket gives it.
+priv fn World.calls_the_blanket(w: World, path: str, targs: Vec<bloodclaat.thir.Ty>) -> bool {
+    if targs.len() < 2 { return false }
+    for name in [short(path)] {
+        let cut = name.len()
+        while cut > 1 && !name[..cut].ends_with("::") { cut -= 1 }
+        if cut <= 1 { return false }
+        let i = w.trait_at(name[..cut - 2]) ?? return false
+        let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+        if t.methods.len() != 1 || t.methods[0].name != name[cut..] { return false }
+        let args: Vec<bloodclaat.thir.Ty> = []
+        for k in 1..targs.len() { args.push(targs[k].clone()) }
+        return w.only_blanket(i, targs[0], args)
+    }
+    false
+}
+
+/// Whether a parameter of function `n` that is bound by such a trait is still given, by `args`, a
+/// type that only the blanket gives it.
+priv fn World.still_needs_blanket(w: World, b: bloodclaat.thir.Body, n: u64, args: Vec<u64>) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.generics.len() == 0 { return false }
+    let .Some(path) = w.fn_body.lookup(n) else { return false }
+    for g in f.generics {
+        for bound in g.bounds {
+            let .Some(i) = w.trait_at(bound.name) else { continue }
+            if bound.args.len() == 0 || !w.has_body(path) { continue }
+            let callee = w.thir(path)
+            for k in 0..callee.params.len() {
+                if k >= args.len() { continue }
+                let of: view bloodclaat.thir.Ty = callee.params[k].ty
+                let named = of.kind == .Param && (param_base(of.name) == g.name || g.synthetic && of.name.starts_with("impl ") && same_bound(of.name, g.name))
+                if named && w.only_blanket(i, b.exprs[args[k]].ty, bound.args) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// The parameters of function `n` that are an `impl Tr<X>` of a trait of one method, taking `self` by
+/// value, which the function calls on the parameter before anything else and does nothing else with.
+priv fn World.answered_params(w: World, n: u64) -> Vec<Answered> {
+    let out: Vec<Answered> = []
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if !(f.generics.any { g => g.synthetic }) { return out }
+    let .Some(path) = w.fn_body.lookup(n) else { return out }
+    if !w.has_body(path) { return out }
+    let b = w.thir(path)
+    for g in f.generics {
+        if !g.synthetic || g.bounds.len() != 1 { continue }
+        let .Some(i) = w.trait_at(g.bounds[0].name) else { continue }
+        let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+        if t.methods.len() != 1 || t.generics.len() == 0 || t.generics.len() != g.bounds[0].args.len() { continue }
+        let m: view bloodclaat.krate.FnDef = t.methods[0]
+        if !m.has_self || m.params.len() != 1 || m.params[0].kind is .Ref | .RefMut { continue }
+        for k in 0..b.params.len() {
+            // Rustc names the parameter an `impl Trait` stands for by what is written.
+            let of: view bloodclaat.thir.Ty = b.params[k].ty
+            if of.kind == .Param && of.name.starts_with("impl ") && same_bound(of.name, g.name) && calls_first(b, k, "${t.name}::${m.name}") {
+                out.push(Answered { at: k, of: i, args: g.bounds[0].args.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Whether rustc's name of an `impl Trait` parameter and rustdoc's are of one bound: each prints the
+/// trait's path its own way.
+priv fn same_bound(rustc: str, rustdoc: str) -> bool { without_paths(rustc) == without_paths(rustdoc) }
+
+priv fn without_paths(name: str) -> str {
+    let base = param_base(name)
+    let out = ""
+    let from = 0u64
+    let i = 0u64
+    while i < base.len() {
+        let c = base.byte(i)
+        if c == ':' { from = i + 1 }
+        if c == '<' || c == '>' || c == ' ' || c == ',' || i + 1 == base.len() {
+            out.push(base[from..i + 1].clone())
+            from = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Whether the only use of parameter `k` of `b` is as the receiver of a call of `method`, and nothing
+/// that can be seen runs before that call.
+priv fn calls_first(b: bloodclaat.thir.Body, k: u64, method: str) -> bool {
+    if k >= b.params.len() || b.exprs.len() == 0 { return false }
+    let .Bind { id, .. } = b.params[k].pat.kind else { return false }
+    let uses = 0u64
+    for x in b.exprs { if x.kind is .Var { id: used } && used == id { uses += 1 } }
+    if uses != 1 { return false }
+    let at = b.exprs.len() - 1
+    for _ in 0..64 {
+        if at == bloodclaat.thir.NONE { return false }
+        match b.exprs[at].kind {
+            .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Deref { of } => at = of,
+            .Field { of, .. } => at = of,
+            .Assign { rhs, .. } => at = rhs,
+            .If { cond, .. } => at = cond,
+            .Is { value, .. } => at = value,
+            .Match { on, .. } => at = on,
+            .Block { id: block } => {
+                if b.blocks[block].stmts.len() == 0 {
+                    at = b.blocks[block].tail
+                } else {
+                    at = match b.stmts[b.blocks[block].stmts[0]].kind {
+                        .Eval { expr } => expr,
+                        .Let { init, .. } => init,
+                    }
+                }
+            }
+            .Call { path, args, .. } => {
+                if args.len() == 0 { return false }
+                if short(path).ends_with(method) {
+                    let of = strip(b, args[0])
+                    return b.exprs[of].kind is .Var { id: used } && used == id
+                }
+                at = args[0]
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The impls of trait `i` with arguments `targs` whose type `on` is: those that name a type, then the
+/// blankets.
+priv fn World.impls_for(w: World, i: u64, on: bloodclaat.thir.Ty, targs: Vec<bloodclaat.thir.Ty>) -> (Vec<u64>, Vec<u64>) {
+    let named: Vec<u64> = []
+    let blanket: Vec<u64> = []
+    for j in w.blocks_of(w.krate.traits[i].path) {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        let params: Vec<str> = []
+        for g in block.generics { params.push(g.name.clone()) }
+        let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+        if block.trait_args.len() != targs.len() { continue }
+        let fits = true
+        for k in 0..targs.len() { if !w.matches(block.trait_args[k], targs[k], params, mut with) { fits = false } }
+        if !fits { continue }
+        if block.self_ty.kind == .Param {
+            blanket.push(j)
+        } else if w.matches(block.self_ty, on, params, mut with) {
+            named.push(j)
+        }
+    }
+    (named, blanket)
+}
+
+/// The body of the one method of impl block `j`.
+priv fn World.method_of_block(w: World, j: u64) -> Option<bloodclaat.thir.Body> {
+    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+    for k in w.fns_in.lookup(block.module) ?? [] {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[k]
+        if f.of_trait != block.of_trait || f.block != block.at.id { continue }
+        let path = w.fn_body.lookup(k) ?? return .None
+        return if w.has_body(path) { .Some(w.thir(path)) } else { .None }
+    }
+    .None
+}
+
+/// Whether the method `b` answers what it is given.
+priv fn answers_itself(b: bloodclaat.thir.Body) -> bool {
+    if b.params.len() != 1 || b.exprs.len() == 0 { return false }
+    let .Bind { id, .. } = b.params[0].pat.kind else { return false }
+    b.exprs[through_wraps(b, b.exprs.len() - 1)].kind is .Var { id: used } && used == id
+}
+
+/// `e` without scopes and blocks of one expression.
+priv fn through_wraps(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = e
+    for _ in 0..16 {
+        match b.exprs[at].kind {
+            .Wrap { of } => at = of,
+            .Block { id } => {
+                if b.blocks[id].stmts.len() > 0 || b.blocks[id].tail == bloodclaat.thir.NONE { return at }
+                at = b.blocks[id].tail
+            }
+            _ => return at,
+        }
+    }
+    at
+}
+
+/// The variant of the answer that a blanket `Answer::Variant(self.into())` makes.
+priv fn wraps_converted(b: bloodclaat.thir.Body) -> Option<u64> {
+    if b.params.len() != 1 || b.exprs.len() == 0 { return .None }
+    let .Bind { id, .. } = b.params[0].pat.kind else { return .None }
+    let .Adt { variant, fields, base, .. } = b.exprs[through_wraps(b, b.exprs.len() - 1)].kind else { return .None }
+    if fields.len() != 1 || base != bloodclaat.thir.NONE { return .None }
+    let .Call { path, args, .. } = b.exprs[through_wraps(b, fields[0].value)].kind else { return .None }
+    if short(path) != "core::convert::Into::into" || args.len() != 1 { return .None }
+    if b.exprs[through_wraps(b, args[0])].kind is .Var { id: used } && used == id { .Some(variant) } else { .None }
+}
+
+/// Appends to `b` the expression for what trait `i`'s method answers of `arg`, where only a blanket
+/// or an impl set apart gives its type the trait.
+priv fn World.answer_at(w: World, mut b: bloodclaat.thir.Body, arg: u64, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> Option<u64> {
+    let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+    let given = b.exprs[arg].ty.clone()
+    if given.kind == .Param { return .None }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    for k in 0..targs.len() { with.insert(t.generics[k].name.clone(), targs[k].clone()) }
+    let answer = substituted(t.methods[0].output.clone(), with)
+    if answer.kind != .Adt { return .None }
+    // The answer must be taken where the argument was.
+    let (own, _) = w.impls_for(i, answer, targs)
+    if own.len() != 1 || w.set_apart_blocks.contains(own[0]) { return .None }
+    if !answers_itself(w.method_of_block(own[0]) ?? return .None) { return .None }
+    let (named, blanket) = w.impls_for(i, given, targs)
+    let loc = b.exprs[arg].loc.clone()
+    let scope = b.exprs[arg].scope
+    if named.len() == 1 {
+        // A real impl already answers a call through the bound.
+        if !w.set_apart_blocks.contains(named[0]) { return .None }
+        let types: Vec<bloodclaat.thir.Ty> = [given.clone()]
+        for a in targs { types.push(a.clone()) }
+        b.exprs.push(bloodclaat.thir.Expr { kind: .Call { path: "${t.path}::${t.methods[0].name}", targs: types, fun: bloodclaat.thir.NONE, args: [arg] }, ty: answer, scope, loc })
+        return .Some(b.exprs.len() - 1)
+    }
+    if named.len() > 0 || blanket.len() != 1 || targs.len() != 1 { return .None }
+    let variant = wraps_converted(w.method_of_block(blanket[0]) ?? return .None) ?? return .None
+    b.exprs.push(bloodclaat.thir.Expr { kind: .Call { path: "core::convert::Into::into", targs: [given.clone(), targs[0].clone()], fun: bloodclaat.thir.NONE, args: [arg] }, ty: targs[0].clone(), scope, loc: loc.clone() })
+    let value = b.exprs.len() - 1
+    b.exprs.push(bloodclaat.thir.Expr { kind: .Adt { path: answer.name.clone(), variant, fields: [bloodclaat.thir.FieldInit { field: 0, value }], base: bloodclaat.thir.NONE }, ty: answer, scope, loc })
+    .Some(b.exprs.len() - 1)
+}
