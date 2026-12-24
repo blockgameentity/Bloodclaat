@@ -202,7 +202,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | such an arm that assigns the matched place a new value, as a state machine does | the copy is stored back on the ways out that have not assigned it; refused where the old value has drop work |
 | `*(if c { &mut a } else { &mut b }) = v` | the assignment goes into each branch |
 | `f(if c { &mut a } else { &mut b }, x)`, a method of such a choice, and `match` alike | the call is written in each branch; a closure call too; its other arguments must be inert, and those before the chosen one literals or shared references |
-| `let x = if c { &mut a } else { &mut b }`, or a `match` of places | the number of the branch is kept; `x` is a copy of the value there, stored back through `defer`. A branch may run statements before it answers, where it declares nothing |
+| `let x = if c { &mut a } else { &mut b }`, or a `match` of places | the number of the branch is kept; `x` is a copy of the value there, stored back through `defer`. A branch may run statements before it answers, where it declares nothing, before the release of a guard that leads to a branch's place, and only where that branch took it |
 | `let x = if let Some(x) = e { x } else { return }`, or the `match` | the `let else` it spells out |
 
 A copy that is stored back is allowed only where nothing in the rest of the block or arm can see the
@@ -513,7 +513,8 @@ where they are known (`Guard.dispose_u64`): what its fields hold depends on them
 this is a gap.
 
 `let x;` of a type with drop work holds a placeholder of the type until it is written, with its flag down:
-nothing is dropped by the first write or on a path without one. A type with no default, such as a guard, is
+nothing is dropped by the first write or on a path without one. A guard's placeholder is never put back.
+A type with no default is
 a gap.
 
 **What a pattern leaves of a temporary.** A temporary with drop work is held by a `let` where Rust ends it
