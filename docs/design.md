@@ -397,7 +397,8 @@ takes, over an enum other than `Option`, that is a gap: Blood lends what such an
   associated type the block's bounds fix (`F::Error` with `F: Parser<I, Error = E>`) is the fixed type.
 - A trait method declares `from { params }` only for a result holding a reference. A type an
   implementer chooses, returned by value, is owned: a body that reads it out of `self` clones it.
-- A value of an implementer's type passed by value is `move`d, or cloned where Rust copies it.
+- A value of an implementer's type passed by value is `move`d, or cloned where Rust copies it. Of a
+  type parameter it goes through `rt.owned`: Blood counts what `clone` answers there as borrowed.
 
 A method that needs effects is left out too, since Blood keeps traits pure (`emit/effectful.blood`): when
 any implementation needs a service, each type has the method as a plain `Type.method` with `needs`, a call
