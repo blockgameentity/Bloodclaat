@@ -110,7 +110,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `global_asm!`, naked functions | generated `.S`; a naked function is called like a foreign one, and calls into the assembly pass the Rust functions it names, so Blood keeps them |
 | raw pointers across the C boundary | the address, as `u64` |
 | x86 vector types and intrinsics | `rt.V128` and `rt.V256`; each intrinsic is a C function that runs the real one, built for its feature |
-| `extern` blocks, C-ABI calls, variadics | a generated C shim per callee, declared in the `bc_native` service |
+| `extern` blocks, C-ABI calls, variadics | a generated C shim per callee, declared in the `bc_native` service, which is `shareable` so that a thread may call C: that the function takes it is the claim the Rust program makes with its `unsafe` |
 | C function pointer | its address, `u64`; calls through it go to a C shim |
 | C function pointer to a Rust function | C definition in front of an `@c_fn`, which Blood keeps only while something names it |
 | a `bool` constant of a trait declared in a function, whose initialiser asserts its own value | `true`: rustc has evaluated it wherever it is used |
