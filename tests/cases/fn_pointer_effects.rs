@@ -48,6 +48,13 @@ fn each(all: &mut Vec<(fn(u64) -> u64, u64)>) {
     }
 }
 
+type Provider = fn(&mut Vec<(String, u64)>);
+
+fn fields(out: &mut Vec<(String, u64)>) {
+    println!("fields");
+    out.push(("fields".into(), SEEN.load(Relaxed)));
+}
+
 fn announce() {
     println!("announced");
 }
@@ -95,6 +102,15 @@ fn main() {
     let mut pairs: Vec<(fn(u64) -> u64, u64)> = vec![(loud, 1), (louder, 2)];
     apply(&mut pairs);
     println!("{} {}", pairs[0].1, pairs[1].1);
+    let providers: Vec<Provider> = vec![fields, |out| out.push(("closed".into(), SEEN.fetch_add(1, Relaxed))), |out| {
+        println!("second");
+        out.push(("second".into(), 2));
+    }];
+    let mut listed = Vec::new();
+    for p in &providers {
+        p(&mut listed);
+    }
+    println!("{listed:?}");
     let q: fn(u32, u32) -> u32 = quiet;
     println!("{}", q(1, 2));
 }
