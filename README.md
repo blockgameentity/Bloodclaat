@@ -8,24 +8,29 @@ The goal is whole codebases with all their external crates, as readable Blood wi
 One crate goes through completely: `victory-isa-ref` from Bloody (no dependencies, no `unsafe`), 199 of 199 items.
 The result type-checks and gives Rust's answers on every opcode, apart from the sign and payload of NaNs.
 
-The test build is the whole workspace of Bloody with all its external crates: 239 crates with 247,218 items. Measured at 2241558
-(2026-12-23; figures before that day's evening were of a smaller build of 209 crates):
+The test build is the whole workspace of Bloody with what it reaches of its external crates: 222 crates with 204,895 items.
+Measured at 572e492 (2026-12-24):
 
-| | Items without a reported gap |
-|---|---|
-| Bloody's own 26 crates | 27,452 of 30,907 (88.8%) |
-| 213 external crates | 195,346 of 216,311 (90.3%) |
-| All | 222,798 of 247,218 (90.1%) |
+| | Items without a reported gap | Left |
+|---|---|---|
+| Bloody's own 24 crates | 27,094 of 29,046 (93.3%) | 1,952 |
+| 198 external crates | 167,653 of 175,849 (95.3%) | 8,196 |
+| All | 194,747 of 204,895 (95.0%) | 10,148 |
 
-That is an upper bound for what works. Taken with only its own dependencies, 35 of the 212 crates passed `blood check` at 1cc3dc1; the
-build as one package still has 38 errors in names and syntax, so its types have not been checked yet. A crate counts as finished only when it also behaves as in Rust.
-Twenty-seven crates have no gap; nine of those hold no code.
+Not in the count: 39,875 items of external crates that the program does not reach (`--all` translates them too), generic
+items that nothing uses, and the mapped crates below. So the figures are not to be compared with those of before 2026-12-24,
+which counted those too: 222,798 of 247,218 (90.1%) at 2241558.
 
-`rayon`, `rayon_core`, `crossbeam_channel`, `arc_swap`, `lock_api`, `parking_lot`, `hashbrown`, `ahash`, `bytemuck`, `ringbuf` and `slotmap` are not translated, among others: like `std` they are
-mapped, onto Blood's parallel loops, channels, cells, locks, maps and runtime, so their items are not in the count. Neither are about 9,900 generic items that nothing in the build uses.
+It is an upper bound for what works. The type check of the build as one package has not run to its end yet, and
+crates checked with only their own dependencies still have type errors. A crate counts as finished only when it also behaves as in Rust.
+Thirty-three crates have no gap; nine of those hold no code.
 
-The largest gaps: generic code over values with drop work, closures and unnamed types in copies made per type, reading a shared
-value that holds an atomic, and `ash`'s methods that reinterpret a generic type through raw pointers.
+Like `std`, these crates are not translated but mapped onto Blood's parallel loops, channels, cells, locks, maps and runtime:
+`rayon`, `rayon_core`, `crossbeam_channel`, `arc_swap`, `once_cell`'s `Lazy`, `lock_api`, `parking_lot`, `hashbrown`, `smallvec`, `sharded_slab`,
+`thread_local`, `dashmap`, `anyhow`, `zerocopy`, `bitvec`, `ahash`, `bytemuck`, `slotmap` and `ringbuf`.
+
+The largest gaps: generic functions copied for a type Blood has no name for, temporaries and calls that may drop a value with drop
+work, raw addresses, and writes through a `&mut` that a struct holds.
 Anything unsupported is listed with its file and line, and that function's body becomes a stub that panics.
 
 ## Use
