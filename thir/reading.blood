@@ -422,3 +422,271 @@ test "a tree finds fields and children" {
     assert t.value(0, "b: ") == "3"
     assert t.field(0, "c: ") == NONE
 }
+
+// Places for a body whose own say nothing about it. A derive gives all it writes one place, a
+// repetition gives each turn the same ones, and a `macro_rules!` leaves what it wrote at its
+// definition and what it was given at the call. Whether something stands within or after something
+// else, which many rules ask, cannot then be told, and a mention that is not found lets a stale
+// copy through.
+
+/// Gives `b` places that nest as its tree does, where macros wrote all or part of it.
+pub fn Body.respan(mut b: Body) {
+    if b.exprs.len() == 0 || !b.exprs.any({ x => x.loc.expanded }) { return }
+    if b.exprs.any({ x => !x.loc.expanded }) {
+        b.fit()
+        return
+    }
+    if places_nest(b) { return }
+    let at = b.exprs[b.exprs.len() - 1].loc.clone()
+    if at.line == 0 { return }
+    let count: u64 = 0
+    let seen: Set<u64> = Set.new()
+    for i in 0..b.params.len() { renumber_pat(mut b.params[i].pat, at, mut count) }
+    renumber(mut b, b.exprs.len() - 1, at, mut count, mut seen)
+}
+
+/// Whether everything stands within what holds it, and after what runs before it.
+priv fn places_nest(b: Body) -> bool {
+    for e in 0..b.exprs.len() {
+        let under: Vec<u64> = []
+        bloodclaat.emit.children(b, e, mut under)
+        let last: u64 = NONE
+        for x in under {
+            if x == NONE || b.exprs[x].loc.line == 0 || b.exprs[x].loc.file != b.exprs[e].loc.file { continue }
+            if !bloodclaat.emit.within(b.exprs[x].loc, b.exprs[e].loc) { return false }
+            if last != NONE && !ends_before(b.exprs[last].loc, b.exprs[x].loc) { return false }
+            last = x
+        }
+    }
+    true
+}
+
+priv fn ends_before(a: Loc, b: Loc) -> bool {
+    a.end_line < b.line || a.end_line == b.line && a.end_col <= b.col
+}
+
+/// The next column, as a place to be closed by `closed`. What a macro of another file wrote, as
+/// `format!` of std, keeps its own, which stands outside everything as in code written by hand.
+priv fn opened(mut loc: Loc, at: Loc, mut count: u64) {
+    if loc.line == 0 || loc.file != at.file { return }
+    count += 1
+    loc.line = at.line
+    loc.col = count
+}
+
+priv fn closed(mut loc: Loc, at: Loc, mut count: u64) {
+    // A desugared `let` ends at no line, which is how it is known.
+    if loc.line == 0 || loc.end_line == 0 || loc.file != at.file { return }
+    count += 1
+    loc.end_line = loc.line
+    loc.end_col = count
+}
+
+priv fn renumber(mut b: Body, e: u64, at: Loc, mut count: u64, mut seen: Set<u64>) {
+    if e == NONE || !seen.insert(e) { return }
+    opened(mut b.exprs[e].loc, at, mut count)
+    match b.exprs[e].kind.clone() {
+        .Block { id } => {
+            opened(mut b.blocks[id].loc, at, mut count)
+            for s in b.blocks[id].stmts.clone() {
+                opened(mut b.stmts[s].loc, at, mut count)
+                match b.stmts[s].kind.clone() {
+                    .Eval { expr } => renumber(mut b, expr, at, mut count, mut seen),
+                    .Let { pat, init, otherwise } => {
+                        let pat = pat.clone()
+                        renumber_pat(mut pat, at, mut count)
+                        b.stmts[s].kind = .Let { pat, init, otherwise }
+                        renumber(mut b, init, at, mut count, mut seen)
+                        renumber(mut b, otherwise, at, mut count, mut seen)
+                    }
+                }
+                closed(mut b.stmts[s].loc, at, mut count)
+            }
+            renumber(mut b, b.blocks[id].tail, at, mut count, mut seen)
+            closed(mut b.blocks[id].loc, at, mut count)
+        }
+        .Match { on, arms, .. } => {
+            renumber(mut b, on, at, mut count, mut seen)
+            for a in arms {
+                opened(mut b.arms[a].loc, at, mut count)
+                renumber_pat(mut b.arms[a].pat, at, mut count)
+                renumber(mut b, b.arms[a].guard, at, mut count, mut seen)
+                renumber(mut b, b.arms[a].body, at, mut count, mut seen)
+                closed(mut b.arms[a].loc, at, mut count)
+            }
+        }
+        .Closure { upvars, .. } => for u in upvars { renumber(mut b, u, at, mut count, mut seen) },
+        _ => {
+            if b.exprs[e].kind.clone() is .Is { value, pat } {
+                let pat = pat.clone()
+                renumber_pat(mut pat, at, mut count)
+                b.exprs[e].kind = .Is { value, pat }
+            }
+            let under: Vec<u64> = []
+            bloodclaat.emit.children(b, e, mut under)
+            for x in under { renumber(mut b, x, at, mut count, mut seen) }
+        }
+    }
+    closed(mut b.exprs[e].loc, at, mut count)
+}
+
+priv fn renumber_pat(mut p: Pat, at: Loc, mut count: u64) {
+    opened(mut p.loc, at, mut count)
+    p.kind = match p.kind.clone() {
+        .Bind { name, id, by_ref, mutable, sub } => .Bind { name, id, by_ref, mutable, sub: renumbered(sub, at, mut count) },
+        .Variant { path, index, subs, fields } => .Variant { path, index, subs: renumbered(subs, at, mut count), fields },
+        .Leaf { subs, fields } => .Leaf { subs: renumbered(subs, at, mut count), fields },
+        .Or { pats } => .Or { pats: renumbered(pats, at, mut count) },
+        .Deref { sub } => .Deref { sub: renumbered(sub, at, mut count) },
+        .Slice { prefix, rest, suffix } => .Slice { prefix: renumbered(prefix, at, mut count), rest: renumbered(rest, at, mut count), suffix: renumbered(suffix, at, mut count) },
+        other => other,
+    }
+    closed(mut p.loc, at, mut count)
+}
+
+priv fn renumbered(move pats: Vec<Pat>, at: Loc, mut count: u64) -> Vec<Pat> {
+    let out: Vec<Pat> = []
+    for p in pats {
+        let p = p.clone()
+        renumber_pat(mut p, at, mut count)
+        out.push(p)
+    }
+    out
+}
+
+/// A part of a body that has a place.
+@derive(Copy)
+priv enum Node { Expr(u64), Stmt(u64), Arm(u64), Block(u64) }
+
+/// For a body written partly by hand: a `macro_rules!` leaves what it wrote at its definition and
+/// what it was given at the call, so neither stands within the other. What a macro wrote is moved
+/// to where the hand's code under it is, and failing that to where its holder is. The places of
+/// code written by hand stay as they are.
+priv fn Body.fit(mut b: Body) {
+    let root = b.exprs.len() - 1
+    let file = b.exprs[root].loc.file.clone()
+    let nodes: Vec<Node> = [.Expr(root)]
+    let holders: Vec<u64> = [0]
+    let seen: Set<u64> = Set.new()
+    seen.insert(root)
+    let at: u64 = 0
+    while at < nodes.len() {
+        let under: Vec<Node> = []
+        match nodes[at] {
+            .Expr(e) => match b.exprs[e].kind {
+                .Block { id } => under.push(.Block(id)),
+                .Match { on, arms, .. } => {
+                    under.push(.Expr(on))
+                    for a in arms { under.push(.Arm(a)) }
+                }
+                .Closure { upvars, .. } => for u in upvars { under.push(.Expr(u)) },
+                _ => {
+                    let exprs: Vec<u64> = []
+                    bloodclaat.emit.children(b, e, mut exprs)
+                    for x in exprs { under.push(.Expr(x)) }
+                }
+            },
+            .Block(id) => {
+                for s in b.blocks[id].stmts { under.push(.Stmt(s)) }
+                under.push(.Expr(b.blocks[id].tail))
+            }
+            .Stmt(s) => match b.stmts[s].kind {
+                .Eval { expr } => under.push(.Expr(expr)),
+                .Let { init, otherwise, .. } => {
+                    under.push(.Expr(init))
+                    under.push(.Expr(otherwise))
+                }
+            },
+            .Arm(a) => {
+                under.push(.Expr(b.arms[a].guard))
+                under.push(.Expr(b.arms[a].body))
+            }
+        }
+        for x in under {
+            if x is .Expr(e) && (e == NONE || !seen.insert(e)) { continue }
+            nodes.push(x)
+            holders.push(at)
+        }
+        at += 1
+    }
+    // What the hand wrote under each, from the leaves up.
+    let hand: Vec<Loc> = []
+    for _ in 0..nodes.len() { hand.push(no_loc()) }
+    for i in 0..nodes.len() {
+        let n = nodes.len() - 1 - i
+        let own = b.place_of_node(nodes[n])
+        if !own.expanded && own.file == file { widen(mut hand, n, own) }
+        for p in b.patterns_of(nodes[n]) { if !p.expanded && p.file == file { widen(mut hand, n, p) } }
+        if own.expanded && own.file == file && hand[n].line > 0 && !bloodclaat.emit.within(hand[n], own) {
+            b.move_node(nodes[n], hand[n])
+        }
+        if n > 0 && hand[n].line > 0 {
+            let up = holders[n]
+            let below = hand[n].clone()
+            widen(mut hand, up, below)
+        }
+    }
+    // Then down: what a macro wrote and stands outside its holder stands where the holder does.
+    let held: Vec<Loc> = []
+    for n in 0..nodes.len() {
+        let own = b.place_of_node(nodes[n])
+        let around = if n == 0 { own.clone() } else { held[holders[n]].clone() }
+        if own.expanded && own.file == file && own.line > 0 && !bloodclaat.emit.within(own, around) {
+            b.move_node(nodes[n], around)
+            held.push(around.clone())
+        } else if own.file == file && own.line > 0 {
+            held.push(own)
+        } else {
+            held.push(around)
+        }
+    }
+}
+
+priv fn widen(mut hand: Vec<Loc>, n: u64, by: Loc) {
+    if by.line == 0 { return }
+    if hand[n].line == 0 {
+        hand[n] = by.clone()
+        hand[n].expanded = true
+        return
+    }
+    if by.line < hand[n].line || by.line == hand[n].line && by.col < hand[n].col {
+        hand[n].line = by.line
+        hand[n].col = by.col
+    }
+    if by.end_line > hand[n].end_line || by.end_line == hand[n].end_line && by.end_col > hand[n].end_col {
+        hand[n].end_line = by.end_line
+        hand[n].end_col = by.end_col
+    }
+}
+
+priv fn Body.place_of_node(b: Body, n: Node) -> Loc {
+    match n {
+        .Expr(e) => b.exprs[e].loc.clone(),
+        .Stmt(s) => b.stmts[s].loc.clone(),
+        .Arm(a) => b.arms[a].loc.clone(),
+        .Block(id) => b.blocks[id].loc.clone(),
+    }
+}
+
+/// Where the patterns a part holds stand.
+priv fn Body.patterns_of(b: Body, n: Node) -> Vec<Loc> {
+    match n {
+        .Arm(a) => [b.arms[a].pat.loc.clone()],
+        .Stmt(s) => if b.stmts[s].kind is .Let { pat, .. } { [pat.loc.clone()] } else { [] },
+        .Expr(e) => if b.exprs[e].kind is .Is { pat, .. } { [pat.loc.clone()] } else { [] },
+        .Block(_) => [],
+    }
+}
+
+priv fn Body.move_node(mut b: Body, n: Node, to: Loc) {
+    let loc = b.place_of_node(n)
+    // A desugared `let` ends at no line, which is how it is known.
+    let ends = loc.end_line != 0
+    let moved = Loc { file: to.file.clone(), line: to.line, col: to.col, end_line: if ends { to.end_line } else { 0 }, end_col: if ends { to.end_col } else { 0 }, expanded: true }
+    match n {
+        .Expr(e) => b.exprs[e].loc = moved,
+        .Stmt(s) => b.stmts[s].loc = moved,
+        .Arm(a) => b.arms[a].loc = moved,
+        .Block(id) => b.blocks[id].loc = moved,
+    }
+}

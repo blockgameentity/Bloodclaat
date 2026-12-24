@@ -1095,3 +1095,10 @@ The `thread_local` crate is mapped too: `Registry` keeps its span stack in a `Th
 
 Not translated, so each is a gap: `get_or`, `get_or_try`, iterating, `clear`, a `ThreadLocal` of anything but a
 `RefCell`, and one of values with drop work.
+
+## Places in macro code
+
+Many rules ask whether something stands within or after something else in the source. A derive gives all it writes one place, a
+repetition gives each turn the same ones, and a `macro_rules!` leaves what it wrote at its definition and what it was given at the
+call. `thir/reading.blood` makes the places of such a body nest as its tree does, before anything reads them; code written by hand
+keeps its own. A new rule may go by places. One that compares places of two different bodies may not.
