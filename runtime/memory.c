@@ -226,5 +226,13 @@ int32_t bc_hard_link(const uint8_t *from, size_t from_len, const uint8_t *to, si
 
 int32_t bc_sync(int32_t fd, _Bool data) { return (data ? fdatasync(fd) : fsync(fd)) ? errno : 0; }
 
+/* A slice header, {data, length}: Blood reads it through a pointer to have a `[T]` over that memory. */
+uint64_t bc_fat(uint64_t at, uint64_t len) {
+    static _Thread_local struct { uint64_t at, len; } slot;
+    slot.at = at;
+    slot.len = len;
+    return (uint64_t)(uintptr_t)&slot;
+}
+
 /* Where the compiler must have its memory accesses in order. */
 void bc_volatile_point(void) { __asm__ __volatile__("" ::: "memory"); }
