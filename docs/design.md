@@ -656,6 +656,8 @@ No lock is poisoned here, so `if let Ok(g) = m.lock() { g } else { .. }` and the
 read as `m.lock().unwrap()`, for `read` and `write` too (`never_poisoned`).
 Each operand of `&&` and `||` ends its own temporaries before the next runs, as Rust does; a `let` in a
 chain does not.
+A `match` whose arms take nothing with drop work of such a scrutinee matches it where it lies and ends it after: an arm
+that takes a value without drop work by value, as `Err(e) => e` of a `String`, copies it out first (`World.ends_after`).
 `let x = { let n = …; &mut Thing::new(n) }` keeps the temporary as long as `x`: the block's `let`s, where they
 bind nothing with drop work, are written before the outer one. With one that does, it is a gap.
 
