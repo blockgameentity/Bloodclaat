@@ -95,6 +95,11 @@ priv fn World.selected(w: World, mut b: bloodclaat.thir.Body, e: u64, poll: u64)
                 sources.push(args[0])
                 kinds = "$kinds t"
             }
+            _ if b.exprs[made].ty.peel().name == "std::JoinHandle" => {
+                if needs_value(patterns[i], 0) != .Some(false) { return false }
+                sources.push(made)
+                kinds = "$kinds j"
+            }
             _ => {
                 // A oneshot receiver, or a `&mut` of one.
                 if b.exprs[made].ty.peel().name != "std::Receiver" { return false }
@@ -159,6 +164,28 @@ priv fn World.selected(w: World, mut b: bloodclaat.thir.Body, e: u64, poll: u64)
     true
 }
 
+/// What `join` answers for the thread of handle `held`, which has ended: `ty` is the `Result`.
+priv fn World.joined_result(w: World, mut c: Cx, ty: bloodclaat.thir.Ty, held: str) -> str {
+    let release = w.cell_op(mut c, optional(ty.args[0]), "release")
+    "match $release(${c.rt(w, "Handle")} { at: $held.at }) {\n.Some(.Some(value)) => .Ok(value),\n_ => ${c.rt(w, "panic")}(\"a thread joined twice\"),\n}"
+}
+
+/// `tokio::time::timeout` of a `JoinHandle`: the time, then the handle. A thread not done in time
+/// goes on, as a task whose handle is dropped does.
+pub fn World.call_timeout_join(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, args: Vec<u64>) -> Out {
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if !ty.is_std("Result") || !ty.args[0].is_std("Result") { return c.problem("a `timeout` of a handle that answers no `Result`") }
+    let time = w.value(b, mut c, args[0], true)
+    let handle = w.value(b, mut c, args[1], true)
+    let (held, arm, slot) = (c.fresh("joined"), c.fresh("arm"), c.fresh("slot"))
+    let pre = "${time.pre}${handle.pre}let $held = ${handle.s}\n"
+    let ready = c.rt(w, "select_ready")
+    let after = c.rt(w, "select_after")
+    let answer = w.joined_result(mut c, ty.args[0], held)
+    let text = "{\nlet ($arm, $slot) = $ready([.Thread($held.t), $after(${time.s})], 0u64, true)\nlet answer: ${w.ty(mut c, ty)} = if $arm == 0 { .Ok($answer) } else { .Err(()) }\nanswer\n}"
+    Out { pre, s: text, p: ATOM }
+}
+
 /// The wait itself: `spec` says whether the arms are asked in order, then what each is.
 pub fn World.call_select(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, spec: str, args: Vec<u64>) -> Out {
     let letters: Vec<str> = []
@@ -167,12 +194,19 @@ pub fn World.call_select(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, s
     let mask = w.value(b, mut c, args[0], true)
     let pre = mask.pre.clone()
     let sources: Vec<str> = []
+    // The handle of each arm that joins a thread, by the argument it is.
+    let handles: Map<u64, str> = Map.new()
     for i in 1..args.len() {
         let kind = letters[i].clone()
         let source = w.value(b, mut c, args[i], kind == "t")
         pre.push(source.pre)
         if kind == "t" {
             sources.push("${c.rt(w, "select_after")}(${source.s})")
+        } else if kind == "j" {
+            let held = c.fresh("joined")
+            pre.push("let $held = ${source.s}\n")
+            handles.insert(i, held.clone())
+            sources.push(".Thread($held.t)")
         } else {
             sources.push(".Receive(${source.s}.n, ${kind is "R" | "O"})")
         }
@@ -184,7 +218,9 @@ pub fn World.call_select(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, s
         let kind = letters[i].clone()
         // What the arm's future answers, out of the slot the message came in.
         let value: view bloodclaat.thir.Ty = ty.args[i].args[0]
-        let answer = if kind == "t" { "()" } else {
+        let answer = if kind == "t" { "()" } else if kind == "j" {
+            w.joined_result(mut c, value, handles.lookup(i) ?? "")
+        } else {
             let taken = c.fresh("taken")
             let got = w.message(mut c, value.args[0], taken)
             let (some, none) = if kind is "r" | "R" { (".Some($got)", ".None") } else { (".Ok($got)", ".Err(${c.rt(w, "RecvError")} {})") }

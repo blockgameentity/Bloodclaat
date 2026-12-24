@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 #[tokio::main]
 async fn main() {
@@ -73,4 +73,25 @@ async fn main() {
         _ = sleep(Duration::from_millis(5)) => println!("quiet"),
     }
     drop(kept);
+
+    // Waiting on a task's handle: under `timeout`, and as an arm.
+    let mut slow = tokio::spawn(async move {
+        sleep(Duration::from_millis(100)).await;
+        5u32
+    });
+    let early = timeout(Duration::from_millis(5), &mut slow).await;
+    println!("early {}", early.is_err());
+    let mut ticks = 0;
+    loop {
+        tokio::select! {
+            r = &mut slow => {
+                println!("slow {}", r.unwrap());
+                break;
+            }
+            _ = sleep(Duration::from_millis(30)) => ticks += 1,
+        }
+    }
+    println!("{}", ticks > 0);
+    let quick = tokio::spawn(async move { String::from("quick") });
+    println!("{}", timeout(Duration::from_secs(30), quick).await.unwrap().unwrap());
 }

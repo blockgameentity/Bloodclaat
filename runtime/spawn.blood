@@ -30,11 +30,17 @@ impl Debug for Panicked {
 
 struct Spawn { name: Option<str>, done: bool }
 
+/// Whoever waits for thread `t` to end or for something else first.
+struct Watching { t: u64, id: u64, flag: std.sync.Shared<std.sync.WaitFlag> }
+
 /// What is known of every thread spawned so far, by number.
 pub shareable service Threads {
     fn open(move name: Option<str>) -> u64
     fn finish(t: u64)
     fn finished(t: u64) -> bool
+    /// Sets `flag` when thread `t` ends. What is watched is looked at after this.
+    fn watch(t: u64, move flag: std.sync.Shared<std.sync.WaitFlag>) -> u64
+    fn unwatch(id: u64)
     fn name_of(t: u64) -> Option<str>
     fn give_token(n: u64)
     fn take_token(n: u64) -> bool
@@ -52,7 +58,34 @@ pub layer Threads.Store: Threads {
             all.len() - 1
         }
     }
-    fn finish(t: u64) { spawns.with_mutex { mut all => all[t].done = true } }
+    let watching: std.sync.Shared<std.sync.Mutex<Vec<Watching>>> = std.sync.Shared.new_mutex<Vec<Watching>>([]);
+    defer end_watchers(move watching)
+    let watched: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64);
+
+    fn finish(t: u64) {
+        spawns.with_mutex { mut all => all[t].done = true }
+        watching.with_mutex { mut all =>
+            for i in 0..all.len() {
+                if all[i].t == t { all[i].flag.with { f => f.notify_all() } }
+            }
+        }
+    }
+    fn watch(t: u64, move flag: std.sync.Shared<std.sync.WaitFlag>) -> u64 {
+        let id = watched.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        watching.with_mutex { mut all => all.push(Watching { t, id, flag }) }
+        id
+    }
+    fn unwatch(id: u64) {
+        let gone: Option<Watching> = watching.with_mutex { mut all =>
+            let at = all.len()
+            for i in 0..all.len() { if all[i].id == id { at = i } }
+            if at == all.len() { .None } else { (try all.swap_remove(at)).ok() }
+        }
+        match move gone {
+            .Some(w) => end_watcher(move w),
+            .None => {}
+        }
+    }
     fn finished(t: u64) -> bool { spawns.with_mutex { mut all => all[t].done } }
     fn name_of(t: u64) -> Option<str> { spawns.with_mutex { mut all => if t < all.len() { all[t].name.clone() } else { .None } } }
     fn give_token(n: u64) { tokens.with_mutex { mut held => if !held.contains(n) { held.push(n) } } }
@@ -62,6 +95,17 @@ pub layer Threads.Store: Threads {
             held.retain { other => other != n }
             held.len() < before
         }
+    }
+}
+
+fn end_watcher(move w: Watching) {
+    let Watching { t, id, flag } = move w
+    std.sync.Shared.release_with(move flag) { move f => std.sync.WaitFlag.close(move f) }
+}
+
+fn end_watchers(move watching: std.sync.Shared<std.sync.Mutex<Vec<Watching>>>) {
+    std.sync.Shared.release_mutex_with(move watching) { move all =>
+        for w in move all { end_watcher(move w) }
     }
 }
 

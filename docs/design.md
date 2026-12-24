@@ -814,10 +814,10 @@ written there, or of a call of an `async fn` with what the task may own, starts 
 a panic in a task ends the program, so there is no `JoinError`; a program's threads are limited by Blood's pool, where `tokio` holds any
 number of tasks; what still runs when `main` returns is ended with the process, not dropped; a `thread_local` is one for each task.
 
-`tokio::select!` of receives (`mpsc`, `oneshot`) and `sleep`s stays in its task: nothing is polled on the side and no future is made. The
+`tokio::select!` of receives (`mpsc`, `oneshot`), `JoinHandle`s and `sleep`s stays in its task: nothing is polled on the side and no future is made. The
 runtime looks at each source without waiting and sleeps until a send, a channel's end or a deadline wakes it (`emit/select.blood`,
 `rt.select_ready`), so only the arm that wins takes a message. Guards are read once, a pattern such as `Some(v)` that the channel's end
-does not match disables its arm, and the arms are asked in source order under `biased`, else from one that changes. Any other future in an
+does not match disables its arm, a task's end wakes whoever waits on its handle, and the arms are asked in source order under `biased`, else from one that changes. Any other future in an
 arm, and a pattern that asks more of the message than to be one, is reported.
 
 ## Channels
@@ -827,7 +827,7 @@ slot of the slab of its type, and a Blood `Channel` carries the slot's number, s
 has no end left, which gives Rust's errors; a dropped receiver ends the messages still queued. A rendezvous (`sync_channel(0)`) holds one
 message and its sender waits for it to be taken. `recv_timeout` is woken by its source: it leaves a flag on the
 channel before it looks, and a send, or the last sender's end, sets it. `tokio::time::timeout` around a `recv` or a oneshot receiver is
-that wait; around anything else it is reported. A receiver iterates
+that wait, as it is around a `JoinHandle`; around anything else it is reported. A receiver iterates
 by receiving until that answers nothing; leaving early a loop that took one by value is a gap. `try_send` answers Rust's `TrySendError`;
 on a channel of no capacity it succeeds only while a receiver is blocked waiting.
 
