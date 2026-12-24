@@ -192,7 +192,13 @@ int32_t bc_ready(int32_t first, int32_t second) {
 /* Waits until `fd` can be read, or written when `write` is not 0, for `most_ms` at most. 0 when
  * ready, 1 when the time passed, or the negated errno; a closed or failed socket counts as ready, and
  * the call that follows answers why. */
+static _Thread_local uint64_t bc_polled;
+
+/* How often this thread has slept in a wait for a socket: what an idle wait costs. */
+uint64_t bc_polls(void) { return bc_polled; }
+
 int32_t bc_wait_fd(int32_t fd, int32_t write, int32_t most_ms) {
+    bc_polled++;
     struct pollfd one = {fd, write ? POLLOUT : POLLIN, 0};
     int got;
     do got = poll(&one, 1, most_ms);
