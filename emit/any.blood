@@ -1,0 +1,125 @@
+/// `dyn Any`: one enum, which the root module declares, with a variant for each type the program
+/// turns into it or asks it about. A variant goes by the type's identity, as `TypeId` does, so two
+/// Rust types Blood writes as one, such as `usize` and `u64`, stay two.
+namespace bloodclaat.emit
+
+/// Whether `t` is `dyn Any`. With `Send` or `Sync` it is the payload of a panic, which holds nothing.
+pub fn is_any(t: bloodclaat.thir.Ty) -> bool {
+    t.kind == .Dyn && !is_payload(t) && (t.name is "std::any::Any" | "core::any::Any" || t.name.contains("Trait(std::any::Any)") || t.name.contains("Trait(core::any::Any)"))
+}
+
+/// The enum, as the module of `c` writes it.
+pub fn World.any_type(w: World, mut c: Cx) -> str {
+    c.uses.insert("dyn-any")
+    w.spell(mut c, w.krate.name, "DynAny")
+}
+
+/// The variant that holds a `t`, which the enum gets for being asked. None where no value of `t`
+/// can be kept in it.
+priv fn World.any_variant(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> Option<str> {
+    // A value kept by copy has to be one nothing changes and nothing has to drop.
+    if w.shares(t, mut Set.new()) || w.droppy(t, mut Set.new()) { return .None }
+    let text = ""
+    if !identity(t, mut text) { return .None }
+    let at = Cx.new(w.krate.name, "DynAny")
+    let spelled = w.ty(mut at, t)
+    if at.problems.len() > 0 { return .None }
+    for u in at.uses.items_view() { c.uses.insert(u.clone()) }
+    let variant = "Of_"
+    for n in 0..spelled.len() {
+        let byte = spelled.byte(n)
+        variant.push(if byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9' { std.text.from_scalar(byte.to_u32()) } else { "_" })
+    }
+    variant.push("_${fnv(text)}")
+    c.uses.insert("dyn-any+ $variant|$spelled")
+    .Some(variant)
+}
+
+/// The value at `e`, a pointer to a sized value or a `dyn` itself, seen as `dyn Any`.
+pub fn World.any_unsize(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: bool) -> Out {
+    let from: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if is_any(from.peel()) { return w.expr(b, mut c, e, typed) }
+    if from.peel().kind == .Dyn { return c.problem("another `dyn` seen as `dyn Any`") }
+    // The enum holds the value, so what changes through it has to be its only copy.
+    if from.kind == .RefMut { return c.problem("a `&mut` of a value as `&mut dyn Any`") }
+    // What the pointer leads to: a `Box` is the value itself here, with a count of how many.
+    let of = if from.kind == .Ref && from.args.len() == 1 {
+        from.args[0].clone()
+    } else {
+        let t = from.to_owned()
+        if t.shared { t.shared = false } else if t.boxed > 0 { t.boxed -= 1 }
+        t
+    }
+    let variant = w.any_variant(mut c, of) ?? return c.problem("${of.name} as dyn Any")
+    let spelled = w.any_type(mut c)
+    let held = w.value(b, mut c, e, typed)
+    Out { pre: held.pre.clone(), s: "$spelled.$variant(${held.s})", p: ATOM }
+}
+
+/// `is`, `type_id` and the downcasts of `core::any`, asked of a `dyn Any` or of a sized value.
+pub fn World.call_any(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Option<Out> {
+    if !(name is "is" | "type_id" | "downcast_ref" | "downcast_mut" | "downcast") || args.len() != 1 { return .None }
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    if name == "type_id" && on.kind != .Dyn { return .Some(w.type_id(mut c, on.to_owned())) }
+    if is_payload(on) { return .Some(c.problem("$name of the payload of a panic or of a `dyn Any + Send`")) }
+    if !is_any(on) { return .Some(c.problem("$name of this `dyn`")) }
+    if name == "downcast_mut" { return .Some(c.problem("downcast_mut")) }
+    if name == "type_id" {
+        let _ = w.any_type(mut c)
+        c.uses.insert("dyn-any-id")
+        let held = w.expr(b, mut c, args[0], false)
+        return .Some(Out { pre: held.pre.clone(), s: "${held.under(ATOM)}.type_id()", p: ATOM })
+    }
+    // `Box::downcast` names its allocator first.
+    if targs.len() == 0 { return .Some(c.problem("$name without its type")) }
+    let t: view bloodclaat.thir.Ty = targs[targs.len() - 1]
+    let variant = w.any_variant(mut c, t.to_owned()) ?? return .Some(c.problem("$name::<${t.name}>"))
+    let held = w.value(b, mut c, args[0], false)
+    let answer = match name {
+        "is" => ".$variant(_) => true,\n_ => false,\n",
+        "downcast_ref" => ".$variant(v) => .Some(${if w.copies(t) { "v" } else { "v.clone()" }}),\n_ => .None,\n",
+        // A `Box` hands itself back when it holds something else.
+        _ => ".$variant(v) => .Ok(v),\nother => .Err(other),\n",
+    }
+    let moved = if name == "downcast" { "move " } else { "" }
+    let subject = "match $moved${held.under(ATOM)} {\n$answer}"
+    if name == "is" { return .Some(Out { pre: held.pre.clone(), s: subject, p: ATOM }) }
+    // Blood reads `.Some` and `.Ok` only where the type is written.
+    let of = w.ty(mut c, without_refs(t))
+    let ty = if name == "downcast" { "Result<$of, ${w.any_type(mut c)}>" } else { "Option<$of>" }
+    let found = c.fresh("found")
+    .Some(Out { pre: "${held.pre}let $found: $ty = $subject\n", s: found, p: ATOM })
+}
+
+/// The enum, for the root module.
+pub fn World.any_decls(w: World, out: Output) -> str {
+    if !out.uses.contains("dyn-any") { return "" }
+    let marked = "dyn-any+ "
+    let made: Vec<str> = []
+    for u in out.uses.items_view() { if u.starts_with(marked) { made.push(u[marked.len()..].clone()) } }
+    std.slice.sort_by(mut made) { a, b => a.cmp(b) }
+    let variants = ""
+    let ids = ""
+    let last = ""
+    for u in made {
+        let cut = u.find("|") ?? continue
+        let variant: str = u[..cut].clone()
+        // Crates write one type in one way.
+        if variant == last { continue }
+        last = variant.clone()
+        variants.push("$variant(${u[cut + 1..]}),\n")
+        // The number at the end of the name is the type's identity.
+        let tail = variant.rfind("_") ?? continue
+        ids.push(".$variant(_) => ${variant[tail + 1..]}u64,\n")
+    }
+    // Blood has no empty enum; nothing makes this variant.
+    if variants.len() == 0 {
+        variants = "Uninhabited\n"
+        ids = ".Uninhabited => 0u64,\n"
+    }
+    let text = "\n/// Every `dyn Any`.\npub enum DynAny {\n$variants}\n"
+    if out.uses.contains("dyn-any-id") { text.push("\nfn DynAny.type_id(this: DynAny) -> u64 {\nmatch this {\n$ids}\n}\n") }
+    let rt = "${w.krate.name}.rt"
+    text.push("\nimpl $rt.Debug for DynAny {\nfn fmt_debug(this: DynAny, mut f: $rt.Formatter) -> Result<(), $rt.FmtError> {\nf.pad(\"Any { .. }\")\n}\n}\n")
+    text
+}
