@@ -26,6 +26,7 @@ pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, fro
     let boxed = std.tasks.par_map_dynamic(numbers.clone(), 8) { i => p.world(o).boxed_raw(o.dump.order[i], mine) }
     let made: Vec<str> = []
     for one in boxed { for name in one { if !made.contains(name) { made.push(name.clone()) } } }
+    if made.len() > 0 { p.world(o).nest_closure(mut made) }
     for name in made {
         if p.tentative.contains(name) || p.rejected.contains(name) { continue }
         // Crates before this one have been looked at without it, which is right only where
@@ -77,6 +78,7 @@ pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, fro
         }
         if borrowed.contains(n) && !p.given.contains(name) && !p.world(o).laid_out(name) { p.loaned.insert(name.clone()) }
     }
+    p.part_nests(o)
 }
 
 /// Changes the signatures to match what was chosen, once every crate has been looked at.
@@ -212,7 +214,10 @@ priv fn reads_nothing(path: str) -> bool {
 }
 
 /// Why the struct at `name` cannot be kept at its C address, or nothing.
-pub fn World.unfit(w: World, name: str) -> Option<str> {
+pub fn World.unfit(w: World, name: str) -> Option<str> { if w.unfit_own(name) is .Some(why) { .Some(why) } else { w.unfit_held(name) } }
+
+/// What of that the struct itself shows, leaving aside what holds it.
+priv fn World.unfit_own(w: World, name: str) -> Option<str> {
     let i = w.type_def(name)
     if i == bloodclaat.thir.NONE { return .Some("it is not of this program") }
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
@@ -222,14 +227,10 @@ pub fn World.unfit(w: World, name: str) -> Option<str> {
         if block.self_ty.kind == .Adt && block.self_ty.name == d.path && !(block.of_trait is "std::Send" | "std::Sync" | "std::Drop") { return .Some("it implements ${block.of_trait}") }
     }
     for f in d.variants[0].fields {
-        if !holds_in_c(w, f.ty) && w.slab_ty(f.ty) is .None {
+        if !holds_in_c(w, f.ty) && w.slab_ty(f.ty) is .None && !(w.nested(f.ty) && w.unfit_own(f.ty.name) is .None) {
             return .Some("its field `${f.name}` is not a number, a pointer or an atomic")
         }
     }
-    for t in w.krate.types {
-        for v in t.variants { for f in v.fields { if by_value(f.ty, d.path) { return .Some("${t.path} holds it by value") } } }
-    }
-    for c in w.krate.consts { if by_value(c.ty, d.path) { return .Some("${c.name} holds it by value") } }
     .None
 }
 
@@ -464,11 +465,18 @@ pub fn World.resident_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: s
         let v = w.value(b, mut c, value, true)
         let held = c.fresh("part")
         let slot = w.slab_ty(ty)
+        let nest = w.nested(ty) && w.owns_memory(ty.name)
         if slot is .Some(slot) {
             let put = w.cell_op(mut c, ty, "put")
             pre.push("${v.pre}let $held = $put(${v.s})\n")
         } else { pre.push("${v.pre}let $held: ${w.ty(mut c, ty)} = ${v.s}\n") }
         let offset = w.field_offset(of, f.field) ?? return c.problem("a boxed ${of.name}, whose layout Rust does not fix")
+        if nest {
+            // Its bytes move in, and the memory it was made in is given back.
+            let .Some((size, _)) = w.layout(ty) else { return c.problem("a boxed ${of.name}, whose layout Rust does not fix") }
+            writes.push("${c.rt(w, "copy_bytes")}($held.at, ${moved_by(made, offset)}, $size)\n${w.krate.name}.rt.Mem.free($held.at.addr)\n")
+            continue
+        }
         let (kind, what) = if slot is .Some(_) { ("u64", "$held.at") } else { (w.ty(mut c, ty), held.clone()) }
         writes.push("${c.rt(w, "write")}<$kind>(${moved_by(made, offset)}, $what)\n")
     }
@@ -545,8 +553,15 @@ priv fn World.lower_slabs(w: World, mut b: bloodclaat.thir.Body) {
         if !w.kept_at_address(b.exprs[pointer].ty) { continue }
         let owner: bloodclaat.thir.Ty = b.exprs[pointer].ty.args[0].clone()
         let i = w.type_def(owner.name)
-        if i == bloodclaat.thir.NONE || !w.owns_memory(owner.name) { continue }
-        let .Some(slot) = w.slab_ty(w.krate.types[i].variants[0].fields[index].ty) else { continue }
+        if i == bloodclaat.thir.NONE || !w.owns_memory(owner.name) || index >= w.krate.types[i].variants[0].fields.len() { continue }
+        let field: bloodclaat.thir.Ty = w.krate.types[i].variants[0].fields[index].ty.clone()
+        if w.nested(field) && w.owns_memory(field.name) {
+            // A nested struct is its address, so many bytes on.
+            let there = slab_node(mut b, e, .Call { path: "slab::at::+$index", targs: [owner], fun: bloodclaat.thir.NONE, args: [pointer] }, bloodclaat.thir.Ty { kind: .Ptr, name: "mut", args: [field] })
+            b.exprs[e].kind = .Deref { of: there }
+            continue
+        }
+        let .Some(slot) = w.slab_ty(field) else { continue }
         let at = b.exprs[e].clone()
         at.kind = .Call { path: "slab::at::$index", targs: [owner], fun: bloodclaat.thir.NONE, args: [pointer] }
         // Behind a reference, so that the number read out owns nothing and frees nothing.

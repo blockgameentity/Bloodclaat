@@ -465,7 +465,8 @@ test "an erased parameter leaves the list" {
 /// The slot a field of a resident struct is kept in, where C cannot hold it: the slot's number
 /// lies in the field's place, so the field has to have room for one.
 pub fn World.slab_ty(w: World, t: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
-    if holds_in_c(w, t) || w.holds_interior(t, mut Set.new()) { return .None }
+    // An array and a struct of C's layout are read by C where they lie.
+    if holds_in_c(w, t) || t.kind == .Array || w.nested(t) || w.holds_interior(t, mut Set.new()) { return .None }
     let .Some((size, _)) = w.layout(t) else { return .None }
     if size < 8 { return .None }
     .Some(bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [t.clone()], told: "slab " })
@@ -477,10 +478,12 @@ pub fn holds_in_c(w: World, t: bloodclaat.thir.Ty) -> bool {
 
 /// `slab::at::N`: the handle of the slot whose number lies in field `N`.
 pub fn World.slab_at(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, of: bloodclaat.thir.Ty, arg: u64) -> Out {
-    let index = std.text.parse_u64(path["slab::at::".len()..]) ?? 0
+    let nest = path.starts_with("slab::at::+")
+    let index = std.text.parse_u64(path[(if nest { "slab::at::+" } else { "slab::at::" }).len()..]) ?? 0
     let p = w.expr(b, mut c, arg, false)
     let .Some(offset) = w.field_offset(of, index) else { return c.problem("a field of a ${of.name}, whose layout Rust does not fix") }
     c.need("std.Unsafe")
+    if nest { return Out { pre: p.pre.clone(), s: moved_by(p.under(ATOM), offset), p: ATOM } }
     let read = "${c.rt(w, "read")}<u64>(${moved_by(p.under(ATOM), offset)})"
     Out { pre: p.pre.clone(), s: "${c.rt(w, "Handle")} { at: $read }", p: ATOM }
 }
@@ -492,6 +495,22 @@ pub fn World.release_slabs(w: World, mut c: Cx, name: str, addr: str) -> str {
     let out = ""
     let fields = w.krate.types[i].variants[0].fields.clone()
     for n in 0..fields.len() {
+        if w.nested(fields[n].ty) && w.owns_memory(fields[n].ty.name) {
+            // A nested struct ends where it lies: its `Drop::drop`, then what it has in slots.
+            let inner: str = fields[n].ty.name.clone()
+            let whole = bloodclaat.thir.Ty { kind: .Adt, name: name.clone() }
+            let .Some(offset) = w.field_offset(whole, n) else { continue }
+            let j = w.type_def(inner)
+            let there = c.fresh("nested")
+            out.push("let $there = ${moved_by(addr, offset)}\n")
+            if w.droppers.contains(inner) && j != bloodclaat.thir.NONE {
+                let d: view bloodclaat.krate.TypeDef = w.krate.types[j]
+                c.called(d.module, "${d.name}.drop")
+                out.push("${w.spell(mut c, d.module, "${d.name}.drop")}($there)\n")
+            }
+            out.push(w.release_slabs(mut c, inner, there))
+            continue
+        }
         let .Some(slot) = w.slab_ty(fields[n].ty) else { continue }
         let of = bloodclaat.thir.Ty { kind: .Adt, name: name.clone() }
         let .Some(offset) = w.field_offset(of, n) else { continue }
@@ -501,4 +520,73 @@ pub fn World.release_slabs(w: World, mut c: Cx, name: str, addr: str) -> str {
         out.push(w.dispose(mut c, slot, held))
     }
     out
+}
+
+/// Whether a field of `t` is a struct of C's layout that lies in the one holding it: its bytes are
+/// where C has them, and its address is theirs.
+pub fn World.nested(w: World, t: bloodclaat.thir.Ty) -> bool {
+    if t.kind != .Adt { return false }
+    let i = w.type_def(t.name)
+    i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && w.laid_out(t.name)
+}
+
+/// Adds to `made` the structs that are kept at their address because one of them is: those that
+/// nest one by value, and those one nests.
+pub fn World.nest_closure(w: World, mut made: Vec<str>) {
+    let n = 0
+    while n < made.len() {
+        let name: str = made[n].clone()
+        n += 1
+        for t in w.krate.types {
+            if t.is_enum || !w.laid_out(t.path) { continue }
+            for f in t.variants[0].fields { if f.ty.kind == .Adt && f.ty.name == name && !made.contains(t.path) { made.push(t.path.clone()) } }
+        }
+        let i = w.type_def(name)
+        if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || !w.laid_out(name) { continue }
+        for f in w.krate.types[i].variants[0].fields { if w.nested(f.ty) && !made.contains(f.ty.name) { made.push(f.ty.name.clone()) } }
+    }
+}
+
+/// Why the struct at `name` cannot be kept at its address for what holds it by value: each holder
+/// has to be one that nests it and can be kept so itself.
+pub fn World.unfit_held(w: World, name: str) -> Option<str> {
+    for t in w.krate.types {
+        for v in t.variants {
+            for f in v.fields {
+                if !by_value(f.ty, name) { continue }
+                if t.is_enum || !(f.ty.kind == .Adt && f.ty.name == name) || !w.laid_out(t.path) { return .Some("${t.path} holds it by value") }
+                if w.unfit(t.path) is .Some(why) { return .Some("${t.path} holds it by value, of which $why") }
+            }
+        }
+    }
+    for c in w.krate.consts { if by_value(c.ty, name) { return .Some("${c.name} holds it by value") } }
+    .None
+}
+
+/// A struct and those it nests or lies in are kept at their address together or not at all: takes
+/// from those chosen each one whose nest has been taken apart.
+pub fn Program.part_nests(mut p: Program, o: Open) {
+    loop {
+        let gone: Vec<(str, str)> = []
+        for name in p.tentative.items_view() {
+            let w = p.world(o)
+            let nest: Vec<str> = [name.clone()]
+            w.nest_closure(mut nest)
+            for other in nest { if p.rejected.lookup(other) is .Some(why) { gone.push((name.clone(), "${other}, which it nests or lies in, stays a record as $why")); break } }
+        }
+        if gone.len() == 0 { return }
+        for (name, why) in gone {
+            let _ = p.tentative.remove(name)
+            p.rejected.insert(name.clone(), why.clone())
+        }
+    }
+}
+
+/// The address of the owned struct `of`: see `lower_owned`. One that lies behind a pointer, as a
+/// nested one does, is that place; any other is the value's own.
+pub fn World.owned_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, mut pre: str) -> str {
+    if w.address_at(b, mut c, of, mut pre) is .Some(there) { return there }
+    let p = w.expr(b, mut c, of, false)
+    pre.push(p.pre.clone())
+    "${p.under(ATOM)}.at"
 }
