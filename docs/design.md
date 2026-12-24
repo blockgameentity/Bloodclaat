@@ -795,7 +795,8 @@ A future does nothing until it is awaited, and runs once, so one awaited where i
 written is that block, and `futures::executor::block_on` runs what it is given (`emit/asynchronous.blood`). Nothing is started early: a
 future kept to be awaited later, and an async closure, are reported.
 
-`tokio` is a mapped crate. `#[tokio::main]` makes no runtime: the block it would run runs in `main`. `tokio::spawn` of an async block
+`tokio` is a mapped crate. `#[tokio::main]` makes no runtime: the block it would run runs in `main`, and `tools/crate-tests` runs a
+`#[tokio::test]` as the `tokio::main` that makes the same runtime. `tokio::spawn` of an async block
 written there starts a thread (below), `.await` on its handle joins it, and `tokio::time::sleep` sleeps the thread. `tokio::sync`'s
 `mpsc`, `oneshot` and `Mutex` are `std`'s channels and `Mutex`, whose calls wait by blocking the thread. Known differences:
 a panic in a task ends the program, so there is no `JoinError`; a program's threads are limited by Blood's pool, where `tokio` holds any
