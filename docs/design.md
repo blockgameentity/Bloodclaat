@@ -770,7 +770,11 @@ runs.
 out. A scoped thread that changes a local it borrows, a scope passed on to another function and a `return` out of the scope are gaps.
 
 - A thread is a task of `PoolTasks`, which runs as many at once as there are cores. One that waits here (`join`, `sleep`) hands its turn
-  on, so any number may wait, up to the pool's 446 or so tasks in flight. One that spins without sleeping, or blocks inside C, keeps its
+  on, so many may wait.
+- Known difference: the pool has at most max(256, 16 per processor) OS threads, a waiting task keeps one, and what is queued behind
+  them never runs. Rust has no such limit. Once 200 threads are in flight a watchdog (`memory.c`) ends a program in which one has
+  waited five seconds for a turn while nothing began, ended or ran, and says so; `Builder::spawn` answers Rust's `Err` when the
+  pool is full. One that spins without sleeping, or blocks inside C, keeps its
   turn: with every core held by such a thread, the others do not run. Blood offers no thread of its own to give it.
 - A pool thread is reused, so a new Rust thread gets its own id and its thread-locals start over, and the old ones come back when it ends
   (a task may be run inside another on one OS thread).

@@ -8,12 +8,14 @@
 #include <locale.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Rust's global allocator: `align` is a power of two, `size` not zero. */
 uint64_t bc_alloc(uint64_t size, uint64_t align) {
@@ -205,7 +207,56 @@ static void end_index(void) {
 struct outer { uint64_t index; struct outer *up; };
 static _Thread_local struct outer *outers;
 
+/* Blood's pool has at most max(256, 16 per processor) OS threads. A task that waits keeps its
+ * one, so what is queued behind that many waiting tasks never runs, and they may wait for it for
+ * ever. Rust has no such limit: a program that meets it is ended and told why. */
+static uint64_t threads_made, threads_begun, threads_ended;
+
+/* Past this many in flight the pool may be full: it is never smaller. */
+#define MANY_THREADS 200
+
+/* Ends the program once a thread has waited for a turn through five seconds in which none began
+ * or ended and nothing ran. */
+static void *watch_threads(void *unused) {
+    (void)unused;
+    uint64_t began = 0, ended = 0, used = 0;
+    for (unsigned still = 0; still < 5;) {
+        sleep(1);
+        uint64_t m = __atomic_load_n(&threads_made, __ATOMIC_SEQ_CST);
+        uint64_t b = __atomic_load_n(&threads_begun, __ATOMIC_SEQ_CST);
+        uint64_t e = __atomic_load_n(&threads_ended, __ATOMIC_SEQ_CST);
+        struct timespec spent;
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &spent);
+        uint64_t ms = (uint64_t)spent.tv_sec * 1000 + (uint64_t)spent.tv_nsec / 1000000;
+        still = m > b && b - e >= MANY_THREADS && b == began && e == ended && ms - used < 50 ? still + 1 : 0;
+        began = b, ended = e, used = ms;
+    }
+    fprintf(stderr, "more than %llu threads waiting at once: Blood's pool cannot run them\n", (unsigned long long)(began - ended));
+    _exit(101);
+}
+
+static void start_watch(void) {
+    pthread_t watch;
+    if (!pthread_create(&watch, NULL, watch_threads, NULL)) pthread_detach(watch);
+}
+
+void bc_thread_made(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    uint64_t m = __atomic_add_fetch(&threads_made, 1, __ATOMIC_SEQ_CST);
+    if (m - __atomic_load_n(&threads_ended, __ATOMIC_SEQ_CST) >= MANY_THREADS) pthread_once(&once, start_watch);
+}
+
+/* Whether the pool has a thread for one more: `Builder::spawn` answers an error otherwise. */
+bool bc_thread_room(void) {
+    cpu_set_t set;
+    uint64_t n = sched_getaffinity(0, sizeof set, &set) ? 1 : (uint64_t)CPU_COUNT(&set);
+    uint64_t most = 16 * (n < 4096 ? n : 4096);
+    uint64_t live = __atomic_load_n(&threads_made, __ATOMIC_SEQ_CST) - __atomic_load_n(&threads_ended, __ATOMIC_SEQ_CST);
+    return live < (most > 256 ? most : 256) - 2;
+}
+
 uint64_t bc_enter_thread(uint64_t id) {
+    __atomic_add_fetch(&threads_begun, 1, __ATOMIC_SEQ_CST);
     struct outer *o = malloc(sizeof *o);
     if (!o) abort();
     *o = (struct outer){ own_index, outers };
@@ -216,6 +267,7 @@ uint64_t bc_enter_thread(uint64_t id) {
 }
 
 void bc_leave_thread(uint64_t before) {
+    __atomic_add_fetch(&threads_ended, 1, __ATOMIC_SEQ_CST);
     end_index();
     struct outer *o = outers;
     own_index = o->index, outers = o->up;
