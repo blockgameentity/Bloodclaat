@@ -27,6 +27,14 @@ struct Holder {
     kind: Kind<Arc<dyn Sink>>,
 }
 
+/// `as_ref` of the `Arc`, which reads what it holds.
+fn lent(holder: &Holder) -> u32 {
+    match &holder.kind {
+        Kind::Fixed(n) => *n,
+        Kind::Held(sink) => sink.as_ref().name(),
+    }
+}
+
 fn name(holder: &Holder) -> u32 {
     match &holder.kind {
         Kind::Fixed(n) => *n,
@@ -40,7 +48,7 @@ pub fn run() -> String {
     let watch = Watch(Arc::downgrade(&sink));
     let held = Holder { kind: Kind::Held(sink) };
     let other = held.clone();
-    let both = format!("{} {} {}", name(&fixed.clone()), name(&other), watch.0.strong_count());
+    let both = format!("{} {} {} {}", name(&fixed.clone()), name(&other), lent(&held), watch.0.strong_count());
     drop(held);
     let one = watch.0.strong_count();
     drop(other);
