@@ -1,7 +1,9 @@
 /// What `axum::serve` does: one task polls the listener and every connection, and reads each
 /// request with its body before a worker runs its handler, so a client that is slow to send or to
 /// read costs memory and no thread. Nothing times out, as under `axum::serve`. Responses are written
-/// as `hyper` 1.13 writes them there, with the `connection` headers it adds, and the date.
+/// as `hyper` 1.13 writes them there, with the `connection` headers it adds, and the date. A streamed
+/// body goes a piece at a time: its worker waits until the piece is on the wire, so a slow client
+/// holds it back, and hears that a client has gone, so that it stops.
 namespace bloodclaat.rt
 
 /// The canonical reason of a status code, as `http` gives it.
@@ -69,10 +71,10 @@ fn wire_has(names: Vec<str>, name: str) -> bool {
 }
 
 /// The response of a handler: `names` are in lower case and checked, as `http` checks them.
-pub fn wire_response(asked: WireAsked, status: u16, names: Vec<str>, values: Vec<Vec<u8>>, body: [u8], date: str) -> WireReply {
+pub fn wire_response(asked: WireAsked, status: u16, names: Vec<str>, values: Vec<Vec<u8>>, body: [u8], streamed: bool, date: str) -> WireReply {
     if status < 200 {
         // A handler cannot answer 1xx: hyper answers 500 and closes.
-        return wire_response(WireAsked { minor: asked.minor, head: asked.head, keep_alive: false }, 500u16, [], [], [], date)
+        return wire_response(WireAsked { minor: asked.minor, head: asked.head, keep_alive: false }, 500u16, [], [], [], false, date)
     }
     let out: Vec<u8> = []
     let keep = asked.keep_alive
@@ -85,6 +87,9 @@ pub fn wire_response(asked: WireAsked, status: u16, names: Vec<str>, values: Vec
         if wire_names_word(value[0..value.len()], "keep-alive") { said_keep = true }
     }
     if said_close { keep = false }
+    let bodiless = status == 204 || status == 304
+    // A body of no known length is sent in chunks, or to a client of 1.0 until the connection ends.
+    let unsized = streamed && !bodiless && !wire_has(names, "content-length")
     // What hyper adds: `keep-alive` for a client of 1.0 that stays, `close` for one of 1.1 that goes.
     let add = ""
     if asked.minor == 0 {
@@ -92,9 +97,10 @@ pub fn wire_response(asked: WireAsked, status: u16, names: Vec<str>, values: Vec
     } else if !keep {
         add = "close"
     }
+    // hyper says `keep-alive` to such a client of 1.0 all the same, and then closes.
+    if unsized && asked.minor == 0 { keep = false }
     wire_put(mut out, if asked.minor == 0 { "HTTP/1.0 " } else { "HTTP/1.1 " })
     wire_put(mut out, "$status ${wire_reason(status)}\r\n")
-    let bodiless = status == 204 || status == 304
     for i in 0..names.len() {
         let name: view str = names[i]
         if add.len() > 0 && name == "connection" { continue }
@@ -105,8 +111,9 @@ pub fn wire_response(asked: WireAsked, status: u16, names: Vec<str>, values: Vec
         wire_put(mut out, "\r\n")
     }
     // axum sets the length of what it knows before hyper sees the response, `HEAD` or not.
-    if !bodiless && !wire_has(names, "content-length") { wire_put(mut out, "content-length: ${body.len()}\r\n") }
+    if !streamed && !bodiless && !wire_has(names, "content-length") { wire_put(mut out, "content-length: ${body.len()}\r\n") }
     if add.len() > 0 { wire_put(mut out, "connection: $add\r\n") }
+    if unsized && asked.minor != 0 && !asked.head { wire_put(mut out, "transfer-encoding: chunked\r\n") }
     wire_put(mut out, "date: $date\r\n\r\n")
     if !bodiless && !asked.head { for i in 0..body.len() { out.push(body[i]) } }
     WireReply { bytes: move out, keep }
@@ -131,6 +138,75 @@ pub fn wire_refusal(old: bool, status: u16, date: str) -> Vec<u8> {
     out
 }
 
+/// The answer of one handler while its body is streamed (`wire_start`, `wire_write`).
+pub struct WireOut { conn: u64, worker: u64, wake: i32, asked: WireAsked, started: bool, chunked: bool, open: bool, keep: bool, left: Option<u64> }
+
+fn wire_piece(mut out: WireOut, done: std.sync.Channel<WireDone>, ack: std.sync.Channel<bool>, move bytes: Vec<u8>) -> bool needs { bloodclaat.rt.Procs } {
+    let _ = done.try_send(WireDone { conn: out.conn, reply: WireReply { bytes, keep: out.keep }, more: .Some(out.worker) })
+    bloodclaat.rt.Procs.serve_wake(out.wake)
+    let heard = try ack.recv()
+    out.open = heard is .Ok(true)
+    out.open
+}
+
+/// Sends the head of a streamed answer. `false`: no body is wanted, or the client has gone.
+pub fn wire_start(mut out: WireOut, done: std.sync.Channel<WireDone>, ack: std.sync.Channel<bool>, status: u16, names: Vec<str>, values: Vec<Vec<u8>>) -> bool needs { bloodclaat.rt.Procs, std.sys.Clock } {
+    let reply = wire_response(out.asked, status, names, values, [], true, wire_now())
+    out.started = true
+    out.keep = reply.keep
+    for i in 0..names.len() {
+        if names[i] != "content-length" { continue }
+        let value: view Vec<u8> = values[i]
+        out.left = wire_digits(value[0..value.len()])
+    }
+    out.chunked = out.left is .None && out.asked.minor != 0
+    let silent = out.asked.head || status == 204 || status == 304 || status < 200
+    let still = wire_piece(mut out, done, ack, move reply.bytes)
+    still && !silent
+}
+
+/// Sends a piece of the body, and waits for it to be written. `false`: the client has gone.
+pub fn wire_write(mut out: WireOut, done: std.sync.Channel<WireDone>, ack: std.sync.Channel<bool>, data: [u8]) -> bool needs { bloodclaat.rt.Procs } {
+    if !out.open { return false }
+    let n = data.len()
+    if out.left is .Some(left) {
+        n = std.num.min(n, left)
+        out.left = .Some(left - n)
+    }
+    if n == 0 { return true }
+    let bytes: Vec<u8> = Vec.with_capacity(n + 20)
+    if out.chunked {
+        wire_put(mut bytes, wire_hex_of(n))
+        wire_put(mut bytes, "\r\n")
+    }
+    for i in 0..n { bytes.push(data[i]) }
+    if out.chunked { wire_put(mut bytes, "\r\n") }
+    wire_piece(mut out, done, ack, move bytes)
+}
+
+/// The end of a streamed body. One that failed, or came short of its declared length, is cut off:
+/// the connection closes without the end a client would take for whole.
+pub fn wire_end(mut out: WireOut, done: std.sync.Channel<WireDone>, complete: bool) needs { bloodclaat.rt.Procs } {
+    let whole = complete && out.open && (out.left is .None || out.left is .Some(0))
+    let bytes: Vec<u8> = []
+    if whole && out.chunked && !out.asked.head { wire_put(mut bytes, "0\r\n\r\n") }
+    let _ = done.try_send(WireDone { conn: out.conn, reply: WireReply { bytes: move bytes, keep: out.keep && (whole || out.asked.head) }, more: .None })
+    bloodclaat.rt.Procs.serve_wake(out.wake)
+    out.open = false
+}
+
+fn wire_hex_of(n: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let rest = n
+    loop {
+        out = "${digits[(rest % 16)..(rest % 16 + 1)]}$out"
+        rest /= 16
+        if rest == 0 { break }
+    }
+    out
+}
+
 /// Threads of the pool left to the program's own tasks, and the two that `main` and the poller take.
 const WIRE_SPARED: u64 = 66u64;
 const WIRE_READ: u64 = 16384u64;
@@ -149,7 +225,8 @@ pub struct WireWork { pub head: WireRequest, pub body: Vec<u8>, pub failed: Opti
 pub struct WireAnswer { pub status: u16, pub names: Vec<str>, pub values: Vec<Vec<u8>>, pub body: Vec<u8> }
 
 struct WireJob { conn: u64, work: WireWork }
-struct WireDone { conn: u64, reply: WireReply }
+/// What a worker hands the poller: with `more`, a piece after which that worker waits to hear.
+pub struct WireDone { conn: u64, reply: WireReply, more: Option<u64> }
 
 const WIRE_HEAD: u8 = 0u8;
 const WIRE_BODY: u8 = 1u8;
@@ -157,6 +234,13 @@ const WIRE_BUSY: u8 = 2u8;
 const WIRE_WRITE: u8 = 3u8;
 const WIRE_CLOSING: u8 = 4u8;
 const WIRE_GONE: u8 = 5u8;
+/// A streamed body is being sent.
+const WIRE_FEED: u8 = 6u8;
+/// How long a client that has stopped sending is still written to while the next piece is not there:
+/// `hyper` writes what is ready, and drops the connection once it waits.
+const WIRE_PATIENCE: u64 = 100u64;
+/// What a client may send ahead while a body streams to it, before it is no longer read.
+const WIRE_AHEAD: u64 = 65536u64;
 
 struct WireConn {
     fd: i32,
@@ -174,10 +258,14 @@ struct WireConn {
     body: Vec<u8>,
     chunks: WireChunks,
     lingered: u64,
+    /// The worker that waits for its piece to be written.
+    owes: Option<u64>,
+    /// When the last piece came, for a client that has ended its side while a body streams to it.
+    ended: u64,
 }
 
 fn wire_conn(fd: i32, id: u64) -> WireConn {
-    WireConn { fd, id, state: WIRE_HEAD, input: [], seen: 0u64, output: [], sent: 0u64, keep: true, old: false, head: .None, body: [], chunks: wire_chunks(), lingered: 0u64 }
+    WireConn { fd, id, state: WIRE_HEAD, input: [], seen: 0u64, output: [], sent: 0u64, keep: true, old: false, head: .None, body: [], chunks: wire_chunks(), lingered: 0u64, owes: .None, ended: 0u64 }
 }
 
 fn wire_copy(from: [u8]) -> Vec<u8> {
@@ -200,6 +288,8 @@ fn wire_ends(input: [u8], seen: u64) -> bool {
     }
     false
 }
+
+fn wire_millis() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
 
 fn wire_now() -> str needs { std.sys.Clock } { wire_date((std.sys.Clock.wall().ns / 1000000000).to_u64()) }
 
@@ -299,6 +389,10 @@ fn wire_receive(mut c: WireConn, mut into: Vec<u8>, limit: u64, mut jobs: Vec<Wi
     if got <= 0 {
         // A head half sent gets no answer; a body half sent is the handler's to hear of.
         if c.state == WIRE_BODY && got == 0 { return wire_dispatch(mut c, .Some(.Broken), mut jobs) }
+        if c.state == WIRE_FEED && got == 0 {
+            c.ended = wire_millis()
+            return
+        }
         c.state = WIRE_GONE
         return
     }
@@ -308,6 +402,7 @@ fn wire_receive(mut c: WireConn, mut into: Vec<u8>, limit: u64, mut jobs: Vec<Wi
         return
     }
     wire_add(mut c.input, into[0..got.to_u64()])
+    if c.state == WIRE_FEED { return }
     wire_advance(mut c, limit, mut jobs)
 }
 
@@ -329,17 +424,22 @@ fn wire_drain(mut c: WireConn, limit: u64, mut jobs: Vec<WireJob>) needs { blood
     }
 }
 
-fn wire_work(jobs: std.sync.Channel<WireJob>, done: std.sync.Channel<WireDone>, wake: i32, handler: (move WireWork) -> WireAnswer) needs { bloodclaat.rt.Procs, std.sys.Clock } {
+fn wire_work(jobs: std.sync.Channel<WireJob>, done: std.sync.Channel<WireDone>, ack: std.sync.Channel<bool>, worker: u64, wake: i32, handler: (move WireWork, mut WireOut, std.sync.Channel<WireDone>, std.sync.Channel<bool>) -> WireAnswer) needs { bloodclaat.rt.Procs, std.sys.Clock } {
     loop {
         let got = try jobs.recv()
         match move got {
             .Ok(job) => {
                 let conn = job.conn
                 let asked = WireAsked { minor: job.work.head.minor, head: job.work.head.method == "HEAD", keep_alive: job.work.head.keep_alive }
+                let out = WireOut { conn, worker, wake, asked, started: false, chunked: false, open: true, keep: false, left: .None }
                 // Where the end of a handler by a panic is to be caught.
-                let answer = handler(move job.work)
-                let reply = wire_response(asked, answer.status, answer.names, answer.values, answer.body[0..answer.body.len()], wire_now())
-                let _ = done.try_send(WireDone { conn, reply: move reply })
+                let answer = handler(move job.work, mut out, done, ack)
+                if out.started {
+                    wire_end(mut out, done, true)
+                    continue
+                }
+                let reply = wire_response(asked, answer.status, answer.names, answer.values, answer.body[0..answer.body.len()], false, wire_now())
+                let _ = done.try_send(WireDone { conn, reply: move reply, more: .None })
                 bloodclaat.rt.Procs.serve_wake(wake)
             }
             .Err(_) => break,
@@ -352,26 +452,31 @@ fn wire_work(jobs: std.sync.Channel<WireJob>, done: std.sync.Channel<WireDone>, 
 fn wire_workers(cpus: u64) -> u64 { std.num.max(256u64, cpus * 16) - WIRE_SPARED }
 
 /// Serves `listener` with `handler` until the program ends. `limit` is the longest body read.
-pub fn wire_serve(listener: i32, limit: u64, handler: (move WireWork) -> WireAnswer) needs { bloodclaat.rt.Procs, bloodclaat.rt.Mem, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+pub fn wire_serve(listener: i32, limit: u64, handler: (move WireWork, mut WireOut, std.sync.Channel<WireDone>, std.sync.Channel<bool>) -> WireAnswer) needs { bloodclaat.rt.Procs, bloodclaat.rt.Mem, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
     let ends: Vec<i32> = [-1i32, -1i32]
     if bloodclaat.rt.Procs.serve_pipe(mut ends.items.slice_mut(0, 2)) != 0 { panic<()>("axum::serve: no pipe") }
     let _ = bloodclaat.rt.Mem.socket_nonblocking(listener, true)
     let jobs: std.sync.Channel<WireJob> = std.sync.Channel.new<WireJob>(0)
     let done: std.sync.Channel<WireDone> = std.sync.Channel.new<WireDone>(0)
     let wake = ends[1]
+    let count = wire_workers(bloodclaat.rt.Mem.parallelism())
+    let acks: Vec<std.sync.Channel<bool>> = []
+    for _ in 0..count { acks.push(std.sync.Channel.new<bool>(0)) }
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..wire_workers(bloodclaat.rt.Mem.parallelism()) { workers.push(fork { wire_work(jobs, done, wake, handler) }) }
-        wire_poll(listener, ends[0], limit, jobs, done)
+        for w in 0..count { workers.push(fork { wire_work(jobs, done, acks[w], w, wake, handler) }) }
+        wire_poll(listener, ends[0], limit, jobs, done, acks)
         std.sync.Channel.close(jobs)
+        for w in 0..count { std.sync.Channel.close(acks[w]) }
         for task in move workers { std.tasks.Task.join_ok(move task) }
     }
     let _ = std.sync.Channel.into_vec(move jobs)
     let _ = std.sync.Channel.into_vec(move done)
+    for ack in move acks { let _ = std.sync.Channel.into_vec(move ack) }
     panic<()>("axum::serve: poll failed")
 }
 
-fn wire_poll(listener: i32, woken: i32, limit: u64, jobs: std.sync.Channel<WireJob>, done: std.sync.Channel<WireDone>) needs { bloodclaat.rt.Procs, bloodclaat.rt.Mem, std.sys.Clock, std.os.Libc } {
+fn wire_poll(listener: i32, woken: i32, limit: u64, jobs: std.sync.Channel<WireJob>, done: std.sync.Channel<WireDone>, acks: Vec<std.sync.Channel<bool>>) needs { bloodclaat.rt.Procs, bloodclaat.rt.Mem, std.sys.Clock, std.os.Libc } {
     let conns: Vec<WireConn> = []
     let next: u64 = 0
     let into: Vec<u8> = std.Vec.filled(WIRE_READ, 0u8)
@@ -380,13 +485,15 @@ fn wire_poll(listener: i32, woken: i32, limit: u64, jobs: std.sync.Channel<WireJ
         let fds: Vec<i32> = [if full { -1i32 } else { listener }, woken]
         let want: Vec<i32> = [1i32, 1i32]
         for c in conns {
-            let reads = c.state != WIRE_BUSY && c.state != WIRE_WRITE
+            // While a body streams, what the client does is watched for: it may go.
+            let reads = c.state != WIRE_BUSY && c.state != WIRE_WRITE && !(c.state == WIRE_FEED && c.input.len() >= WIRE_AHEAD)
             // A busy connection is not watched: its next request waits in the socket.
-            fds.push(if c.state == WIRE_BUSY { -1i32 } else { c.fd })
+            let waits = c.ended > 0 && c.output.len() == 0
+            fds.push(if c.state == WIRE_BUSY || waits { -1i32 } else { c.fd })
             want.push((if reads { 1i32 } else { 0i32 }) | (if c.output.len() > 0 { 2i32 } else { 0i32 }))
         }
         let got: Vec<i32> = std.Vec.filled(fds.len(), 0i32)
-        let millis = if full { 1000i32 } else { -1i32 }
+        let millis = if (conns.any { c => c.ended > 0 && c.state == WIRE_FEED }) { 10i32 } else if full { 1000i32 } else { -1i32 }
         let ready = bloodclaat.rt.Procs.serve_poll(fds[0..fds.len()], want[0..want.len()], mut got.items.slice_mut(0, got.len()), millis)
         // Only out of memory: the workers are let go, and the program ends.
         if ready < 0 { break }
@@ -404,7 +511,7 @@ fn wire_poll(listener: i32, woken: i32, limit: u64, jobs: std.sync.Channel<WireJ
         loop {
             let taken = done.try_recv()
             match move taken {
-                .Ok(answer) => wire_answered(mut conns, move answer, limit, mut made),
+                .Ok(answer) => wire_answered(mut conns, move answer, acks, limit, mut made),
                 .Err(_) => break,
             }
         }
@@ -422,19 +529,31 @@ fn wire_poll(listener: i32, woken: i32, limit: u64, jobs: std.sync.Channel<WireJ
             }
         }
         for job in move made { let _ = jobs.try_send(move job) }
+        for i in 0..conns.len() {
+            if conns[i].state == WIRE_FEED && conns[i].ended > 0 && conns[i].output.len() == 0 && conns[i].owes is .None && wire_millis() > conns[i].ended + WIRE_PATIENCE {
+                conns[i].state = WIRE_GONE
+            }
+            if conns[i].owes is .Some(w) && (conns[i].state == WIRE_GONE || conns[i].output.len() == 0) {
+                let _ = acks[w].try_send(conns[i].state != WIRE_GONE)
+                conns[i].owes = .None
+            }
+        }
         wire_sweep(mut conns)
     }
 }
 
-fn wire_answered(mut conns: Vec<WireConn>, move answer: WireDone, limit: u64, mut made: Vec<WireJob>) needs { bloodclaat.rt.Procs, bloodclaat.rt.Mem, std.sys.Clock } {
+fn wire_answered(mut conns: Vec<WireConn>, move answer: WireDone, acks: Vec<std.sync.Channel<bool>>, limit: u64, mut made: Vec<WireJob>) needs { bloodclaat.rt.Procs, bloodclaat.rt.Mem, std.sys.Clock } {
     for i in 0..conns.len() {
-        if conns[i].id != answer.conn { continue }
+        if conns[i].id != answer.conn || conns[i].state == WIRE_GONE { continue }
         wire_add(mut conns[i].output, answer.reply.bytes[0..answer.reply.bytes.len()])
-        conns[i].keep = conns[i].keep && answer.reply.keep
-        conns[i].state = WIRE_WRITE
+        conns[i].keep = conns[i].keep && (answer.more is .Some(_) || answer.reply.keep)
+        conns[i].state = if answer.more is .Some(_) { WIRE_FEED } else { WIRE_WRITE }
+        conns[i].owes = answer.more
+        if conns[i].ended > 0 { conns[i].ended = wire_millis() }
         wire_drain(mut conns[i], limit, mut made)
         return
     }
+    if answer.more is .Some(w) { let _ = acks[w].try_send(false) }
 }
 
 /// Closes and forgets the connections that are over.
@@ -459,9 +578,14 @@ test "a response as hyper writes it" {
     let body: Vec<u8> = std.bytes.of_str("hi")
     let date = wire_date(784111777u64)
     assert date == "Sun, 06 Nov 1994 08:49:37 GMT"
-    let r = wire_response(WireAsked { minor: 1u8, head: false, keep_alive: true }, 200u16, ["content-type"], [v.clone()], body[0..body.len()], date)
+    let r = wire_response(WireAsked { minor: 1u8, head: false, keep_alive: true }, 200u16, ["content-type"], [v.clone()], body[0..body.len()], false, date)
     assert r.keep
     assert wire_shown(r) == "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\ndate: $date\r\n\r\nhi"
-    let h = wire_response(WireAsked { minor: 1u8, head: true, keep_alive: false }, 404u16, [], [], body[0..body.len()], date)
+    let h = wire_response(WireAsked { minor: 1u8, head: true, keep_alive: false }, 404u16, [], [], body[0..body.len()], false, date)
     assert wire_shown(h) == "HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\ndate: $date\r\n\r\n"
+    let s = wire_response(WireAsked { minor: 1u8, head: false, keep_alive: true }, 200u16, [], [], [], true, date)
+    assert s.keep && wire_shown(s) == "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ndate: $date\r\n\r\n"
+    let old = wire_response(WireAsked { minor: 0u8, head: false, keep_alive: true }, 200u16, [], [], [], true, date)
+    assert !old.keep && wire_shown(old) == "HTTP/1.0 200 OK\r\nconnection: keep-alive\r\ndate: $date\r\n\r\n"
+    assert wire_hex_of(27) == "1B" && wire_hex_of(0) == "0"
 }
