@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <limits.h>
 #include <sched.h>
 #include <signal.h>
@@ -222,6 +224,55 @@ int32_t bc_hard_link(const uint8_t *from, size_t from_len, const uint8_t *to, si
     free(f);
     free(t);
     return failed;
+}
+
+/* Only text Rust takes as a float comes here. */
+float bc_parse_f32(const uint8_t *at, size_t len) {
+    char *s = terminated(at, len);
+    float out = s ? strtof(s, 0) : 0;
+    free(s);
+    return out;
+}
+
+/* `std::fs::copy`: the bytes copied, -errno, or INT64_MIN where `from` is no regular file. */
+static int64_t copy_between(const char *from, const char *to) {
+    int in = open(from, O_RDONLY | O_CLOEXEC);
+    if (in < 0) return -errno;
+    struct stat meta, made;
+    int64_t total = 0;
+    int out = -1;
+    if (fstat(in, &meta)) total = -errno;
+    else if (!S_ISREG(meta.st_mode)) total = INT64_MIN;
+    else if ((out = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, meta.st_mode & 07777)) < 0 || fstat(out, &made)) total = -errno;
+    else if (S_ISREG(made.st_mode) && fchmod(out, meta.st_mode & 07777)) total = -errno;
+    else {
+        char buffer[65536];
+        for (;;) {
+            ssize_t got = read(in, buffer, sizeof buffer);
+            if (got < 0 && errno == EINTR) continue;
+            if (got < 0) total = -errno;
+            if (got <= 0) break;
+            ssize_t done = 0;
+            while (done < got) {
+                ssize_t put = write(out, buffer + done, (size_t)(got - done));
+                if (put < 0 && errno != EINTR) break;
+                if (put > 0) done += put;
+            }
+            if (done < got) { total = -errno; break; }
+            total += got;
+        }
+    }
+    close(in);
+    if (out >= 0) close(out);
+    return total;
+}
+
+int64_t bc_copy_file(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
+    char *f = terminated(from, from_len), *t = terminated(to, to_len);
+    int64_t got = !f || !t ? -EINVAL : copy_between(f, t);
+    free(f);
+    free(t);
+    return got;
 }
 
 int32_t bc_sync(int32_t fd, _Bool data) { return (data ? fdatasync(fd) : fsync(fd)) ? errno : 0; }
