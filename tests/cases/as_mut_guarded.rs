@@ -16,6 +16,15 @@ fn count(by: u32) -> Option<u32> {
     Some(counter.seen)
 }
 
+/// Only the block's last expression reads the owner again.
+/// Only the block's last expression reads the owner again.
+fn read_back(by: u32) -> Option<u32> {
+    let mut guard = LAST.lock().unwrap();
+    let counter = guard.as_mut()?;
+    counter.seen += by;
+    guard.as_ref().map(|c| c.seen)
+}
+
 fn limited(by: u32) -> Option<u32> {
     let mut guard = LAST.lock().unwrap();
     let counter = guard.as_mut()?;
@@ -33,6 +42,7 @@ fn main() {
     *LAST.lock().unwrap() = Some(Counter { seen: 5 });
     println!("{:?}", count(3));
     println!("{:?}", count(4));
+    println!("{:?}", read_back(2));
     println!("{:?}", limited(1));
     println!("{:?}", limited(5));
     println!("{:?}", limited(10));
