@@ -249,8 +249,8 @@ anything else first is a gap. Such a function used as a value is not handled.
 One that chooses among fields of its argument, as a tally's `counter(t, stage, k)`, has its references
 made the fields' numbers, types and all (`emit/chosen_field.blood`): arrays, `match` and `nth` move
 numbers as they moved references. The caller names the field by an `if` for each. Only a body that does
-nothing with them but move them, among fields of one number type; writing through the answer is handled,
-reading through it is a gap.
+nothing with them but move them, among fields of one number type; an answer that is only read is the
+number of the field picked, not a &mut.
 
 A `&mut self` method that answers `self` on every path, as a builder's setter does, is called for what
 it does, and the receiver stands where the call did: `b.a(1).name("x")` is the two calls, then `b`. A

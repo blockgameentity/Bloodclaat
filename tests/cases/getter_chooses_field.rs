@@ -33,5 +33,7 @@ pub fn run() -> String {
         *counter(&mut t, stage, 1) += 10 + i;
     }
     *counter(&mut t, Stage::Cs, 1) = 7;
-    format!("{} {} {} {} {} {}", t.cs_programs, t.cs_emitted, t.ms_programs, t.ms_emitted, t.programs, t.emitted)
+    let seen = *counter(&mut t, Stage::Ms, 1);
+    let sum = *counter(&mut t, Stage::Cs, 0) + seen;
+    format!("{} {} {} {} {} {} {seen} {sum}", t.cs_programs, t.cs_emitted, t.ms_programs, t.ms_emitted, t.programs, t.emitted)
 }
