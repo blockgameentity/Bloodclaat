@@ -386,6 +386,11 @@ parameter for (`A::Store` as `A_Store`) is such an argument.
 Reported: a call that gives such a parameter a closure, or a bare parameter from a generic impl, which
 is not yet copied.
 
+An `impl` of a program trait over its type's parameters (`impl<T> Value for DisplayValue<T>`) with a method that sees
+a value naming one as `dyn Debug` or `dyn Display` is written once for each type given (`emit/type_blocks.blood`): the
+enum needs a variant per type. Any expression holding such a type asks for its copy, and types Blood spells alike share
+one. A use of a type no copy is written for, as one that only generic code ever holds, is refused by `blood check`.
+
 **A generic type with drop work** is ended by the drop made for its arguments, so a generic function that owns a
 value of one, as a parameter or a local, is copied for the parameters its arguments name, whether or not those
 have drop work themselves.
