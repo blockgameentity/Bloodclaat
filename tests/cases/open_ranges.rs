@@ -41,5 +41,8 @@ pub fn run() -> String {
         out.push_str(&format!(" {}", has(&spans, x)));
     }
     out.push_str(&format!(" {}", spans.from.start + spans.to.end + spans.last.end));
+    let shut = -2..=9i32;
+    out.push_str(&format!(" {:?} {:?} {:?} {:?}", spans.from, spans.to, spans.all, spans.last));
+    out.push_str(&format!(" {:?} {:04x?} {:>3?}", shut, 10..=255u32, vec![1..3u8, 4..5]));
     out
 }

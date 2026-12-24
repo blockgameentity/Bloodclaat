@@ -106,5 +106,14 @@ pub fn run() -> String {
     let alone = wraps().map_err(|_| Error::msg("Datei ünlesbar:\nspiel „Ärger“")).context("öffnen").unwrap_err();
     all.push(shown(&alone));
     all.push(shown(&alone.context("zweite\nZeile für Ümläute")));
+    // An error as the message of another says what it says, with nothing under it.
+    let told = Error::msg(wraps().context("above").unwrap_err());
+    all.push(shown(&told));
+    let kept = Kept { last: number("7") };
+    all.push(format!("{}", kept.last.map(|n| n + 1).unwrap_or(0)));
     all.join("\n")
+}
+
+struct Kept {
+    last: Result<u32>,
 }
