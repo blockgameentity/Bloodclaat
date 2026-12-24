@@ -21,8 +21,9 @@ pub fn Program.hidden(mut p: Program, o: Open, left: Vec<str>) {
     for h in found { if p.hidden_struct(o, h) { added.insert(h.path.clone()) } }
     p.behind_public(o, found, added)
     p.hidden_blocks(o, added)
+    let impls = p.hidden_impls(o, left, added)
     let used: Set<str> = Set.new()
-    for path in left { p.hidden_method(o, path, added, mut used) }
+    for path in left { p.hidden_method(o, path, added, impls, mut used) }
     p.list_hidden(o, left)
 }
 
@@ -114,42 +115,218 @@ priv fn Program.hidden_types(p: Program, o: Open) -> Vec<Hidden> {
     out
 }
 
-/// Adds `h` as a tuple struct, if every field has an expression that says its type.
+/// What the bodies show of a type declared in a function: by variant number, its fields' types.
+struct Shown {
+    variants: Map<u64, Map<u64, bloodclaat.thir.Ty>>
+    /// How many variants, and how many fields each, as far as they were seen.
+    count: u64
+    fields: Map<u64, u64>
+    /// Built or matched as a variant, which a struct never is.
+    is_enum: bool
+    /// Built with type arguments, which its uses would pass to a type written without.
+    generic: bool
+}
+
+priv fn Shown.field(mut s: Shown, variant: u64, index: u64, move ty: bloodclaat.thir.Ty) {
+    let of = s.variants.remove(variant) ?? Map.new()
+    of.insert(index, move ty)
+    s.variants.insert(variant, of)
+    if index >= (s.fields.lookup(variant) ?? 0) { s.fields.insert(variant, index + 1) }
+}
+
+priv fn Shown.field_ty(s: Shown, variant: u64, index: u64) -> Option<bloodclaat.thir.Ty> {
+    let of = s.variants.lookup(variant) ?? return .None
+    let ty = of.lookup(index) ?? return .None
+    .Some(ty.clone())
+}
+
+priv fn Shown.variant(mut s: Shown, index: u64) { if index >= s.count { s.count = index + 1 } }
+
+priv fn Shown.pattern(mut s: Shown, p: bloodclaat.thir.Pat, of: str) {
+    match p.kind {
+        .Variant { path, index, subs, fields } => {
+            if path == of {
+                s.is_enum = true
+                s.variant(index)
+                for i in 0..subs.len() { s.field(index, fields[i], subs[i].ty.clone()) }
+            }
+            for x in subs { s.pattern(x, of) }
+        }
+        .Leaf { subs, fields } => {
+            if p.ty.name == of { for i in 0..subs.len() { s.field(0, fields[i], subs[i].ty.clone()) } }
+            for x in subs { s.pattern(x, of) }
+        }
+        .Bind { sub, .. } => for x in sub { s.pattern(x, of) },
+        .Or { pats } => for x in pats { s.pattern(x, of) },
+        .Deref { sub } => for x in sub { s.pattern(x, of) },
+        .Slice { prefix, rest, suffix } => {
+            for x in prefix { s.pattern(x, of) }
+            for x in rest { s.pattern(x, of) }
+            for x in suffix { s.pattern(x, of) }
+        }
+        _ => {}
+    }
+}
+
+/// Adds `h` as an enum, or else as a tuple struct, if every field has an expression or a pattern
+/// that says its type. An enum's variants are called by their numbers: only its declaration has
+/// their names, and a `Debug` of it has those as text in its body.
 priv fn Program.hidden_struct(mut p: Program, o: Open, h: Hidden) -> bool {
-    let fields: Map<u64, bloodclaat.thir.Ty> = Map.new()
-    let count = 0u64
+    let s = Shown { variants: Map.new(), count: 0, fields: Map.new(), is_enum: false, generic: false }
     for path in o.dump.order {
         if !o.dump.builds(path, h.printed) { continue }
         let body = p.world(o).read_body(path)
+        for x in body.params { s.pattern(x.pat, h.path) }
+        for x in body.arms { s.pattern(x.pat, h.path) }
+        for x in body.stmts { if x.kind is .Let { pat, .. } { s.pattern(pat, h.path) } }
         for x in body.exprs {
             if x.kind is .Adt { path: of, variant, fields: given, .. } && of == h.path {
-                // An enum's variants have names that only its declaration says.
-                if variant != 0 { return false }
-                // One with type parameters, which its uses would pass to a type written without.
-                if x.ty.args.len() > 0 { return false }
-                for f in given {
-                    fields.insert(f.field, body.exprs[f.value].ty.clone())
-                    if f.field >= count { count = f.field + 1 }
-                }
+                if x.ty.args.len() > 0 { s.generic = true }
+                if variant > 0 { s.is_enum = true }
+                s.variant(variant)
+                for f in given { s.field(variant, f.field, body.exprs[f.value].ty.clone()) }
             } else if x.kind is .Field { of, variant: _, index } && body.exprs[of].ty.peel().name == h.path {
-                fields.insert(index, x.ty.clone())
-                if index >= count { count = index + 1 }
+                s.variant(0)
+                s.field(0, index, x.ty.clone())
             }
         }
     }
-    let list: Vec<bloodclaat.krate.Field> = []
-    for i in 0..count {
-        let .Some(ty) = fields.lookup(i) else { return false }
-        list.push(bloodclaat.krate.Field { name: "$i", ty, docs: "", public: false, lasting: false })
+    if s.generic { return false }
+    let variants: Vec<bloodclaat.krate.Variant> = []
+    for v in 0..std.num.max(s.count, if s.is_enum { 0 } else { 1 }) {
+        let list: Vec<bloodclaat.krate.Field> = []
+        for i in 0..s.fields.lookup(v) ?? 0 {
+            let .Some(ty) = s.field_ty(v, i) else { return false }
+            list.push(bloodclaat.krate.Field { name: "$i", ty, docs: "", public: false, lasting: false })
+        }
+        let name = if s.is_enum { "V$v" } else { h.name.clone() }
+        let shape = if s.is_enum && list.len() == 0 { bloodclaat.krate.Shape.Unit } else { bloodclaat.krate.Shape.Tuple }
+        variants.push(bloodclaat.krate.Variant { name, docs: "", shape, fields: list, discriminant: "" })
     }
     let n = p.krate.types.len()
     p.krate.type_at.insert(h.path.clone(), n)
     add(mut p.types_in, h.module, n)
     p.krate.types.push(bloodclaat.krate.TypeDef {
-        path: h.path.clone(), module: h.module.clone(), name: h.name.clone(), docs: "", public: false, is_enum: false, generics: [], repr: bloodclaat.krate.Repr { kind: "rust", int: "", align: 0, packed: 0 },
-        variants: [bloodclaat.krate.Variant { name: h.name.clone(), docs: "", shape: .Tuple, fields: list, discriminant: "" }], derives: [], at: bloodclaat.krate.Where { file: "", line: 0, end: 0, id: n },
+        path: h.path.clone(), module: h.module.clone(), name: h.name.clone(), docs: "", public: false, is_enum: s.is_enum, generics: [], repr: bloodclaat.krate.Repr { kind: "rust", int: "", align: 0, packed: 0 },
+        variants, derives: [], at: bloodclaat.krate.Where { file: "", line: 0, end: 0, id: n },
     })
     true
+}
+
+/// Adds the trait impls written in function bodies on the types in `added`, which the JSON does not
+/// list: the methods of one `{impl#n}` there are those of the one trait they can be, by their names,
+/// which of them has no default, and how many parameters each takes. Answers, by the path of the
+/// block, its place in `krate.trait_impls`.
+priv fn Program.hidden_impls(mut p: Program, o: Open, left: Vec<str>, added: Set<str>) -> Map<str, u64> {
+    let blocks: Map<str, Vec<str>> = Map.new()
+    let order: Vec<str> = []
+    for path in left {
+        let cut = path.rfind("::") ?? continue
+        let block: str = path[..cut].clone()
+        let at = block.rfind("::{impl#") ?? continue
+        if !block.ends_with("}") || !o.dump.is_fn(block[..at].clone()) || !o.dump.is_fn(path) { continue }
+        if !blocks.contains(block) { order.push(block.clone()) }
+        let held = blocks.remove(block) ?? []
+        held.push(path.clone())
+        blocks.insert(block.clone(), move held)
+    }
+    let out: Map<str, u64> = Map.new()
+    for block in order {
+        let paths = blocks.lookup(block) ?? continue
+        let bodies: Vec<bloodclaat.thir.Body> = []
+        let names: Vec<str> = []
+        let on = ""
+        for path in paths {
+            let body = p.world(o).read_body(path)
+            if on.len() == 0 && body.exprs.len() > 0 {
+                let found = self_of(body)
+                if added.contains(found) { on = found }
+            }
+            names.push(path[(path.rfind("::") ?? 0) + 2..].clone())
+            bodies.push(move body)
+        }
+        // Code as written has an `impl` line above it, which says the trait: see `unlisted.blood`.
+        if on.len() == 0 || !body_loc(o.dump, paths[0]).expanded { continue }
+        let fit: Vec<u64> = []
+        for i in 0..p.krate.traits.len() {
+            let t: view bloodclaat.krate.Trait = p.krate.traits[i]
+            if t.generics.len() > 0 || (t.methods.any { m => !t.defaults.contains(m.name) && !names.contains(m.name) }) { continue }
+            let all = true
+            for k in 0..names.len() {
+                let found = false
+                for m in t.methods {
+                    if m.name == names[k] && m.params.len() == bodies[k].params.len() && m.has_self == takes_self(bodies[k]) { found = true }
+                }
+                if !found { all = false }
+            }
+            if all { fit.push(i) }
+        }
+        if fit.len() != 1 { continue }
+        let t: view bloodclaat.krate.Trait = p.krate.traits[fit[0]]
+        // What an associated type is shows where a method answers or takes one.
+        let types: Map<str, bloodclaat.thir.Ty> = Map.new()
+        for k in 0..names.len() {
+            for m in t.methods {
+                if m.name != names[k] || bodies[k].exprs.len() == 0 { continue }
+                for n in 0..m.params.len() { assoc_shown(m.params[n], bodies[k].params[n].ty, mut types) }
+                assoc_shown(m.output, bodies[k].exprs[bodies[k].exprs.len() - 1].ty, mut types)
+            }
+        }
+        if (t.types.any { name => !types.contains(name) }) { continue }
+        let of_trait = t.path.clone()
+        let i = p.krate.type_at.lookup(on) ?? continue
+        let module = p.krate.types[i].module.clone()
+        let place = body_loc(o.dump, paths[0])
+        let n = p.krate.trait_impls.len()
+        add(mut p.impls_of, of_trait.clone(), n)
+        p.krate.trait_impls.push(bloodclaat.krate.Impl {
+            of_trait, trait_args: [], self_ty: bloodclaat.thir.Ty { kind: .Adt, name: on.clone() }, module, generics: [], types,
+            at: bloodclaat.krate.Where { file: place.file.clone(), line: place.line, end: place.end_line, id: (1u64 << 52) + n },
+        })
+        out.insert(block.clone(), n)
+    }
+    out
+}
+
+priv fn takes_self(body: bloodclaat.thir.Body) -> bool {
+    body.params.len() > 0 && (body.params[0].pat.kind is .Bind { name, .. } && name == "self")
+}
+
+/// `Self`, by `self` or else by what an associated function makes.
+priv fn self_of(body: bloodclaat.thir.Body) -> str {
+    if takes_self(body) { return body.params[0].ty.peel().name.clone() }
+    let output: view bloodclaat.thir.Ty = body.exprs[body.exprs.len() - 1].ty
+    if output.args.len() > 0 && output.name is "std::Option" | "std::Result" { output.args[0].name.clone() } else { output.name.clone() }
+}
+
+/// Notes what each `Self::Name` of a trait's signature `want` is in a body's `got`.
+priv fn assoc_shown(want: bloodclaat.thir.Ty, got: bloodclaat.thir.Ty, mut types: Map<str, bloodclaat.thir.Ty>) {
+    if want.kind == .Param && want.name.starts_with("Self::") {
+        types.insert(want.name["Self::".len()..].clone(), got.clone())
+        return
+    }
+    for i in 0..std.num.min(want.args.len(), got.args.len()) { assoc_shown(want.args[i], got.args[i], mut types) }
+}
+
+/// The names a body has for the method's own parameters, where its parameters and answer show them.
+priv fn own_named(want: bloodclaat.thir.Ty, got: bloodclaat.thir.Ty, own: Vec<str>, mut names: Map<str, str>) {
+    if want.kind == .Param && own.contains(want.name) && got.kind == .Param {
+        names.insert(want.name.clone(), param_base(got.name))
+        return
+    }
+    for i in 0..std.num.min(want.args.len(), got.args.len()) { own_named(want.args[i], got.args[i], own, mut names) }
+}
+
+/// `t` of a trait's signature as the impl for `on` has it.
+priv fn impl_ty(move t: bloodclaat.thir.Ty, on: str, types: Map<str, bloodclaat.thir.Ty>, names: Map<str, str>) -> bloodclaat.thir.Ty {
+    if t.kind == .Param {
+        if t.name == "Self" { return bloodclaat.thir.Ty { kind: .Adt, name: on.clone() } }
+        if t.name.starts_with("Self::") && types.contains(t.name["Self::".len()..].clone()) { return types.lookup(t.name["Self::".len()..].clone()) ?? t }
+        let at = t.name.find("::") ?? t.name.len()
+        if names.lookup(t.name[..at].clone()) is .Some(to) { t.name = "$to${t.name[at..]}" }
+    }
+    for i in 0..t.args.len() { t.args[i] = impl_ty(t.args[i].clone(), on, types, names) }
+    t
 }
 
 /// Gives a public struct whose one field rustdoc spells as an associated type the hidden type that
@@ -185,13 +362,16 @@ priv fn Program.behind_public(mut p: Program, o: Open, found: Vec<Hidden>, added
 
 /// Adds the method `path` is the body of, if it is one of a type in `added`. A derived one only
 /// adds its trait to the type.
-priv fn Program.hidden_method(mut p: Program, o: Open, path: str, added: Set<str>, mut used: Set<str>) {
+priv fn Program.hidden_method(mut p: Program, o: Open, path: str, added: Set<str>, impls: Map<str, u64>, mut used: Set<str>) {
     let cut = path.rfind("::{impl#") ?? return
     let tail = path[cut + 2..].clone()
     let brace = tail.find("}::") ?? return
     let name = tail[brace + 3..].clone()
-    if name.contains("::") { return }
-    if !o.dump.is_fn(path) { return }
+    if name.contains("::") || !o.dump.is_fn(path) { return }
+    if impls.lookup(path[..path.rfind("::") ?? 0].clone()) is .Some(n) {
+        p.hidden_of_trait(o, path, name, n, mut used)
+        return
+    }
     let body = p.world(o).read_body(path)
     if body.exprs.len() == 0 { return }
     let output = body.exprs[body.exprs.len() - 1].ty.clone()
@@ -226,6 +406,12 @@ priv fn Program.hidden_method(mut p: Program, o: Open, path: str, added: Set<str
         module: module.clone(), owner: on.clone(), of_trait: of_trait.clone(), trait_args, name: name.clone(), docs: "", public: true,
         generics: [], outer: 0, unread_generics: false, has_self, params, param_names, output, abi: "", foreign: false, symbol: "", variadic: false, libs: [], at: w.clone(),
     }
+    p.add_hidden(o, path, f, on, mut used)
+}
+
+priv fn Program.add_hidden(mut p: Program, o: Open, path: str, move f: bloodclaat.krate.FnDef, on: str, mut used: Set<str>) {
+    let n = p.krate.fns.len()
+    let module = f.module.clone()
     let plain = p.world(o).plain_name(f)
     let k = 2u64
     let free = plain.clone()
@@ -233,14 +419,51 @@ priv fn Program.hidden_method(mut p: Program, o: Open, path: str, added: Set<str
         free = "${plain}_$k"
         k += 1
     }
-    if free != plain { p.renamed.insert("${w.id} $module $plain", free) }
+    if free != plain { p.renamed.insert("${f.at.id} $module $plain", free) }
     p.fn_at.insert(path.clone(), n)
     p.fn_body.insert(n, path.clone())
     add(mut p.fns_in, module, n)
-    add(mut p.fns_named, name, n)
-    if of_trait.len() > 0 { add(mut p.trait_fns, on, n) }
-    if of_trait == "std::Drop" { let _ = p.droppers.insert(on.clone()) }
+    add(mut p.fns_named, f.name.clone(), n)
+    if f.of_trait.len() > 0 { add(mut p.trait_fns, on, n) }
+    if f.of_trait == "std::Drop" { let _ = p.droppers.insert(on.clone()) }
     p.krate.fns.push(f)
+}
+
+/// Adds the method `path` is the body of to block `block` of `hidden_impls`, with the signature its
+/// trait gives it.
+priv fn Program.hidden_of_trait(mut p: Program, o: Open, path: str, name: str, block: u64, mut used: Set<str>) {
+    let b: view bloodclaat.krate.Impl = p.krate.trait_impls[block]
+    let t = p.trait_places.lookup(b.of_trait) ?? return
+    let body = p.world(o).read_body(path)
+    if body.exprs.len() == 0 { return }
+    let on = b.self_ty.name.clone()
+    let at = body_loc(o.dump, path)
+    let w = bloodclaat.krate.Where { file: at.file.clone(), line: at.line, end: at.end_line, id: o.dump.place(path) }
+    for m in p.krate.traits[t].methods {
+        if m.name != name { continue }
+        let own: Vec<str> = []
+        for g in m.generics { own.push(g.name.clone()) }
+        let names: Map<str, str> = Map.new()
+        for n in 0..m.params.len() { own_named(m.params[n], body.params[n].ty, own, mut names) }
+        own_named(m.output, body.exprs[body.exprs.len() - 1].ty, own, mut names)
+        let generics: Vec<bloodclaat.krate.Generic> = []
+        for g in m.generics {
+            let g = g.clone()
+            if names.lookup(g.name) is .Some(to) { g.name = to.clone() }
+            generics.push(move g)
+        }
+        let params: Vec<bloodclaat.thir.Ty> = []
+        for n in 0..m.params.len() { params.push(impl_ty(m.params[n].clone(), on, b.types, names)) }
+        let param_names: Vec<str> = []
+        for x in body.params { param_names.push(if x.pat.kind is .Bind { name: n, .. } { n.clone() } else { "_" }) }
+        let f = bloodclaat.krate.FnDef {
+            module: b.module.clone(), owner: on.clone(), of_trait: b.of_trait.clone(), trait_args: [], name: name.clone(), docs: "", public: true,
+            generics, outer: 0, unread_generics: false, has_self: m.has_self, params, param_names, output: impl_ty(m.output.clone(), on, b.types, names),
+            abi: "", foreign: false, symbol: "", variadic: false, libs: [], at: w.clone(), block: b.at.id,
+        }
+        p.add_hidden(o, path, move f, on, mut used)
+        return
+    }
 }
 
 /// The trait of the `impl` block around `line`, empty for an inherent one. `None` when the line

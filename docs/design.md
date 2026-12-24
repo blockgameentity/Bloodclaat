@@ -780,6 +780,13 @@ methods' signatures against the trait's, and the associated constants off their 
 generic over more than lifetimes and one of a generic trait are not read, and neither is one whose associated type no signature names; a use
 of such an impl is a gap or fails `blood check`.
 
+What a function body declares, rustdoc does not list (`emit/hidden.blood`). A type's fields, and an enum's variants by number, are
+read off the expressions and patterns that build and match it; the variants are called `V0`, `V1`, since their names are only in
+the source. Where a macro wrote an `impl` there, no `impl` line says its trait: its methods are those of the one trait whose method
+names, required methods and parameter counts they fit, with that trait's signatures; where more than one trait fits, the block stays out.
+
+An `impl` of a trait of the program's for `&mut X`, where `X` has none of its own, is the impl for `X` (`krate.onto_referent`).
+
 ## Spawned threads
 
 `thread::spawn` and `Builder::spawn` outlive their caller, which Blood's tasks cannot. A program that spawns runs its `main` inside one
