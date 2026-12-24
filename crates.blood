@@ -233,6 +233,8 @@ pub struct Names {
     pub defaulted: Map<str, bloodclaat.krate.Alias>
     /// `module::name` of a `use` to the path it imports.
     pub uses: Map<str, str>
+    /// Module to what each of its `use`s by name imports.
+    pub imported: Map<str, Vec<str>>
     /// Module to the modules it imports everything from.
     pub globs: Map<str, Vec<str>>
     /// `key/name` to the key of the crate that `name` is, seen from crate `key`.
@@ -247,7 +249,7 @@ pub struct Names {
     pub known: Map<str, Map<str, str>>
 }
 
-pub fn Names.new() -> Names { Names { types: Set.new(), modules: Set.new(), aliases: Map.new(), defaulted: Map.new(), uses: Map.new(), globs: Map.new(), externs: Map.new(), either: Map.new(), renamed: Map.new(), known: Map.new() } }
+pub fn Names.new() -> Names { Names { types: Set.new(), modules: Set.new(), aliases: Map.new(), defaulted: Map.new(), uses: Map.new(), imported: Map.new(), globs: Map.new(), externs: Map.new(), either: Map.new(), renamed: Map.new(), known: Map.new() } }
 
 /// Names with nothing but what crate `key` calls the others.
 pub fn Names.seen_from(n: Names, key: str) -> Names {
@@ -260,10 +262,10 @@ pub fn Names.seen_from(n: Names, key: str) -> Names {
 
 /// Adds the names of crate `key`, whose aliases stand for types as that crate prints them.
 pub fn Names.join(mut n: Names, key: str, move more: Names) {
-    let Names { types, modules, aliases, defaulted, uses, globs, externs: _, either: _, known: _ } = move more
+    let Names { types, modules, aliases, defaulted, uses, imported: _, globs, externs: _, either: _, known: _ } = move more
     n.known = Map.new()
     n.modules.append(move modules)
-    for e in std.Map.into_entries(move uses) { n.uses.insert(e.0.clone(), e.1.clone()) }
+    for e in std.Map.into_entries(move uses) { n.import(e.0.clone(), e.1.clone()) }
     for e in std.Map.into_entries(move globs) { n.globs.insert(e.0.clone(), e.1.clone()) }
     for e in std.Map.into_entries(move aliases) {
         let ty = e.1.ty.clone()
@@ -283,11 +285,17 @@ pub fn Names.join(mut n: Names, key: str, move more: Names) {
 /// Adds the modules and imports of a crate whose items are not read, so that what it re-exports
 /// of `std` is found.
 pub fn Names.add_uses(mut n: Names, move more: Names) {
-    let Names { types: _, modules, aliases: _, defaulted: _, uses, globs, externs: _, either: _, known: _ } = move more
+    let Names { types: _, modules, aliases: _, defaulted: _, uses, imported: _, globs, externs: _, either: _, known: _ } = move more
     n.known = Map.new()
     n.modules.append(move modules)
-    for e in std.Map.into_entries(move uses) { n.uses.insert(e.0.clone(), e.1.clone()) }
+    for e in std.Map.into_entries(move uses) { n.import(e.0.clone(), e.1.clone()) }
     for e in std.Map.into_entries(move globs) { n.globs.insert(e.0.clone(), e.1.clone()) }
+}
+
+/// Records a `use`: `slot` is `module::name`.
+pub fn Names.import(mut n: Names, move slot: str, move to: str) {
+    if (try slot.rfind("::")).ok() is .Some(cut) { n.imported.push_entry(slot[..cut].clone(), to.clone()) }
+    n.uses.insert(slot, to)
 }
 
 /// `path` as printed inside crate `at`, with its first segment made a crate key.
@@ -353,7 +361,13 @@ pub fn Names.follow(n: Names, path: str, module: bool, mut tried: Map<str, Optio
         let rest = path[end + 2..].clone()
         let len = rest.find("::") ?? rest.len()
         let last = len == rest.len()
-        at = n.member(at, rest[..len], module || !last, mut tried) ?? return .None
+        let name: str = rest[..len].clone()
+        if n.member(at.clone(), name.clone(), module || !last, mut tried) is .Some(found) {
+            at = found
+        } else {
+            if module || !last { return .None }
+            return n.of_std(at, name)
+        }
         end += len + 2
     }
     .Some(at)
@@ -383,8 +397,47 @@ pub fn Names.member(n: Names, at: str, name: str, module: bool, mut tried: Map<s
             if found.is_some() { break }
         }
     }
+    // rustc names a crate that a module passes on by the crate's own name, whatever the `use`
+    // calls it: `pub use iced_core as core` is printed `..::iced_core`.
+    if found.is_none() && module { found = n.passed_on(at, name) }
     tried.insert(asked, found.clone())
     found
+}
+
+/// The crate called `name` that module `at` imports, possibly by way of other imports. Only the
+/// imports themselves are walked: this is asked of every name not found, and `follow` is far too
+/// much work for that.
+priv fn Names.passed_on(n: Names, at: str, name: str) -> Option<str> {
+    let all = n.imported.get_view(at) ?? return .None
+    for i in 0..all.len() {
+        let to: str = all[i].clone()
+        // Imports that lead in a circle end here.
+        for _ in 0..8 {
+            if !to.contains("::") { break }
+            to = n.uses.lookup(to) ?? break
+        }
+        if is_crate(to, name) && n.modules.contains(to) { return .Some(to) }
+    }
+    .None
+}
+
+/// Whether `key` is that of a crate called `name`: the name itself, or numbered among its namesakes.
+priv fn is_crate(key: str, name: str) -> bool {
+    if key == name { return true }
+    if !key.starts_with(name) || key.len() < name.len() + 2 || key.byte(name.len()) != '_' { return false }
+    for i in name.len() + 1..key.len() { if key.byte(i) < '0' || key.byte(i) > '9' { return false } }
+    true
+}
+
+/// A name that module `at` has from the standard library by `use ..::*`, which lists nothing: taken
+/// where that is the only glob of the module, as of `web_time`.
+priv fn Names.of_std(n: Names, at: str, name: str) -> Option<str> {
+    let all: Vec<str> = n.globs.lookup(at) ?? return .None
+    if all.len() != 1 { return .None }
+    let from: str = all[0].clone()
+    if !(from.starts_with("std::") || from.starts_with("core::") || from.starts_with("alloc::")) { return .None }
+    let path: str = "$from::$name"
+    .Some(bloodclaat.thir.std_path(path))
 }
 
 /// Rewrites every type in `t`, written by crate `at`, to its identity.
@@ -482,6 +535,23 @@ test "modules that import everything from each other end the search" {
     assert n.resolve("c", "m0::Missing") == "m0::Missing"
     n.types.insert("c::m39::Found")
     assert n.resolve("c", "m0::Found") == "c::m39::Found"
+}
+
+test "a crate passed on under another name is found by its own, as rustc prints it" {
+    let n = Names.new()
+    for m in ["kit", "kit_2", "mid", "top"] { n.modules.insert(m.clone()) }
+    n.types.insert("kit_2::Element")
+    n.import("mid::core", "kit_2")
+    n.import("top::core", "mid::core")
+    assert n.resolve("app", "top::kit::Element") == "kit_2::Element"
+    assert n.resolve("app", "top::other::Element") == "top::other::Element"
+}
+
+test "a name from the only glob of a module, one of the standard library, is that library's" {
+    let n = Names.new()
+    n.modules.insert("web_time")
+    n.globs.insert("web_time", ["std::time"])
+    assert n.resolve("app", "web_time::Instant") == bloodclaat.thir.std_path("std::time::Instant")
 }
 
 namespace bloodclaat

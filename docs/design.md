@@ -695,6 +695,8 @@ takes, over an enum other than `Option`, that is a gap: Blood lends what such an
   parameter too. A call that may reach a generic `impl` of such a trait is reported: Blood cannot infer it.
 - Where a function's bound fixes an associated type (`R: Reader<Offset = O>`), its body writes `O`
   for `R::Offset`: the head has no parameter for it.
+- A generic associated type whose value names its own parameter (`type Arr<T> = [T; 4]`) is a gap:
+  the struct that keeps one does not keep what it is applied to.
 - An associated constant is a function without parameters, `Shape.SIDES<S>()`.
 - A trait with parameters cannot hold a function that neither takes nor returns `Self` or them:
   those, and its constants, are in a second trait, `ShapeStatic`, bounded and implemented with it.
