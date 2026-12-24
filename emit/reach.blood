@@ -13,6 +13,8 @@ pub struct Edges {
     pub owner: str
     pub paths: Vec<str>
     pub words: Vec<str>
+    /// The name of the type the body is a method of, as its first parameter or its answer says it.
+    pub on: str
 }
 
 /// The edges of one crate's bodies, and which of its functions each body is.
@@ -29,9 +31,28 @@ pub fn World.edges(w: World, from: u64, to: u64) -> Graph {
     let bodies: Vec<Edges> = []
     for path in w.dump.order {
         let (paths, words) = w.dump.names(path)
-        bodies.push(Edges { owner: owner_of(path), paths, words })
+        let on: str = if path.contains("::{impl#") { if w.dump.head_type(path) is .Some(head) { first_type(head) } else { "" } } else { "" }
+        bodies.push(Edges { owner: owner_of(path), paths, words, on })
     }
     Graph { fn_at, bodies }
+}
+
+/// The name of the first type in the printed signature of a function: its first parameter, or its
+/// answer where it takes none. Empty where that is no named type.
+priv fn first_type(head: str) -> str {
+    let open = head.find("fn(") ?? return ""
+    let rest: str = head[open + 3..].clone()
+    if rest.starts_with(")") { rest = head[(head.find("-> ") ?? return "") + 3..].clone() }
+    while rest.starts_with("&") || rest.starts_with("mut ") || rest.starts_with("'") {
+        let skip = if rest.starts_with("&") { 1u64 } else if rest.starts_with("mut ") { 4u64 } else { (rest.find(" ") ?? return "") + 1 }
+        rest = rest[skip..].clone()
+    }
+    let end = 0u64
+    while end < rest.len() && !(rest.byte(end) == '<' || rest.byte(end) == ',' || rest.byte(end) == ')') { end += 1 }
+    let path: str = rest[..end].clone()
+    // A parameter, as `T/#0`, a tuple, a slice or a primitive names no type of a crate.
+    if path.contains("/#") || path.starts_with("(") || path.starts_with("[") || path.starts_with("*") { return "" }
+    last_word(path)
 }
 
 priv fn owner_of(path: str) -> str {
@@ -61,6 +82,10 @@ struct Walk {
     /// Blocks that lack one or two words, by each word, with the crate that defines what it names.
     waiting: Map<str, Vec<(u64, str)>>
     missing: Map<u64, u64>
+    /// Bodies of dependencies that no function claims, as those of derived impls, by the name of
+    /// their type, with the crate that defines it; and those that have been let go.
+    held: Map<str, Vec<(u64, u64, str)>>
+    freed: Vec<(u64, u64)>
     /// Blocks and functions reached and not yet followed.
     new_blocks: Vec<u64>
     new_fns: Vec<u64>
@@ -89,7 +114,17 @@ priv fn Walk.note_block(mut k: Walk, j: u64, how: str) { if k.asked { k.note(k.b
 /// The chains from the first few items whose label holds `asked` back to a root.
 priv fn Walk.chains(k: Walk, asked: str) -> Vec<str> {
     let out: Vec<str> = []
-    for one in asked.split(",") { for line in k.chains_of("$one") { out.push(line.clone()) } }
+    for one in asked.split(",") {
+        // `@all` lists how every item was reached, to be counted by whoever asks.
+        if "$one" == "@all" {
+            for label in k.reached {
+                let .Some((how, from)) = k.cause.lookup(label) else { continue }
+                out.push("edge\t$label\t$how\t$from")
+            }
+            continue
+        }
+        for line in k.chains_of("$one") { out.push(line.clone()) }
+    }
     out
 }
 
@@ -123,6 +158,11 @@ priv fn Walk.may_name(k: Walk, crate: str) -> bool {
 
 priv fn Walk.say(mut k: Walk, word: str) {
     if !k.heard.insert("${k.by}|$word") { return }
+    let kept: Vec<(u64, u64, str)> = []
+    for (g, n, defined) in k.held.lookup(word) ?? [] {
+        if k.may_name(defined) { k.freed.push((g, n)) } else { kept.push((g, n, defined.clone())) }
+    }
+    if k.held.contains(word) { k.held.insert(word.clone(), kept) }
     let all = k.waiting.lookup(word) ?? return
     let still: Vec<(u64, str)> = []
     for (j, defined) in all {
@@ -185,7 +225,9 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: M
     }
     let own_modules: Set<str> = Set.new()
     for (from, to, own) in ranges { if own { for m in from..to { own_modules.insert(p.krate.modules[m].path.clone()) } } }
-    let k = Walk { heard: Set.new(), by: "", sees, fns: Set.new(), blocks: Set.new(), waiting: Map.new(), missing: Map.new(), new_blocks: [], new_fns: [], asked: why.len() > 0, at: "", cause: Map.new(), reached: [], fn_labels: [], block_labels: [] }
+    let own_crates: Set<str> = Set.new()
+    for m in own_modules.items_view() { let _ = own_crates.insert(head_of(m)) }
+    let k = Walk { heard: Set.new(), by: "", sees, fns: Set.new(), blocks: Set.new(), waiting: Map.new(), missing: Map.new(), held: Map.new(), freed: [], new_blocks: [], new_fns: [], asked: why.len() > 0, at: "", cause: Map.new(), reached: [], fn_labels: [], block_labels: [] }
     if k.asked {
         for f in p.krate.fns { k.fn_labels.push(if f.owner.len() > 0 { "${f.module}::${last_word(f.owner)}::${f.name}" } else { "${f.module}::${f.name}" }) }
         for b in p.krate.trait_impls { k.block_labels.push("impl ${b.of_trait} for ${b.self_ty.name} in ${b.module}#${b.at.id}") }
@@ -226,7 +268,13 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: M
                 continue
             }
             let parent: str = owner[..owner.rfind("::") ?? 0].clone()
-            if traits.contains(parent) { defaults.push_entry(parent, (g, n)) } else { roots.push((g, n)) }
+            if traits.contains(parent) {
+                defaults.push_entry(parent, (g, n))
+                continue
+            }
+            // A dependency's is read once its type is named. Any other is a root.
+            let on: str = graph.bodies[n].on.clone()
+            if on.len() > 0 && !own_crates.contains(head_of(owner)) { k.held.push_entry(on, (g, n, head_of(owner))) } else { roots.push((g, n)) }
         }
     }
     for i in 0..p.krate.fns.len() {
@@ -248,9 +296,23 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: M
         let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
         if !block_of.contains(i) && f.owner.len() > 0 { inherent.push_entry(f.name.clone(), i) }
     }
+    // Every type is written, with the impls it derives, which need those of its fields.
+    for i in 0..p.krate.types.len() {
+        let d: view bloodclaat.krate.TypeDef = p.krate.types[i]
+        if d.derives.len() == 0 { continue }
+        k.by = head_of(d.module)
+        if k.asked { k.at = d.path.clone() }
+        for t in d.derives { k.say(last_word(t.clone())) }
+        for v in d.variants { for field in v.fields { k.say_ty(field.ty) } }
+    }
     let followed: Set<str> = Set.new()
     let queue: Vec<(u64, u64)> = roots
     loop {
+        while k.freed.len() > 0 {
+            let at = k.freed.pop() ?? (0, 0)
+            if k.asked { k.note(graphs[at.0].bodies[at.1].owner.clone(), "a derived body, its type being named") }
+            queue.push(at)
+        }
         if queue.len() > 0 {
             let at = queue.pop() ?? (0, 0)
             let e: view Edges = graphs[at.0].bodies[at.1]
