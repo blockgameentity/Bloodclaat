@@ -148,6 +148,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | a function that only prefetches (`_mm_prefetch`) | left out where it is called, with the local that held its address: a hint changes nothing a program can see |
 | any other union without type parameters, as `memchr`'s `SearcherKind` | an enum with a variant for each field; writing a field makes that variant, reading the one written answers it, and reading another panics, naming both. A union with a field that is read and never written is meant to be reinterpreted, and stays a reported gap |
 | immutable `static` | `const` |
+| a `const` or `static` of a slice type whose array is not written out, as `"Alnum".as_bytes()` or another static holding it | a function that answers an owned list, sliced where it is read, since Blood keeps no borrowed slice in a constant |
 | a `&'static` list in a field of a struct | a `Vec` of its own |
 | a `&'static dyn` in a variant of an enum, where no implementer keeps a `Cell` or an atomic in place, as `tracing`'s `Kind::Global` | the value itself, even where an implementer has a `Drop`: it is never dropped |
 | statics that name each other in a circle | functions that make them; a field that leads round holds a tag that names the static (an enum for each such type), and reading it makes the value. A tag is data, so `clone` of what holds one borrows nothing, where Blood counts a function value as a borrow |
