@@ -36,6 +36,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `&CStr`, `CString`, `c"..."` | `rt.CStr`, the bytes before the NUL, usable in a constant; `as_ptr` is a permanent copy in C memory, one for each content (`memory.c`); `from_ptr` copies the bytes; `into_raw` and `from_raw` are gaps |
 | `&T`, `&mut T` parameter | plain parameter, `mut` parameter |
 | local `&mut` alias | another spelling of the place it borrows (`Cx.alias`) |
+| an `Option<&mut T>` parameter of a plain function that is written through (`emit/optional_mut.blood`) | as `&mut Option<T>`: the callee stores back what it writes; the caller gives a copy of the place of `Some(&mut place)` and puts it back after the call, or lends on its own such parameter. Gaps: any other argument, a `T` with drop work, the function as a value; in trait methods, closures, answers, `&mut Option<&mut T>` and any other use of the parameter, a write is a gap |
 | generic functions, types and `impl` blocks | the same; see Generics below |
 | trait, `impl Trait for`, associated type and constant | trait, `impl`, extra trait parameter, function; see Generics below |
 | `Box<T>` | `T`; `Box<[T]>` is `Vec<T>` |

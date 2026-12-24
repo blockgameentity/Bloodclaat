@@ -1,41 +1,36 @@
 //@ gap: an `Option<&mut>` parameter or answer written through or handed on
-struct C { n: u32 }
+struct C {
+    n: u32,
+}
 
-fn name(why: Option<&mut String>) {
-    if let Some(w) = why {
-        w.push('!');
+trait Put {
+    fn put(&self, k: Option<&mut u32>);
+}
+impl Put for C {
+    fn put(&self, k: Option<&mut u32>) {
+        if let Some(k) = k {
+            *k = self.n;
+        }
     }
 }
-fn name2(mut why: Option<&mut String>) {
-    if let Some(w) = why.as_mut() {
-        w.push('?');
+
+fn set(o: &mut Option<&mut u32>) {
+    if let Some(x) = o {
+        **x += 1;
     }
 }
-fn list(why: Option<&mut Vec<u32>>) {
-    if let Some(w) = why {
-        w.push(1);
-    }
+fn unwrapped(o: Option<&mut u32>) {
+    *o.unwrap() += 1;
 }
-fn num(why: Option<&mut u32>) {
-    if let Some(w) = why {
-        *w += 1;
-    }
-}
-fn st(why: Option<&mut C>) {
-    if let Some(w) = why {
-        w.n += 1;
-    }
+
+fn bump() {
+    let mut n = 1;
+    set(&mut Some(&mut n));
+    unwrapped(Some(&mut n));
+    C { n: 7 }.put(Some(&mut n));
+    println!("{n}");
 }
 
 fn main() {
-    let mut s = String::from("a");
-    name(Some(&mut s));
-    name2(Some(&mut s));
-    let mut v = vec![];
-    list(Some(&mut v));
-    let mut k = 1;
-    num(Some(&mut k));
-    let mut c = C { n: 1 };
-    st(Some(&mut c));
-    println!("{s} {v:?} {k} {}", c.n);
+    bump();
 }

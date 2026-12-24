@@ -1,7 +1,9 @@
-/// Parameters of type `Option<&mut T>`.
+/// Parameters and answers of type `Option<&mut T>`.
 ///
-/// Such a parameter is taken by value, so what is written through it would not reach the caller.
-/// Until it has a form that does, a function that writes through one, or hands it on, is a gap.
+/// A parameter of a plain function that is written through is taken as `&mut Option<T>` is: the
+/// callee stores what it wrote back into the parameter, and the caller puts a copy of its place in
+/// and takes it out again once the call is back. Elsewhere such an `Option` is taken by value, so a
+/// function that writes through one, or hands it on, is a gap: the writes would be lost.
 namespace bloodclaat.emit
 
 /// Whether `t`, behind any references, is an `Option` of a `&mut` to a value that is not itself shared.
@@ -10,38 +12,204 @@ priv fn World.optional_mut(w: World, t: bloodclaat.thir.Ty) -> bool {
     o.is_std("Option") && o.args.len() == 1 && o.args[0].kind == .RefMut && !w.shares(o.args[0].peel(), mut Set.new())
 }
 
-/// Whether the body writes through one of its parameters of such a type, or through what a function
-/// of the crate answered as one, or hands it on.
-pub fn World.loses_writes(w: World, b: bloodclaat.thir.Body) -> bool {
-    for x in b.exprs { if x.kind is .Closure { path, .. } { if w.has_body(path) && w.loses_writes(w.body(path)) { return true } } }
+/// The parameters of function `n` that are lent this way, by number.
+pub fn World.lent_options(w: World, n: u64) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for k in 0..w.krate.fns[n].params.len() {
+        if w.lent_option(n, k, mut seen) { out.push(k) }
+    }
+    out
+}
+
+/// `seen` holds the functions being asked about: one that hands the parameter to itself may.
+priv fn World.lent_option(w: World, n: u64, k: u64, mut seen: Set<u64>) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.of_trait.len() > 0 || f.foreign || k >= f.params.len() || w.makers.contains(n) { return false }
+    let ty: view bloodclaat.thir.Ty = f.params[k]
+    if ty.kind != .Adt || !w.optional_mut(ty) || w.needs_drop(ty.args[0].peel().to_owned()) { return false }
+    let .Some(path) = w.fn_body.lookup(n) else { return false }
+    if !w.has_body(path) { return false }
+    let b = w.body(path)
+    if k >= b.params.len() { return false }
+    let .Bind { id, by_ref, sub, .. } = b.params[k].pat.kind else { return false }
+    if by_ref || sub.len() > 0 { return false }
+    if seen.contains(n * 64 + k) { return true }
+    seen.insert(n * 64 + k)
+    let held: Set<u64> = Set.new()
+    held.insert(id)
+    w.writes_through(b, mut held, false) && w.only_taken_apart(b, id, mut seen)
+}
+
+/// What `e` is a borrow of, as `as_mut` or `as_deref_mut` also make one.
+priv fn borrowed_option(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Borrow { of, .. } | .Deref { of } => borrowed_option(b, of),
+        .Call { path, args, .. } => if args.len() == 1 && short(path) is "core::option::as_mut" | "core::option::as_deref_mut" { borrowed_option(b, args[0]) } else { at },
+        _ => at,
+    }
+}
+
+priv fn takes_some(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Deref { sub } => takes_some(sub[0]),
+        .Variant { .. } | .Wild => true,
+        _ => false,
+    }
+}
+
+/// Whether `id` is only matched, asked whether it is there, or lent on.
+priv fn World.only_taken_apart(w: World, b: bloodclaat.thir.Body, id: u64, mut seen: Set<u64>) -> bool {
+    let taken: Set<u64> = Set.new()
+    for x in b.exprs {
+        match x.kind {
+            .Is { value, pat } => if takes_some(pat) { taken.insert(borrowed_option(b, value)) },
+            .Match { on, arms, .. } => if (arms.all { a => takes_some(b.arms[a].pat) }) { taken.insert(borrowed_option(b, on)) },
+            .Call { path, args, .. } => {
+                if args.len() == 1 && short(path) is "core::option::is_some" | "core::option::is_none" { taken.insert(borrowed_option(b, args[0])) }
+                if w.fn_at.lookup(path) is .Some(n) {
+                    for k in 0..args.len() { if w.lent_option(n, k, mut seen) { taken.insert(borrowed_option(b, args[k])) } }
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in b.stmts { if s.kind is .Let { pat, init, .. } { if init != bloodclaat.thir.NONE && takes_some(pat) && !(pat.kind is .Wild) { taken.insert(borrowed_option(b, init)) } } }
+    for e in 0..b.exprs.len() { if b.exprs[e].kind is .Var { id: v } && v == id && !taken.contains(e) { return false } }
+    true
+}
+
+/// `p`, borrowing what it takes out as a match on a `&mut Option` does.
+priv fn borrowing(p: bloodclaat.thir.Pat) -> bloodclaat.thir.Pat {
+    let out = p.clone()
+    out.kind = match p.kind.clone() {
+        .Deref { sub } => {
+            let parts: Vec<bloodclaat.thir.Pat> = []
+            for q in sub { parts.push(borrowing(q)) }
+            .Deref { sub: parts }
+        }
+        .Variant { path, index, subs, fields } => {
+            let parts: Vec<bloodclaat.thir.Pat> = []
+            for q in subs { parts.push(borrowing(q)) }
+            .Variant { path, index, subs: parts, fields }
+        }
+        .Bind { name, id, by_ref, mutable, sub } => if p.ty.kind == .RefMut && sub.len() == 0 { .Bind { name, id, by_ref: true, mutable: true, sub } } else { .Bind { name, id, by_ref, mutable, sub } },
+        k => k,
+    }
+    out
+}
+
+/// Makes the body of a function with such parameters, the numbers of `lent`, the one that takes each
+/// as `&mut Option<T>`. Gives the locals.
+pub fn World.lend_options(w: World, mut b: bloodclaat.thir.Body, lent: Vec<u64>) -> Set<u64> {
+    let _ = w
+    let ids: Set<u64> = Set.new()
+    for k in lent {
+        if k >= b.params.len() { continue }
+        if b.params[k].pat.kind is .Bind { id, .. } { ids.insert(id) }
+        let held: bloodclaat.thir.Ty = b.params[k].ty.clone()
+        let option = held.clone()
+        option.args = [held.args[0].peel().to_owned()]
+        b.params[k].ty = bloodclaat.thir.Ty { kind: .RefMut, args: [option] }
+    }
+    if ids.len() == 0 { return ids }
+    for x in 0..b.exprs.len() {
+        match b.exprs[x].kind.clone() {
+            .Is { value, pat } => {
+                let at = borrowed_option(b, value)
+                if b.exprs[at].kind is .Var { id } && ids.contains(id) { b.exprs[x].kind = .Is { value: at, pat: borrowing(pat) } }
+            }
+            .Match { on, arms, for_loop } => {
+                let at = borrowed_option(b, on)
+                if b.exprs[at].kind is .Var { id } && ids.contains(id) {
+                    for a in arms { b.arms[a].pat = borrowing(b.arms[a].pat.clone()) }
+                    b.exprs[x].kind = .Match { on: at, arms, for_loop }
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in 0..b.stmts.len() {
+        if b.stmts[s].kind.clone() is .Let { pat, init, otherwise } {
+            if init == bloodclaat.thir.NONE { continue }
+            let at = borrowed_option(b, init)
+            if b.exprs[at].kind is .Var { id } && ids.contains(id) { b.stmts[s].kind = .Let { pat: borrowing(pat), init: at, otherwise } }
+        }
+    }
+    ids
+}
+
+/// The argument for a parameter lent this way: the name of an `Option` of its own that holds a copy
+/// of what `a` lends, which `after` puts back.
+pub fn World.lend_option(w: World, b: bloodclaat.thir.Body, mut c: Cx, a: u64, mut pre: str, mut after: str) -> str {
+    let at = borrowed_option(b, a)
+    if b.exprs[at].kind is .Var { id } && c.lent_params.contains(id) { return "mut ${w.expr(b, mut c, at, true).flat()}" }
+    let option: view bloodclaat.thir.Ty = b.exprs[a].ty
+    if b.exprs[at].kind is .Adt { path, fields, .. } && path.ends_with("::Option") && option.args.len() == 1 {
+        let inner: bloodclaat.thir.Ty = option.args[0].peel().to_owned()
+        let ty = w.ty(mut c, inner)
+        let held = c.fresh("lent")
+        if fields.len() == 0 {
+            pre.push("let $held: Option<$ty> = .None\n")
+            return "mut $held"
+        }
+        let given = strip(b, fields[0].value)
+        if b.exprs[given].kind is .Borrow { of, .. } {
+            let place = place_of(b, of)
+            if is_place(b, place) {
+                let moved = ""
+                let spelled = w.frozen(b, mut c, place, mut moved)
+                if moved.len() == 0 {
+                    pre.push("let $held: Option<$ty> = .Some(${if w.copies(inner) { spelled.clone() } else { "$spelled.clone()" }})\n")
+                    let found = c.fresh("given")
+                    after.push("if $held is .Some($found) { $spelled = ${if w.copies(inner) { found.clone() } else { "$found.clone()" }} }\n")
+                    return "mut $held"
+                }
+            }
+        }
+    }
+    c.problem("an `Option<&mut>` argument other than `None` or `Some(&mut place)`").s.clone()
+}
+
+/// Whether the body writes through a parameter of such a type that is not among `lent`, or through
+/// what a function of the crate answered as one, or hands either on.
+pub fn World.loses_writes(w: World, b: bloodclaat.thir.Body, lent: Set<u64>) -> bool {
+    for x in b.exprs { if x.kind is .Closure { path, .. } { if w.has_body(path) && w.loses_writes(w.body(path), Set.new()) { return true } } }
     let held: Set<u64> = Set.new()
     for p in b.params {
-        if w.optional_mut(p.ty) { if p.pat.kind is .Bind { id, .. } { held.insert(id) } }
+        if w.optional_mut(p.ty) { if p.pat.kind is .Bind { id, .. } { if !lent.contains(id) { held.insert(id) } } }
     }
-    if held.len() == 0 && !b.exprs.any({ x => x.kind is .Call { path, .. } && w.answers_optional_mut(path) }) { return false }
+    w.writes_through(b, mut held, true)
+}
+
+/// Whether the body writes through one of the locals of `held`, or hands it on. With `answers`,
+/// what a function of the crate answers as such an `Option` counts too.
+priv fn World.writes_through(w: World, b: bloodclaat.thir.Body, mut held: Set<u64>, answers: bool) -> bool {
+    if held.len() == 0 && !(answers && b.exprs.any({ x => x.kind is .Call { path, .. } && w.answers_optional_mut(path) })) { return false }
     // What a pattern takes out of one is one more way to it.
     let more = true
     while more {
         let before = held.len()
         for x in b.exprs {
             match x.kind {
-                .Is { value, pat } => if w.reaches_held(b, value, held) { w.binds_writable(pat, mut held) },
-                .Match { on, arms, .. } => if w.reaches_held(b, on, held) { for a in arms { w.binds_writable(b.arms[a].pat, mut held) } },
+                .Is { value, pat } => if w.reaches_held(b, value, held, answers) { w.binds_writable(pat, mut held) },
+                .Match { on, arms, .. } => if w.reaches_held(b, on, held, answers) { for a in arms { w.binds_writable(b.arms[a].pat, mut held) } },
                 _ => {}
             }
         }
-        for s in b.stmts { if s.kind is .Let { pat, init, .. } { if init != bloodclaat.thir.NONE && w.reaches_held(b, init, held) { w.binds_writable(pat, mut held) } } }
+        for s in b.stmts { if s.kind is .Let { pat, init, .. } { if init != bloodclaat.thir.NONE && w.reaches_held(b, init, held, answers) { w.binds_writable(pat, mut held) } } }
         more = held.len() != before
     }
     let given: Vec<u64> = []
     for x in b.exprs {
         match x.kind {
-            .Borrow { unique, of } => if unique && w.reaches_held(b, of, held) { return true },
+            .Borrow { unique, of } => if unique && w.reaches_held(b, of, held, answers) { return true },
             .Assign { lhs, rhs } => {
-                if w.reaches_held(b, lhs, held) { return true }
+                if w.reaches_held(b, lhs, held, answers) { return true }
                 given.push(rhs)
             }
-            .OpAssign { lhs, .. } => if w.reaches_held(b, lhs, held) { return true },
+            .OpAssign { lhs, .. } => if w.reaches_held(b, lhs, held, answers) { return true },
             .Call { args, .. } => for a in args { given.push(a) },
             .Adt { fields, .. } => for f in fields { given.push(f.value) },
             .Tuple { items } | .Array { items } => for i in items { given.push(i) },
@@ -60,17 +228,18 @@ pub fn World.loses_writes(w: World, b: bloodclaat.thir.Body) -> bool {
     false
 }
 
-/// Whether `e` is a place in, or a borrow of, one of the locals of `held` or such an answer.
 /// Whether a call of `path` answers such an `Option` from a function of the crate, where it is a copy.
 priv fn World.answers_optional_mut(w: World, path: str) -> bool {
     w.fn_at.lookup(path) is .Some(i) && w.optional_mut(w.krate.fns[i].output)
 }
 
-priv fn World.reaches_held(w: World, b: bloodclaat.thir.Body, e: u64, held: Set<u64>) -> bool {
+/// Whether `e` is a place in, or a borrow of, one of the locals of `held` or, with `answers`, such
+/// an answer.
+priv fn World.reaches_held(w: World, b: bloodclaat.thir.Body, e: u64, held: Set<u64>, answers: bool) -> bool {
     match b.exprs[strip(b, e)].kind {
         .Var { id } => held.contains(id),
-        .Deref { of } | .Borrow { of, .. } | .Field { of, .. } | .Index { of, .. } => w.reaches_held(b, of, held),
-        .Call { path, args, .. } => w.answers_optional_mut(path) || args.len() > 0 && last_name(short(path)) is "as_mut" | "as_deref_mut" | "as_ref" | "unwrap" | "expect" | "deref_mut" | "index_mut" | "branch" && w.reaches_held(b, args[0], held),
+        .Deref { of } | .Borrow { of, .. } | .Field { of, .. } | .Index { of, .. } => w.reaches_held(b, of, held, answers),
+        .Call { path, args, .. } => answers && w.answers_optional_mut(path) || args.len() > 0 && last_name(short(path)) is "as_mut" | "as_deref_mut" | "as_ref" | "unwrap" | "expect" | "deref_mut" | "index_mut" | "branch" && w.reaches_held(b, args[0], held, answers),
         _ => false,
     }
 }
