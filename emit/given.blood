@@ -1,0 +1,194 @@
+/// Handles made in memory the program is given: `ptr.write(T { .. })` of a struct that C layout
+/// cannot hold puts the value in a slot and names it in the memory's first bytes. The runtime keeps
+/// these cells by address, so that the free of any block gives back the slots of those inside it.
+/// See `docs/design.md`.
+namespace bloodclaat.emit
+
+/// Whether `path` writes a value through its first argument.
+priv fn writes_value(path: str) -> bool { short(path) is "core::ptr::write" | "core::ptr::mut_ptr::write" }
+
+/// What a `*T`, with `T` a struct of the program, points at.
+priv fn struct_behind(t: bloodclaat.thir.Ty) -> Option<str> {
+    if t.kind == .Ptr && t.args.len() == 1 && t.args[0].kind == .Adt { .Some(t.args[0].name.clone()) } else { .None }
+}
+
+/// The structs a body of the crate writes into memory that C layout cannot hold.
+pub fn World.written_in_place(w: World, skipped: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in w.dump.order {
+        if skipped.contains(path) { continue }
+        let .Some(span) = w.dump.bodies.lookup(path) else { continue }
+        if !w.dump.text[span.from..span.to].contains("::write") { continue }
+        let b = w.read_body(path)
+        for x in b.exprs {
+            let .Call { path: to, args, .. } = x.kind else { continue }
+            if !writes_value(to) || args.len() != 2 { continue }
+            let .Some(name) = struct_behind(b.exprs[args[0]].ty) else { continue }
+            if !out.contains(name) && w.type_def(name) != bloodclaat.thir.NONE && w.unfit(name).is_some() { out.push(name) }
+        }
+    }
+    out
+}
+
+/// Why the struct at `name` cannot lie behind a cell in given memory, or nothing.
+pub fn World.unfit_given(w: World, name: str) -> Option<str> {
+    let i = w.type_def(name)
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || d.generics.len() > 0 { return .Some("it is an enum or has parameters") }
+    if d.derives.len() > 0 { return .Some("it derives ${d.derives[0]}") }
+    for block in w.krate.trait_impls {
+        if block.self_ty.kind == .Adt && block.self_ty.name == d.path && !(block.of_trait is "std::Send" | "std::Sync") { return .Some("it implements ${block.of_trait}") }
+    }
+    for f in d.variants[0].fields {
+        if atomic_of(f.ty).len() > 0 || f.ty.is_std("SharedAtomic") { continue }
+        if w.needs_drop(f.ty) || w.holds_interior(f.ty, mut Set.new()) { return .Some("its field `${f.name}` changes in place or has drop work") }
+    }
+    for t in w.krate.types {
+        for v in t.variants { for f in v.fields { if by_value(f.ty, d.path) { return .Some("${t.path} holds it by value") } } }
+    }
+    // The cell is the first 16 bytes, which are the struct's own only if it is that large.
+    let ty = bloodclaat.thir.Ty { kind: .Adt, name: d.path.clone() }
+    if !((w.layout(ty) ?? (0u64, 0u64)).0 >= 16 || d.variants[0].fields.len() >= 4) { return .Some("it may be smaller than the cell that would name it") }
+    .None
+}
+
+/// The first use in `b` that reads or writes the bytes of the struct `name`, which its cell does
+/// not stand for.
+pub fn World.uses_bytes(w: World, b: bloodclaat.thir.Body, name: str) -> Option<(str, u64)> {
+    for e in 0..b.exprs.len() {
+        match b.exprs[e].kind {
+            .Call { path, args, .. } => {
+                let copying = short(path).starts_with("core::ptr::") && last_name(path) is "read" | "read_unaligned" | "read_volatile" | "write_unaligned" | "write_volatile" | "write_bytes" | "copy" | "copy_nonoverlapping" | "copy_to" | "copy_to_nonoverlapping" | "copy_from" | "copy_from_nonoverlapping" | "replace" | "swap"
+                for a in args {
+                    if !(struct_behind(b.exprs[a].ty) is .Some(found) && found == name) { continue }
+                    if copying { return .Some(("its bytes are copied or replaced", e)) }
+                    if w.foreign(path) is .Some(_) { return .Some(("C is given its address", e)) }
+                }
+            }
+            .Cast { of } | .Coerce { of, .. } => {
+                if !(struct_behind(b.exprs[of].ty) is .Some(found) && found == name) { continue }
+                let to = b.exprs[e].ty
+                if to.kind == .Ptr && to.args.len() == 1 && !w.opaque_bytes(to.args[0], name) { return .Some(("its address is cast to a pointer that reads it", e)) }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// A pointee through which nothing is read of `name`: itself, `c_void`, a byte or an empty struct.
+priv fn World.opaque_bytes(w: World, t: bloodclaat.thir.Ty, name: str) -> bool {
+    if t.is_prim("u8") || t.is_prim("i8") || t.is_prim("usize") || t.kind == .Adt && (t.name == name || t.name.ends_with("::c_void")) { return true }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && w.krate.types[i].variants[0].fields.len() == 0
+}
+
+/// Which of C's `free` and `realloc` the foreign function at `path` is, if either.
+priv fn World.c_allocation(w: World, path: str) -> str {
+    if w.foreign(path).is_none() { return "" }
+    match last_name(path) {
+        "free" => "free",
+        "realloc" => "realloc",
+        _ => "",
+    }
+}
+
+/// Makes what writes, ends and frees given memory in `b` the `handle::` calls that keep the cells.
+pub fn World.lower_given(w: World, mut b: bloodclaat.thir.Body) {
+    if w.given.len() == 0 || b.exprs.len() == 0 { return }
+    // A body's last expression is the whole of it, and is again once the nodes here are added.
+    let root = b.exprs.len() - 1
+    for e in 0..root + 1 {
+        if b.exprs[e].kind is .Zst { path } && w.c_allocation(path).len() > 0 {
+            b.exprs[e].kind = .Unknown { name: "C's ${last_name(path)} taken as a function, which would not see the handles in the memory" }
+            continue
+        }
+        let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { continue }
+        let behind = if args.len() > 0 { struct_behind(b.exprs[args[0]].ty) ?? "" } else { "" }
+        let given = w.given.contains(behind)
+        if given && writes_value(path) {
+            b.exprs[e].kind = .Call { path: "handle::place", targs: [b.exprs[args[0]].ty.args[0].clone()], fun: bloodclaat.thir.NONE, args: args.clone() }
+        } else if given && short(path) == "core::ptr::drop_in_place" {
+            b.exprs[e].kind = .Call { path: "handle::vacate", targs: [b.exprs[args[0]].ty.args[0].clone()], fun: bloodclaat.thir.NONE, args: args.clone() }
+        } else if short(path) == "alloc::alloc::realloc" || w.c_allocation(path) == "realloc" {
+            b.exprs[e].kind = .Call { path: "handle::moved", targs: [], fun: bloodclaat.thir.NONE, args: args.clone() }
+        } else if short(path) == "alloc::alloc::dealloc" || w.c_allocation(path) == "free" {
+            // The cells are released before the memory goes, or another thread could be given
+            // the address first.
+            let held: Vec<u64> = []
+            let stmts: Vec<u64> = []
+            for k in 0..args.len() {
+                let id = (1u64 << 45) + e * 8 + k
+                let ty = b.exprs[args[k]].ty.clone()
+                stmts.push(push_let(mut b, args[k], if k == 0 { "freed" } else { "freed_layout" }, id, ty.clone()))
+                held.push(push_expr(mut b, args[k], .Var { id }, ty))
+            }
+            let release = push_expr(mut b, e, .Call { path: "handle::released", targs: [], fun: bloodclaat.thir.NONE, args: held.clone() }, bloodclaat.thir.Ty { kind: .Tuple })
+            b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: release }, loc: bloodclaat.thir.no_loc() })
+            stmts.push(b.stmts.len() - 1)
+            let call = push_expr(mut b, e, .Call { path, targs, fun, args: held }, b.exprs[e].ty.clone())
+            b.blocks.push(bloodclaat.thir.Block { stmts, tail: call, scope: bloodclaat.thir.NONE, labelled: false, loc: bloodclaat.thir.no_loc() })
+            b.exprs[e].kind = .Block { id: b.blocks.len() - 1 }
+        }
+    }
+    if b.exprs.len() > root + 1 {
+        let x = b.exprs[root].clone()
+        b.exprs.push(move x)
+    }
+}
+
+/// Gives back the slots of the cells that start in the `size` bytes at `at`, `0` for the whole
+/// block `at` starts, for each struct of `types`. Rust drops nothing where bytes go.
+priv fn World.release_cells(w: World, mut c: Cx, types: Vec<str>, at: str, size: str) -> str {
+    let mem = "${w.krate.name}.rt.Mem"
+    let out = ""
+    for name in types {
+        let of = bloodclaat.thir.Ty { kind: .Adt, name: name.clone() }
+        let release = w.cell_op(mut c, of, "release")
+        let slot = c.fresh("gone")
+        out.push("loop {\nlet $slot = $mem.cell_take(${handle_tag(w.type_def(name))}, $at, $size)\nif $slot < 0i64 { break }\nlet _ = $release(${c.rt(w, "Handle")} { at: $slot.to_u64() })\n}\n")
+    }
+    out
+}
+
+/// `handle::place`, `vacate`, `released` and `moved`, which `lower_given` wrote.
+pub fn World.given_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Out {
+    let _ = c.rt(w, "Mem")
+    c.need("${w.krate.name}.rt.Mem")
+    c.need("std.Unsafe")
+    let all: Vec<str> = []
+    for name in w.given.items_view() { all.push(name.clone()) }
+    all.sort()
+    let parts: Vec<str> = []
+    let pre = ""
+    for a in args {
+        let v = w.value(b, mut c, a, true)
+        let held = c.fresh("part")
+        pre.push("${v.pre}let $held = ${v.s}\n")
+        parts.push(held)
+    }
+    let mem = "${w.krate.name}.rt.Mem"
+    if path == "handle::released" {
+        let size = if parts.len() > 1 { "${parts[1]}.size" } else { "0u64" }
+        return Out { pre: "$pre${w.release_cells(mut c, all, "${parts[0]}.addr", size)}", s: "()", p: ATOM }
+    }
+    if path == "handle::vacate" {
+        return Out { pre: "$pre${w.release_cells(mut c, [targs[0].name.clone()], "${parts[0]}.addr", "1u64")}", s: "()", p: ATOM }
+    }
+    if path == "handle::place" {
+        let name = targs[0].name.clone()
+        let size = (w.layout(targs[0].clone()) ?? (16u64, 8u64)).0
+        // A second write at an address releases what was there.
+        pre.push(w.release_cells(mut c, all, "${parts[0]}.addr", "${size}u64"))
+        let put = w.cell_op(mut c, targs[0].clone(), "put")
+        return Out { pre, s: "${c.rt(w, "handle_place")}(${parts[0]}, $put(${parts[1]}).at, ${handle_tag(w.type_def(name))})", p: ATOM }
+    }
+    // `realloc`: Rust's with a `Layout`, C's without. The cells go with the bytes.
+    let (old, new, align) = if parts.len() == 3 { ("${parts[1]}.size", parts[2].clone(), "${parts[1]}.align") } else { ("$mem.usable(${parts[0]}.addr)", parts[1].clone(), "1u64") }
+    let at = "${parts[0]}.addr"
+    let had = c.fresh("had")
+    let to = c.fresh("moved")
+    let kept = c.fresh("kept")
+    pre.push("let $had = $old\nlet $to = $mem.alloc($new, $align)\nif $to != 0 {\nlet $kept = if $had < $new { $had } else { $new }\n${c.rt(w, "copy_bytes")}(${parts[0]}, ${c.rt(w, "Ptr")} { addr: $to }, $kept)\n$mem.cells_move($at, $to, $kept)\n${w.release_cells(mut c, all, at, had)}$mem.free($at)\n}\n")
+    Out { pre, s: "${c.rt(w, "Ptr")} { addr: $to }", p: ATOM }
+}

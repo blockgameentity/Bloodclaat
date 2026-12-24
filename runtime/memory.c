@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <limits.h>
+#include <malloc.h>
 #include <locale.h>
 #include <sched.h>
 #include <signal.h>
@@ -30,6 +31,83 @@ uint64_t bc_realloc(uint64_t at, uint64_t size, uint64_t align, uint64_t new_siz
         bc_free(at);
     }
     return to;
+}
+
+/* The handle cells made in memory the program was given, ordered by address. A block is asked
+ * for its cells before it is freed, so no other thread can have the address yet. */
+static struct cell { uint64_t at, tag, slot; } *cells;
+static size_t cell_count, cell_room;
+static char cell_lock;
+
+static void cells_locked(void) { while (__atomic_test_and_set(&cell_lock, __ATOMIC_ACQUIRE)) {} }
+static void cells_unlock(void) { __atomic_clear(&cell_lock, __ATOMIC_RELEASE); }
+
+/* The first cell at or after `at`. */
+static size_t cell_from(uint64_t at) {
+    size_t lo = 0, hi = cell_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (cells[mid].at < at) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
+static void cell_insert(struct cell c) {
+    if (cell_count == cell_room) {
+        cell_room = cell_room ? cell_room * 2 : 16;
+        cells = realloc(cells, cell_room * sizeof *cells);
+        if (!cells) abort();
+    }
+    size_t i = cell_from(c.at);
+    memmove(cells + i + 1, cells + i, (cell_count - i) * sizeof *cells);
+    cells[i] = c;
+    cell_count++;
+}
+
+static struct cell cell_remove(size_t i) {
+    struct cell c = cells[i];
+    memmove(cells + i, cells + i + 1, (cell_count - i - 1) * sizeof *cells);
+    cell_count--;
+    return c;
+}
+
+void bc_cell_add(uint64_t at, uint64_t tag, uint64_t slot) {
+    cells_locked();
+    cell_insert((struct cell){ at, tag, slot });
+    cells_unlock();
+}
+
+uint64_t bc_usable(uint64_t at) { return malloc_usable_size((void *)(uintptr_t)at); }
+
+/* The slot of one cell of `tag` that starts in the `size` bytes at `at`, or in the whole block at
+ * `at` for no size, which is forgotten; -1 when there is none. */
+int64_t bc_cell_take(uint64_t tag, uint64_t at, uint64_t size) {
+    if (!size) size = bc_usable(at);
+    int64_t slot = -1;
+    cells_locked();
+    for (size_t i = cell_from(at); i < cell_count && cells[i].at - at < size; i++)
+        if (cells[i].tag == tag) {
+            struct cell c = cell_remove(i);
+            memset((void *)(uintptr_t)c.at, 0, sizeof(uint64_t));
+            slot = (int64_t)c.slot;
+            break;
+        }
+    cells_unlock();
+    return slot;
+}
+
+/* The cells in the first `size` bytes at `from` are at the same offsets at `to`, which holds a
+ * copy of those bytes. */
+void bc_cells_move(uint64_t from, uint64_t to, uint64_t size) {
+    cells_locked();
+    for (size_t i = cell_from(from); i < cell_count && cells[i].at - from < size;) {
+        struct cell c = cell_remove(i);
+        memset((void *)(uintptr_t)c.at, 0, sizeof(uint64_t));
+        c.at = to + (c.at - from);
+        cell_insert(c);
+        i = cell_from(from);
+    }
+    cells_unlock();
 }
 
 /* The one permanent copy of `size` bytes: `at`, from `bc_alloc`, is kept or freed. */

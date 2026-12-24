@@ -702,6 +702,23 @@ reach, `(*p).field` included, panics with "already mutably borrowed". Gaps: a re
 answered, stored, cast to a pointer or bound by a pattern; a borrow through a pointer that is not a local or a field
 of one; one answered out of the statement that leased it; one a `let` keeps of an element.
 
+### A handle in given memory
+
+A struct that C layout cannot hold (see "Structs at their C address" for what it can), written with `ptr.write` into
+memory the program allocated, is a loaned handle too: the value goes into a slot and the memory's first 16 bytes name
+it. It is chosen only where no reached code reads or copies its bytes: no `read`, `write_unaligned`, `replace`,
+`copy`, `copy_nonoverlapping` or `write_bytes` through its pointer, no cast but to itself, `u8`, `c_void` or an empty
+struct, and C is not given its address.
+
+The runtime keeps these cells by address. Every free asks for the cells inside the block, releases their slots and
+only then frees it, so no other thread can have the address first: Rust's `dealloc` with the layout's size, C's
+`free` with `malloc_usable_size`. `realloc` moves the cells with the bytes and releases those past the new end. A
+second `write` at an address releases the old value, and `drop_in_place` releases it. Rust drops nothing when bytes
+are freed, and the struct has no drop work. Nothing of this is written for a program without such a struct. **Not
+seen**: `munmap`, a free made inside a C library, `free` called through a function pointer of C's (taking `free` as a
+value is a gap) and a list made from raw parts that frees the block. The slot then stays until something is written
+there again.
+
 ## Structs at their C address
 
 A struct that is boxed and made raw, and then read and written through pointers (a COM object, a

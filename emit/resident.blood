@@ -44,6 +44,21 @@ pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, fro
             .None => { let _ = p.tentative.insert(name.clone()) }
         }
     }
+    for name in p.world(o).written_in_place(skipped) {
+        if p.given.contains(name) || p.rejected.contains(name) { continue }
+        let why = {
+            let w = p.world(o)
+            if !here.contains(w.krate.types[w.type_def(name)].module) { Option<str>.Some("it is written into given memory outside the crate that declares it") } else { w.unfit_given(name) }
+        }
+        match why {
+            .Some(why) => p.rejected.insert(name.clone(), why),
+            .None => {
+                let _ = p.tentative.insert(name.clone())
+                let _ = p.given.insert(name.clone())
+                let _ = p.loaned.insert(name.clone())
+            }
+        }
+    }
     let chosen: Vec<str> = []
     for name in p.tentative.items_view() { chosen.push(name.clone()) }
     chosen.sort()
@@ -52,7 +67,7 @@ pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, fro
             let _ = p.tentative.remove(name)
             p.rejected.insert(name.clone(), why)
         }
-        if !p.world(o).laid_out(name) && p.world(o).borrowed_mutably(name, skipped) { p.loaned.insert(name.clone()) }
+        if !p.given.contains(name) && !p.world(o).laid_out(name) && p.world(o).borrowed_mutably(name, skipped) { p.loaned.insert(name.clone()) }
     }
 }
 
@@ -93,7 +108,8 @@ priv fn World.borrowed_mutably(w: World, name: str, skipped: Set<str>) -> bool {
 
 /// The first body of the crate that uses the struct `name` as its pointer cannot stand for.
 priv fn World.misused(w: World, name: str, skipped: Set<str>) -> Option<str> {
-    let handle = !w.laid_out(name)
+    let given = w.given.contains(name)
+    let handle = given || !w.laid_out(name)
     for path in w.dump.order {
         if skipped.contains(path) { continue }
         let .Some(span) = w.dump.bodies.lookup(path) else { continue }
@@ -145,7 +161,7 @@ priv fn reads_nothing(path: str) -> bool {
 }
 
 /// Why the struct at `name` cannot be kept at its C address, or nothing.
-priv fn World.unfit(w: World, name: str) -> Option<str> {
+pub fn World.unfit(w: World, name: str) -> Option<str> {
     let i = w.type_def(name)
     if i == bloodclaat.thir.NONE { return .Some("it is not of this program") }
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
@@ -167,7 +183,7 @@ priv fn World.unfit(w: World, name: str) -> Option<str> {
 }
 
 /// Whether a value of `t` has a `name` in it that is not behind a reference or a pointer.
-priv fn by_value(t: bloodclaat.thir.Ty, name: str) -> bool {
+pub fn by_value(t: bloodclaat.thir.Ty, name: str) -> bool {
     if t.kind == .Adt && t.name == name { return true }
     for a in t.args {
         // Behind one of these it is an address.
@@ -179,6 +195,8 @@ priv fn by_value(t: bloodclaat.thir.Ty, name: str) -> bool {
 
 /// The first use in `b` of the struct `name` that its C address cannot stand for, and where.
 priv fn World.misfit(w: World, b: bloodclaat.thir.Body, name: str, handle: bool) -> Option<(str, u64)> {
+    // One written into given memory is a value like any other; only its bytes are its cell's.
+    if w.given.contains(name) { return w.uses_bytes(b, name) }
     // The uses that are of the place in memory, or of the making and ending of it.
     let allowed: Set<u64> = Set.new()
     let casts: Set<u64> = Set.new()
@@ -276,12 +294,13 @@ pub fn World.lower_resident(w: World, mut b: bloodclaat.thir.Body) {
     if w.resident.len() == 0 { return }
     w.lower_owned(mut b)
     w.lower_leases(mut b)
+    w.lower_given(mut b)
     for e in 0..b.exprs.len() {
         if made_raw(b, e) is .Some((_, literal)) && w.resident.contains(b.exprs[literal].ty.name) {
-            let how = if w.laid_out(b.exprs[literal].ty.name) { "resident::new" } else { "handle::new" }
+            let how = if !w.behind_handle(b.exprs[literal].ty.name) { "resident::new" } else { "handle::new" }
             b.exprs[e].kind = .Call { path: how, targs: [b.exprs[literal].ty.clone()], fun: bloodclaat.thir.NONE, args: [literal] }
         } else if ended(b, e) is .Some(pointer) && b.exprs[pointer].ty.kind == .Ptr && w.resident.contains(b.exprs[pointer].ty.args[0].name) {
-            let how = if w.laid_out(b.exprs[pointer].ty.args[0].name) { "resident::free" } else { "handle::free" }
+            let how = if !w.behind_handle(b.exprs[pointer].ty.args[0].name) { "resident::free" } else { "handle::free" }
             b.exprs[e].kind = .Call { path: how, targs: [b.exprs[pointer].ty.args[0].clone()], fun: bloodclaat.thir.NONE, args: [pointer] }
         }
     }
@@ -325,7 +344,7 @@ priv fn World.read_handles(w: World, mut b: bloodclaat.thir.Body) {
         let .Field { of, variant, index } = b.exprs[e].kind.clone() else { continue }
         let at = strip(b, of)
         let .Deref { of: pointer } = b.exprs[at].kind else { continue }
-        if !w.kept_at_address(b.exprs[pointer].ty) || w.laid_out(b.exprs[pointer].ty.args[0].name) || written.contains(e) { continue }
+        if !w.kept_at_address(b.exprs[pointer].ty) || !w.behind_handle(b.exprs[pointer].ty.args[0].name) || written.contains(e) { continue }
         b.exprs[at].kind = .Call { path: "handle::get", targs: [b.exprs[at].ty.clone()], fun: bloodclaat.thir.NONE, args: [pointer] }
     }
 }
@@ -396,7 +415,10 @@ pub fn World.resident_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: s
 }
 
 /// Whether a value of the struct at `name` is the C memory it lies in, owned.
-pub fn World.owns_memory(w: World, name: str) -> bool { w.resident.contains(name) && w.laid_out(name) }
+pub fn World.owns_memory(w: World, name: str) -> bool { w.resident.contains(name) && !w.behind_handle(name) }
+
+/// Whether a pointer to the struct at `name` is a cell naming its slot.
+pub fn World.behind_handle(w: World, name: str) -> bool { w.given.contains(name) || !w.laid_out(name) }
 
 /// Whether the struct at `name` has a layout C can depend on; one that has none is held behind a
 /// handle when its pointer is made, and one that has is kept at its C address.
@@ -521,7 +543,7 @@ priv fn World.write_handles(w: World, mut b: bloodclaat.thir.Body) {
             _ => continue,
         }
         let .Some((pointer, fields)) = written_through(b, lhs) else { continue }
-        if !w.kept_at_address(b.exprs[pointer].ty) || w.laid_out(b.exprs[pointer].ty.args[0].name) { continue }
+        if !w.kept_at_address(b.exprs[pointer].ty) || !w.behind_handle(b.exprs[pointer].ty.args[0].name) { continue }
         let held = b.exprs[pointer].ty.args[0].clone()
         b.exprs[e].kind = .Call { path: "handle::write$op", targs: [held], fun: bloodclaat.thir.NONE, args: [pointer, lhs, rhs] }
     }
@@ -567,4 +589,4 @@ pub fn World.handle_write(w: World, b: bloodclaat.thir.Body, mut c: Cx, op: str,
 }
 
 /// Tells the cell of one struct from that of another, and from one whose value is gone.
-priv fn handle_tag(i: u64) -> u64 { 7521962890000000000u64 + i }
+pub fn handle_tag(i: u64) -> u64 { 7521962890000000000u64 + i }
