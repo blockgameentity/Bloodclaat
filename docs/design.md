@@ -10,8 +10,9 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
    out-of-range indexing stops the program, evaluation order and drop order are kept.
 3. **Fix the construct, not the crate.** No crate, type or function of the translated code is named in the translator.
    Rust's own `core`, `alloc` and `std` are the exception: calls into them are mapped by table.
-   So are the crates of `mapped_crate` (`emit/rayon.blood`), which Blood replaces with its own facilities:
-   none of their items are translated or counted.
+   So are the mapped crates, which Blood replaces with its own facilities: the one table of them is
+   `mapped_crate` (`emit/mapped.blood`). None of their items are read, translated or counted, so what reaches
+   them ends there.
 4. **Readable output.** Names, docs, comments and module structure survive. Prefer a Blood idiom or `std` call;
    put a helper in `runtime/` only when Blood has none.
 5. **Every feature has a case** in `tests/cases` that prints values which would differ if the translation were wrong.
@@ -39,6 +40,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | any other `Arc<T>`, `Rc<T>`, and their `Weak` | a handle to a slot of `T`'s slab, as a shared cell's: clones and drops are counted there, and reaching through it reads a copy of the value, which is a gap where the value holds an atomic or a cell. The type is rewritten as the program is read. One made and at once seen as `dyn` or a slice is made as that; seeing one so later, or putting one inside another, is a gap A `dyn` is counted where a declaration holds a `Weak` of it or an implementation of its trait changes through a shared reference, since a copy for each holder would not be shared |
 | `Rc<RefCell<T>>`, `Arc<Mutex<T>>` | `rt.Handle`, a slot in a generated slab of `T` held by the `Cells` service; see Shared cells |
 | `Mutex<T>`, `RwLock<T>`, std's and `lock_api`'s, owned by one value | a slot of their own in the same slab, so what holds one can sit in an `Arc` as a plain value |
+| `parking_lot` and `lock_api` | mapped crates: their `Mutex`, `RwLock`, guards and `parking_lot`'s `Condvar` are those of `std`. A method of theirs that `std`'s are not translated for here (`into_inner`, `try_lock`, `unlocked`, `map`, a raw mutex used by itself) is a gap |
 | `Deref` and `DerefMut` that borrow a field | the field, at every use |
 | any other `Deref` | a method, called where Rust calls it; refused if what it lends can change through a borrow. Such a `DerefMut` is a gap |
 | closure passed to a call | inline `{ x => .. }`; one bound to a local or returning early becomes a function taking its captures |
