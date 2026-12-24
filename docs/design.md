@@ -438,7 +438,7 @@ derived `Default`, then a function `T.default()` with `needs`). Calls on the fie
 gap. Cells are never freed. An `Arc` or `Rc` of an atomic alone is such a cell too, with no slot: `clone` copies the address, and
 reaching through it other than to call on it, counting or unwrapping it are gaps. A struct that the
 initializer of a `static` or `const` can lay out, or that a `const fn` makes and that holds a reference (what a
-callsite inside a function starts from), keeps `std.sync.Atomic`, as does one with a `repr`; atomics in a `Vec` or an array, and `Cell`s, are as before. A struct whose only shared state is such
+callsite inside a function starts from), keeps `std.sync.Atomic`, as does one with a `repr`; atomics in a `Vec` or an array, and `Cell`s, are as before. But a struct one of whose atomic fields the crate that declares it takes from a `static` to give away (`wait(&STATS.waits)`) has cells for its atomic fields, which the `Sites` layer makes as it starts, so that the layer needs `rt.Mem`; not where a constant or a `const fn` makes the struct too. A `const` of an atomic is a function, a new atomic at each use. A struct whose only shared state is such
 fields needs no slot behind an `Arc`: each holder has its own copy. Four threads doing ten million `fetch_add` each
 on one `Arc` took 0.45 to 0.61 s, against 0.41 to 0.55 s in Rust.
 
@@ -448,7 +448,7 @@ a field's cell; a static's place in C storage, or an element's there, with its b
 a raw pointer or `from_ptr`; and, for a local, a cell made with it and freed where its scope ends, which Rust's
 borrows keep every holder within. A method on a borrowed atomic that is not given away stays on the atomic
 itself, so a list of atomics is walked as before. Gaps: an element of a `Vec` or a local array given away (they
-have no address), a field of a static that `Sites` holds or of another struct that keeps `std.sync.Atomic`, an atomic made where it is lent, a local that is also moved or changed through `&mut`, and a
+have no address), a field of a struct that keeps `std.sync.Atomic`, an atomic made where it is lent, a local that is also moved or changed through `&mut`, and a
 reference handed to what takes the atomic itself, as a closure's parameter, a generic one, a tuple or a `Some`.
 
 A `fmt` or `Default` impl that needs effects, as one that reads or makes such a cell does, leaves its trait like a

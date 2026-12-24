@@ -1,6 +1,4 @@
-//! An atomic field of a static that `Sites` holds has no address: what lends it is a gap, never a
-//! function that counts on a copy.
-//@ gap: a reference to an atomic field of a static that `Sites` holds
+//! An atomic field of a static, handed to a function: the function counts on the static, not a copy.
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Counters {
@@ -15,5 +13,6 @@ fn count(n: &AtomicU64) {
 
 fn main() {
     count(&C.made);
+    std::thread::spawn(|| count(&C.made)).join().unwrap();
     println!("{}", C.made.load(Ordering::Relaxed));
 }
