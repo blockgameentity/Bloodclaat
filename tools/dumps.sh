@@ -72,6 +72,12 @@ package_version() {
   echo "$v"
 }
 
+# native_libs UNIT: the C libraries its build links, which build scripts name with `-l`. A static
+# one is built by such a script too, and is not there for Blood to link.
+native_libs() {
+  awk 'p == "-l" && !/^static/ { sub(/^dylib=/, ""); sub(/:.*/, ""); printf "%s ", $0 } { p = $0 }' "$DUMPS/$1.args"
+}
+
 # provenance: what the translator writes into bloodclaat.json about itself and the dumps.
 provenance() {
   local here=${RT%/runtime/*}
@@ -98,7 +104,7 @@ translate() {
     IFS=$'\t' read -r name root < "$OUT/json/$u/unit"
     zstd -dcqf "$DUMPS/$u.thir.zst" > "$work/dumps/$u.thir"
     edition=$(sed -n "s/^--edition=//p" "$DUMPS/$u.args")
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$u" "$name" "$work/dumps/$u.thir" "$OUT/json/$u/$name.json" "$root" "$(externs "$u" | tr "\n" " ")" "${edition:-2015}" "$(as_dependency "$u" "$name")" "$(package_version "$u" "$root")" >> "$work/list"
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$u" "$name" "$work/dumps/$u.thir" "$OUT/json/$u/$name.json" "$root" "$(externs "$u" | tr "\n" " ")" "${edition:-2015}" "$(as_dependency "$u" "$name")" "$(package_version "$u" "$root")" "$(native_libs "$u")" >> "$work/list"
   done
   while :; do
     # What an earlier run left is written over, not remade: with nothing changed the translator does nothing.
