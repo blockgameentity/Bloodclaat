@@ -3,16 +3,49 @@
 /// objects). The body of `next` is what the loop over the chain would hold.
 namespace bloodclaat.emit
 
-priv const OBJECT: str = "iterator object"
+/// An object's type is named `@iter:` and where its struct is, which a copy of a function in
+/// another module needs to name it.
+priv const OBJECT: str = "@iter:"
+
+pub fn is_object(t: bloodclaat.thir.Ty) -> bool { t.kind == .Adt && t.name.starts_with(OBJECT) }
+
+/// The name Blood knows an object's struct by.
+pub fn object_name(t: bloodclaat.thir.Ty) -> str { t.name[OBJECT.len()..].clone() }
+
+/// Whether `g` is a parameter that takes an iterator.
+pub fn takes_iterator(g: bloodclaat.krate.Generic) -> bool {
+    g.bounds.any { bound => bound.name is "std::Iterator" | "std::IntoIterator" | "core::iter::traits::iterator::Iterator" | "core::iter::traits::collect::IntoIterator" }
+}
+
+/// The generic that parameter `j` of `f` is all of: the one it names, or for the `n`th `impl Trait`
+/// parameter the `n`th generic rustc made up.
+pub fn generic_of(f: bloodclaat.krate.FnDef, j: u64) -> Option<u64> {
+    let name = f.params[j].name.clone()
+    if !name.starts_with("impl ") {
+        if f.params[j].kind != .Param { return .None }
+        for k in 0..f.generics.len() { if f.generics[k].name == name { return .Some(k) } }
+        return .None
+    }
+    let nth: u64 = 0
+    for i in 0..j { if f.params[i].name.starts_with("impl ") { nth += 1 } }
+    for k in 0..f.generics.len() {
+        if !f.generics[k].synthetic { continue }
+        if nth == 0 { return .Some(k) }
+        nth -= 1
+    }
+    .None
+}
 
 /// The local that `e` is, when it holds an object, which whoever asks steps: its `next` needs what
 /// the closures written in it do.
 pub fn object_at(b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Option<str> {
     let .Var { id } = b.exprs[place_of(b, e)].kind else { return .None }
     let .Some(t) = c.tys.lookup(id) else { return .None }
-    if t.full != OBJECT { return .None }
+    if !is_object(t) { return .None }
     let local = c.names.lookup(id) ?? return .None
-    c.called(c.module.clone(), "${t.name}.next")
+    let full = object_name(t)
+    let dot = (try full.rfind(".")).ok() ?? return .None
+    c.called(full[..dot].clone(), "${full[dot + 1..]}.next")
     .Some(local)
 }
 
@@ -100,10 +133,85 @@ pub fn World.object(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name:
     if !coded { return .None }
     let .Some(answer) = w.wants_object(b, id, p.stages) else { return .None }
     if answer.args.len() != 1 || is_generic(answer) { return .None }
+    let made = w.build_object(b, mut c, at, p, answer.args[0]) ?? return .None
+    let (lines, kind, init) = made
+    if kind.len() == 0 { return .Some(lines) }
+    let it = c.declare(id, name, kind_type(kind, answer.args[0]))
+    .Some("${lines}let $it = $init\n")
+}
+
+priv fn kind_type(kind: str, item: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Adt, name: "$OBJECT$kind", args: [item.clone()] } }
+
+/// What each step of chain `p` answers, where the last closure that makes items says.
+priv fn World.item_made(w: World, b: bloodclaat.thir.Body, stages: Vec<Stage>, source: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
+    let item = if source.is_std("Range") && source.args.len() == 1 { .Some(source.args[0].clone()) } else { cursor_item(source.clone()) }
+    for s in stages {
+        if s.kind == "enumerate" {
+            let of = item ?? return .None
+            item = .Some(bloodclaat.thir.Ty { kind: .Tuple, args: [bloodclaat.thir.Ty { kind: .Prim, name: "usize" }, of] })
+            continue
+        }
+        if !(s.kind is "map" | "filter_map" | "map_while") { continue }
+        let path = closure_at(b, s.arg)
+        if path.len() == 0 { return .None }
+        let body = w.body(path)
+        let out: view bloodclaat.thir.Ty = body.exprs[body.exprs.len() - 1].ty
+        if s.kind == "map" { item = .Some(out.to_owned()) } else if out.args.len() == 1 { item = .Some(out.args[0].clone()) } else { return .None }
+    }
+    item
+}
+
+/// Builds the arguments of a call that are chains running closures, given to an `impl Iterator` of
+/// function `i`, as objects. Answers what to run first, the body with each such argument read from its
+/// local, and the types the call is for. Nothing when there is no such argument.
+pub fn World.objects_passed(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Option<(str, bloodclaat.thir.Body, Vec<bloodclaat.thir.Ty>)> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if targs.len() != f.generics.len() || f.params.len() != args.len() || f.foreign { return .None }
+    let out: Option<bloodclaat.thir.Body> = .None
+    let types = targs.clone()
+    let lines = ""
+    for j in 0..args.len() {
+        let k = generic_of(f, j) ?? continue
+        let taken = takes_iterator(f.generics[k])
+        if !taken { continue }
+        let at = strip(b, args[j])
+        if !(b.exprs[at].kind is .Call { .. }) { continue }
+        let p = w.pipe(b, mut c, at)
+        let coded = p.stages.any { s => runs_code(s.kind) }
+        if p.bad || !coded || w.pure_stages(b, p) { continue }
+        let source = w.chain_source(b, at)
+        let item = w.item_made(b, p.stages, b.exprs[source].ty.peel().to_owned()) ?? continue
+        if is_generic(item) { continue }
+        let made = w.build_object(b, mut c, at, p, item) ?? continue
+        let (first, kind, init) = made
+        if kind.len() == 0 { continue }
+        let id = (1u64 << 43) + at
+        let own = c.declare(id, c.fresh("chain"), kind_type(kind, item))
+        lines.push("${first}let $own = $init\n")
+        let body = out ?? b.clone()
+        body.exprs[args[j]].kind = .Var { id }
+        out = .Some(body)
+        types[k] = kind_type(kind, item)
+    }
+    let body = out ?? return .None
+    .Some((lines, body, types))
+}
+
+/// What the chain `at` starts from, under the adapters that are stages of it.
+priv fn World.chain_source(w: World, b: bloodclaat.thir.Body, at: u64) -> u64 {
     let from = strip(b, at)
     while b.exprs[from].kind is .Call { args, .. } && args.len() > 0 && b.exprs[from].ty.peel().name is "std::Map" | "std::Filter" | "std::FilterMap" | "std::MapWhile" | "std::Inspect" | "std::Cloned" | "std::Copied" | "std::Enumerate" | "std::Take" | "std::Skip" | "std::StepBy" | "std::TakeWhile" | "std::SkipWhile" { from = strip(b, args[0]) }
+    let _ = w
+    from
+}
+
+/// The struct for chain `p`, written with its `next`: what to run ahead of making one, the struct's
+/// qualified name, and the value. An empty name where the chain is a gap, with nothing else.
+priv fn World.build_object(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64, p: Pipe, answered: bloodclaat.thir.Ty) -> Option<(str, str, str)> {
+    let from = strip(b, at)
+    from = w.chain_source(b, from)
     let source: view bloodclaat.thir.Ty = b.exprs[from].ty.peel()
-    if w.shares(source.to_owned(), mut Set.new()) || w.shares(answer.args[0], mut Set.new()) { return .None }
+    if w.shares(source.to_owned(), mut Set.new()) || w.shares(answered, mut Set.new()) { return .None }
     let fields: Vec<str> = []
     let made: Vec<str> = []
     let pre = ""
@@ -161,7 +269,7 @@ pub fn World.object(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name:
     }
     for i in 0..caps.len() {
         let ty = c.tys.lookup(caps[i]) ?? return .None
-        if muts[i] || written_in(b, caps[i]) || w.shares(ty, mut Set.new()) || w.needs_drop(ty) { return .Some(c.problem("iterator held as a value whose closures capture what can change").s) }
+        if muts[i] || written_in(b, caps[i]) || w.shares(ty, mut Set.new()) || w.needs_drop(ty) { return .Some((c.problem("iterator held as a value whose closures capture what can change").s, "", "")) }
         let there = c.names.lookup(caps[i]) ?? return .None
         let own = sub.declare(caps[i], c.rust_names.lookup(caps[i]) ?? "x", ty)
         let copy = if w.copies(ty.peel()) { "" } else { ".clone()" }
@@ -172,12 +280,12 @@ pub fn World.object(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name:
     let l = Looping { head, body: "", closers: ["}\n"], stop: "return .None", item: Item { s: x.clone() } }
     let counts = ""
     for s in stages { w.stage(b, mut sub, s, mut l, mut counts) }
-    let out = w.kept(l.item, answer.args[0])
+    let out = w.kept(l.item, answered)
     let body = close_pipe(mut sub, l, "return .Some($out)\n", x)
     // What the adapters count lives in the struct.
     for line in counts.split("\n") {
         if line.len() == 0 { continue }
-        if !line.starts_with("let ") { return .Some(c.problem("iterator held as a value with a count made in steps").s) }
+        if !line.starts_with("let ") { return .Some((c.problem("iterator held as a value with a count made in steps").s, "", "")) }
         let .Some(is) = (try line.find(" = ")).ok() else { return .None }
         let left = line[4..is].clone()
         let value = line[is + 3..].clone()
@@ -190,8 +298,8 @@ pub fn World.object(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name:
     }
     // `take` leaves the loop.
     if body.contains("break") { body.push(".None\n") }
-    let item = w.ty(mut c, answer.args[0])
-    c.lifted_text.push("priv struct $kind {\n${std.text.join(fields, "\n")}\n}\n")
+    let item = w.ty(mut c, answered)
+    c.lifted_text.push("pub struct $kind {\n${std.text.join(fields, "\n")}\n}\n")
     let wrap = if sub.wraps { "@overflow(wrap)\n" } else { "" }
     let key = "${c.module}::$kind.next"
     for a in sub.assoc.items_view() { let _ = c.assoc.insert(a.clone()) }
@@ -201,7 +309,6 @@ pub fn World.object(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name:
     for p in sub.problems { c.problems.push(p.clone()) }
     for u in sub.uses.items_view() { c.uses.insert(u.clone()) }
     c.machine.add(sub.machine)
-    c.lifted_text.push("${wrap}priv fn $kind.next(mut it: $kind) -> Option<$item>${slot(key)} {\n$lets$body}\n")
-    let it = c.declare(id, name, bloodclaat.thir.Ty { kind: .Adt, name: kind.clone(), full: OBJECT, args: [answer.args[0].clone()] })
-    .Some("${pre}let $it = $kind { ${std.text.join(made, ", ")} }\n")
+    c.lifted_text.push("${wrap}pub fn $kind.next(mut it: $kind) -> Option<$item>${slot(key)} {\n$lets$body}\n")
+    .Some((pre, "${c.module}.$kind", "$kind { ${std.text.join(made, ", ")} }"))
 }
