@@ -227,7 +227,7 @@ priv fn World.only_a_slot(w: World, t: bloodclaat.thir.Ty) -> bool {
     w.needs_drop(t) && !w.droppy(t, mut aside)
 }
 
-/// Walks the closure `e` that is stored: it keeps the handles it moves in (`kept_handles.blood`). One
+/// Walks the closure `e` that is stored: it keeps the handles it moves in (see `World.only_slots` below). One
 /// made in a loop would keep a slot each time round, and is a gap, as one over anything more is.
 pub fn World.walk_kept(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, at: u64, e: u64) {
     let .Closure { upvars, .. } = b.exprs[e].kind.clone() else { return }
@@ -511,4 +511,74 @@ pub fn World.parts_owned(w: World, mut p: Pass, pat: bloodclaat.thir.Pat, mut bo
         _ => return .None,
     }
     .Some(out)
+}
+
+// A stored closure over a value whose only drop work is giving back slots, as an `Arc` over a lock,
+// keeps its handle: nothing drops what a closure holds yet, so the slot is never given back. Rust
+// differs only where the handle is counted, so such a program is refused where it reads that count.
+// This goes when a stored closure drops what it holds.
+
+const KEPT: str = "\u{1}kept\u{1}"
+
+/// Whether all that ending a value of `t` does, through every type inside it, is giving back slots.
+pub fn World.only_slots(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    if !w.needs_drop(t) { return true }
+    if t.kind == .Dyn || is_guard(t) || is_weak(t) || is_pool_ref(t) || t.is_std("JoinHandle") { return false }
+    if !(t.kind is .Adt | .Array | .Tuple) || t.kind == .Adt && system_closes(t.name) { return false }
+    for a in t.args { if !w.only_slots(a, mut seen) { return false } }
+    if is_slot(t) || is_handle(t) || t.kind != .Adt { return true }
+    let i = w.type_def(t.name)
+    // One of `std` holds its arguments and no more.
+    if i == bloodclaat.thir.NONE { return t.name.starts_with("std::") && t.args.len() > 0 }
+    if !seen.insert(w.krate.types[i].path.clone()) { return true }
+    if w.has_drop(i) || w.owns_memory(w.krate.types[i].path) { return false }
+    for v in w.krate.types[i].variants { for f in v.fields { if !w.only_slots(f.ty, mut seen) { return false } } }
+    true
+}
+
+/// What a count is of: the type a handle leads to.
+priv fn counted_name(t: bloodclaat.thir.Ty) -> str {
+    let p: view bloodclaat.thir.Ty = t.peel()
+    if (p.is_std("Arc") || p.is_std("Rc") || p.is_std("Weak") || p.is_std("Handle") || p.is_std("WeakHandle")) && p.args.len() == 1 { return counted_name(p.args[0]) }
+    p.name.clone()
+}
+
+/// Notes that the closure `e` keeps a handle of type `t`.
+pub fn note_kept(b: bloodclaat.thir.Body, mut c: Cx, e: u64, t: bloodclaat.thir.Ty) {
+    let at: view bloodclaat.thir.Loc = b.exprs[e].loc
+    let _ = c.uses.insert("$KEPT${counted_name(t)}\u{1}${at.file}\u{1}${at.line}")
+}
+
+/// Whether call `path` answers what the count of an `Arc` or `Rc` says.
+priv fn reads_count(path: str) -> bool {
+    let how: str = short(path).clone()
+    (how.starts_with("alloc::sync::") || how.starts_with("alloc::rc::") || how.starts_with("alloc::rcs::")) &&
+        (how.ends_with("::strong_count") || how.ends_with("::weak_count") || how.ends_with("::upgrade") || how.ends_with("::try_unwrap") || how.ends_with("::into_inner") || how.ends_with("::get_mut") || how.ends_with("::make_mut"))
+}
+
+/// The lines that name each place where a stored closure keeps a handle, and a problem for each
+/// whose count the program reads.
+pub fn Program.report_kept(mut p: Program, o: Open, mut out: Output, mut said: str) {
+    let places: Vec<str> = []
+    for u in out.uses.items_view() { if u.starts_with(KEPT) { places.push(u[KEPT.len()..].clone()) } }
+    if places.len() == 0 { return }
+    places.sort()
+    let w = p.world(o)
+    let read: Set<str> = Set.new()
+    for n in 0..2u64 {
+        let dump: view bloodclaat.thir.Dump = if n == 0 { w.dump } else { w.kept_bodies }
+        for path in dump.order {
+            let b = bloodclaat.thir.Body.read(dump, path.clone())
+            for x in b.exprs {
+                if x.kind is .Call { path: callee, args, .. } && args.len() > 0 && reads_count(callee) { let _ = read.insert(counted_name(b.exprs[args[0]].ty)) }
+            }
+        }
+    }
+    for place in places {
+        let part = std.text.split_views(place, "\u{1}")
+        let file = part[1].to_owned()
+        let line = std.text.parse_u64(part[2]) ?? 0
+        said.push("a stored closure keeps its captured handles: $file:$line\n")
+        if read.contains(part[0].to_owned()) { out.problems.push(Problem { what: "a stored closure keeps a handle whose count is read", file, line, item: part[0].to_owned() }) }
+    }
 }
