@@ -794,6 +794,10 @@ with a call of that impl. This is the same program only where all of these hold,
   the call moves nothing that can be seen;
 - the impl is the one rustc resolved: one that names the type before the blanket, of which coherence leaves at most one.
 
+A blanket impl for references to a wrapper of its parameter, whose method only calls a method of the parameter's trait, is
+written at the calls too: clap's `value_parser!` picks a parser for a type by how deep the reference is that it calls on,
+and Blood has no references to tell them by. The receiver is dropped, so it must be one that does nothing.
+
 The method of such a trait hands `self` back in the answer's own impl, so its row is `from { this }`.
 
 ### Std traits written by hand
