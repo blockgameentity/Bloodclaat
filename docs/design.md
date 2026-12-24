@@ -646,25 +646,28 @@ reads a copy of it, `drop(Box::from_raw(p))` takes it out, clearing the cell. Ce
 never comes to name another value: a use after `from_raw`, a second `from_raw` and an address that is no such cell
 of this type stop the program.
 
-It is chosen once per struct, where every use in reached code fits, and then: the struct is not an enum, has no
-parameters and is not `pub`; it has no derives and no trait impls but `Send` and `Sync`; each field is an atomic (a
+It is chosen once per struct for the whole program (see below), where every use in reached code fits, and then: the struct is not an enum, has no
+parameters; it has no derives and no trait impls but `Send` and `Sync`; each field is an atomic (a
 cell of its own) or a value that nothing changes in place and that has no drop work; it is made only by the literal
 in `into_raw(Box::new(..))` and appears by value nowhere else; no field is written, borrowed to be written or has
 its address taken. Anything else keeps the gap at `into_raw`, which names it. Not yet: writes of a plain field
-through the pointer, `Drop`, `pub`, `from_raw` whose box is kept.
+through the pointer, `Drop`, `from_raw` whose box is kept.
 
 ## Structs at their C address
 
 A struct that is boxed and made raw, and then read and written through pointers (a COM object, a
 block C is handed), is one place in memory that every pointer and reference to it names. Such a
 struct has its C layout and its address as its only representation: `&T`, `&mut T`, `*const T`
-and `*mut T` are `rt.Ptr`. The choice is made once per struct, over the typed bodies, before
-anything of its crate is written, and counts only items the program reaches. Where a use does not
+and `*mut T` are `rt.Ptr`. The choice is made once per struct, over the typed bodies of every crate, before
+anything is written, and counts only items the program reaches. It is made in the first pass over the dumps,
+dependencies first: a struct is taken up where the crate that declares it makes its box raw, and every body from
+there on either fits or takes it back, so `pub` is no reason against it; one made raw only outside its crate is
+rejected, since earlier crates were not looked at with it in mind. Where a use does not
 fit, nothing changes, and the gap at `into_raw` names the first such use.
 
 Uses that fit now:
 
-- the struct is `repr(C)`, not `pub`, without parameters, derives or trait impls (`Send`, `Sync` and
+- the struct is `repr(C)`, without parameters, derives or trait impls (`Send`, `Sync` and
   `Drop` aside), with fields that are numbers, thin pointers and atomics;
 - it is made only as `Box::into_raw(Box::new(T { .. }))`, each atomic field by its `new`, and ended
   only as `drop(Box::from_raw(p))`, which runs `Drop::drop` on the memory and then frees it;

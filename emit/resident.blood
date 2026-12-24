@@ -7,10 +7,18 @@
 /// that does not is left as it was, and the gap at its `into_raw` names that use.
 namespace bloodclaat.emit
 
-/// Chooses, among the structs of the crate in `o` that are boxed and made raw, those that are kept
-/// at their C address, and changes their signatures to match.
-pub fn Program.find_resident(mut p: Program, o: Open) {
-    let found: Vec<str> = []
+/// Looks at the crate in `o` for what is chosen of the structs that are boxed and made raw: the
+/// ones it makes, and whether its bodies fit those chosen so far. It is asked of every crate
+/// before any is written, dependencies first, so that a struct some use of does not fit is
+/// rejected for the whole program. `bodies` are this crate's functions.
+pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, from: u64, to: u64) {
+    let here: Set<str> = Set.new()
+    for i in from..to { here.insert(p.krate.modules[i].path.clone()) }
+    let skipped: Set<str> = Set.new()
+    for i in p.skipped_fns.items_view() {
+        if bodies.lookup(i) is .Some(path) { let _ = skipped.insert(path.clone()) }
+    }
+    let made: Vec<str> = []
     {
         let w = p.world(o)
         for path in o.dump.order {
@@ -18,23 +26,38 @@ pub fn Program.find_resident(mut p: Program, o: Open) {
             if !o.dump.text[span.from..span.to].contains("::into_raw") { continue }
             let b = w.read_body(path)
             for e in 0..b.exprs.len() {
-                if made_raw(b, e) is .Some((_, literal)) && !found.contains(b.exprs[literal].ty.name) { found.push(b.exprs[literal].ty.name.clone()) }
+                if made_raw(b, e) is .Some((_, literal)) && !made.contains(b.exprs[literal].ty.name) { made.push(b.exprs[literal].ty.name.clone()) }
             }
         }
     }
-    if found.len() == 0 { return }
-    let skipped: Set<str> = Set.new()
-    for i in p.skipped_fns.items_view() {
-        if p.fn_body.lookup(i) is .Some(path) { let _ = skipped.insert(path.clone()) }
-    }
-    for name in found {
-        if p.resident.contains(name) || p.rejected.contains(name) { continue }
-        let w = p.world(o)
-        match if w.laid_out(name) { w.unfit(name, skipped) } else { w.unfit_handle(name, skipped) } {
+    for name in made {
+        if p.tentative.contains(name) || p.rejected.contains(name) { continue }
+        // Crates before this one have been looked at without it, which is right only where
+        // none of them can name it.
+        let why = {
+            let w = p.world(o)
+            let i = w.type_def(name)
+            if i != bloodclaat.thir.NONE && !here.contains(w.krate.types[i].module) { Option<str>.Some("it is made raw outside the crate that declares it") } else if w.laid_out(name) { w.unfit(name) } else { w.unfit_handle(name) }
+        }
+        match why {
             .Some(why) => p.rejected.insert(name.clone(), why),
-            .None => { let _ = p.resident.insert(name.clone()) }
+            .None => { let _ = p.tentative.insert(name.clone()) }
         }
     }
+    let chosen: Vec<str> = []
+    for name in p.tentative.items_view() { chosen.push(name.clone()) }
+    chosen.sort()
+    for name in chosen {
+        if p.world(o).misused(name, skipped) is .Some(why) {
+            let _ = p.tentative.remove(name)
+            p.rejected.insert(name.clone(), why)
+        }
+    }
+}
+
+/// Changes the signatures to match what was chosen, once every crate has been looked at.
+pub fn Program.settle_resident(mut p: Program) {
+    for name in p.tentative.items_view() { let _ = p.resident.insert(name.clone()) }
     if p.resident.len() == 0 { return }
     for i in 0..p.krate.fns.len() {
         for n in 0..p.krate.fns[i].params.len() {
@@ -46,6 +69,26 @@ pub fn Program.find_resident(mut p: Program, o: Open) {
         as_address(mut t, p.resident)
         p.krate.fns[i].output = t
     }
+}
+
+/// The first body of the crate that uses the struct `name` as its pointer cannot stand for.
+priv fn World.misused(w: World, name: str, skipped: Set<str>) -> Option<str> {
+    let handle = !w.laid_out(name)
+    for path in w.dump.order {
+        if skipped.contains(path) { continue }
+        let .Some(span) = w.dump.bodies.lookup(path) else { continue }
+        if !w.dump.text[span.from..span.to].contains(last_name(name)) { continue }
+        let b = w.read_body(path)
+        let found: Option<(str, u64)> = match w.misfit(b, name, handle) {
+            .Some(use_) => Option<(str, u64)>.Some(use_),
+            .None => if handle { writes_field(b, name) } else { .None },
+        }
+        if found is .Some((what, e)) {
+            let at = if e < b.exprs.len() { " at ${b.exprs[e].loc.file}:${b.exprs[e].loc.line}" } else { "" }
+            return .Some("$what in $path$at")
+        }
+    }
+    .None
 }
 
 /// `Box::into_raw(Box::new(T { .. }))`: the two calls, as `Box::new`'s and the literal.
@@ -82,12 +125,11 @@ priv fn reads_nothing(path: str) -> bool {
 }
 
 /// Why the struct at `name` cannot be kept at its C address, or nothing.
-priv fn World.unfit(w: World, name: str, skipped: Set<str>) -> Option<str> {
+priv fn World.unfit(w: World, name: str) -> Option<str> {
     let i = w.type_def(name)
     if i == bloodclaat.thir.NONE { return .Some("it is not of this program") }
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     if d.is_enum || d.generics.len() > 0 || d.repr.kind != "c" || d.repr.packed != 0 || d.repr.align != 0 { return .Some("it is not a plain `repr(C)` struct") }
-    if d.exported { return .Some("it is public") }
     if d.derives.len() > 0 { return .Some("it derives ${d.derives[0]}") }
     for block in w.krate.trait_impls {
         if block.self_ty.kind == .Adt && block.self_ty.name == d.path && !(block.of_trait is "std::Send" | "std::Sync" | "std::Drop") { return .Some("it implements ${block.of_trait}") }
@@ -101,16 +143,6 @@ priv fn World.unfit(w: World, name: str, skipped: Set<str>) -> Option<str> {
         for v in t.variants { for f in v.fields { if by_value(f.ty, d.path) { return .Some("${t.path} holds it by value") } } }
     }
     for c in w.krate.consts { if by_value(c.ty, d.path) { return .Some("${c.name} holds it by value") } }
-    for path in w.dump.order {
-        if skipped.contains(path) { continue }
-        let .Some(span) = w.dump.bodies.lookup(path) else { continue }
-        if !w.dump.text[span.from..span.to].contains(last_name(d.path)) { continue }
-        let b = w.read_body(path)
-        if w.misfit(b, d.path, false) is .Some((what, e)) {
-            let at = if e < b.exprs.len() { " at ${b.exprs[e].loc.file}:${b.exprs[e].loc.line}" } else { "" }
-            return .Some("$what in $path$at")
-        }
-    }
     .None
 }
 
@@ -342,12 +374,11 @@ pub fn World.laid_out(w: World, name: str) -> bool {
 
 /// Why the struct at `name`, which has no C layout, cannot be held in a slot with the address of
 /// a cell naming it as its pointer, or nothing.
-priv fn World.unfit_handle(w: World, name: str, skipped: Set<str>) -> Option<str> {
+priv fn World.unfit_handle(w: World, name: str) -> Option<str> {
     let i = w.type_def(name)
     if i == bloodclaat.thir.NONE { return .Some("it is not of this program") }
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     if d.is_enum || d.generics.len() > 0 { return .Some("it is an enum or has parameters") }
-    if d.exported { return .Some("it is public") }
     if d.derives.len() > 0 { return .Some("it derives ${d.derives[0]}") }
     for block in w.krate.trait_impls {
         if block.self_ty.kind == .Adt && block.self_ty.name == d.path && !(block.of_trait is "std::Send" | "std::Sync") { return .Some("it implements ${block.of_trait}") }
@@ -360,20 +391,6 @@ priv fn World.unfit_handle(w: World, name: str, skipped: Set<str>) -> Option<str
         for v in t.variants { for f in v.fields { if by_value(f.ty, d.path) { return .Some("${t.path} holds it by value") } } }
     }
     for c in w.krate.consts { if by_value(c.ty, d.path) { return .Some("${c.name} holds it by value") } }
-    for path in w.dump.order {
-        if skipped.contains(path) { continue }
-        let .Some(span) = w.dump.bodies.lookup(path) else { continue }
-        if !w.dump.text[span.from..span.to].contains(last_name(d.path)) { continue }
-        let b = w.read_body(path)
-        let found: Option<(str, u64)> = match w.misfit(b, d.path, true) {
-            .Some(use_) => Option<(str, u64)>.Some(use_),
-            .None => writes_field(b, d.path),
-        }
-        if found is .Some((what, e)) {
-            let at = if e < b.exprs.len() { " at ${b.exprs[e].loc.file}:${b.exprs[e].loc.line}" } else { "" }
-            return .Some("$what in $path$at")
-        }
-    }
     .None
 }
 
