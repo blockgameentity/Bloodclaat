@@ -910,8 +910,9 @@ wake a `poll`, it looks every 5 ms.
 would and fails again (a guard or permit is given back on the way). The failure ends at the composite that set the watch, or goes
 on to the one around it; no code of the program sees it. Such a function called outside every composite cannot fail, which the
 caller says with a `panic` that would be a fault of the translator. Nothing is read, and nothing of a program changes, where no
-`timeout` is round such code. Reported: a trait's method, `reqwest`, a `tokio` `RwLock` or a `send` waiting for room under a
-composite, and a `timeout` of a future made earlier.
+`timeout` is round such code. A lock of a `tokio` `Mutex` or `RwLock` asks the watch between its turns, and a bounded `send` under it looks for room in
+turns (`rt.channel_send_watched`) and, given up, takes its message back and drops it. A `timeout` straight round one of these
+sets the same watch. Reported: a trait's method, `reqwest` under a composite, and a `timeout` of a future made earlier.
 
 `JoinHandle::abort` is the same watch with one arm, that the task was aborted: where a program calls it, each spawned future that
 waits runs under one, leaves no value when it is ended, and its handle answers `.Err`. Differences from `tokio`: a task aborted before
