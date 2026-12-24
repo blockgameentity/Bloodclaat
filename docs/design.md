@@ -287,6 +287,11 @@ a `Cell` or an atomic is never copied out of its slot, since the copy would lose
 `Mutex` of one works, its value taken and put back, and `RefCell::borrow` of one is a reported gap. So are
 comparing values that hold handles (Rust compares what they lead to), and `get_mut` and `make_mut`.
 
+A copy of a handle that is not counted frees the slot early. So a generic function that clones a value of its
+parameter (`find_cloners`) is copied per type when the type holds a handle; a clone passed as a function is counted
+where it is written; and `cloned` on an iterator over handles, and a default method of a trait that clones for
+an `impl` over one, are gaps.
+
 ## Generics
 
 Type parameters stay type parameters. Each is bound by `std.Clone`, which every Blood type has, so a
