@@ -10,7 +10,9 @@ pub fn is_generic_method(m: bloodclaat.krate.FnDef) -> bool { m.generics.len() >
 
 /// Whether such methods of `block` can be functions of its type: it has one type, not a blanket
 /// or a reference.
-pub fn has_own_type(block: bloodclaat.krate.Impl) -> bool { block.self_ty.kind == .Adt || is_nameless(block.self_ty.kind) }
+pub fn has_own_type(block: bloodclaat.krate.Impl) -> bool { block.self_ty.kind == .Adt || is_nameless(block.self_ty.kind) || is_lent_run(block.self_ty) }
+/// `&[T]` and `&str`, which Blood has as the run itself.
+pub fn is_lent_run(t: bloodclaat.thir.Ty) -> bool { t.kind == .Ref && t.args.len() > 0 && t.args[0].kind is .Slice | .Str }
 
 /// A type that no namespace of Blood stands for: the functions of its blocks are its module's own.
 fn is_nameless(kind: bloodclaat.thir.TyKind) -> bool { kind is .Prim | .Tuple | .Array | .Slice | .Str }
@@ -22,6 +24,7 @@ priv fn kind_word(t: bloodclaat.thir.Ty) -> str {
         .Array => "array",
         .Slice => "slice",
         .Str => "str",
+        .Ref => if t.args[0].kind == .Str { "ref_str" } else { "ref_slice" },
         _ => t.name.clone(),
     }
 }
@@ -67,7 +70,7 @@ pub fn World.block_method_name(w: World, f: bloodclaat.krate.FnDef) -> Option<st
     if at == bloodclaat.thir.NONE { return .None }
     let block: view bloodclaat.krate.Impl = w.krate.trait_impls[at]
     if !has_own_type(block) { return .None }
-    let prim = is_nameless(block.self_ty.kind)
+    let prim = is_nameless(block.self_ty.kind) || is_lent_run(block.self_ty)
     // Every block that has a method of this name for this type.
     let rivals: Vec<u64> = []
     let with: view Vec<u64> = w.traits_with.get_view(f.name) ?? return .None
@@ -182,7 +185,14 @@ pub fn World.generic_target(w: World, i: u64, m: bloodclaat.krate.FnDef, targs: 
     let t: view bloodclaat.krate.Trait = w.krate.traits[i]
     let unmatched = "call to ${t.name}::${m.name}"
     if targs.len() != 1 + t.generics.len() + m.generics.len() { return .Err(unmatched) }
-    if !(targs[0].kind is .Adt | .Prim | .Tuple | .Array | .Slice | .Str) { return .Err("generic method of a trait through a bound") }
+    // A `&T` whose impl only hands on is answered by the impl of `T`.
+    if targs[0].kind == .Ref && targs[0].args.len() == 1 && targs[0].args[0].kind != .Param && (w.blocks_of(t.path).any { j => w.forwards_reference(w.krate.trait_impls[j], t) }) {
+        let inner = targs.clone()
+        inner[0] = targs[0].args[0].clone()
+        return w.generic_target(i, m, inner)
+    }
+    let extends = !(targs[0].kind is .Param | .Dyn | .Other) && (w.blocks_of(t.path).any { j => w.is_extension(w.krate.trait_impls[j], t) })
+    if !(extends || targs[0].kind is .Adt | .Prim | .Tuple | .Array | .Slice | .Str || is_lent_run(targs[0])) { return .Err("generic method of a trait through a bound") }
     let found: Vec<u64> = []
     let bound: Vec<bloodclaat.thir.Ty> = []
     for j in w.blocks_of(t.path) {
@@ -190,7 +200,7 @@ pub fn World.generic_target(w: World, i: u64, m: bloodclaat.krate.FnDef, targs: 
         let params: Vec<str> = []
         for g in block.generics { params.push(g.name.clone()) }
         let with: Map<str, bloodclaat.thir.Ty> = Map.new()
-        if !has_own_type(block) || block.trait_args.len() != t.generics.len() || !w.matches(block.self_ty, targs[0], params, mut with) { continue }
+        if !(has_own_type(block) || w.is_extension(block, t)) || block.trait_args.len() != t.generics.len() || !w.matches(block.self_ty, targs[0], params, mut with) { continue }
         let fits = true
         for n in 0..t.generics.len() { if !w.matches(block.trait_args[n], targs[1 + n], params, mut with) { fits = false } }
         if !fits { continue }
@@ -354,4 +364,13 @@ priv fn fill(mut b: bloodclaat.thir.Ty, on: bloodclaat.thir.Ty, defaults: Map<st
     while args.len() < all.len() && all[args.len()].kind != .Other { args.push(standing_for_self(all[args.len()].clone(), on)) }
     for a in b.args { if a.kind == .Other { args.push(a.clone()) } }
     b.args = args
+}
+
+/// Whether `block` gives trait `t` to every type, taking each method from the trait's defaults,
+/// all of which have type parameters: `impl<R: Read> ReadBytesExt for R {}`. Such a method is a
+/// function copied for the `Self` of each call.
+pub fn World.is_extension(w: World, block: bloodclaat.krate.Impl, t: bloodclaat.krate.Trait) -> bool {
+    if block.self_ty.kind != .Param || t.consts.len() > 0 || t.types.len() > 0 || t.methods.len() == 0 { return false }
+    if (t.methods.any { m => !is_generic_method(m) || !t.defaults.contains(m.name) }) { return false }
+    !((w.fns_in.lookup(block.module) ?? []).any { k => w.krate.fns[k].of_trait == block.of_trait && w.krate.fns[k].block == block.at.id && !w.krate.fns[k].copied })
 }
