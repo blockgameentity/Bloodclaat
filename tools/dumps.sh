@@ -50,6 +50,8 @@ document() (
   # unit's dep-info, in either of cargo's two layouts.
   envs=()
   dep=$(ls "$TARGET"/*/build/*/"$hash"/out/*.d "$TARGET"/*/deps/*-"$hash".d 2>/dev/null | head -1) || true
+  # A program has no hash: its dep-info is under its own name, and holds OUT_DIR where it has a build script.
+  [ -n "$hash" ] || dep=$(ls -t "$TARGET"/*/build/*/*/out/"$name".d "$TARGET"/*/deps/"$name".d 2>/dev/null | head -1) || true
   [ -z "$dep" ] || mapfile -t envs < <(sed -n 's/^# env-dep:\([^=]*=\)/\1/p' "$dep")
   env CARGO_PKG_VERSION=0.0.0 CARGO_PKG_NAME="$name" CARGO_CRATE_NAME="$name" CARGO_MANIFEST_DIR="${a[0]}" "${envs[@]}" \
     rustdoc "${args[@]}" -Zunstable-options --output-format json --document-private-items --document-hidden-items \
