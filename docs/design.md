@@ -787,6 +787,13 @@ out. A scoped thread that changes a local it borrows, a scope passed on to anoth
 - `park`, `unpark` and `park_timeout` look and sleep in turns. `catch_unwind` answers `Ok` of what its closure returns, or the program ends.
 - Gaps: a closure over a value that changes in place without a shared handle, and a thread whose result has drop work.
 
+## Async
+
+A future does nothing until it is awaited, and runs once, so one awaited where it is made is what it runs: `f(x).await` is the call
+`f(x)`, `async fn f(a) -> T` is `fn f(a) -> T` (its body is the block the Rust function only makes), an async block awaited where it is
+written is that block, and `futures::executor::block_on` runs what it is given (`emit/asynchronous.blood`). Nothing is started early: a
+future kept to be awaited later, and an async closure, are reported.
+
 ## Channels
 
 An end of an `mpsc` channel is a number, counted and ended where Rust clones and drops it (`runtime/channel.blood`). A message waits in a
