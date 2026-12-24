@@ -1,0 +1,207 @@
+/// A chain held in a local as an object: a struct with where its source is, what each adapter counts
+/// and what its closures capture, and a `next` that runs one step (docs/design.md, Iterators as
+/// objects). The body of `next` is what the loop over the chain would hold.
+namespace bloodclaat.emit
+
+priv const OBJECT: str = "iterator object"
+
+/// The local that `e` is, when it holds an object, which whoever asks steps: its `next` needs what
+/// the closures written in it do.
+pub fn object_at(b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Option<str> {
+    let .Var { id } = b.exprs[place_of(b, e)].kind else { return .None }
+    let .Some(t) = c.tys.lookup(id) else { return .None }
+    if t.full != OBJECT { return .None }
+    let local = c.names.lookup(id) ?? return .None
+    c.called(c.module.clone(), "${t.name}.next")
+    .Some(local)
+}
+
+/// The methods that take an iterator object where it is.
+priv fn steps_it(path: str) -> bool {
+    short(path) is "core::iter::traits::iterator::Iterator::next" | "core::iter::traits::iterator::Iterator::by_ref" | "core::iter::traits::collect::IntoIterator::into_iter"
+}
+
+/// The `next` of local `id` in `b`, when stepping and looping is all that is done with it there.
+priv fn only_stepped(b: bloodclaat.thir.Body, id: u64, mut next: u64) -> bool {
+    let taken: Set<u64> = Set.new()
+    for i in 0..b.exprs.len() {
+        // A closure that captures it lends it, which its own body is looked at for.
+        if b.exprs[i].kind is .Closure { upvars, .. } {
+            for u in upvars { let _ = taken.insert(place_of(b, u)) }
+        }
+        if b.exprs[i].kind is .Call { path, args, .. } && args.len() == 1 && steps_it(path) {
+            let _ = taken.insert(place_of(b, args[0]))
+            if last_name(short(path)) == "next" && b.exprs[place_of(b, args[0])].kind is .Var { id: v } && v == id { next = i }
+        }
+    }
+    for i in 0..b.exprs.len() {
+        if b.exprs[i].kind is .Var { id: v } && v == id && !taken.contains(i) { return false }
+    }
+    true
+}
+
+/// The `Option` the local's `next` answers, when it takes an object: a closure steps it, or an adapter
+/// that counts or remembers is stepped. Nothing where a list and a position do, or where something
+/// else is done with it.
+priv fn World.wants_object(w: World, b: bloodclaat.thir.Body, id: u64, stages: Vec<Stage>) -> Option<bloodclaat.thir.Ty> {
+    let next = bloodclaat.thir.NONE
+    if !only_stepped(b, id, mut next) { return .None }
+    let inside: Option<bloodclaat.thir.Ty> = .None
+    for x in b.exprs {
+        let .Closure { path, .. } = x.kind else { continue }
+        let body = w.body(path)
+        let used = body.exprs.any { e => e.kind is .Var { id: v } && v == id }
+        if !used { continue }
+        let at = bloodclaat.thir.NONE
+        if !only_stepped(body, id, mut at) || at == bloodclaat.thir.NONE { return .None }
+        inside = .Some(body.exprs[at].ty.clone())
+    }
+    if inside.is_some() { return inside }
+    let stateless = stages.all { s => s.kind is "map" | "filter" | "filter_map" | "map_while" | "inspect" | "cloned" }
+    if next == bloodclaat.thir.NONE || stateless { return .None }
+    .Some(b.exprs[next].ty.clone())
+}
+
+/// Whether `b` writes local `id`, or lends it to be written.
+priv fn written_in(b: bloodclaat.thir.Body, id: u64) -> bool {
+    for x in b.exprs {
+        let place = match x.kind {
+            .Assign { lhs, .. } => lhs,
+            .OpAssign { lhs, .. } => lhs,
+            .Borrow { unique, of } => if unique { of } else { continue },
+            _ => continue,
+        }
+        if root(b, place) is .Some(v) && v == id { return true }
+    }
+    false
+}
+
+/// `text` with the name `word`, where it stands alone, read as `it.word`.
+priv fn in_it(text: str, word: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    loop {
+        let .Some(at) = (try text.find_from(word, from)).ok() else { break }
+        let end = at + word.len()
+        out.push(text[from..at])
+        if (at == 0 || !word_byte(text.byte(at - 1)) && text.byte(at - 1) != '.') && (end == text.len() || !word_byte(text.byte(end))) { out.push("it.") }
+        out.push(word)
+        from = end
+    }
+    out.push(text[from..])
+    out
+}
+
+priv fn word_byte(x: u8) -> bool { x == '_' || x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' || x >= '0' && x <= '9' }
+
+/// Writes `let it = chain` as an object. Nothing when the local takes none.
+pub fn World.object(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, at: u64, p: Pipe) -> Option<str> {
+    let coded = p.stages.any { s => runs_code(s.kind) }
+    if !coded { return .None }
+    let .Some(answer) = w.wants_object(b, id, p.stages) else { return .None }
+    if answer.args.len() != 1 || is_generic(answer) { return .None }
+    let from = strip(b, at)
+    while b.exprs[from].kind is .Call { args, .. } && args.len() > 0 && b.exprs[from].ty.peel().name is "std::Map" | "std::Filter" | "std::FilterMap" | "std::MapWhile" | "std::Inspect" | "std::Cloned" | "std::Copied" | "std::Enumerate" | "std::Take" | "std::Skip" | "std::StepBy" | "std::TakeWhile" | "std::SkipWhile" { from = strip(b, args[0]) }
+    let source: view bloodclaat.thir.Ty = b.exprs[from].ty.peel()
+    if w.shares(source.to_owned(), mut Set.new()) || w.shares(answer.args[0], mut Set.new()) { return .None }
+    let fields: Vec<str> = []
+    let made: Vec<str> = []
+    let pre = ""
+    let head = "loop {\n"
+    let at_name = (try c.item.find("<")).ok() ?? c.item.len()
+    let function = c.item[..at_name].clone()
+    let number = c.fresh("n")
+    let kind = "Iter_${ident(function.replace(".", "_"))}_$number"
+    // `next` is a function of its own.
+    let sub = Cx.new(c.module, "$kind.next")
+    sub.closures = c.closures.clone()
+    sub.statics = c.statics.clone()
+    sub.callables = c.callables.clone()
+    sub.lifted = c.lifted.clone()
+    sub.declared = c.declared.clone()
+    for top in w.tops { sub.roots.insert(top.clone()) }
+    let x = sub.fresh("item")
+    let stages: Vec<Stage> = []
+    if source.name is "std::Range" && source.args.len() == 1 && source.args[0].is_int() {
+        let .Some((lo, hi)) = w.bounds(b, mut c, from, "") else { return .None }
+        let of = w.ty(mut c, source.args[0])
+        let (next, end) = (c.fresh("at"), c.fresh("end"))
+        fields.push("$next: $of")
+        fields.push("$end: $of")
+        made.push("$next: $lo")
+        made.push("$end: $hi")
+        head.push("if it.$next >= it.$end { return .None }\nlet $x = it.$next\nit.$next += 1\n")
+        stages = p.stages.clone()
+    } else {
+        // What stands before the first closure or count is part of the source, listed now.
+        let before: Vec<Stage> = []
+        for s in p.stages {
+            if stages.len() == 0 && s.kind == "cloned" { before.push(s.clone()) } else { stages.push(s.clone()) }
+        }
+        let of = cursor_item(source.to_owned()) ?? return .None
+        let q = p.clone()
+        q.stages = before
+        let m = q.mark.clone()
+        let (lead, l) = w.open_loop(b, mut c, move q)
+        let items = c.fresh("items")
+        let src = c.fresh("source")
+        let filled = close_pipe(mut c, l, "$items.push(${w.kept(l.item, of.peel())})\n", m)
+        let spelled = w.ty(mut c, of.peel())
+        pre = "${lead}let $items: Vec<$spelled> = []\n$filled"
+        fields.push("$src: ${c.rt(w, "Cursor")}<$spelled>")
+        made.push("$src: ${c.rt(w, "cursor")}(move $items)")
+        head.push("let .Some($x) = it.$src.next() else { return .None }\n")
+    }
+    let lets = ""
+    let caps: Vec<u64> = []
+    let muts: Vec<bool> = []
+    for s in stages {
+        let path = closure_at(b, s.arg)
+        if path.len() > 0 { w.captures(c, w.body(path), mut caps, mut muts) } else if !(s.kind is "take" | "skip" | "step_by" | "enumerate" | "cloned") { return .None }
+    }
+    for i in 0..caps.len() {
+        let ty = c.tys.lookup(caps[i]) ?? return .None
+        if muts[i] || written_in(b, caps[i]) || w.shares(ty, mut Set.new()) || w.needs_drop(ty) { return .Some(c.problem("iterator held as a value whose closures capture what can change").s) }
+        let there = c.names.lookup(caps[i]) ?? return .None
+        let own = sub.declare(caps[i], c.rust_names.lookup(caps[i]) ?? "x", ty)
+        let copy = if w.copies(ty.peel()) { "" } else { ".clone()" }
+        fields.push("$own: ${w.ty(mut c, ty.peel())}")
+        made.push("$own: $there$copy")
+        lets.push("let $own = it.$own$copy\n")
+    }
+    let l = Looping { head, body: "", closers: ["}\n"], stop: "return .None", item: Item { s: x.clone() } }
+    let counts = ""
+    for s in stages { w.stage(b, mut sub, s, mut l, mut counts) }
+    let out = w.kept(l.item, answer.args[0])
+    let body = close_pipe(mut sub, l, "return .Some($out)\n", x)
+    // What the adapters count lives in the struct.
+    for line in counts.split("\n") {
+        if line.len() == 0 { continue }
+        if !line.starts_with("let ") { return .Some(c.problem("iterator held as a value with a count made in steps").s) }
+        let .Some(is) = (try line.find(" = ")).ok() else { return .None }
+        let left = line[4..is].clone()
+        let value = line[is + 3..].clone()
+        let colon = (try left.find(": ")).ok() ?? left.len()
+        let count = left[..colon].clone()
+        let of = if colon < left.len() { left[colon + 2..].clone() } else if value is "true" | "false" { "bool" } else { "u64" }
+        fields.push("$count: $of")
+        made.push("$count: $value")
+        body = in_it(body, count)
+    }
+    // `take` leaves the loop.
+    if body.contains("break") { body.push(".None\n") }
+    let item = w.ty(mut c, answer.args[0])
+    c.lifted_text.push("priv struct $kind {\n${std.text.join(fields, "\n")}\n}\n")
+    let wrap = if sub.wraps { "@overflow(wrap)\n" } else { "" }
+    let key = "${c.module}::$kind.next"
+    for a in sub.assoc.items_view() { let _ = c.assoc.insert(a.clone()) }
+    for t in sub.lifted_text { c.lifted_text.push(t.clone()) }
+    sub.inner.for_each { k, e => c.inner.insert(k.clone(), e.clone()) }
+    c.inner.insert(key.clone(), sub.effect.clone())
+    for p in sub.problems { c.problems.push(p.clone()) }
+    for u in sub.uses.items_view() { c.uses.insert(u.clone()) }
+    c.machine.add(sub.machine)
+    c.lifted_text.push("${wrap}priv fn $kind.next(mut it: $kind) -> Option<$item>${slot(key)} {\n$lets$body}\n")
+    let it = c.declare(id, name, bloodclaat.thir.Ty { kind: .Adt, name: kind.clone(), full: OBJECT, args: [answer.args[0].clone()] })
+    .Some("${pre}let $it = $kind { ${std.text.join(made, ", ")} }\n")
+}

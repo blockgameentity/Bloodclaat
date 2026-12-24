@@ -213,6 +213,20 @@ the field at something else. A `&mut [T]` field is a view and hands nothing back
 no value to hold, a struct C reads holds addresses, and one whose pointee is a type parameter is mostly an
 adapter passed by value, which nothing could hand back: writing through those remains a gap.
 
+## Iterators as objects
+
+A chain that is held, passed or stepped, and whose closures run the program's code, is a struct the translator writes for that chain:
+where its source is (a list and a position, or the ends of a range), what each adapter counts, and a copy of what its closures capture,
+with a `next` that runs one step with the closures written inside it. Items are made only when asked for, so effects run in Rust's order
+and stopping early runs no more of them. Nothing proves a closure pure to list a chain early.
+
+- A capture by value or by shared reference is copied into the struct only where a copy cannot be told apart: nothing writes it while
+  the iterator lives, and it holds no cell and has no drop work. A captured `&mut` is a gap.
+- Passed by `&mut`, it is the struct as `mut`. A function taking `impl Iterator` or `I: Iterator` is copied for each such struct, by
+  the copier of free functions (`emit/type_copies.blood`).
+- So far (`emit/iter_object.blood`): a chain held in a local, stepped with `next` there or in a closure, or walked by `for` over
+  `by_ref`. Stepped chains that only a list and a position are needed for stay as above.
+
 ## Spans: a list lent into a struct that moves
 
 Built (`emit/spans.blood`) for a plain struct whose owned data is its own or of a struct it holds, and
