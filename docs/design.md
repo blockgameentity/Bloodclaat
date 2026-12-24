@@ -234,6 +234,8 @@ trait; on a type parameter or a `dyn` it stays a call, and a write through it a 
 Such a function may first count a use or mark a field (`self.recording.touch()`): an assignment of a
 number, or a call that answers nothing and is given parts of the arguments. Those lines are written
 before the statement that makes the call, and only where the call is the first thing the statement does.
+Where the receiver is reached through a value the statement itself makes, as `list()?.stream_mut()` through
+a lock guard, that value is named first and the statement becomes a block, at whose end it is let go.
 
 A `&mut self` method that answers `self` on every path, as a builder's setter does, is called for what
 it does, and the receiver stands where the call did: `b.a(1).name("x")` is the two calls, then `b`. A

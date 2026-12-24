@@ -227,7 +227,7 @@ pub fn World.lower_getter(w: World, mut b: bloodclaat.thir.Body, e: u64, path: s
     // What an index reads of an argument is read a second time.
     for p in g.parts { if p.field is .None && !inert(b, args[g.from]) { return } }
     // What runs first reads the argument as well as the place does.
-    if g.first.len() > 0 && !runs_nothing(b, args[g.from]) { return }
+    if g.first.len() > 0 && !runs_nothing(b, args[g.from]) && !w.name_receiver(mut b, e, args[g.from]) { return }
     let .Some(src) = w.fn_body.lookup(n) else { return }
     if !w.has_body(src) { return }
     let from: view bloodclaat.thir.Body = w.body(src)
@@ -302,29 +302,34 @@ priv fn runs_nothing(b: bloodclaat.thir.Body, e: u64) -> bool {
 /// Puts `runs` before the statement that evaluates `e` first of all it does. False where something
 /// else of the statement runs before `e` does.
 priv fn run_before(mut b: bloodclaat.thir.Body, e: u64, runs: Vec<u64>) -> bool {
+    let (n, at) = first_statement(b, e) ?? return false
+    let blk: view bloodclaat.thir.Block = b.blocks[n]
+    let stmts: Vec<u64> = []
+    for i in 0..=blk.stmts.len() {
+        if i == at { for x in runs {
+            b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: x }, loc: b.exprs[x].loc.clone() })
+            stmts.push(b.stmts.len() - 1)
+        } }
+        if i < blk.stmts.len() { stmts.push(blk.stmts[i]) }
+    }
+    b.blocks[n].stmts = stmts
+    true
+}
+
+/// The block and the place in it of the statement, or the tail, that evaluates `e` first of all it
+/// does.
+priv fn first_statement(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
     let cur = e
     loop {
         for n in 0..b.blocks.len() {
             let blk: view bloodclaat.thir.Block = b.blocks[n]
-            let at = blk.stmts.len() + 1
-            if blk.tail == cur { at = blk.stmts.len() }
+            if blk.tail == cur { return .Some((n, blk.stmts.len())) }
             for i in 0..blk.stmts.len() {
                 match b.stmts[blk.stmts[i]].kind {
-                    .Eval { expr } => if expr == cur { at = i },
-                    .Let { init, .. } => if init == cur { at = i },
+                    .Eval { expr } => if expr == cur { return .Some((n, i)) },
+                    .Let { init, .. } => if init == cur { return .Some((n, i)) },
                 }
             }
-            if at > blk.stmts.len() { continue }
-            let stmts: Vec<u64> = []
-            for i in 0..=blk.stmts.len() {
-                if i == at { for x in runs {
-                    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: x }, loc: b.exprs[x].loc.clone() })
-                    stmts.push(b.stmts.len() - 1)
-                } }
-                if i < blk.stmts.len() { stmts.push(blk.stmts[i]) }
-            }
-            b.blocks[n].stmts = stmts
-            return true
         }
         let up = bloodclaat.thir.NONE
         for x in 0..b.exprs.len() {
@@ -339,9 +344,40 @@ priv fn run_before(mut b: bloodclaat.thir.Body, e: u64, runs: Vec<u64>) -> bool 
             }
             if first { up = x }
         }
-        if up == bloodclaat.thir.NONE { return false }
+        if up == bloodclaat.thir.NONE { return .None }
         cur = up
     }
+}
+
+/// Names the value that `receiver` borrows from, where the statement of the call `e` makes it first:
+/// a lock guard, say. The statement gets a block of its own, at whose end the value is let go, as
+/// Rust lets go of a temporary at the end of the statement.
+priv fn World.name_receiver(w: World, mut b: bloodclaat.thir.Body, e: u64, receiver: u64) -> bool {
+    let at = strip(b, receiver)
+    loop {
+        match b.exprs[at].kind {
+            .Borrow { of, .. } | .Deref { of } => at = strip(b, of),
+            .Call { path, args, .. } => { if args.len() != 1 || !is_deref(short(path)) { break } else { at = strip(b, args[0]) } },
+            _ => break,
+        }
+    }
+    if !(b.exprs[at].kind is .Call { .. } | .Match { .. }) || b.exprs[at].ty.kind != .Adt { return false }
+    let (n, i) = first_statement(b, e) ?? return false
+    if i >= b.blocks[n].stmts.len() { return false }
+    let s = b.blocks[n].stmts[i]
+    let .Eval { expr } = b.stmts[s].kind else { return false }
+    if !b.exprs[expr].ty.is_unit() { return false }
+    let ty = b.exprs[at].ty.clone()
+    let unit = b.exprs[expr].ty.clone()
+    let init = push_node(mut b, at, b.exprs[at].kind.clone(), ty.clone())
+    let id = (6u64 << 44) + b.stmts.len()
+    let first = push_let(mut b, init, "reached", id, ty)
+    b.exprs[at].kind = .Var { id }
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr }, loc: b.stmts[s].loc.clone() })
+    b.blocks.push(bloodclaat.thir.Block { stmts: [first, b.stmts.len() - 1], tail: bloodclaat.thir.NONE, scope: bloodclaat.thir.NONE, labelled: false, loc: b.stmts[s].loc.clone() })
+    let block = push_node(mut b, expr, .Block { id: b.blocks.len() - 1 }, unit)
+    b.stmts[s].kind = .Eval { expr: block }
+    true
 }
 
 /// Notes the getters of modules `from..to`, one that answers through another after that one.
