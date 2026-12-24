@@ -478,9 +478,9 @@ A call also passes where it only lends through a `&mut` (`Write`, a map's `get_m
 could throw away has no drop work (`or_default` with such a key, `is_some_and` with a closure). The
 translation of `Result::ok`, `err` and `Option::filter` ends what it throws away. A map is ended by
 removing each key, a `BTreeMap` in the order of its keys; its `Keys`, `Values` and `Range` only borrow.
-A `for` over a list or array by value binds each item, which ends with its turn; leaving it early (`break`,
-`return`, `?`, a jump to an outer loop) would have to end the items not reached, and is a gap. A `for` over a
-list's `drain` is the same.
+A `for` that takes items with drop work (a list, array, deque or a list's `drain`) is written as a loop that
+pops them off a queue held by a local, so that however it is left the items not reached end with that local,
+in order, as they do with Rust's iterator.
 
 **A value bound after its `let`.** Blood has no local without a value. A `let x;` with drop work that one
 `match` later binds, in its only arm that goes on (`parenthesized!` of `syn`), becomes the `let`: the `match`

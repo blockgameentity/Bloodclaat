@@ -309,8 +309,6 @@ struct Scope {
     /// The label of the loop whose body this is.
     loop_of: u64
     exits: Vec<Flow>
-    /// The body of a `for` over a list it took, whose items not yet reached nothing ends.
-    owns: bool = false
 }
 
 pub struct Pass {
@@ -327,10 +325,6 @@ pub struct Pass {
     returns_ref: bool
     /// Why the body cannot be rewritten, and where.
     gap: Option<(str, u64)>
-    /// In the arm a `for` takes when its list has run out.
-    ran_out: bool = false
-    /// The loop about to be walked takes the items of its list.
-    taking: bool = false
 }
 
 priv fn Flow.fork(f: Flow) -> Flow { Flow { gone: f.gone.clone(), dead: f.dead } }
@@ -803,12 +797,11 @@ priv fn World.walk(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, v
             w.unchain(mut b, e)
             if b.exprs[e].kind.clone() is .If { cond, yes, no } { w.walk_if(mut b, mut p, cond, yes, no) }
         }
-        .Match { on, arms, for_loop } => w.walk_match(mut b, mut p, on, arms, for_loop),
+        .Match { on, arms, for_loop } => if for_loop && w.items_taken(b, on).is_some() && w.queue_for(mut b, mut p, e, on, arms) { w.walk(mut b, mut p, e, value) } else { w.walk_match(mut b, mut p, on, arms, for_loop) },
         .Block { id } => w.walk_block(mut b, mut p, e, id),
         .Loop { body } => {
             let label = b.exprs[e].scope
-            let owns = std.mem.replace(mut p.taking, false)
-            p.scopes.push(Scope { locals: [], loop_of: label, exits: [], owns })
+            p.scopes.push(Scope { locals: [], loop_of: label, exits: [] })
             p.close(b, body)
             w.walk(mut b, mut p, body, true)
             let out = Flow { gone: Map.new(), dead: true }
@@ -897,6 +890,11 @@ priv fn World.moved_straight(w: World, b: bloodclaat.thir.Body, e: u64) -> Optio
 }
 
 priv fn World.walk_call(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, name: str, args: Vec<u64>) {
+    // What `queue_for` made: the list moves, and no iterator of it is a value of its own.
+    if name == "bc::queued" {
+        for list in w.items_taken(b, args[0]) ?? [] { w.walk(mut b, mut p, list, true) }
+        return
+    }
     if name is "core::mem::drop" | "core::mem::forget" && w.needs_drop(b.exprs[args[0]].ty) {
         w.walk(mut b, mut p, args[0], true)
         let ty = b.exprs[args[0]].ty.clone()
@@ -1254,14 +1252,7 @@ priv fn World.walk_match(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on:
     // A field that is all there is to end moves out whole, as to a name of its own.
     if place && b.exprs[scrutinee].kind is .Field { .. } && (arms.any { i => w.takes_drop(b.arms[i].pat) }) && w.only_part(b, p, scrutinee) is .Some(_) { place = false }
     let guarded = !b.exprs[on].ty.is_std("Option") && (arms.any { i => b.arms[i].guard != bloodclaat.thir.NONE && w.takes_drop(b.arms[i].pat) })
-    // A `for` over a list by value binds each item, which ends with its turn of the loop.
-    let taken: Option<Vec<u64>> = if for_loop { w.items_taken(b, on) } else { .None }
-    if taken is .Some(lists) {
-        for list in lists { w.walk(mut b, mut p, list, true) }
-        p.taking = true
-    } else {
-        w.walk(mut b, mut p, on, for_loop || !place)
-    }
+    w.walk(mut b, mut p, on, for_loop || !place)
     let before = p.flow.fork()
     let out = Flow { gone: Map.new(), dead: true }
     for i in arms {
@@ -1286,16 +1277,12 @@ priv fn World.walk_match(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on:
         // the temporary would, on the way out.
         if !place && !for_loop && w.leaves(arm.pat) && !(b.exprs[strip(b, arm.body)].ty.kind == .Never && w.name_item(mut p, mut arm.pat)) { p.give_up(on, "a temporary with drop work") }
         let pat = arm.pat.clone()
-        // The iterator a `for` made of a list is no value of its own here.
-        if taken is .None { w.declare_pat(mut b, mut p, mut pat, bloodclaat.thir.NONE, arm.body, true) }
+        w.declare_pat(mut b, mut p, mut pat, bloodclaat.thir.NONE, arm.body, true)
         b.arms[i].pat = pat
         p.close(b, arm.body)
         w.scope_temporaries(mut b, mut p, arm.body)
         w.walk(mut b, mut p, arm.guard, true)
-        // The `break` of a `for` that ran out leaves nothing behind.
-        p.ran_out = for_loop && arm.pat.kind is .Variant { index: 0, .. }
         w.walk(mut b, mut p, arm.body, true)
-        p.ran_out = false
         let drops = w.leave(mut b, mut p, p.scopes.len() - 1)
         w.after(mut b, mut p, arm.body, drops)
         let _ = p.scopes.pop() ?? Scope { locals: [], loop_of: 0, exits: [] }
@@ -1315,31 +1302,52 @@ priv fn World.name_item(w: World, mut p: Pass, mut pat: bloodclaat.thir.Pat) -> 
     true
 }
 
-/// What to walk of a `for` that takes the items of a list, where they have drop work: the list it is
-/// given, or the list and the range that `drain` takes them from.
+/// What a `for` takes that it takes the items of, where they have drop work: a list, array or deque,
+/// or a list and the range that `drain` takes from it.
 priv fn World.items_taken(w: World, b: bloodclaat.thir.Body, on: u64) -> Option<Vec<u64>> {
     let .Call { path, args, .. } = b.exprs[strip(b, on)].kind.clone() else { return .None }
     if short(path) != "core::iter::traits::collect::IntoIterator::into_iter" || args.len() != 1 { return .None }
-    // What a loop drains leaves the list whether or not it is reached, and it is left only at its end.
-    if b.exprs[strip(b, args[0])].kind.clone() is .Call { path: of, args: from, .. } && short(of) == "alloc::vec::drain" && from.len() == 2 {
-        return if w.needs_drop(b.exprs[from[0]].ty.peel()) { .Some(from.clone()) } else { .None }
+    if b.exprs[strip(b, args[0])].kind.clone() is .Call { path: of, args: from, .. } {
+        if short(of) == "alloc::vec::drain" && from.len() == 2 { return if w.needs_drop(b.exprs[from[0]].ty.peel()) { .Some(from.clone()) } else { .None } }
+        // `for x in list.into_iter()`
+        if short(of) == "core::iter::traits::collect::IntoIterator::into_iter" { return w.items_taken(b, args[0]) }
     }
     let ty: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
-    if !(ty.kind == .Array || ty.is_std("Vec")) || !w.needs_drop(ty) { return .None }
+    if !(ty.kind == .Array || ty.is_std("Vec") || ty.is_std("VecDeque")) || !w.needs_drop(ty) { return .None }
     .Some([args[0]])
 }
 
-/// Gives up where `e` leaves, from the scope at `from` in, a `for` that took its list.
-priv fn Pass.stays(mut p: Pass, e: u64, from: u64) {
-    if p.ran_out { return }
-    for k in from..p.scopes.len() {
-        if p.scopes[k].owns { p.give_up(e, "leaving a `for` over a list it took with items still in it") }
+/// Writes the `for` at `e`, which takes items with drop work, as a loop that pops them off a queue
+/// held by a local. However the loop is left, what was not reached then ends with that local, in
+/// order, as it does with Rust's iterator.
+priv fn World.queue_for(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, on: u64, arms: Vec<u64>) -> bool {
+    let looped = b.arms[arms[0]].body
+    let .Loop { body } = b.exprs[strip(b, looped)].kind.clone() else { return false }
+    let at = strip(b, body)
+    if b.exprs[at].kind.clone() is .Block { id } {
+        let tail = b.blocks[id].tail
+        if tail != bloodclaat.thir.NONE { at = strip(b, tail) } else if b.blocks[id].stmts.len() > 0 && b.stmts[b.blocks[id].stmts[0]].kind.clone() is .Eval { expr } { at = strip(b, expr) }
     }
+    let .Match { on: next, arms: turn, .. } = b.exprs[at].kind.clone() else { return false }
+    if turn.len() != 2 { return false }
+    let some = b.arms[turn[1]].pat.clone()
+    let .Variant { subs, .. } = some.kind.clone() else { return false }
+    let item = subs[0].ty.clone()
+    let ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::VecDeque", args: [item.clone()] }
+    let taken = push(mut b, .Call { path: "bc::queued", targs: [], fun: bloodclaat.thir.NONE, args: [on] }, ty.clone(), e)
+    let (let_at, id) = binding(mut b, mut p, "queued", ty.clone(), taken)
+    let queue = push(mut b, .Var { id }, ty.clone(), e)
+    let lent = push(mut b, .Borrow { unique: true, of: queue }, bloodclaat.thir.Ty { kind: .RefMut, args: [ty] }, e)
+    b.exprs[strip(b, next)].kind = .Call { path: "alloc::collections::vec_deque::pop_front", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }
+    if w.leaves(some) && w.name_item(mut p, mut some) { b.arms[turn[1]].pat = some }
+    // It is a plain `match` now, not the turn of a `for`.
+    b.exprs[at].kind = .Match { on: next, arms: turn.clone(), for_loop: false }
+    into_block(mut b, e, [let_at], looped)
+    true
 }
 
 /// `x?` hands `x` to the check, and only its early return leaves.
 priv fn World.walk_try(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on: u64, arms: Vec<u64>) {
-    p.stays(on, 0)
     let call = strip(b, on)
     if b.exprs[call].kind.clone() is .Call { args, .. } { w.walk(mut b, mut p, args[0], true) }
     let before = p.flow.fork()
@@ -1358,7 +1366,6 @@ priv fn World.walk_jump(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u
     let depth = p.scopes.len()
     while depth > 0 && p.scopes[depth - 1].loop_of != label { depth -= 1 }
     if depth == 0 { return p.give_up(e, "leaving a labelled block around a value with drop work") }
-    p.stays(e, if b.exprs[e].kind is .Break { .. } { depth - 1 } else { depth })
     let drops = w.leave(mut b, mut p, depth - 1)
     if b.exprs[e].kind is .Break { .. } {
         let here = p.flow.fork()
@@ -1369,7 +1376,6 @@ priv fn World.walk_jump(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u
 }
 
 priv fn World.walk_return(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, value: u64) {
-    p.stays(e, 0)
     w.walk(mut b, mut p, value, true)
     let drops = w.leave(mut b, mut p, 0)
     w.before_exit(mut b, mut p, e, value, drops)
