@@ -356,7 +356,7 @@ static fails `blood check`, as one that reaches `Globals` does.
 A struct with atomics of which a reference is kept (in a field for good, in an `AtomicPtr`, or answered by a function), as
 `tracing`'s `DefaultCallsite` is, is held another way. Its atomics are `rt.Atom` cells (see Atomic fields), which
 every copy of the struct reaches, so its static is a value made on first use in `Globals`, as a `LazyLock` is,
-and whoever holds the reference holds a copy. Any initialiser will do, since it runs. A `dyn` of one is still the
+and whoever holds the reference holds a copy, also the one a function answers of an element of an array of them, or of a static made of locks. Any initialiser will do, since it runs. A `dyn` of one is still the
 variant without a value, which makes or reads that value, so its methods answer everything; those that have to
 leave their trait for it do. A `const` may not call that function, so a `static` or `const` that holds a plain
 reference to such a static is refused by `blood check`. A type with a `const` of its own, a `repr` or anything
