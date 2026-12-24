@@ -44,6 +44,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `Rc<RefCell<T>>`, `Arc<Mutex<T>>` | `rt.Handle`, a slot in a generated slab of `T` held by the `Cells` service; see Shared cells |
 | `RefCell::try_borrow_mut` on such a slot | the loan `borrow_mut` makes, or `Err(rt.BorrowMutError)` where that would panic |
 | `Mutex<T>`, `RwLock<T>`, std's and `lock_api`'s, owned by one value | a slot of their own in the same slab, so what holds one can sit in an `Arc` as a plain value |
+| a `RefCell<T>` field of a struct that is not generic and derives no comparison, `Hash` or `Default` | a slot of its own as well, so that `&self` changes it. A clone of the struct copies the contents (`recopy`); `Debug` writes `RefCell { value: .. }`, or `<borrowed>` |
 | `bytemuck` | mapped: `cast_slice` and `bytes_of` write a value's parts out in order, little-endian, into a list of its own; `Pod` and `Zeroable` impls, derived ones among them, are left out. A gap: every other call, `cast_slice_mut` among them; Rust's panic on a misaligned cast is not kept |
 | `ahash` | mapped: `AHashMap` and `AHashSet` are `std`'s `HashMap` and `HashSet`, whose order neither promises. A gap: its hashers used directly |
 | `ringbuf` | mapped: a `HeapRb<f32>` is its size until `split`, which makes one slot of the runtime with two numbered ends; `push_slice`, `pop_slice`, `clear`, `occupied_len`, `vacant_len`, `is_empty`. The slot is given back when both ends are dropped. A gap: rings of other values and every other call |
@@ -407,6 +408,11 @@ that value ends, so what holds one has drop work: an `Arc` of it is counted, and
 handled by a handle, whose users are copied per type. Where the drop cannot be placed, the gap says that a
 lock's slot nobody frees is why; `into_iter().map(Mutex::into_inner).collect()` into a `Vec` ends each. A
 derived `Default` of what holds one is a reported gap.
+
+A struct that owns a `RefCell` (the row above) is ended and cloned by the same rules. Gaps: a clone or a
+copy of it that is not by its derived `Clone` or through a `Vec` or `Option`, an enum variant that owns one
+being cloned, and one in a generic struct, an enum or a struct that derives a comparison, `Hash` or
+`Default`, whose `RefCell` stays as it was.
 
 A `Condvar` is a slot holding who waits, each by a ticket drawn while the lock is still held. `wait` lets
 the lock go, pauses until the ticket is woken and takes the lock again. Nothing else wakes a waiter, which

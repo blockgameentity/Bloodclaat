@@ -135,8 +135,27 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
             b.exprs[e].kind = .Assign { lhs: to, rhs: made }
             continue
         }
+        // A guard formats as what it holds does, so a format argument reaches through it.
+        if name.starts_with("core::fmt::") && name.contains("::new_") && args.len() == 1 {
+            let item = format_item(b, args[0])
+            let at = place_of(b, item)
+            let held = b.exprs[at].ty.clone()
+            if is_guard(held) && held.args.len() == 1 {
+                let inner: bloodclaat.thir.Ty = held.args[0].clone()
+                let lent = bloodclaat.thir.Ty { kind: .Ref, args: [inner.clone()] }
+                let guard = add_node(mut b, e, b.exprs[at].kind.clone(), held.clone())
+                let lease = add_node(mut b, e, .Borrow { unique: false, of: guard }, bloodclaat.thir.Ty { kind: .Ref, args: [held.clone()] })
+                let reached = add_node(mut b, e, .Call { path: "bc::held", targs: [], fun: bloodclaat.thir.NONE, args: [lease] }, lent.clone())
+                b.exprs[at].kind = .Deref { of: reached }
+                b.exprs[at].ty = inner
+                b.exprs[item].ty = lent.clone()
+                b.exprs[args[0]].ty = lent
+                for i in 0..guards.len() { if guards[i] == at { guards[i] = guard } }
+            }
+            continue
+        }
         match name {
-            "std::sync::poison::condvar::notify_one" | "parking_lot::condvar::notify_one" => if is_handle(on) { call(mut b, e, "cv_one", args.clone()) },
+            "std::sync::poison::condvar::notify_one" |"parking_lot::condvar::notify_one" => if is_handle(on) { call(mut b, e, "cv_one", args.clone()) },
             "std::sync::poison::condvar::notify_all" | "parking_lot::condvar::notify_all" => if is_handle(on) { call(mut b, e, "cv_all", args.clone()) },
             "parking_lot::condvar::wait" => if is_handle(on) && args.len() == 2 { call(mut b, e, "cv_wait_lent", args.clone()) },
             "parking_lot::condvar::wait_while" => if is_handle(on) && args.len() == 3 { call(mut b, e, "cv_while_lent", args.clone()) },
@@ -229,7 +248,16 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
             "alloc::rcs::arc::try_unwrap" | "alloc::rcs::rc::try_unwrap" => if is_handle(on) { call(mut b, e, "try_unwrap", args.clone()) },
             "alloc::rcs::arc::into_inner" | "alloc::rcs::rc::into_inner" => if is_handle(on) { call(mut b, e, "into_inner", args.clone()) },
             "core::cell::new" => if is_slot(ty) { call(mut b, e, "share", args.clone()) },
-            "core::cell::into_inner" => if on.is_std("RefCell") { call(mut b, e, "owned", args.clone()) },
+            "core::cell::into_inner" => if on.is_std("RefCell") { call(mut b, e, "owned", args.clone()) } else if is_slot(on) { call(mut b, e, "unlocked_value", args.clone()) },
+            // Rust has the struct alone here, so taking the slot cannot fail.
+            "core::cell::get_mut" => if is_slot(on) && on.args.len() == 1 {
+                let at = add_node(mut b, e, .Borrow { unique: false, of: place_of(b, args[0]) }, b.exprs[args[0]].ty.clone())
+                let held = bloodclaat.thir.Ty { kind: .Adt, name: "std::GuardMut", args: on.args.clone() }
+                let guard = add_node(mut b, e, .Call { path: "bc::take", targs: [], fun: bloodclaat.thir.NONE, args: [at] }, held.clone())
+                let lease = add_node(mut b, e, .Borrow { unique: true, of: guard }, bloodclaat.thir.Ty { kind: .RefMut, args: [held] })
+                call(mut b, e, "held", [lease])
+                guards.push(guard)
+            },
             "core::cell::replace" => if is_handle(on) { call(mut b, e, "replace", args.clone()) },
             "core::cell::take" => if is_slot(on) { call(mut b, e, "cell_take", args.clone()) },
             "core::cell::get" | "arc_swap::load" | "arc_swap::load_full" => if is_slot(on) { call(mut b, e, "cell_get", args.clone()) },
@@ -474,6 +502,11 @@ pub fn World.cell_op(w: World, mut c: Cx, value: bloodclaat.thir.Ty, op: str) ->
 pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op: str, args: Vec<u64>) -> Out {
     if op == "deep_clone" {
         let of = b.exprs[place_of(b, args[0])].ty.peel().to_owned()
+        if is_slot(of) || w.owns_cells(of, mut Set.new()) {
+            let held = w.expr(b, mut c, args[0], false)
+            let copy = w.recopied(mut c, of, held.s.clone())
+            return Out { pre: held.pre.clone(), s: copy, p: ATOM }
+        }
         let made = c.fresh("made")
         let v = w.expr(b, mut c, args[0], true).flat()
         let copy = w.cloned(b, mut c, args[0], v)
@@ -781,6 +814,7 @@ pub fn World.compares_handle(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>
 /// Lines that count the handles in a copy of a `t` just made at `place`, as Rust's `Clone` does.
 pub fn World.retains(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> str {
     if t.shared || !w.holds_handle(t, mut Set.new()) { return "" }
+    if w.owns_cells(t, mut Set.new()) { return c.problem("copying a value that owns a `RefCell`").s.clone() }
     if t.kind == .Adt && is_end(t.name) { return "${c.rt(w, "${std.text.lower(system_type(t.name))}_retain")}($place)\n" }
     if is_handle(t) { return "let _ = ${w.cell_op(mut c, t.args[0], "retain")}($place)\n" }
     if is_weak(t) { return "let _ = ${w.cell_op(mut c, t.args[0], "retain_weak")}($place)\n" }
@@ -817,10 +851,81 @@ pub fn World.retains(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> 
     "${w.spell(mut c, d.module, name)}($place)\n"
 }
 
+/// Whether a value of `t` owns a `RefCell` made a slot, which a clone of it needs one of its own of.
+pub fn World.owns_cells(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    if t.shared || is_counted(t) || is_weak(t) || t.is_std("Handle") || !(t.kind is .Adt | .Array | .Tuple) { return false }
+    if is_slot(t) && t.told.contains("refcell ") { return true }
+    for a in t.args { if w.owns_cells(a, mut seen) { return true } }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !seen.insert(w.krate.types[i].path.clone()) { return false }
+    for v in w.krate.types[i].variants { for f in v.fields { if w.owns_cells(f.ty, mut seen) { return true } } }
+    false
+}
+
+/// An expression of a copy of `value`, a `t`, as Rust's `clone` makes one: a `RefCell` it owns is
+/// another one, holding a copy of what this one holds, and a handle is counted.
+pub fn World.recopied(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str) -> str {
+    if is_slot(t) {
+        let inner = t.args[0].clone()
+        let (held, again) = (c.fresh("held"), c.fresh("again"))
+        // What is mutably borrowed is not there to read, and `clone` panics on it in Rust.
+        let read = "${w.cell_op(mut c, inner, "try_copy")}($value) ?? ${c.rt(w, "panic")}<${w.ty(mut c, inner)}>(\"already mutably borrowed\")"
+        let copy = w.recopied(mut c, inner, held)
+        return "{\nlet $held = $read\nlet $again = $copy\n${w.cell_op(mut c, inner, "put")}($again)\n}"
+    }
+    if !w.owns_cells(t, mut Set.new()) {
+        if !w.holds_handle(t, mut Set.new()) { return "$value.clone()" }
+        let made = c.fresh("made")
+        return "{\nlet $made = $value.clone()\n${w.retains(mut c, t, made)}$made\n}"
+    }
+    if t.is_std("Vec") {
+        let (item, out) = (c.fresh("item"), c.fresh("copies"))
+        let copy = w.recopied(mut c, t.args[0], item)
+        return "{\nlet $out: ${w.ty(mut c, t)} = []\nfor $item in $value {\n$out.push($copy)\n}\n$out\n}"
+    }
+    if t.is_std("Option") {
+        let held = c.fresh("held")
+        let copy = w.recopied(mut c, t.args[0], held)
+        return "match $value {\n.Some($held) => .Some($copy),\n.None => .None,\n}"
+    }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || !w.cloned_by_field(i) { return c.problem("cloning a ${t.name} that owns a `RefCell`").s.clone() }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let name = "${d.name}.recopy"
+    c.called(d.module, name)
+    "${w.spell(mut c, d.module, name)}($value)"
+}
+
+/// The function that clones a value of type `i`, which owns a `RefCell`, when its `Clone` is derived.
+priv fn World.recopy_glue(w: World, i: u64, mut out: Output, mut uses: Set<str>) -> str {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum { return "" }
+    let name = "${d.name}.recopy"
+    let c = Cx.new(d.module, name)
+    let body = "let made = this.clone()\n"
+    let v: view bloodclaat.krate.Variant = d.variants[0]
+    for n in 0..v.fields.len() {
+        if !w.holds_handle(v.fields[n].ty, mut Set.new()) { continue }
+        let field = field_name(v, n)
+        if w.owns_cells(v.fields[n].ty, mut Set.new()) {
+            body.push("made.$field = ${w.recopied(mut c, v.fields[n].ty, "this.$field")}\n")
+        } else {
+            body.push(w.retains(mut c, v.fields[n].ty, "made.$field"))
+        }
+    }
+    body.push("made\n")
+    for u in c.uses.items_view() { uses.insert(u.clone()) }
+    for p in c.problems { out.problems.push(p.clone()) }
+    if c.problems.len() > 0 { body = "// Not translated: ${c.problems[0].what}\n${c.rt(w, "panic")}<${d.name}>(\"cloning a ${d.name} is not translated\")\n" }
+    out.effects.insert("${d.module}::$name", c.effect.clone())
+    "\npub fn $name(this: ${d.name}) -> ${d.name}${slot("${d.module}::$name")} {\n$body}\n"
+}
+
 /// The function that counts the handles of a cloned value of type `i`, when its `Clone` is derived.
 pub fn World.retain_glue(w: World, i: u64, mut out: Output, mut uses: Set<str>) -> str {
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     if !w.cloned_by_field(i) || !w.holds_handle(bloodclaat.thir.Ty { kind: .Adt, name: d.path.clone() }, mut Set.new()) { return "" }
+    if w.owns_cells(bloodclaat.thir.Ty { kind: .Adt, name: d.path.clone() }, mut Set.new()) { return w.recopy_glue(i, mut out, mut uses) }
     let name = "${d.name}.retain"
     let c = Cx.new(d.module, name)
     let body = w.retain_fields(mut c, i, [], "this")
@@ -869,4 +974,18 @@ priv fn World.retain_fields(w: World, mut c: Cx, i: u64, args: Vec<bloodclaat.th
 priv fn World.names_generic(w: World, t: bloodclaat.thir.Ty) -> bool {
     let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
     i != bloodclaat.thir.NONE && w.krate.types[i].generics.len() > 0 || (t.args.any { a => w.names_generic(a) })
+}
+
+/// What a `format_args!` argument stands for: `args.0` is the first item of the tuple `args` is bound to.
+priv fn format_item(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = place_of(b, e)
+    let .Field { of, index, .. } = b.exprs[at].kind else { return e }
+    let .Var { id } = b.exprs[place_of(b, of)].kind else { return e }
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, .. } = b.stmts[s].kind else { continue }
+        let .Bind { id: bound, .. } = pat.kind else { continue }
+        if bound != id { continue }
+        if b.exprs[place_of(b, init)].kind is .Tuple { items } { return items[index] }
+    }
+    e
 }
