@@ -1,4 +1,5 @@
 use std::any::{Any, TypeId};
+use std::rc::Rc;
 use std::sync::Arc;
 
 trait ObjectData {
@@ -80,6 +81,18 @@ fn kind(a: &dyn Any) {
     println!("{:?} {:?}", a.downcast_ref::<u64>(), a.downcast_ref::<Box<u64>>());
 }
 
+// Blood writes each of these pairs alike.
+fn alike(a: &dyn Any) {
+    println!("{} {}", a.is::<Vec<u8>>(), a.is::<Box<[u8]>>());
+    println!("{} {}", a.is::<String>(), a.is::<std::path::PathBuf>());
+    println!("{} {} {}", a.is::<Box<str>>(), a.is::<Arc<u32>>(), a.is::<Rc<u32>>());
+    println!("{} {}", a.is::<u32>(), a.is::<std::num::NonZeroU32>());
+}
+
+fn is_boxed<T: 'static>(a: &dyn Any) -> bool {
+    a.is::<Box<T>>()
+}
+
 fn take(a: Box<dyn Any>) {
     match a.downcast::<Name>() {
         Ok(n) => println!("name {}", n.0),
@@ -103,6 +116,18 @@ fn main() {
     kind(&Wrap(1u16));
     let boxed: Box<u64> = Box::new(3);
     kind(&boxed);
+    let bytes: Box<[u8]> = vec![1, 2].into_boxed_slice();
+    alike(&bytes);
+    alike(&vec![1u8]);
+    alike(&std::path::PathBuf::from("p"));
+    alike(&String::from("s"));
+    let text: Box<str> = String::from("t").into_boxed_str();
+    alike(&text);
+    alike(&Arc::new(1u32));
+    alike(&Rc::new(1u32));
+    alike(&1u32);
+    alike(&std::num::NonZeroU32::new(1).unwrap());
+    println!("{} {}", is_boxed::<u32>(&1u32), is_boxed::<u32>(&Box::new(1u32)));
     take(hold(Name(2)));
     take(hold(7u32));
     take(hold(String::from("s")));
