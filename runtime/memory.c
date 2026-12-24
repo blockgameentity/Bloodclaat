@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <limits.h>
@@ -409,3 +411,56 @@ double bc_cbrt(double x) {
 }
 
 float bc_cbrtf(float x) { return (float)bc_cbrt(x); }
+
+/* The mapped HTTP server's waits and sockets (serve.blood). `got` is what happened to each of
+ * `want`: 1 to read, 2 to write; a failed or closed one counts as both. */
+int32_t bc_serve_poll(const int32_t *fds, size_t n, const int32_t *want, size_t wanted, int32_t *got, size_t room, int32_t millis) {
+    if (wanted != n) return -EINVAL;
+    struct pollfd *all = malloc((n ? n : 1) * sizeof *all);
+    if (!all) return -ENOMEM;
+    for (size_t i = 0; i < n; i++)
+        all[i] = (struct pollfd){fds[i], (want[i] & 1 ? POLLIN : 0) | (want[i] & 2 ? POLLOUT : 0), 0};
+    int ready;
+    do ready = poll(all, n, millis); while (ready < 0 && errno == EINTR);
+    int failed = ready < 0 ? -errno : 0;
+    for (size_t i = 0; i < n && i < room; i++) {
+        int broken = all[i].revents & (POLLERR | POLLHUP | POLLNVAL);
+        got[i] = failed ? 0 : (all[i].revents & POLLIN || broken ? 1 : 0) | (all[i].revents & POLLOUT || broken ? 2 : 0);
+    }
+    free(all);
+    return failed ? failed : ready;
+}
+
+int32_t bc_serve_accept(int32_t fd) {
+    int got;
+    do got = accept4(fd, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK); while (got < 0 && errno == EINTR);
+    return got < 0 ? -errno : got;
+}
+
+/* The bytes read, 0 at the end, -1 where nothing is there yet and -2 where the socket failed. */
+int64_t bc_serve_recv(int32_t fd, uint8_t *into, size_t room) {
+    ssize_t got;
+    do got = recv(fd, into, room, MSG_DONTWAIT); while (got < 0 && errno == EINTR);
+    return got >= 0 ? got : errno == EAGAIN || errno == EWOULDBLOCK ? -1 : -2;
+}
+
+int64_t bc_serve_send(int32_t fd, const uint8_t *from, size_t len) {
+    ssize_t put;
+    do put = send(fd, from, len, MSG_DONTWAIT | MSG_NOSIGNAL); while (put < 0 && errno == EINTR);
+    return put >= 0 ? put : errno == EAGAIN || errno == EWOULDBLOCK ? -1 : -2;
+}
+
+/* A pipe that wakes a poll: neither end waits. */
+int32_t bc_serve_pipe(int32_t *ends, size_t n) {
+    return n != 2 || pipe2(ends, O_CLOEXEC | O_NONBLOCK) ? -1 : 0;
+}
+
+void bc_serve_wake(int32_t fd) {
+    uint8_t one = 1;
+    if (write(fd, &one, 1) < 0) return; /* a full pipe wakes as well */
+}
+
+void bc_serve_drain(int32_t fd) {
+    uint8_t all[256];
+    while (read(fd, all, sizeof all) > 0) {}
+}
