@@ -141,5 +141,9 @@ fn filled() {
     let mut left = Bytes::copy_from_slice(b"tail");
     more.put(&mut left);
     println!("{:?}", left);
+    let data = vec![3u8, 4, 5];
+    let s: &[u8] = &data;
+    more.put(&b"ab"[..]);
+    more.put(s);
     println!("{:?} {}", more, out.len());
 }
