@@ -59,8 +59,8 @@ pub struct OccupiedEntry<'a, K, V> {
 }
 
 impl<K: Ord, V> Map<K, V> {
-    pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
-        match self.map.entry(key) {
+    pub fn entry<S: Into<K>>(&mut self, key: S) -> Entry<'_, K, V> {
+        match self.map.entry(key.into()) {
             btree_map::Entry::Vacant(vacant) => Entry::Vacant(VacantEntry { vacant }),
             btree_map::Entry::Occupied(occupied) => Entry::Occupied(OccupiedEntry { occupied }),
         }
@@ -217,7 +217,7 @@ impl Doc {
     }
 
     fn tell(&mut self, out: &mut String, name: &str) {
-        let found = self.root.entry(name.to_string()).key().clone();
+        let found = self.root.entry(name).key().clone();
         let _ = writeln!(out, "asked {found}");
     }
 }
