@@ -21,6 +21,8 @@ pub fn first(n: u32) -> u32 {
 
 /// Nothing calls it, so what it declares goes with it.
 pub fn last(n: u32) -> u32 {
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     fn pick(n: u32) -> u32 {
         Two(n).rfind()
     }
