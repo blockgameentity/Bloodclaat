@@ -53,18 +53,27 @@ document() (
   # A program has no hash: its dep-info is under its own name, and holds OUT_DIR where it has a build script.
   [ -n "$hash" ] || dep=$(ls -t "$TARGET"/*/build/*/*/out/"$name".d "$TARGET"/*/deps/"$name".d 2>/dev/null | head -1) || true
   [ -z "$dep" ] || mapfile -t envs < <(sed -n 's/^# env-dep:\([^=]*=\)/\1/p' "$dep")
-  env CARGO_PKG_VERSION=0.0.0 CARGO_PKG_NAME="$name" CARGO_CRATE_NAME="$name" CARGO_MANIFEST_DIR="${a[0]}" "${envs[@]}" \
+  # A member of a workspace is built from the workspace's folder, and macros such as `sqlx::migrate!`
+  # read paths from the package's.
+  local manifest; manifest=$(package_dir "$1" "${a[0]}")
+  env CARGO_PKG_VERSION=0.0.0 CARGO_PKG_NAME="$name" CARGO_CRATE_NAME="$name" CARGO_MANIFEST_DIR="${manifest:-${a[0]}}" "${envs[@]}" \
     rustdoc "${args[@]}" -Zunstable-options --output-format json --document-private-items --document-hidden-items \
     -o "$d" >"$d/rustdoc.log" 2>&1 || return 1
   printf '%s\t%s\n' "$name" "${a[0]}" > "$d/unit"
 )
 
-# package_version UNIT ROOT: the version in the Cargo.toml above the unit's source, or nothing.
-package_version() {
-  local src d v; src=$(grep -m1 '\.rs$' "$DUMPS/$1.args") || return 0
+# package_dir UNIT ROOT: the folder of the package above the unit's source, or nothing.
+package_dir() {
+  local src d; src=$(grep -m1 '\.rs$' "$DUMPS/$1.args") || return 0
   [[ $src == /* ]] || src=$2/$src
   d=${src%/*}
   until grep -qs '^\[package\]' "$d/Cargo.toml"; do d=${d%/*}; [ -n "$d" ] || return 0; done
+  echo "$d"
+}
+
+# package_version UNIT ROOT: the version in the Cargo.toml above the unit's source, or nothing.
+package_version() {
+  local d v; d=$(package_dir "$1" "$2"); [ -n "$d" ] || return 0
   v=$(sed -n '/^\[package\]/,/^\[[^p]/ s/^version *= *"\([^"]*\)".*/\1/p' "$d/Cargo.toml" | head -1)
   # Else the workspace gives it.
   while [ -z "$v" ] && [ -n "$d" ]; do
