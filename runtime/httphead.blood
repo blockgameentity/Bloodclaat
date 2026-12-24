@@ -1,0 +1,417 @@
+/// What an HTTP/1.1 server reads: a request's head and its body, by the rules of `httparse` 1.10
+/// and `hyper` 1.11 as `axum::serve` uses them. Where those are not certain, the request is refused:
+/// this is what a stranger writes to. Refused though Rust takes it: a target that is no path, `*` or
+/// `http` URI (`CONNECT` with it).
+namespace bloodclaat.rt
+
+/// The most bytes a request's head may take, and the most headers it may hold.
+pub const HTTP_HEAD_MAX: u64 = 417792u64;
+pub const HTTP_HEADERS_MAX: u64 = 100u64;
+const HTTP_TARGET_MAX: u64 = 65534u64;
+const HTTP_EXTENSION_MAX: u64 = 16384u64;
+const HTTP_TRAILER_MAX: u64 = 16384u64;
+
+/// A request's head. `names` are in lower case, in the order sent, `values` beside them.
+pub struct HttpRequest {
+    pub method: str,
+    pub target: str,
+    pub minor: u8,
+    pub names: Vec<str>,
+    pub values: Vec<Vec<u8>>,
+    pub chunked: bool,
+    pub length: u64,
+    pub keep_alive: bool,
+    pub expect_continue: bool,
+    /// The bytes the head took.
+    pub used: u64,
+}
+
+pub enum HttpRead {
+    Partial
+    /// Answered with this status, and the connection closed.
+    Refused(u16)
+    Head(HttpRequest)
+}
+
+/// A byte of a method or of a header's name.
+pub fn http_token(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == 39 || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+/// A byte of a header's value: a tab, or anything from a space on but DEL.
+pub fn http_value_byte(b: u8) -> bool { b == 9 || b >= 32 && b != 127 }
+
+pub fn http_lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// `value`, trimmed of spaces and tabs, is `word` but for case. `word` is in lower case.
+pub fn http_is_word(value: [u8], word: str) -> bool {
+    let from: u64 = 0
+    let to = value.len()
+    while from < to && (value[from] == ' ' || value[from] == 9) { from += 1 }
+    while to > from && (value[to - 1] == ' ' || value[to - 1] == 9) { to -= 1 }
+    let w: Vec<u8> = std.bytes.of_str(word)
+    if to - from != w.len() { return false }
+    for i in 0..w.len() { if http_lower(value[from + i]) != w[i] { return false } }
+    true
+}
+
+/// `HeaderValue::to_str` answers: visible ASCII, spaces and tabs.
+pub fn http_visible(value: [u8]) -> bool {
+    for i in 0..value.len() { if value[i] != 9 && (value[i] < 32 || value[i] >= 127) { return false } }
+    true
+}
+
+/// Whether the comma separated `value` names `word`, as `Connection` is read.
+fn http_lists(value: [u8], word: str) -> bool {
+    if !http_visible(value) { return false }
+    let from: u64 = 0
+    for i in 0..value.len() + 1 {
+        if i == value.len() || value[i] == ',' {
+            if http_is_word(value[from..i], word) { return true }
+            from = i + 1
+        }
+    }
+    false
+}
+
+/// The line at `at`, a header: its name, its value without the spaces around it, and where the
+/// next line starts. A line may end in `\n` alone, and no line is folded.
+struct HttpLine { name_end: u64, value_from: u64, value_to: u64, next: u64 }
+
+enum HttpScan {
+    Short
+    Bad
+    /// The empty line that ends a head, and where what follows it starts.
+    End(u64)
+    Line(HttpLine)
+}
+
+/// Where a line ending at `at` ends, if one is there: `Short` where it could still become one.
+fn http_newline(b: [u8], at: u64) -> HttpScan {
+    if at >= b.len() { return .Short }
+    if b[at] == 10 { return .End(at + 1) }
+    if b[at] != 13 { return .Bad }
+    if at + 1 >= b.len() { return .Short }
+    if b[at + 1] == 10 { .End(at + 2) } else { .Bad }
+}
+
+fn http_line(b: [u8], at: u64) -> HttpScan {
+    if at >= b.len() { return .Short }
+    if b[at] == 13 || b[at] == 10 { return http_newline(b, at) }
+    let i = at
+    while i < b.len() && http_token(b[i]) { i += 1 }
+    if i >= b.len() { return .Short }
+    if i == at || b[i] != ':' { return .Bad }
+    let name_end = i
+    i += 1
+    while i < b.len() && (b[i] == ' ' || b[i] == 9) { i += 1 }
+    let from = i
+    while i < b.len() && http_value_byte(b[i]) { i += 1 }
+    let to = i
+    while to > from && (b[to - 1] == ' ' || b[to - 1] == 9) { to -= 1 }
+    match http_newline(b, i) {
+        .End(next) => .Line(HttpLine { name_end, value_from: from, value_to: to, next }),
+        .Short => .Short,
+        _ => .Bad,
+    }
+}
+
+fn http_digits(value: [u8]) -> Option<u64> {
+    if value.len() == 0 { return .None }
+    let n: u64 = 0
+    for i in 0..value.len() {
+        if value[i] < '0' || value[i] > '9' { return .None }
+        let d = (value[i] - '0').to_u64()
+        if n > 1844674407370955161u64 || n == 1844674407370955161u64 && d > 5 { return .None }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
+
+/// The classes of `http`'s scan of a path and query: whether every byte of `t` may be there.
+fn http_path_ok(t: [u8]) -> bool {
+    let query = false
+    for i in 0..t.len() {
+        let b = t[i]
+        // What may be in both: !, $ to ;, =, and whatever is not ASCII.
+        if b >= 128 || b == 33 || b >= 36 && b <= 59 || b == 61 { continue }
+        if query {
+            if b >= 63 && b <= 126 { continue }
+            return false
+        }
+        if b == '?' {
+            query = true
+        } else if !(b >= 64 && b <= 95 || b >= 97 && b <= 122 || b == 124 || b == 126 || b == '"' || b == '{' || b == '}') {
+            return false
+        }
+    }
+    true
+}
+
+/// The request's target as `http::Uri` holds it: without a fragment. `None` where it is refused.
+fn http_target(t: [u8]) -> Option<str> {
+    if t.len() == 1 && t[0] == '*' { return .Some("*") }
+    let end: u64 = 0
+    while end < t.len() && t[end] != '#' { end += 1 }
+    let path: u64 = 0
+    if end == 0 { return .None }
+    if t[0] != '/' {
+        let scheme: Vec<u8> = std.bytes.of_str("http://")
+        let secure: Vec<u8> = std.bytes.of_str("https://")
+        let skip: u64 = 0
+        if end > scheme.len() && http_is_word(t[0..scheme.len()], "http://") { skip = scheme.len() }
+        if end > secure.len() && http_is_word(t[0..secure.len()], "https://") { skip = secure.len() }
+        if skip == 0 { return .None }
+        path = skip
+        while path < end && t[path] != '/' && t[path] != '?' {
+            let b = t[path]
+            if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '-' || b == '_' || b == ':' || b == '[' || b == ']') { return .None }
+            path += 1
+        }
+        if path == skip { return .None }
+    }
+    if !http_path_ok(t[path..end]) { return .None }
+    try {
+        .Some(std.text.from_utf8_slice(t[0..end])?)
+    } catch {
+        _ => .None
+    }
+}
+
+/// The head at the start of `b`, once all of it is there. What is wrong is said as soon as it is
+/// seen.
+pub fn http_head(b: [u8]) -> HttpRead {
+    let i: u64 = 0
+    // Empty lines ahead of a request are passed over.
+    while i < b.len() && (b[i] == 13 || b[i] == 10) {
+        match http_newline(b, i) {
+            .End(next) => i = next,
+            .Short => return .Partial,
+            _ => return .Refused(400u16),
+        }
+    }
+    let method_from = i
+    while i < b.len() && http_token(b[i]) { i += 1 }
+    if i >= b.len() { return http_short(b) }
+    if i == method_from || b[i] != ' ' { return .Refused(400u16) }
+    let method = std.text.from_utf8_lossy(b[method_from..i])
+    i += 1
+    let target_from = i
+    while i < b.len() && (b[i] > 32 && b[i] != 127) { i += 1 }
+    if i >= b.len() { return http_short(b) }
+    if i == target_from || b[i] != ' ' { return .Refused(400u16) }
+    let target_to = i
+    i += 1
+    let version: Vec<u8> = std.bytes.of_str("HTTP/1.")
+    for k in 0..version.len() {
+        if i + k >= b.len() { return http_short(b) }
+        if b[i + k] != version[k] { return .Refused(400u16) }
+    }
+    i += version.len()
+    if i >= b.len() { return http_short(b) }
+    if b[i] != '0' && b[i] != '1' { return .Refused(400u16) }
+    let minor = b[i] - '0'
+    match http_newline(b, i + 1) {
+        .End(next) => i = next,
+        .Short => return http_short(b),
+        _ => return .Refused(400u16),
+    }
+    let names: Vec<str> = []
+    let values: Vec<Vec<u8>> = []
+    loop (at: u64 = i, count: u64 = 0u64) {
+        match http_line(b, at) {
+            .Short => break http_short(b),
+            .Bad => break .Refused(400u16),
+            .End(next) => {
+                if target_to - target_from > HTTP_TARGET_MAX { break .Refused(414u16) }
+                if method == "CONNECT" { break .Refused(400u16) }
+                let .Some(target) = http_target(b[target_from..target_to]) else { break .Refused(400u16) }
+                break http_framing(HttpRequest { method: method.clone(), target, minor, names: names.clone(), values: values.clone(), chunked: false, length: 0u64, keep_alive: minor == 1, expect_continue: false, used: next })
+            }
+            .Line(line) => {
+                if count == HTTP_HEADERS_MAX { break .Refused(431u16) }
+                let name: Vec<u8> = []
+                for k in at..line.name_end { name.push(http_lower(b[k])) }
+                let value: Vec<u8> = []
+                for k in line.value_from..line.value_to { value.push(b[k]) }
+                names.push(std.text.from_utf8_lossy(name[0..name.len()]))
+                values.push(move value)
+                continue(line.next, count + 1)
+            }
+        }
+    }
+}
+
+/// A head that is not all there yet, unless it is already longer than any may be.
+fn http_short(b: [u8]) -> HttpRead { if b.len() >= HTTP_HEAD_MAX { .Refused(431u16) } else { .Partial } }
+
+/// Reads from the headers how long the body is and whether the connection stays, and drops the
+/// lengths that do not count.
+fn http_framing(move r: HttpRequest) -> HttpRead {
+    let names: Vec<str> = []
+    let values: Vec<Vec<u8>> = []
+    let coded = false
+    let chunked = false
+    let sized = false
+    let length: Option<u64> = .None
+    let keep = r.minor == 1
+    let expects = false
+    // How many headers in there may hold a length that a coding after it overrules.
+    let forget: u64 = 0
+    for i in 0..r.names.len() {
+        let name: view str = r.names[i]
+        let value: view Vec<u8> = r.values[i]
+        if name == "transfer-encoding" {
+            if r.minor == 0 { return .Refused(400u16) }
+            coded = true
+            if sized && length is .Some(_) {
+                length = .None
+                forget = names.len()
+            }
+            // The last coding of the last such header is the one that frames.
+            chunked = false
+            if http_visible(value[0..value.len()]) {
+                let from: u64 = 0
+                for k in 0..value.len() { if value[k] == ',' { from = k + 1 } }
+                chunked = http_is_word(value[from..value.len()], "chunked")
+            }
+        } else if name == "content-length" {
+            sized = true
+            if coded { continue }
+            let .Some(n) = http_digits(value[0..value.len()]) else { return .Refused(400u16) }
+            if length is .Some(prev) {
+                if prev != n { return .Refused(400u16) }
+                continue
+            }
+            if n > 18446744073709551613u64 { return .Refused(431u16) }
+            length = .Some(n)
+        } else if name == "connection" {
+            keep = if keep { !http_lists(value[0..value.len()], "close") } else { http_lists(value[0..value.len()], "keep-alive") }
+        } else if name == "expect" {
+            expects = http_is_word(value[0..value.len()], "100-continue") && value.len() == 12
+        }
+        names.push(name.to_owned())
+        values.push(value.to_owned())
+    }
+    if forget > 0 {
+        let kept_names: Vec<str> = []
+        let kept_values: Vec<Vec<u8>> = []
+        for i in 0..names.len() {
+            if i < forget && names[i] == "content-length" { continue }
+            kept_names.push(names[i].clone())
+            kept_values.push(values[i].clone())
+        }
+        names = move kept_names
+        values = move kept_values
+    }
+    if coded && !chunked { return .Refused(400u16) }
+    if coded && sized { keep = false }
+    .Head(HttpRequest { method: r.method.clone(), target: r.target.clone(), minor: r.minor, names, values, chunked, length: length ?? 0u64, keep_alive: keep, expect_continue: expects && r.minor == 1, used: r.used })
+}
+
+/// Where the decoding of a chunked body stands, between one read and the next.
+pub struct HttpChunks {
+    state: u8,
+    size: u64,
+    extensions: u64,
+    trailer: Vec<u8>,
+}
+
+pub fn http_chunks() -> HttpChunks { HttpChunks { state: 0u8, size: 0u64, extensions: 0u64, trailer: [] } }
+
+pub enum HttpFed {
+    /// All of what was given is used, and more is wanted.
+    More
+    /// The body ended, this many bytes into what was given.
+    Done(u64)
+    Broken
+}
+
+const CHUNK_START: u8 = 0u8;
+const CHUNK_SIZE: u8 = 1u8;
+const CHUNK_SPACE: u8 = 2u8;
+const CHUNK_EXTENSION: u8 = 3u8;
+const CHUNK_SIZE_LF: u8 = 4u8;
+const CHUNK_BODY: u8 = 5u8;
+const CHUNK_BODY_CR: u8 = 6u8;
+const CHUNK_BODY_LF: u8 = 7u8;
+const CHUNK_TRAILER: u8 = 8u8;
+const CHUNK_TRAILER_LF: u8 = 9u8;
+const CHUNK_END_CR: u8 = 10u8;
+const CHUNK_END_LF: u8 = 11u8;
+
+fn http_hex(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    .None
+}
+
+/// Takes more of a chunked body, putting its data at the end of `into`.
+pub fn http_feed(mut c: HttpChunks, data: [u8], mut into: Vec<u8>) -> HttpFed {
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        if c.state == CHUNK_BODY {
+            let n = std.num.min(c.size, data.len() - i)
+            for k in i..i + n { into.push(data[k]) }
+            i += n
+            c.size -= n
+            if c.size == 0 { c.state = CHUNK_BODY_CR }
+            continue
+        }
+        i += 1
+        if c.state == CHUNK_START {
+            let .Some(d) = http_hex(b) else { return .Broken }
+            c.size = d
+            c.state = CHUNK_SIZE
+        } else if c.state == CHUNK_SIZE && http_hex(b) is .Some(_) {
+            if c.size > 1152921504606846975u64 { return .Broken }
+            c.size = c.size * 16 + (http_hex(b) ?? 0u64)
+        } else if c.state == CHUNK_SIZE || c.state == CHUNK_SPACE {
+            if b == ' ' || b == 9 { c.state = CHUNK_SPACE } else if b == ';' { c.state = CHUNK_EXTENSION } else if b == 13 { c.state = CHUNK_SIZE_LF } else { return .Broken }
+        } else if c.state == CHUNK_EXTENSION {
+            if b == 13 {
+                c.state = CHUNK_SIZE_LF
+            } else {
+                c.extensions += 1
+                if b == 10 || c.extensions >= HTTP_EXTENSION_MAX { return .Broken }
+            }
+        } else if c.state == CHUNK_SIZE_LF {
+            if b != 10 { return .Broken }
+            c.state = if c.size == 0 { CHUNK_END_CR } else { CHUNK_BODY }
+        } else if c.state == CHUNK_BODY_CR {
+            if b != 13 { return .Broken }
+            c.state = CHUNK_BODY_LF
+        } else if c.state == CHUNK_BODY_LF {
+            if b != 10 { return .Broken }
+            c.state = CHUNK_START
+        } else if c.state == CHUNK_END_CR && b == 13 {
+            c.state = CHUNK_END_LF
+        } else if c.state == CHUNK_END_CR || c.state == CHUNK_TRAILER {
+            c.trailer.push(b)
+            if c.trailer.len() >= HTTP_TRAILER_MAX { return .Broken }
+            c.state = if b == 13 { CHUNK_TRAILER_LF } else { CHUNK_TRAILER }
+        } else if c.state == CHUNK_TRAILER_LF {
+            if b != 10 { return .Broken }
+            c.trailer.push(b)
+            c.state = CHUNK_END_CR
+        } else {
+            if b != 10 || !http_trailers_ok(c.trailer[0..c.trailer.len()]) { return .Broken }
+            return .Done(i)
+        }
+    }
+    .More
+}
+
+/// Trailers are thrown away, but must be headers.
+fn http_trailers_ok(t: [u8]) -> bool {
+    loop (at: u64 = 0u64, count: u64 = 0u64) {
+        if at == t.len() { break true }
+        if count == HTTP_HEADERS_MAX { break false }
+        match http_line(t, at) {
+            .Line(line) => continue(line.next, count + 1),
+            _ => break false,
+        }
+    }
+}
