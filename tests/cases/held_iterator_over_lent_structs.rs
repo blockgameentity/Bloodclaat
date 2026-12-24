@@ -35,9 +35,9 @@ impl Parser {
             }
             s.aliases.iter().map(|a| a.0.as_str()).find(|a| a.starts_with(arg))
         });
-        if let Some(name) = iter.next() {
+        if let name @ Some(_) = iter.next() {
             if iter.next().is_none() {
-                return Some(name);
+                return name;
             }
         }
         None
