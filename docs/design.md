@@ -882,8 +882,9 @@ does not reach`, beside the one for items never used with concrete types.
 `StatusCode` and `Uri` are those of `runtime/httptypes.blood`, which every program has. Each refuses what `http` refuses, a map
 names without case and in `http`'s order, and their `Display` and `Debug` are `http`'s. `Request<T>` and `Response<T>` are made by
 `new` or their builders (which keep the first wrong thing given and answer it at `body`); what they hold is a field of the
-runtime's struct, so `headers_mut` and its kin are that place (`lower_messages`). Reported: `Uri` made by a program, iteration
-over a map, `entry`, indexing, a value compared with a text, `into_parts`, `version` and `Extensions`. A literal given as the
+runtime's struct, so `headers_mut` and its kin are that place (`lower_messages`). `into_parts` and `from_parts` go through `request::Parts` and
+`response::Parts` (`runtime/wirehead.blood`), and `Uri::from_static` makes a target. Reported: a `Uri` parsed or built, iteration
+over a map, `entry`, indexing, a value compared with a text, `version` and `Extensions`. A literal given as the
 body loses its type, which `blood check` refuses.
 
 ### Matching bodies to items
