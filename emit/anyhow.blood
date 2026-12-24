@@ -1,0 +1,251 @@
+/// `anyhow`, a mapped crate: an `anyhow::Error` is a `DynError` (`error_dyn.blood`), and a context
+/// on one is its variant `Context`, the message and what it is said of. So `source` of the enum is
+/// the chain, and a downcast looks at the messages and the error below them, as the crate does.
+/// Backtraces are those of Rust with `RUST_BACKTRACE` unset: none.
+namespace bloodclaat.emit
+
+pub fn is_anyhow(t: bloodclaat.thir.Ty) -> bool { t.kind == .Adt && t.name == "anyhow::Error" }
+
+pub fn World.anyhow_type(w: World, mut c: Cx) -> str {
+    c.uses.insert("anyhow")
+    c.uses.insert("dyn-error-source")
+    w.error_type(mut c)
+}
+
+/// `value`, a `from`, as an `anyhow::Error` that wraps it, as `?` and `Error::new` make.
+pub fn World.anyhow_from(w: World, mut c: Cx, from: bloodclaat.thir.Ty, value: str) -> str {
+    let _ = w.anyhow_type(mut c)
+    if is_anyhow(from.peel()) { return value.clone() }
+    w.error_from(mut c, from, value)
+}
+
+/// The same made of a message, `Error::msg`, `anyhow!` and `context`: whatever source the value
+/// has is not followed, so one that has any is refused.
+priv fn World.anyhow_message(w: World, mut c: Cx, from: bloodclaat.thir.Ty, value: str) -> str {
+    let t: view bloodclaat.thir.Ty = unwrapped(from)
+    if is_anyhow(t) || is_error(t) { return c.problem("an error as the message of an anyhow::Error").s.clone() }
+    w.anyhow_from(mut c, t.to_owned(), value)
+}
+
+priv fn World.anyhow_value(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, mut pre: str) -> str {
+    let o = w.value(b, mut c, e, true)
+    pre.push(o.pre)
+    o.s.clone()
+}
+
+/// A call into `anyhow`, or of `deref` or `as_ref` on its error, which answer the error.
+pub fn World.call_anyhow(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Option<Out> {
+    if path is "core::ops::deref::Deref::deref" | "core::convert::AsRef::as_ref" {
+        if args.len() != 1 || !is_anyhow(b.exprs[args[0]].ty.peel()) { return .None }
+        return .Some(w.expr(b, mut c, args[0], false))
+    }
+    if !path.starts_with("anyhow::") { return .None }
+    let pre = ""
+    let made: str = match path {
+        "anyhow::__private::must_use" => w.anyhow_value(b, mut c, args[0], mut pre),
+        "anyhow::__private::not" => "!(${w.anyhow_value(b, mut c, args[0], mut pre)})",
+        "anyhow::__private::format_err" => {
+            let text = w.format(b, mut c, args[0])
+            pre.push(text.pre)
+            "${w.anyhow_type(mut c)}.Message(${text.s})"
+        },
+        "anyhow::error::msg" => {
+            let value = w.anyhow_value(b, mut c, args[0], mut pre)
+            w.anyhow_message(mut c, b.exprs[args[0]].ty, value)
+        },
+        "anyhow::error::new" => {
+            let value = w.anyhow_value(b, mut c, args[0], mut pre)
+            w.anyhow_from(mut c, b.exprs[args[0]].ty, value)
+        },
+        // `anyhow!(e)` asks of which kind `e` is, an error or a message, and makes it that way.
+        "anyhow::kind::new" => {
+            if args.len() != 2 { return .Some(c.problem("call to $path")) }
+            let value = w.anyhow_value(b, mut c, args[1], mut pre)
+            let from: view bloodclaat.thir.Ty = b.exprs[args[1]].ty
+            match b.exprs[args[0]].ty.peel().name {
+                "anyhow::kind::Adhoc" => w.anyhow_message(mut c, from, value),
+                "anyhow::kind::Trait" => w.anyhow_from(mut c, from, value),
+                _ => return .Some(c.problem("anyhow! of a boxed error")),
+            }
+        },
+        "anyhow::error::context" => {
+            let on = w.anyhow_value(b, mut c, args[0], mut pre)
+            let said = w.anyhow_value(b, mut c, args[1], mut pre)
+            "($on).context(${w.anyhow_message(mut c, b.exprs[args[1]].ty, said)})"
+        },
+        "anyhow::Context::context" | "anyhow::Context::with_context" => return .Some(w.anyhow_context(b, mut c, e, path.ends_with("with_context"), args)),
+        "anyhow::ensure::BothDebug::__dispatch_ensure" | "anyhow::ensure::NotBothDebug::__dispatch_ensure" => return .Some(w.anyhow_ensure(b, mut c, path.contains("::BothDebug"), args)),
+        "anyhow::error::chain" | "anyhow::error::root_cause" => "${w.anyhow_value(b, mut c, args[0], mut pre)}.${last_name(path)}()",
+        "anyhow::error::is" | "anyhow::error::downcast_ref" => {
+            if targs.len() == 0 { return .Some(c.problem("call to $path")) }
+            let of: view bloodclaat.thir.Ty = unwrapped(targs[targs.len() - 1])
+            if of.kind == .Str || of.is_std("String") || is_anyhow(of) || is_error(of) { return .Some(c.problem("downcast of an anyhow::Error to ${of.name}")) }
+            // The type has a variant, whether or not anything turns it into the error.
+            let _ = w.error_from(mut c, of.to_owned(), "x")
+            let spelled = w.ty(mut c, of.to_owned())
+            let variant = variant_of(spelled)
+            c.uses.insert("anyhow-as $variant|$spelled")
+            let found = "${w.anyhow_value(b, mut c, args[0], mut pre)}.as_$variant()"
+            if path.ends_with("::is") { "$found.is_some()" } else { found }
+        },
+        _ => return .Some(c.problem("call to $path")),
+    }
+    .Some(Out { pre, s: made, p: ATOM })
+}
+
+/// `context` and `with_context` on a `Result` or an `Option`.
+priv fn World.anyhow_context(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, lazy: bool, args: Vec<u64>) -> Out {
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if !(on.is_std("Result") && on.args.len() >= 2 || on.is_std("Option")) || !ty.is_std("Result") { return c.problem("context of ${on.name}") }
+    let pre = ""
+    let held = w.anyhow_value(b, mut c, args[0], mut pre)
+    let receiver = c.fresh("context_of")
+    pre.push("let $receiver: ${w.ty(mut c, on.to_owned())} = $held\n")
+    // `context` takes its message made, `with_context` a closure that only a failure runs.
+    let before = ""
+    let (late, said) = if lazy {
+        let none: Vec<Item> = []
+        let (lines, o) = w.run_step(b, mut c, args[1], none, false)
+        ("$lines${o.pre}", o.s.clone())
+    } else {
+        let made = w.anyhow_value(b, mut c, args[1], mut before)
+        let name = c.fresh("said")
+        before.push("let $name = $made\n")
+        ("", name)
+    }
+    let said_ty = if lazy {
+        let path = closure_at(b, args[1])
+        if path.len() == 0 { return c.problem("with_context given a function by name") }
+        let body = w.body(path)
+        body.exprs[body.exprs.len() - 1].ty.clone()
+    } else {
+        b.exprs[args[1]].ty.clone()
+    }
+    let message = w.anyhow_message(mut c, said_ty, said)
+    pre.push(before)
+    let answer = w.ty(mut c, ty.to_owned())
+    let found = c.fresh("found")
+    let failed = if on.is_std("Option") {
+        ".None => {\n$late.Err($message)\n}"
+    } else {
+        let error = c.fresh("error")
+        let wrapped = w.anyhow_from(mut c, on.args[1], error)
+        ".Err($error) => {\n$late.Err(($wrapped).context($message))\n}"
+    }
+    let name = c.fresh("made")
+    let passed = if on.is_std("Option") { ".Some" } else { ".Ok" }
+    pre.push("let $name: $answer = match move $receiver {\n$passed($found) => .Ok($found),\n$failed,\n}\n")
+    Out { pre, s: name, p: ATOM }
+}
+
+/// The error `ensure!` makes of a comparison: what it says, with both sides where they are short.
+priv fn World.anyhow_ensure(w: World, b: bloodclaat.thir.Body, mut c: Cx, shows: bool, args: Vec<u64>) -> Out {
+    if args.len() != 2 { return c.problem("ensure!") }
+    let pre = ""
+    let said = w.anyhow_value(b, mut c, args[1], mut pre)
+    let target = w.anyhow_type(mut c)
+    if !shows { return Out { pre, s: "$target.Message($said.clone())", p: ATOM } }
+    let pair: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    if pair.kind != .Tuple || pair.args.len() != 2 || !has_trait(pair.args[0]) || !has_trait(pair.args[1]) { return c.problem("ensure! of values whose Debug is not one call") }
+    let held = w.anyhow_value(b, mut c, args[0], mut pre)
+    let name = c.fresh("compared")
+    pre.push("let $name = $held\n")
+    let shown = "${c.rt(w, "debug")}($name.0, ${c.rt(w, "Spec")} {}), ${c.rt(w, "debug")}($name.1, ${c.rt(w, "Spec")} {})"
+    c.uses.insert("anyhow-ensure")
+    Out { pre, s: "$target.ensured($said.clone(), $shown)", p: ATOM }
+}
+
+/// What the enum has for `anyhow`, for the root module.
+pub fn World.anyhow_decls(w: World, out: Output) -> str {
+    if !out.uses.contains("anyhow") { return "" }
+    let rt = "${w.krate.name}.rt"
+    let done = "Result<(), $rt.FmtError>"
+    let shown = "$rt.display(this, $rt.Spec {})"
+    let text = "
+fn DynError.context(move this: DynError, move message: DynError) -> DynError { .Context([message, this]) }
+
+fn DynError.chain(this: DynError) -> Vec<DynError> {
+let all: Vec<DynError> = []
+let next: Option<DynError> = .Some(this.clone())
+while next is .Some(one) {
+next = one.source()
+all.push(one.clone())
+}
+all
+}
+
+fn DynError.root_cause(this: DynError) -> DynError {
+let all = this.chain()
+all[all.len() - 1].clone()
+}
+
+/// `{}`, and `{:#}` with every cause.
+fn DynError.anyhow_display(this: DynError, mut f: $rt.Formatter) -> $done {
+let out = $shown
+if f.spec.alternate {
+let all = this.chain()
+for n in 1..all.len() {
+out.push(\": \")
+out.push($rt.display(all[n].clone(), $rt.Spec {}))
+}
+}
+f.write_str(out)
+}
+
+/// `{:?}`: the message, and under it what caused it, numbered where there are several.
+fn DynError.report(this: DynError) -> str {
+let out = $shown
+let all = this.chain()
+if all.len() > 1 { out.push(\"\\n\\nCaused by:\") }
+for n in 1..all.len() {
+let number = \"$${n - 1}\"
+while number.len() < 5 { number = \" $${number}\" }
+let first: str = if all.len() > 2 { \"$${number}: \" } else { \"    \" }
+let under: str = if all.len() > 2 { \"       \" } else { \"    \" }
+let said = $rt.display(all[n].clone(), $rt.Spec {})
+out.push(\"\\n$${first}\")
+for i in 0..said.len() {
+if said.byte(i) == '\\n' { out.push(\"\\n$${under}\") } else { out.push(said[i..i + 1]) }
+}
+}
+out
+}
+
+fn DynError.anyhow_debug(this: DynError, mut f: $rt.Formatter) -> $done { f.write_str(this.report()) }
+"
+    if out.uses.contains("anyhow-ensure") {
+        text.push("
+/// `msg (left vs right)`, where both are at most 40 bytes without a blank.
+fn DynError.short(s: str) -> bool { s.len() <= 40 && !s.contains(\" \") && !s.contains(\"\\n\") }
+
+fn DynError.ensured(msg: str, left: str, right: str) -> DynError {
+if DynError.short(left) && DynError.short(right) { .Message(\"$${msg} ($${left} vs $${right})\") } else { .Message(msg.clone()) }
+}
+")
+    }
+    let asked: Vec<str> = []
+    for u in out.uses.items_view() { if u.starts_with("anyhow-as ") { asked.push(u[10u64..].clone()) } }
+    std.slice.sort_by(mut asked) { a, b => a.cmp(b) }
+    let last = ""
+    for u in asked {
+        let cut = u.find("|") ?? continue
+        let variant: str = u[..cut].clone()
+        if variant == last { continue }
+        last = variant.clone()
+        let spelled: str = u[cut + 1..].clone()
+        text.push("
+fn DynError.as_$variant(this: DynError) -> Option<$spelled> {
+match this {
+.$variant(x) => .Some(x.clone()),
+.Context(pair) => match pair[0].as_$variant() {
+.Some(x) => .Some(x),
+.None => pair[1].as_$variant(),
+},
+_ => .None,
+}
+}
+")
+    }
+    text
+}
