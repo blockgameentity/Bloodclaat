@@ -772,7 +772,10 @@ name for the whole package. Tuples, arrays, slices, `()` and `str` are named so 
 
 An `impl` Blood cannot hold beside another (a second one of a trait for what it has as one type, as
 `Pow<u16>` beside `Pow<u8>` for `u64`, or one for a reference) has its methods as plain functions, and
-a call whose types are known goes to its own (`emit/generic_types.blood`). A trait's one impl for text, written for `&str`, is an `impl` for `str`, which a generic caller finds. Where one for `str` or `String` stands beside it, a generic caller would find that one, so the pair is a gap.
+a call whose types are known goes to its own (`emit/generic_types.blood`). So are the methods of an `impl`
+with a parameter its type does not say (`impl<D> Dispatch<WlSurface, D> for CompositorState`), since
+Blood takes an impl's parameters from the type alone; only where no method of the trait takes a
+receiver. A trait's one impl for text, written for `&str`, is an `impl` for `str`, which a generic caller finds. Where one for `str` or `String` stands beside it, a generic caller would find that one, so the pair is a gap.
 
 A blanket `impl<M: Bound> Trait for M` of the program with a method of its own is written once for each
 struct without parameters that satisfies the bounds, as an `impl` of its own (`emit/trait_calls.blood`,
