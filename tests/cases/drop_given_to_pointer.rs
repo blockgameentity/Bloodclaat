@@ -56,7 +56,21 @@ fn give(f: impl Fn(Noisy)) {
     println!("given");
 }
 
+struct Stored {
+    each: Box<dyn Fn(Noisy)>,
+}
+
+fn stored() {
+    let kept = Stored {
+        each: Box::new(|_| println!("stored")),
+    };
+    (kept.each)(Noisy(30));
+    println!("after stored");
+    (kept.each)(Noisy(31));
+}
+
 pub fn run() -> String {
+    stored();
     give(drop);
     let a = draw(record, false);
     let b = draw(swallow, true);
