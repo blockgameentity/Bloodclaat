@@ -275,3 +275,126 @@ pub fn World.site_type(w: World, i: u64) -> bool {
     for f in w.krate.types[i].variants[0].fields { if f.ty.kind == .Ref { return true } }
     false
 }
+
+/// An array that is a static with atomics, walked: the loop counts, and what walks it names the
+/// element at that place, as a `let` that borrows one does, so that each call on it is written where
+/// the static is lent.
+struct StaticWalk {
+    path: str
+    /// The array where it is lent.
+    whole: str
+    count: u64
+    index: str
+    /// The expression of the array or of its `iter`, with `enumerate` or not.
+    numbered: bool
+}
+
+/// The walk of `on`, if it is such an array, or `iter` of one, with `enumerate` or not.
+priv fn World.walked(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64) -> Option<StaticWalk> {
+    let at = strip(b, on)
+    let numbered = false
+    loop {
+        match b.exprs[at].kind {
+            .Coerce { of, .. } => at = strip(b, of),
+            // `any` and `all` take the iterator by `&mut`.
+            .Borrow { unique: true, of } => at = strip(b, of),
+            .Call { path, args, .. } if args.len() == 1 && short(path) is "core::iter::traits::collect::IntoIterator::into_iter" | "core::slice::iter" => at = strip(b, args[0]),
+            .Call { path, args, .. } if args.len() == 1 && short(path) == "core::iter::traits::iterator::Iterator::enumerate" && !numbered => {
+                numbered = true
+                at = strip(b, args[0])
+            }
+            _ => break,
+        }
+    }
+    let place = place_of(b, at)
+    let array: view bloodclaat.thir.Ty = b.exprs[place].ty.peel()
+    if array.kind != .Array { return .None }
+    let count = std.num.parse_u64(array.name) ?? return .None
+    let path = w.site_root(b, c, place) ?? return .None
+    if c.sites.contains(path) { return .None }
+    let pre = ""
+    c.sites.insert(path.clone(), lent_name(path))
+    let whole = w.frozen(b, mut c, place, mut pre)
+    let _ = c.sites.remove(path)
+    if pre.len() > 0 { return .None }
+    .Some(StaticWalk { path, whole, count, index: c.fresh("at"), numbered })
+}
+
+/// Binds the item pattern of a walk.
+priv fn World.name_walked_item(w: World, mut c: Cx, walk: StaticWalk, item: bloodclaat.thir.Pat) -> bool {
+    let bound = item.clone()
+    if walk.numbered {
+        let .Leaf { subs, .. } = item.kind.clone() else { return false }
+        if subs.len() != 2 { return false }
+        let .Bind { id, name, .. } = subs[0].kind.clone() else { return false }
+        c.alias(id, name, walk.index, subs[0].ty)
+        bound = subs[1].clone()
+    }
+    w.name_element(mut c, bound, "${walk.whole}[${walk.index}]", walk.path)
+}
+
+/// `for x in` such a walk. `None` for any other loop.
+pub fn World.walk_static(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, item: bloodclaat.thir.Pat, some: u64, scope: u64, ty: bloodclaat.thir.Ty) -> Option<Out> {
+    let walk = w.walked(b, mut c, on) ?? return .None
+    if !w.name_walked_item(mut c, walk, item) { return .Some(c.problem("a pattern over a static with atomics")) }
+    c.enter(scope, ty)
+    let text = w.tail(b, mut c, some, false)
+    .Some(w.close_loop(mut c, Out { pre: "", s: "for ${walk.index} in 0..${walk.count} {\n$text\n}", p: 0 }))
+}
+
+/// `any`, `all`, `for_each` and `sum` over such a walk, after at most one `map`. `None` otherwise.
+pub fn World.walk_adapter(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: str, args: Vec<u64>, ty: bloodclaat.thir.Ty) -> Option<Out> {
+    if !(step is "any" | "all" | "for_each" | "sum") { return .None }
+    let source = args[0]
+    let mapped = bloodclaat.thir.NONE
+    let at = strip(b, source)
+    if b.exprs[at].kind is .Call { path, args: of, .. } && of.len() == 2 && short(path) == "core::iter::traits::iterator::Iterator::map" {
+        source = of[0]
+        mapped = of[1]
+    }
+    // Only `sum` is told apart by what the closure of a `map` answers.
+    if (step == "sum") != (mapped != bloodclaat.thir.NONE) || step != "sum" && args.len() != 2 { return .None }
+    let f = if step == "sum" { mapped } else { args[1] }
+    let closure = closure_at(b, f)
+    if closure.len() == 0 { return .None }
+    let body = w.body(closure)
+    let params = closure_params(body)
+    if params.len() != 1 || returns(body) { return .None }
+    let walk = w.walked(b, mut c, source) ?? return .None
+    if !w.name_walked_item(mut c, walk, params[0].pat) { return .Some(c.problem("a pattern over a static with atomics")) }
+    let text = w.tail(body, mut c, body.exprs.len() - 1, true)
+    let head = "for ${walk.index} in 0..${walk.count} {\n"
+    if step == "for_each" { return .Some(atom("{\n$head$text\n}\n}")) }
+    let answer = c.fresh("answer")
+    if step == "sum" {
+        if !ty.is_int() { return .None }
+        c.wraps = true
+        return .Some(atom("{\nlet $answer: ${w.ty(mut c, ty)} = 0\n$head$answer += {\n$text\n}\n}\n$answer\n}"))
+    }
+    let found = if step == "any" { "true" } else { "false" }
+    let start = if step == "any" { "false" } else { "true" }
+    let negated = if step == "any" { "" } else { "!" }
+    .Some(atom("{\nlet $answer = $start\n${head}if $negated({\n$text\n}) {\n$answer = $found\nbreak\n}\n}\n$answer\n}"))
+}
+
+/// Binds the names of `p` to the parts of the element at `place` of the static at `path`.
+priv fn World.name_element(w: World, mut c: Cx, p: bloodclaat.thir.Pat, place: str, path: str) -> bool {
+    match p.kind {
+        .Wild => true,
+        .Deref { sub } => w.name_element(mut c, sub[0], place, path),
+        .Bind { id, name, sub, .. } => {
+            if sub.len() > 0 { return false }
+            c.alias(id, name, place, p.ty)
+            c.site_alias.insert(id, path.clone())
+            true
+        }
+        .Leaf { subs, fields } => {
+            if p.ty.peel().kind != .Tuple { return false }
+            for n in 0..subs.len() {
+                if !w.name_element(mut c, subs[n], "$place.${fields[n]}", path) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}

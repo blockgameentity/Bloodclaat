@@ -119,5 +119,10 @@ fn main() {
     println!("{}", told());
     println!("{:?}", LOCAL.try_with(last));
     println!("{:?}", LOCAL.with(last));
+    let from = LOCAL.try_with(|l| {
+        l.last.set(Some(4));
+        l.last.take()
+    });
+    println!("{:?}", from.ok().flatten());
     println!("made {}", MADE.load(Ordering::SeqCst));
 }
