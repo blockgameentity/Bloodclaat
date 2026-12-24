@@ -113,7 +113,10 @@ priv fn World.listed(w: World, b: bloodclaat.thir.Body, mut c: Cx, move p: Pipe,
     let listed = c.fresh("listed")
     let m = p.mark.clone()
     let (before, l) = w.open_loop(b, mut c, move p)
-    let filled = close_pipe(mut c, l, "$listed.push(${w.kept(l.item, b.exprs[of].ty)})\n", m)
+    let item = w.kept(l.item, b.exprs[of].ty)
+    // Text lent by its owner is copied: the chain may walk the owner again.
+    let text = spelled == ": Vec<str>" && !item.ends_with(".clone()")
+    let filled = close_pipe(mut c, l, "$listed.push(${if text { "$item.clone()" } else { item }})\n", m)
     over_slice(mut c, "${before}let $listed$spelled = []\n$filled", listed, false, true)
 }
 
@@ -126,15 +129,18 @@ priv fn World.element_of(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<bl
     }
     if args.len() == 0 { return .None }
     let step = last_name(short(path))
+    if step == "once" { return .Some(b.exprs[args[0]].ty.peel().to_owned()) }
     if step is "map" | "filter_map" {
         let closure = closure_at(b, args[1])
+        let named: view bloodclaat.thir.Ty = b.exprs[place_of(b, args[1])].ty.peel()
+        if closure.len() == 0 && step == "map" && named.kind == .FnDef && short(named.name) == "alloc::string::as_str" { return .Some(bloodclaat.thir.Ty { kind: .Str }) }
         if closure.len() == 0 { return .None }
         let body = w.read_body(closure)
         let t: view bloodclaat.thir.Ty = body.exprs[body.exprs.len() - 1].ty
         if step == "map" { return .Some(t.peel().to_owned()) }
         return if t.args.len() == 1 { .Some(t.args[0].peel().to_owned()) } else { .None }
     }
-    if step is "filter" | "cloned" | "copied" | "iter" | "into_iter" | "deref" { w.element_of(b, args[0]) } else { .None }
+    if step is "filter" | "take_while" | "skip_while" | "take" | "skip" | "step_by" | "cloned" | "copied" | "iter" | "into_iter" | "deref" { w.element_of(b, args[0]) } else { .None }
 }
 
 /// Whether the closures of `p` can run earlier than Rust runs them, or for items Rust never reaches:
@@ -142,13 +148,16 @@ priv fn World.element_of(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<bl
 pub fn World.pure_stages(w: World, b: bloodclaat.thir.Body, p: Pipe) -> bool {
     if p.pull.len() > 0 || p.item.parts.len() > 0 { return false }
     for s in p.stages {
-        if !(s.kind is "map" | "filter" | "filter_map" | "cloned" | "copied") { return false }
-        if s.kind is "cloned" | "copied" { continue }
+        if !(s.kind is "map" | "filter" | "filter_map" | "map_while" | "take_while" | "skip_while" | "cloned" | "copied" | "take" | "skip" | "step_by" | "enumerate") { return false }
+        // These run none of the program's code; a count was worked out where the chain was made.
+        if s.kind is "cloned" | "copied" | "take" | "skip" | "step_by" | "enumerate" { continue }
         let from = if s.inside.len() > 0 { w.read_body(s.inside) } else { b.clone() }
         let path = closure_at(from, s.arg)
         // A function of the crate handed by name is read as a closure would be.
         let named: view bloodclaat.thir.Expr = from.exprs[place_of(from, s.arg)]
         if path.len() == 0 && named.ty.kind == .FnDef && w.fn_at.lookup(named.ty.name) is .Some(i) && w.fn_body.lookup(i) is .Some(body) { path = body.clone() }
+        // A constructor, or a method of the standard library that only reads, handed by name.
+        if path.len() == 0 && named.ty.kind == .FnDef && (named.ty.name.ends_with("::{constructor#0}") || only_reads(short(named.ty.name))) { continue }
         if path.len() == 0 { return false }
         for x in w.read_body(path).exprs {
             match x.kind {
@@ -157,13 +166,21 @@ pub fn World.pure_stages(w: World, b: bloodclaat.thir.Body, p: Pipe) -> bool {
                 .Binary { op, .. } => if !is_compare(op) { return false },
                 .Call { path: callee, .. } => {
                     let name = short(callee)
-                    if !(name is "core::clone::Clone::clone" | "core::ops::deref::Deref::deref" | "alloc::borrow::ToOwned::to_owned" | "alloc::string::ToString::to_string") { return false }
+                    if !only_reads(name) { return false }
                 }
                 _ => {},
             }
         }
     }
     true
+}
+
+/// Whether the function `name` of the standard library changes nothing and cannot panic.
+priv fn only_reads(name: str) -> bool {
+    name is "core::clone::Clone::clone" | "core::ops::deref::Deref::deref" | "alloc::borrow::ToOwned::to_owned" | "alloc::string::ToString::to_string"
+        | "alloc::string::as_str" | "alloc::string::len" | "alloc::string::is_empty" | "core::str::len" | "core::str::is_empty" | "core::str::trim"
+        | "alloc::vec::len" | "alloc::vec::is_empty" | "alloc::vec::as_slice" | "core::slice::len" | "core::slice::is_empty"
+        | "core::option::is_some" | "core::option::is_none"
 }
 
 /// `item` with position `from` replaced by the expression `to`.
@@ -425,11 +442,15 @@ pub fn World.adapter(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, ar
             if second.bad { return .Some(second) }
             // A side without positions is listed before the loop, where nothing can tell.
             // Blood learns the type of a list from its first use, which comes too late here.
-            if !positioned(first) && w.pure_stages(b, first) && w.element_of(b, args[0]) is .Some(t) {
+            // Both sides yield one type, so either may say it for the other.
+            let mine = w.element_of(b, args[0])
+            let yours = w.element_of(b, args[1])
+            let both: Option<bloodclaat.thir.Ty> = if mine.is_some() { mine } else { yours }
+            if !positioned(first) && w.pure_stages(b, first) && both.clone() is .Some(t) {
                 let spelled = ": Vec<${w.ty(mut c, t)}>"
                 first = w.listed(b, mut c, move first, args[0], spelled)
             }
-            if !positioned(second) && w.pure_stages(b, second) && w.element_of(b, args[1]) is .Some(t) {
+            if !positioned(second) && w.pure_stages(b, second) && both is .Some(t) {
                 let spelled = ": Vec<${w.ty(mut c, t)}>"
                 second = w.listed(b, mut c, move second, args[1], spelled)
             }
