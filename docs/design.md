@@ -107,7 +107,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `mem::replace`, `swap`, `take`, `zeroed` | `std.mem`, and a value spelled out with every field zero |
 | `std::alloc` | C `malloc` through `rt.Mem` (`memory.c`), which the program's entry point provides |
 | `as_ptr` on a borrowed slice or list | where it goes straight to a C call, which keeps no pointer, cannot outlive the function, or every reached caller lends the list as it lies (`emit/lent.blood`, see Spans), who then keeps it to the end of its scope; otherwise a gap, as Blood frees a list at its last use |
-| `&raw` of a whole local struct C can lay out, and `ptr::from_ref`, `from_mut` | the local is kept where it is to the end of its scope and its own address is given, so what C writes through it is read back; through a reference parameter it is a gap |
+| `&raw` of a whole local struct C can lay out, and `ptr::from_ref`, `from_mut` | the local is kept where it is to the end of its scope and its own address is given, so what C writes through it is read back; a struct that copies may be assigned again, as that writes it where it lies; through a reference parameter it is a gap |
 | `size_of`, `align_of` | the number Rust gives, only where `repr` or the language fixes it |
 | `asm!` | a C function of GNU extended `asm` per block; the translator picks the registers and writes their names into the template; blocks naming `rsp` or `rbp` are gaps |
 | `global_asm!`, naked functions | generated `.S`; a naked function is called like a foreign one, and calls into the assembly pass the Rust functions it names, so Blood keeps them |
