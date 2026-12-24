@@ -2,6 +2,20 @@
 //! `Raw` does, Blood could not say, and a gap in a translated item would fail the case.
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
+use std::time::{Duration, Instant};
+
+fn until<T>(limit: Duration, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(got) = attempt() {
+            return Some(got);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::yield_now();
+    }
+}
 
 /// Never called.
 pub fn untranslatable(x: &u32) -> usize {
@@ -31,6 +45,19 @@ pub mod mutex {
 
         pub fn lock(&self) -> MutexGuard<'_, R, T> {
             MutexGuard { raw: PhantomData, held: self.data.lock().unwrap() }
+        }
+
+        pub fn try_lock(&self) -> Option<MutexGuard<'_, R, T>> {
+            let held = self.data.try_lock().ok()?;
+            Some(MutexGuard { raw: PhantomData, held })
+        }
+
+        pub fn try_lock_for(&self, limit: Duration) -> Option<MutexGuard<'_, R, T>> {
+            until(limit, || self.try_lock())
+        }
+
+        pub fn into_inner(self) -> T {
+            self.data.into_inner().unwrap()
         }
     }
 
@@ -78,6 +105,20 @@ pub mod rwlock {
         pub fn write(&self) -> RwLockWriteGuard<'_, R, T> {
             RwLockWriteGuard { raw: PhantomData, held: self.data.write().unwrap() }
         }
+
+        pub fn try_read(&self) -> Option<RwLockReadGuard<'_, R, T>> {
+            let held = self.data.try_read().ok()?;
+            Some(RwLockReadGuard { raw: PhantomData, held })
+        }
+
+        pub fn try_write(&self) -> Option<RwLockWriteGuard<'_, R, T>> {
+            let held = self.data.try_write().ok()?;
+            Some(RwLockWriteGuard { raw: PhantomData, held })
+        }
+
+        pub fn try_write_for(&self, limit: Duration) -> Option<RwLockWriteGuard<'_, R, T>> {
+            until(limit, || self.try_write())
+        }
     }
 
     impl<'a, R, T> Deref for RwLockReadGuard<'a, R, T> {
@@ -103,3 +144,8 @@ pub mod rwlock {
 
 pub use mutex::{Mutex, MutexGuard};
 pub use rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// What a raw lock of one's own says it can do.
+pub trait RawRwLock {
+    fn lock_shared(&self) -> usize;
+}

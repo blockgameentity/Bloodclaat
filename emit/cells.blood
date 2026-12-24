@@ -130,6 +130,20 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
 
                 guards.push(e)
             },
+            // These answer an `Option` of the guard.
+            "lock_api::mutex::try_lock" | "lock_api::rwlock::try_write" | "lock_api::rwlock::try_read" | "lock_api::mutex::try_lock_for" | "lock_api::rwlock::try_write_for" | "lock_api::rwlock::try_read_for" => if is_handle(on) {
+                let op = match last_name(name) {
+                    "try_lock" | "try_write" => "try_lock",
+                    "try_read" => "try_lock_read",
+                    "try_read_for" => "timed_lock_read",
+                    _ => "timed_lock",
+                }
+                let passed = args.clone()
+                passed[0] = add_node(mut b, e, .Borrow { unique: false, of: place_of(b, args[0]) }, b.exprs[args[0]].ty.clone())
+                call(mut b, e, op, passed)
+                guards.push(e)
+            },
+            "lock_api::mutex::into_inner" | "lock_api::rwlock::into_inner" => if on.is_std("Slot") { call(mut b, e, "unlocked_value", args.clone()) },
             "alloc::rcs::arc::new" | "alloc::rcs::rc::new" => if is_counted(ty) && is_counted(b.exprs[args[0]].ty) {
                 // The two have one type here, but each is counted apart in Rust.
                 call(mut b, e, "nested", args.clone())
@@ -217,7 +231,7 @@ pub fn World.lower_cells(w: World, mut b: bloodclaat.thir.Body) {
     for e in 0..b.exprs.len() {
         let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
         let used = match short(path) {
-            "bc::read" | "bc::take" | "bc::lock" | "bc::lock_read" | "bc::count" =>
+            "bc::read" | "bc::take" | "bc::lock" | "bc::lock_read" | "bc::count" | "bc::try_lock" | "bc::try_lock_read" | "bc::timed_lock" | "bc::timed_lock_read" =>
  is_handle(b.exprs[place_of(b, args[0])].ty),
             "core::option::is_some" | "core::option::is_none" => true,
             _ => false,
@@ -306,6 +320,14 @@ priv fn World.cell_name(w: World, mut c: Cx, value: bloodclaat.thir.Ty) -> str {
     for u in full.uses.items_view() { c.uses.insert(u.clone()) }
     for p in full.problems { c.problems.push(p.clone()) }
     text
+}
+
+/// `into_inner` of the lock of a `value` that one value owns, whose slot it takes the value out of.
+pub fn World.into_value(w: World, mut c: Cx, value: bloodclaat.thir.Ty, lock: str) -> str {
+    let take = w.cell_op(mut c, value, "into_inner")
+    let spelled = w.ty(mut c, value)
+    let got = c.fresh("got")
+    "match $take($lock) {\n.Some($got) => $got.value,\n.None => ${c.rt(w, "panic")}<$spelled>(\"a lock still shared\"),\n}"
 }
 
 /// The name of the function doing `op` for the slab of `value`, which the caller then needs.
@@ -398,6 +420,18 @@ pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op
 
         "same" => "$a.at == ${w.expr(b, mut c, args[1], true).flat()}.at",
         "owned" => "$a.value",
+        "unlocked_value" => return atom(w.into_value(mut c, on.args[0].clone(), a.clone())),
+        "timed_lock" | "timed_lock_read" => {
+            if args.len() != 2 { return c.problem("$op of this shape") }
+            let attempt = w.cell_op(mut c, on.args[0], if op == "timed_lock" { "try_lock" } else { "try_lock_read" })
+            let limit = w.value(b, mut c, args[1], true).flat()
+            let (now, add, pause) = (c.rt(w, "instant_now"), c.rt(w, "instant_add"), c.rt(w, "pause"))
+            let handle = c.fresh("lock")
+            let deadline = c.fresh("deadline")
+            let got = c.fresh("got")
+            // One try is made however short the time.
+            "{\nlet $handle = $a\nlet $deadline = $add($now(), $limit)\nlet held: ${w.ty(mut c, ty.peel())} = loop {\nif $attempt($handle) is .Some($got) { break .Some($got) }\nif !($now() < $deadline) { break .None }\n$pause()\n}\nheld\n}"
+        }
         "cell_get" => return atom(w.slot_copy(mut c, on.args[0], a.clone())),
         "cell_set" => "{\nlet _ = ${w.cell_op(mut c, on.args[0], "replace")}($a, ${w.value(b, mut c, args[1], true).flat()})\n}",
         "replace" => if is_handle(on) { "${w.cell_op(mut c, on.args[0], op)}($a, ${w.value(b, mut c, args[1], true).flat()})" } else { return c.problem("call to std::Cell::replace") },
