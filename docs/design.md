@@ -877,6 +877,7 @@ written there, or of a call of an `async fn` with what the task may own, starts 
 A `Semaphore` is the runtime's own, serving its waiters in the order they came, and a permit is
 given back where Rust drops it; `interval` ticks as `tokio`'s default does, missed ticks at once.
 A signal is counted by a handler and a wait for one looks again every 20 ms.
+What `borrow` of a `watch` channel answers is a clone of the value, not a guard of it.
 A `broadcast` channel gives each receiver a queue of its own: a message is cloned for it as it is
 sent, not as it is received, and the oldest is dropped from a queue over the capacity.
 `mpsc`, `oneshot`, `Mutex` and `RwLock` are `std`'s channels and locks, whose calls wait by blocking the thread (a `RwLock` that need not prefer a waiting writer, as `tokio`'s does). Known differences:

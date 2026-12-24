@@ -277,7 +277,7 @@ pub fn World.find_static(w: World, t: bloodclaat.thir.Ty, mut found: Set<u64>) {
 // drops it, and a message waits in a slot of the slab of its type.
 
 /// Whether `name` is an end of a channel.
-pub fn is_end(name: str) -> bool { system_type(name) is "Sender" | "Receiver" | "CastSender" | "CastReceiver" }
+pub fn is_end(name: str) -> bool { system_type(name) is "Sender" | "Receiver" | "CastSender" | "CastReceiver" | "WatchSender" | "WatchReceiver" }
 
 /// A value of the runtime whose clone and end are counted: a channel's end and a `Bytes`.
 pub fn is_reckoned(name: str) -> bool { is_end(name) || name == "std::SharedBytes" }
@@ -287,6 +287,7 @@ pub fn is_receiver(t: bloodclaat.thir.Ty) -> bool { t.kind == .Adt && system_typ
 /// A call into one of the two channel libraries, if `path` is one.
 pub fn World.call_channel(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
     if path.starts_with("tokio::sync::broadcast::") { return .Some(w.call_broadcast(b, mut c, e, last_name(path), args)) }
+    if path.starts_with("tokio::sync::watch::") { return .Some(w.call_watched(b, mut c, e, last_name(path), args)) }
     let beam = path.starts_with("crossbeam_channel::")
     if !beam && !path.starts_with("std::sync::mpsc::") { return .None }
     let errors = if beam { "Beam" } else { "" }
@@ -399,6 +400,72 @@ priv fn World.call_broadcast(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u6
         }
         _ => c.problem("`$name` of a broadcast channel"),
     }
+}
+
+/// `tokio::sync::watch`. The value is taken out of its slot to be read or changed, while the
+/// channel is held still, and put back.
+priv fn World.call_watched(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, name: str, args: Vec<u64>) -> Out {
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if name == "channel" {
+        if args.len() != 1 { return c.problem("a watch channel") }
+        let first: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+        let value = w.value(b, mut c, args[0], true)
+        let put = w.cell_op(mut c, first, "put")
+        return Out { pre: value.pre.clone(), s: "${c.rt(w, "tokiowatch_new")}($put(${value.s}).at)", p: ATOM }
+    }
+    if args.len() == 0 { return c.problem("a call into `tokio::sync::watch`") }
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    match name {
+        "subscribe" | "receiver_count" | "is_closed" => {
+            let end = w.value(b, mut c, args[0], false)
+            return Out { pre: end.pre.clone(), s: "${c.rt(w, "watchsender_$name")}(${end.s})", p: ATOM }
+        }
+        "has_changed" => {
+            let end = w.value(b, mut c, args[0], false)
+            return Out { pre: end.pre.clone(), s: "${c.rt(w, "watchreceiver_has_changed")}(${end.s})", p: ATOM }
+        }
+        "changed" | "mark_unchanged" => {
+            let end = w.expr(b, mut c, args[0], true)
+            let helper = if name == "changed" { "watchreceiver_changed" } else { "watchreceiver_mark" }
+            return Out { pre: end.pre.clone(), s: "${c.rt(w, helper)}(mut ${end.s})", p: ATOM }
+        }
+        _ => {}
+    }
+    if on.args.len() != 1 || !(name is "borrow" | "borrow_and_update" | "send" | "send_replace" | "send_modify") { return c.problem("`$name` of a watch channel") }
+    let value: view bloodclaat.thir.Ty = on.args[0]
+    let of = w.ty(mut c, value)
+    let end = if name == "borrow_and_update" { w.expr(b, mut c, args[0], true) } else { w.value(b, mut c, args[0], false) }
+    let (n, guard, held, copy, sent) = (c.fresh("watched"), c.fresh("guard"), c.fresh("held"), c.fresh("copy"), c.fresh("sent"))
+    let put = w.cell_op(mut c, value, "put")
+    let slot = "${c.rt(w, "watched_slot")}($n)"
+    let taken = w.message(mut c, value, slot)
+    let lock = "let $guard = ${c.rt(w, "watched_lock")}($n)\nlet $held: $of = $taken\n"
+    let unlock = "${c.rt(w, "permit_close")}(move $guard)\n"
+    let head = "let $n = ${end.s}.n\n"
+    let store = c.rt(w, "watched_store")
+    let changed = c.rt(w, "watched_changed_now")
+    if name is "borrow" | "borrow_and_update" {
+        let retained = w.retains(mut c, value, copy)
+        let mark = if name == "borrow" { "" } else { "${c.rt(w, "watchreceiver_mark")}(mut ${end.s})\n" }
+        return Out { pre: end.pre.clone(), s: "{\n$head${lock}${mark}let $copy: $of = $held.clone()\n${retained}$store($n, $put($held).at)\n$unlock$copy\n}", p: ATOM }
+    }
+    if args.len() != 2 { return c.problem("`$name` of a watch channel") }
+    if name == "send_modify" {
+        let lent = bloodclaat.thir.Ty { kind: .RefMut, args: [value.to_owned()] }
+        let sig = bloodclaat.thir.Ty { kind: .Callable, args: [lent, bloodclaat.thir.Ty { kind: .Tuple, name: "" }] }
+        let before = ""
+        let change = w.callable(b, mut c, args[1], sig, false, mut before)
+        if before.len() > 0 { return c.problem("the closure of a `send_modify`") }
+        return Out { pre: end.pre.clone(), s: "{\n$head${lock}${c.rt(w, "watched_change")}(mut $held, $change)\n$store($n, $put($held).at)\n$unlock$changed($n)\n}", p: ATOM }
+    }
+    let given = w.value(b, mut c, args[1], true)
+    let next = c.fresh("next")
+    let swapped = "${lock}$store($n, $put($next).at)\n$unlock$changed($n)\n"
+    let pre = "${end.pre}${given.pre}"
+    if name == "send_replace" { return Out { pre, s: "{\n${head}let $next: $of = ${given.s}\n${swapped}$held\n}", p: ATOM } }
+    if !ty.is_std("Result") { return c.problem("a `send` to a watch channel") }
+    let end_held = if w.needs_drop(value) { w.dispose(mut c, value, held) } else { "" }
+    Out { pre, s: "{\n${head}let $next: $of = ${given.s}\nlet $sent: ${w.ty(mut c, ty)} = if ${c.rt(w, "watchsender_receiver_count")}(${end.s}) == 0 {\n.Err(${c.rt(w, "AsyncSendError")}<$of> { value: $next })\n} else {\n${swapped}${end_held}.Ok(())\n}\n$sent\n}", p: ATOM }
 }
 
 /// Lines that end the broadcast receiver at `place`, and the messages it has not taken.

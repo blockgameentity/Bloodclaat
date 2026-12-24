@@ -79,6 +79,12 @@ fn chose_one(mut all: Vec<Notice>, n: u64) {
 /// in, the oldest dropped from one that holds more than `cap`, and how many it lost is counted.
 struct Cast { senders: u64, cap: u64, subs: Vec<u64> }
 
+/// A `tokio` watch channel: the slot of its value, how often it was changed, its ends, and the
+/// semaphore of one that whoever takes the value out holds.
+struct Watched { slot: u64, version: u64, senders: u64, receivers: u64, lock: u64 }
+
+fn watched_source(n: u64) -> u64 { 0x3FFF_FFFF_FFFF_FFFFu64 - n }
+
 /// Every channel the program makes, by number.
 pub shareable service Chans {
     fn create(bound: Option<u64>) -> u64
@@ -115,6 +121,11 @@ pub shareable service Chans {
     fn notify_leave(n: u64, ticket: u64)
     fn notify_one(n: u64)
     fn notify_all(n: u64)
+    fn watched_new(slot: u64, lock: u64) -> u64
+    fn watched_read(n: u64) -> (u64, u64, u64, u64, u64)
+    fn watched_set(n: u64, slot: u64)
+    fn watched_bump(n: u64)
+    fn watched_end(n: u64, sender: bool, up: bool)
     fn cast_new(cap: u64) -> u64
     fn cast_join(c: u64, chan: u64)
     fn cast_count(c: u64, up: bool) -> Vec<u64>
@@ -134,8 +145,31 @@ pub layer Chans.Store: Chans {
     let joined: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64);
     let permits: std.sync.Shared<std.sync.Mutex<Vec<Permits>>> = std.sync.Shared.new_mutex<Vec<Permits>>([]);
     let notices: std.sync.Shared<std.sync.Mutex<Vec<Notice>>> = std.sync.Shared.new_mutex<Vec<Notice>>([]);
+    let watched: std.sync.Shared<std.sync.Mutex<Vec<Watched>>> = std.sync.Shared.new_mutex<Vec<Watched>>([]);
     let casts: std.sync.Shared<std.sync.Mutex<Vec<Cast>>> = std.sync.Shared.new_mutex<Vec<Cast>>([]);
     let lost: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([]);
+
+    fn watched_new(slot: u64, lock: u64) -> u64 {
+        watched.with_mutex { mut all =>
+            all.push(Watched { slot, version: 0, senders: 1, receivers: 1, lock })
+            all.len() - 1
+        }
+    }
+    fn watched_read(n: u64) -> (u64, u64, u64, u64, u64) {
+        watched.with_mutex { mut all => (all[n].slot, all[n].version, all[n].senders, all[n].receivers, all[n].lock) }
+    }
+    fn watched_set(n: u64, slot: u64) { watched.with_mutex { mut all => all[n].slot = slot } }
+    fn watched_bump(n: u64) {
+        watched.with_mutex { mut all => all[n].version += 1 }
+        wake_at(waiters, watched_source(n))
+    }
+    fn watched_end(n: u64, sender: bool, up: bool) {
+        watched.with_mutex { mut all =>
+            if sender { if up { all[n].senders += 1 } else { all[n].senders -= 1 } }
+            else { if up { all[n].receivers += 1 } else { all[n].receivers -= 1 } }
+        }
+        wake_at(waiters, watched_source(n))
+    }
 
     fn cast_new(cap: u64) -> u64 {
         casts.with_mutex { mut all =>
@@ -526,7 +560,7 @@ pub fn channel_recv_timeout(r: view Receiver, d: Duration) -> Result<u64, RecvTi
 
 /// What one arm of a `select!` waits for: a message of channel `n`, and whether the arm only
 /// takes one, not the channel's end; or a time; or thread `t` to have ended.
-pub enum Source { Receive(u64, bool), After(u64), Thread(u64), Signal(i32, i64), Notify(u64, u64, u64), Cast(u64) }
+pub enum Source { Receive(u64, bool), After(u64), Thread(u64), Signal(i32, i64), Notify(u64, u64, u64), Cast(u64), Watched(u64, u64) }
 
 /// The arm of a `sleep` of `d` that begins now.
 pub fn select_after(d: Duration) -> Source needs { std.sys.Clock } {
@@ -551,6 +585,7 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
                     bloodclaat.rt.Chans.wait(n)
                     joined.push(bloodclaat.rt.Chans.join(n, std.sync.Shared.share(flag)))
                 }
+                .Watched(n, _) => joined.push(bloodclaat.rt.Chans.join(watched_source(n), std.sync.Shared.share(flag))),
                 .Receive(n, _) => {
                     bloodclaat.rt.Chans.wait(n)
                     joined.push(bloodclaat.rt.Chans.join(n, std.sync.Shared.share(flag)))
@@ -584,6 +619,10 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
                     }
                 }
                 .Notify(n, ticket, epoch) => if bloodclaat.rt.Chans.notify_poll(n, ticket, epoch) { won = .Some((i, .None)) } else { left = true },
+                .Watched(n, seen) => {
+                    let (_, version, senders, _, _) = bloodclaat.rt.Chans.watched_read(n)
+                    if version > seen || senders == 0 { won = .Some((i, .None)) } else { left = true }
+                }
                 // One that fell behind is told so before it hears anything more.
                 .Cast(n) => if bloodclaat.rt.Chans.cast_behind(n) > 0 { won = .Some((i, .None)) } else {
                     match channel_try_recv(Receiver { n }) {
@@ -603,6 +642,10 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
         for i in 0..count {
             if (waited >> i) & 1u64 != 0u64 { continue }
             match sources[i] {
+                .Watched(_, _) => {
+                    bloodclaat.rt.Chans.leave(joined[at])
+                    at += 1
+                }
                 .Cast(n) => {
                     bloodclaat.rt.Chans.leave(joined[at])
                     bloodclaat.rt.Chans.stop_waiting(n)
@@ -1054,3 +1097,86 @@ impl Display for AsyncRecvError {
         f.write_str("channel closed")
     }
 }
+
+/// `tokio::sync::watch`: both ends name the channel; a receiver also the changes it has seen.
+pub struct WatchSender { pub n: u64 }
+pub struct WatchReceiver { pub n: u64, seen: u64 }
+
+/// A channel whose value is in the slot `at`.
+pub fn tokiowatch_new(at: u64) -> (WatchSender, WatchReceiver) needs { bloodclaat.rt.Chans } {
+    let n = bloodclaat.rt.Chans.watched_new(at, bloodclaat.rt.Chans.sem_new(1))
+    (WatchSender { n }, WatchReceiver { n, seen: 0 })
+}
+
+/// Holds the value of `n` still, until the permit ends.
+pub fn watched_lock(n: u64) -> Permit needs { bloodclaat.rt.Chans, std.sys.Clock } {
+    let (_, _, _, _, lock) = bloodclaat.rt.Chans.watched_read(n)
+    match semaphore_acquire(Semaphore { n: lock }) {
+        .Ok(held) => held,
+        .Err(_) => panic<Permit>("a watch channel's lock was closed"),
+    }
+}
+pub fn watched_slot(n: u64) -> u64 needs { bloodclaat.rt.Chans } {
+    let (at, _, _, _, _) = bloodclaat.rt.Chans.watched_read(n)
+    at
+}
+pub fn watched_store(n: u64, at: u64) needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.watched_set(n, at) }
+pub fn watched_changed_now(n: u64) needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.watched_bump(n) }
+
+pub fn watchsender_retain(s: view WatchSender) needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.watched_end(s.n, true, true) }
+pub fn watchsender_close(move s: WatchSender) needs { bloodclaat.rt.Chans } {
+    let WatchSender { n } = move s
+    bloodclaat.rt.Chans.watched_end(n, true, false)
+}
+pub fn watchreceiver_retain(r: view WatchReceiver) needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.watched_end(r.n, false, true) }
+pub fn watchreceiver_close(move r: WatchReceiver) needs { bloodclaat.rt.Chans } {
+    let WatchReceiver { n, seen } = move r
+    bloodclaat.rt.Chans.watched_end(n, false, false)
+}
+
+pub fn watchsender_subscribe(s: view WatchSender) -> WatchReceiver needs { bloodclaat.rt.Chans } {
+    bloodclaat.rt.Chans.watched_end(s.n, false, true)
+    let (_, version, _, _, _) = bloodclaat.rt.Chans.watched_read(s.n)
+    WatchReceiver { n: s.n, seen: version }
+}
+pub fn watchsender_receiver_count(s: view WatchSender) -> u64 needs { bloodclaat.rt.Chans } {
+    let (_, _, _, receivers, _) = bloodclaat.rt.Chans.watched_read(s.n)
+    receivers
+}
+pub fn watchsender_is_closed(s: view WatchSender) -> bool needs { bloodclaat.rt.Chans } { watchsender_receiver_count(s) == 0 }
+
+pub fn watchreceiver_mark(mut r: WatchReceiver) needs { bloodclaat.rt.Chans } {
+    let (_, version, _, _, _) = bloodclaat.rt.Chans.watched_read(r.n)
+    r.seen = version
+}
+
+pub fn watchreceiver_has_changed(r: view WatchReceiver) -> Result<bool, AsyncRecvError> needs { bloodclaat.rt.Chans } {
+    let (_, version, senders, _, _) = bloodclaat.rt.Chans.watched_read(r.n)
+    if senders == 0 { .Err(AsyncRecvError {}) } else { .Ok(version > r.seen) }
+}
+
+/// What a `select!` waits for of `r`.
+pub fn watchreceiver_arm(r: view WatchReceiver) -> Source { .Watched(r.n, r.seen) }
+
+pub fn watchreceiver_changed(mut r: WatchReceiver) -> Result<(), AsyncRecvError> needs { bloodclaat.rt.Chans, std.sys.Clock } {
+    let n = r.n
+    loop {
+        // Joined before the look: what comes after the look finds the flag and sets it.
+        let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let id = bloodclaat.rt.Chans.join(watched_source(n), std.sync.Shared.share(flag))
+        let (_, version, senders, _, _) = bloodclaat.rt.Chans.watched_read(n)
+        let over = version > r.seen || senders == 0
+        if !over { let _ = flag.with { f => f.wait_timeout(1_000_000_000u64) } }
+        bloodclaat.rt.Chans.leave(id)
+        end_flag(move flag)
+        if over {
+            if version > r.seen {
+                r.seen = version
+                return .Ok(())
+            }
+            return .Err(AsyncRecvError {})
+        }
+    }
+}
+
+pub fn watched_change<T>(mut value: T, change: (mut T) -> ()) { change(mut value) }
