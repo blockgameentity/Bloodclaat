@@ -46,6 +46,12 @@ pub fn World.lower_owned(w: World, mut b: bloodclaat.thir.Body) {
             .Borrow { of, .. } => if w.is_owned(b.exprs[of].ty) && owned_place(b, of) {
                 b.exprs[e].kind = .Field { of, variant: 0, index: bloodclaat.thir.NONE }
             },
+            // Rust puts the new bytes where the old ones lie, so that the address stays.
+            .Assign { lhs, rhs } => if w.is_owned(b.exprs[lhs].ty) && owned_place(b, lhs) {
+                let held = b.exprs[lhs].ty.clone()
+                let at = added(mut b, .Field { of: lhs, variant: 0, index: bloodclaat.thir.NONE }, address_of(held.clone()), lhs)
+                b.exprs[e].kind = .Call { path: "resident::assign", targs: [held], fun: bloodclaat.thir.NONE, args: [at, rhs] }
+            },
             .Call { path, args, .. } => if args.len() == 1 && ty.kind == .Ptr && short(path) == "alloc::boxed::into_raw" && w.is_owned(ty.args[0]) && !(made_raw(b, e) is .Some(_)) {
                 b.exprs[e].kind = .Call { path: "resident::release", targs: [ty.args[0].clone()], fun: bloodclaat.thir.NONE, args: [args[0]] }
             } else if args.len() == 1 && short(path) == "alloc::boxed::from_raw" && w.is_owned(ty) {
@@ -79,7 +85,36 @@ pub fn World.misowned(w: World, b: bloodclaat.thir.Body, name: str, allowed: Set
         if b.exprs[e].kind is .Deref { of } && b.exprs[of].ty.kind is .Ref | .RefMut | .Ptr { return .Some(("it is read or written whole through a pointer", e)) }
         if b.exprs[e].kind is .Adt { base, .. } && base != bloodclaat.thir.NONE { return .Some(("it is made from another", e)) }
     }
+    for e in 0..b.exprs.len() {
+        let .Assign { lhs, .. } = b.exprs[e].kind else { continue }
+        if b.exprs[lhs].ty.kind == .Adt && b.exprs[lhs].ty.name == name && !holds_still(b, lhs) { return .Some(("it is assigned over where it may hold nothing", e)) }
+    }
     .None
+}
+
+/// Whether the place `e` of an assignment is a local that has its memory when it is assigned: a
+/// parameter or a local made where it is declared, that no closure takes and that is moved out of
+/// only further down, in a body without loops.
+priv fn holds_still(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = strip(b, e)
+    let .Var { id } = b.exprs[at].kind else { return false }
+    if (b.exprs.any { x => x.kind is .Closure { upvars, .. } && upvars.any({ u => b.exprs[place_of(b, u)].kind is .Var { id: v } && v == id }) }) { return false }
+    // Every other mention of the local, a place aside, hands its value on.
+    let places: Set<u64> = Set.new()
+    for x in b.exprs {
+        match x.kind {
+            .Borrow { of, .. } | .RawBorrow { of } | .Field { of, .. } => { let _ = places.insert(strip(b, of)) }
+            .Assign { lhs, .. } => { let _ = places.insert(strip(b, lhs)) }
+            _ => {}
+        }
+    }
+    let looped = b.exprs.any { x => x.kind is .Loop { .. } }
+    for n in 0..b.exprs.len() {
+        if !(b.exprs[n].kind is .Var { id: v } && v == id) || places.contains(n) { continue }
+        let later = b.exprs[n].loc.line > b.exprs[at].loc.line || b.exprs[n].loc.line == b.exprs[at].loc.line && b.exprs[n].loc.col > b.exprs[at].loc.col
+        if looped || !later { return false }
+    }
+    b.params.any({ p => p.pat.kind is .Bind { id: own, .. } && own == id }) || (b.stmts.any { s => s.kind is .Let { pat, init, .. } && pat.kind is .Bind { id: own, .. } && own == id && init != bloodclaat.thir.NONE })
 }
 
 /// Whether `t` has a `name` in it as part of something else: a list, an `Option`, a tuple.
@@ -110,9 +145,11 @@ priv fn pattern_takes(p: bloodclaat.thir.Pat, name: str) -> bool {
     false
 }
 
-/// `resident::make`, `release` and `adopt`, which `lower_owned` wrote.
-pub fn World.owned_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, of: bloodclaat.thir.Ty, arg: u64) -> Out {
+/// `resident::make`, `release`, `adopt` and `assign`, which `lower_owned` wrote.
+pub fn World.owned_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, of: bloodclaat.thir.Ty, args: Vec<u64>) -> Out {
     let spelled = w.ty(mut c, of)
+    let arg = args[0]
+    if path == "resident::assign" { return w.assign_owned(b, mut c, of, args[0], args[1]) }
     if path == "resident::make" {
         let made = w.resident_call(b, mut c, "resident::new", of, arg)
         return Out { pre: made.pre.clone(), s: "$spelled { at: ${made.s} }", p: ATOM }
@@ -120,4 +157,27 @@ pub fn World.owned_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str,
     let v = w.value(b, mut c, arg, true)
     if path == "resident::release" { return Out { pre: v.pre.clone(), s: "${v.under(ATOM)}.at", p: ATOM } }
     Out { pre: v.pre.clone(), s: "$spelled { at: ${v.s} }", p: ATOM }
+}
+
+/// `a = b`: the new value is made, `Drop::drop` runs on the old one, and the new bytes are copied to
+/// its place, whose own memory is then no longer needed.
+priv fn World.assign_owned(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: bloodclaat.thir.Ty, at: u64, rhs: u64) -> Out {
+    let .Some((size, _)) = w.layout(of) else { return c.problem("an assignment of ${of.name}, whose layout Rust does not fix") }
+    let value = w.value(b, mut c, rhs, true)
+    let pre = value.pre.clone()
+    let new = c.fresh("new")
+    pre.push("let $new = ${value.s}\n")
+    let place = w.expr(b, mut c, at, false)
+    pre.push(place.pre)
+    let i = w.type_def(of.name)
+    if w.droppers.contains(of.name) && i != bloodclaat.thir.NONE {
+        let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+        c.called(d.module, "${d.name}.drop")
+        pre.push("${w.spell(mut c, d.module, "${d.name}.drop")}(${place.s})\n")
+    }
+    let _ = c.rt(w, "Mem")
+    c.need("${w.krate.name}.rt.Mem")
+    c.need("std.Unsafe")
+    pre.push("${c.rt(w, "copy_bytes")}($new.at, ${place.s}, $size)\n${w.krate.name}.rt.Mem.free($new.at.addr)\n")
+    Out { pre, s: "()", p: ATOM }
 }

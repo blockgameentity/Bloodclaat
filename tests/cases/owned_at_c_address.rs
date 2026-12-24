@@ -62,4 +62,15 @@ fn main() {
     let made = Box::into_raw(Box::new(Counted { weight: 32, hits: 0, ended }));
     drop(unsafe { Box::from_raw(made) });
     println!("end {}", unsafe { *ended });
+
+    let mut d = make(64, ended);
+    let p = &mut d as *mut Counted;
+    hit(unsafe { &mut *p });
+    d = make(128, ended);
+    println!("through {} {}", unsafe { (*p).weight }, unsafe { (*p).hits });
+    let other = make(256, ended);
+    d = other;
+    hit(&mut d);
+    println!("through {} {} is {}", unsafe { (*p).weight }, unsafe { (*p).hits }, d.weight);
+    println!("ended {}", unsafe { *ended });
 }
