@@ -428,3 +428,12 @@ uint64_t bc_environment(uint8_t *out, size_t room) {
     }
     return need;
 }
+
+/* `lock cmpxchg16b`: `io` holds the value expected and then the new one, each low half first, and
+ * is left with what was there. */
+void bc_cmpxchg16b(uint64_t at, uint64_t *io) {
+    __asm__ __volatile__("lock cmpxchg16b %0"
+                         : "+m"(*(unsigned __int128 *)(uintptr_t)at), "+a"(io[0]), "+d"(io[1])
+                         : "b"(io[2]), "c"(io[3])
+                         : "memory", "cc");
+}
