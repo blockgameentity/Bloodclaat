@@ -272,7 +272,8 @@ element. The right side of an assignment is taken before that, as Rust takes it;
 anything else first is a gap. Such a function used as a value is not handled.
 
 One that answers a `&mut`, or an `Option` of one, of one of several places of its `&mut` argument
-(fields, and elements found by a loop or a test) answers which place and the element's number
+(fields, and elements found by a loop or a test, also one list within another: `a.lists[i].posts[j]`)
+answers which place and the numbers of the elements, two at most
 (`emit/way.blood`). Its caller writes what uses the `&mut` once for each place, where the place is
 named as any other: the statement, or for a `let` the statements up to the last that names it, or the
 arm of a `match` or `if let`. A `let` of a number or a `String` has only its own value written so. Nothing
