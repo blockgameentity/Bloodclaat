@@ -48,4 +48,20 @@ async fn main() {
     let (closed, other) = mpsc::channel::<u32>(1);
     drop(other);
     println!("{}", closed.send(1).await.is_err());
+
+    // A `RwLock` shared by tasks: readers beside each other, one writer at a time.
+    let kept = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+    let mut writers = Vec::new();
+    for i in 0..8u32 {
+        let kept = kept.clone();
+        writers.push(tokio::spawn(async move {
+            kept.write().await.push(i);
+            kept.read().await.len()
+        }));
+    }
+    for w in writers {
+        assert!(w.await.unwrap() > 0);
+    }
+    let (first, second) = (kept.read().await, kept.read().await);
+    println!("{} {}", first.len(), second.iter().sum::<u32>());
 }
