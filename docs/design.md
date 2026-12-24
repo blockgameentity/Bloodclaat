@@ -161,6 +161,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | `x.as_mut().map(f)`, `and_then(f)`, `is_some_and(f)` | what `x` carries is moved out for `f` and put back as it ends; one whose answer borrows from it is a gap |
 | `if let Some(x) = o.as_mut() && more`, without an `else` | the chain is written as one `if` in another, so the first `let` stores back as a lone one does |
 | `ref mut` into an enum variant, or a variant within one | the arm binds copies and stores the variant back through `defer`; refused where the arm could reach the matched place another way or let the reference out, which what a call through a closure is given does not |
+| such an arm that matches on a call, which alone is handed what was taken | the copy is stored back once the call has answered, before its answer is taken apart, so the arm may write the matched place |
 | `*(if c { &mut a } else { &mut b }) = v` | the assignment goes into each branch |
 | `let x = if c { &mut a } else { &mut b }`, or a `match` of places | the number of the branch is kept; `x` is a copy of the value there, stored back through `defer` |
 | `let x = if let Some(x) = e { x } else { return }`, or the `match` | the `let else` it spells out |
