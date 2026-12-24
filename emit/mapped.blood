@@ -5,31 +5,31 @@ namespace bloodclaat.emit
 /// them ends there: a call into one is written by the file that maps it or is a gap, and their types
 /// are the ones `thir/types.blood` gives them.
 ///
-/// - `rayon`, `rayon_core`: Blood's parallel loops (`rayon.blood`).
-/// - `crossbeam_channel`: the channels of `std::sync::mpsc` (`channel.blood`).
+/// - `rayon`, `rayon_core`: Blood's parallel loops (`spawn.blood`).
+/// - `crossbeam_channel`: the channels of `std::sync::mpsc` (`shared.blood`).
 /// - `arc_swap`: a shared cell (`cells.blood`).
 /// - `lock_api`, `parking_lot`: the translator's own locks, those of `std::sync` (`cells.blood`).
 /// - `hashbrown`: its `HashMap` and `HashSet` are `std`'s, its `HashTable` a table of the runtime
-///   (`hash_table.blood`).
+///   (`hash_tables.blood`).
 /// - `ahash`: its `AHashMap` and `AHashSet` are `std`'s `HashMap` and `HashSet`, whose order neither
 ///   promises. Its hashers are gaps.
-/// - `bytemuck`: `cast_slice` and `bytes_of` are written out part by part (`bytemuck.blood`); `Pod` and
+/// - `bytemuck`: `cast_slice` and `bytes_of` are written out part by part (`mapped.blood`); `Pod` and
 ///   `Zeroable` are markers.
-/// - `ringbuf`: a heap ring of `f32` in a slot of the runtime, and its two ends (`ringbuf.blood`).
-/// - `slotmap`: its `SlotMap` is a map by key beside the keys it gives (`slotmap.blood`).
-/// - `smallvec`: `Vec` (the types in `thir/types.blood`, the calls in `thir/tree.blood`).
-/// - `sharded_slab`: a pool of the runtime (`span_pool.blood`).
-/// - `thread_local`: a slot per thread (`thread_values.blood`).
+/// - `ringbuf`: a heap ring of `f32` in a slot of the runtime, and its two ends (`elements.blood`).
+/// - `slotmap`: its `SlotMap` is a map by key beside the keys it gives (`hash_tables.blood`).
+/// - `smallvec`: `Vec` (the types in `thir/types.blood`, the calls in `thir/reading.blood`).
+/// - `sharded_slab`: a pool of the runtime (`hash_tables.blood`).
+/// - `thread_local`: a slot per thread (`shared.blood`).
 /// - `anyhow`: its error is the `dyn Error` enum, with its contexts as a variant (`anyhow.blood`).
-/// - `dashmap`: a `Mutex` around a `HashMap` (`dashmap.blood`). `parking_lot_core`: only it and
+/// - `dashmap`: a `Mutex` around a `HashMap` (`mapped.blood`). `parking_lot_core`: only it and
 ///   `parking_lot` use it.
-/// - `zerocopy`: what it reads from bytes is written out field by field (`zerocopy.blood`). Its traits
+/// - `zerocopy`: what it reads from bytes is written out field by field (`anyhow.blood`). Its traits
 ///   are markers here: no impl of one is translated.
-/// - `bitvec`: a vector of bits of the runtime (`bitvecs.blood`).
+/// - `bitvec`: a vector of bits of the runtime (`mapped.blood`).
 /// - `rkyv`, with `rancor`, `bytecheck`, `munge`, `ptr_meta` and `rend`, which only it uses here:
-///   the two calls that write and read an archive (`rkyv.blood`). Its traits are markers too.
-/// - `cpp_demangle`: a demangler of the runtime (`demangle.blood`).
-/// - `futures`: `block_on` runs what it is given (`asynchronous.blood`).
+///   the two calls that write and read an archive (`mapped.blood`). Its traits are markers too.
+/// - `cpp_demangle`: a demangler of the runtime (`mapped.blood`).
+/// - `futures`: `block_on` runs what it is given (`tasks.blood`).
 pub fn mapped_crate(name: str) -> bool { name is "rayon" | "rayon_core" | "crossbeam_channel" | "arc_swap" | "lock_api" | "parking_lot" | "hashbrown" | "smallvec" | "sharded_slab" | "thread_local" | "dashmap" | "parking_lot_core" | "anyhow" | "zerocopy" | "bitvec" | "ahash" | "bytemuck" | "ringbuf" | "slotmap" | "rkyv" | "rancor" | "bytecheck" | "munge" | "ptr_meta" | "rend" | "cpp_demangle" | "futures" | "futures_executor" | "tokio" }
 
 /// The mapped crates whose traits only say what a type may be used for, so that the program's impls
@@ -74,5 +74,461 @@ pub fn never_poisoned(mut b: bloodclaat.thir.Body) {
         while b.exprs[at].kind is .Block { id: block } && b.blocks[block].stmts.len() == 0 && b.blocks[block].tail != bloodclaat.thir.NONE { at = strip(b, b.blocks[block].tail) }
         if sub.len() > 0 || !(b.exprs[at].kind is .Var { id: v } && v == id) { continue }
         b.exprs[e].kind = .Call { path: "core::result::unwrap", targs: [], fun: bloodclaat.thir.NONE, args: [on] }
+    }
+}
+
+// `bytemuck`, a mapped crate. A `Pod` value has no padding, so its bytes are those of its parts in
+// order. A cast makes a list of its own, which nothing can tell from the memory read in place while
+// that is only read. These and no other: `cast_slice` and `bytes_of`. Rust's panic on a misaligned
+// `cast_slice` is not kept.
+
+pub fn World.pod_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
+    let one = path == "bytemuck::bytes_of"
+    if !(one || path == "bytemuck::cast_slice") || args.len() != 1 { return .None }
+    let from: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    let list: view bloodclaat.thir.Ty = b.exprs[e].ty.peel()
+    if list.args.len() != 1 || !one && !(from.kind is .Slice | .Array || from.is_std("Vec")) { return .None }
+    let to: view bloodclaat.thir.Ty = list.args[0]
+    let given = c.fresh("given")
+    let bytes = c.fresh("bytes")
+    let pre = "let $given = ${w.value(b, mut c, args[0], false).flat()}\nlet $bytes: Vec<u8> = []\n"
+    let pushed = if one {
+        w.push_bytes(mut c, from, given, bytes)
+    } else {
+        let k = c.fresh("k")
+        w.push_bytes(mut c, from.args[0], "$given[$k]", bytes).map({ move body => "for $k in 0..$given.len() {\n$body}\n" })
+    }
+    let .Some(filled) = pushed else { return .Some(c.problem("bytes of a ${from.name}")) }
+    if to.is_prim("u8") { return .Some(atom("{\n$pre$filled$bytes\n}")) }
+    let (size, _) = w.layout(to) ?? return .Some(c.problem("cast_slice to ${to.name}"))
+    let at = c.fresh("at")
+    let read = if to.is_prim("u16") || to.is_prim("u32") || to.is_prim("u64") {
+        "${c.rt(w, "le_${to.name}")}($bytes, $at * $size)"
+    } else if to.is_prim("i32") {
+        let word = "${c.rt(w, "le_u32")}($bytes, $at * 4)"
+        w.cast(mut c, atom(word), bloodclaat.thir.Ty.prim("u32"), to.clone()).flat()
+    } else if to.is_prim("f32") {
+        "std.f32.from_bits(${c.rt(w, "le_u32")}($bytes, $at * 4))"
+    } else {
+        return .Some(c.problem("cast_slice to ${to.name}"))
+    }
+    let out = c.fresh("cast")
+    let whole = "if $bytes.len() % $size != 0 { ${c.rt(w, "panic")}<()>(\"cast_slice leaves part of an element over\") }\n"
+    .Some(atom("{\n$pre$filled${whole}let $out: Vec<${w.ty(mut c, to)}> = []\nfor $at in 0..$bytes.len() / $size {\n$out.push($read)\n}\n$out\n}"))
+}
+
+/// Lines that add the bytes of the value of `t` at `place` to the list `into`.
+priv fn World.push_bytes(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str, into: str) -> Option<str> {
+    match t.kind {
+        .Prim => {
+            if t.name == "u8" { return .Some("$into.push($place)\n") }
+            let (size, _) = w.layout(t) ?? return .None
+            let bits = match t.name {
+                "u16" | "u32" | "u64" => place.clone(),
+                "f32" | "f64" => "$place.to_bits()",
+                "i8" | "i16" | "i32" | "i64" => w.cast(mut c, atom(place.clone()), t.clone(), bloodclaat.thir.Ty.prim("u${size * 8}")).flat(),
+                _ => return .None,
+            }
+            let wide = if size == 8 { bits } else { "($bits).to_u64()" }
+            .Some("${c.rt(w, "push_le")}(mut $into, $wide, $size)\n")
+        }
+        .Array => {
+            let k = c.fresh("k")
+            let body = w.push_bytes(mut c, t.args[0], "$place[$k]", into) ?? return .None
+            .Some("for $k in 0..${t.name}u64 {\n$body}\n")
+        }
+        .Adt => {
+            let i = w.type_def(t.name)
+            if i == bloodclaat.thir.NONE { return .None }
+            let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+            if d.is_enum || d.generics.len() != 0 || !(d.repr.kind is "c" | "transparent") { return .None }
+            let lines = ""
+            for n in 0..d.variants[0].fields.len() {
+                if w.numbered_field(i, n) || w.cut_field(i, n) || w.omitted(i, n) { return .None }
+                let f: view bloodclaat.thir.Ty = d.variants[0].fields[n].ty
+                lines.push(w.push_bytes(mut c, f, "$place.${field_name(d.variants[0], n)}", into) ?? return .None)
+            }
+            .Some(lines)
+        }
+        _ => .None,
+    }
+}
+
+// `bitvec::BitVec`, a mapped type: `runtime/rt.blood`'s `Bits`, as its `BitSlice` is. The calls
+// named here are renamed to `bitset::` as they are read (`thir/reading.blood`); what reaches the vector
+// through an index or a deref is rewritten to it here. Any other operation stays what it is, and is
+// a gap.
+
+pub fn is_bitvec(t: bloodclaat.thir.Ty) -> bool { t.peel().is_std("BitVec") }
+
+pub fn World.lower_bitvecs(w: World, mut b: bloodclaat.thir.Body) {
+    let calls = b.exprs.len()
+    for e in 0..calls {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        let name: str = short(path)
+        if name == "core::default::Default::default" && is_bitvec(b.exprs[e].ty) {
+            b.exprs[e].kind = .Call { path: "bitset::new", targs: [], fun: bloodclaat.thir.NONE, args: [] }
+            continue
+        }
+        if args.len() == 0 || !is_bitvec(b.exprs[args[0]].ty) { continue }
+        if name is "core::ops::deref::Deref::deref" | "core::ops::deref::DerefMut::deref_mut" {
+            // A `BitVec` seen as its `BitSlice` is itself.
+            let inner: bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel().to_owned()
+            let once = add_node(mut b, e, .Deref { of: args[0] }, inner)
+            b.exprs[e].kind = .Borrow { unique: name.ends_with("deref_mut"), of: once }
+        } else if name == "core::ops::index::Index::index" && args.len() == 2 && b.exprs[args[1]].ty.kind == .Prim {
+            let bit = add_node(mut b, e, .Call { path: "bitset::at", targs: [], fun: bloodclaat.thir.NONE, args: args.clone() }, bloodclaat.thir.Ty.prim("bool"))
+            b.exprs[e].kind = .Borrow { unique: false, of: bit }
+        }
+    }
+    if b.exprs.len() > calls {
+        let value = b.exprs[calls - 1].clone()
+        b.exprs.push(value)
+    }
+}
+
+/// A call of an operation of `Bits`.
+pub fn World.call_bitvec(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, args: Vec<u64>) -> Out {
+    let name = last_name(path)
+    if name is "new" { return atom("${c.rt(w, "Bits")}.new()") }
+    if name is "repeat" && args.len() == 2 { return atom("${c.rt(w, "Bits")}.repeat(${w.expr(b, mut c, args[0], true).flat()}, ${w.expr(b, mut c, args[1], true).flat()})") }
+    if args.len() == 0 { return c.problem("BitVec's $name") }
+    let on = w.expr(b, mut c, args[0], false).under(ATOM)
+    let rest: Vec<str> = []
+    for k in 1..args.len() { rest.push(w.value(b, mut c, args[k], true).flat()) }
+    atom("$on.$name(${std.text.join(rest, ", ")})")
+}
+
+// `dashmap::DashMap`, a mapped type: a `Mutex` around a `HashMap`, so a `std::Slot` of one, its
+// methods the map's (`thir/reading.blood`) on what the lock holds.
+//
+// One lock where `dashmap` has one for each shard: a guard kept while the map is used again, which
+// Rust lets pass for a key of another shard, would wait for ever. A guard is therefore followed
+// only where nothing else happens while it lives; anything else is a gap.
+
+/// The method of a map at `e`, taking the lock. What answers no guard has it for the call alone.
+priv fn lower_map(mut b: bloodclaat.thir.Body, e: u64, mut guards: Vec<u64>) {
+    let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { return }
+    let name: str = last_name(path)
+    let map = place_of(b, args[0])
+    let held: bloodclaat.thir.Ty = b.exprs[map].ty.peel().args[0].clone()
+    let at = add_node(mut b, e, .Borrow { unique: false, of: map }, b.exprs[args[0]].ty.clone())
+    let guard_ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::GuardMut", args: [held.clone()] }
+    let lock = add_node(mut b, e, .Call { path: "bc::lock", targs: [], fun: bloodclaat.thir.NONE, args: [at] }, guard_ty.clone())
+    // The guard is only lent: given away it would not be dropped here.
+    let lent = add_node(mut b, e, .Borrow { unique: true, of: lock }, bloodclaat.thir.Ty { kind: .RefMut, args: [guard_ty.clone()] })
+    let inside = add_node(mut b, e, .Call { path: "bc::held", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }, bloodclaat.thir.Ty { kind: .RefMut, args: [held] })
+    let given = args.clone()
+    given[0] = inside
+    if name is "get" | "get_mut" | "entry" {
+        b.exprs[e].kind = .Call { path, targs, fun, args: given }
+        guards.push(lock)
+        return
+    }
+    let stmts: Vec<u64> = []
+    // The other operands are worked out before the lock is taken.
+    for k in 1..args.len() {
+        let id = (1u64 << 43) + (e << 4) + k
+        stmts.push(named_let(mut b, args[k], "asked_$k", id))
+        given[k] = add_node(mut b, args[k], .Var { id }, b.exprs[args[k]].ty.clone())
+    }
+    let id = (1u64 << 43) + (e << 4)
+    let lease = add_node(mut b, lock, b.exprs[lock].kind.clone(), guard_ty)
+    b.exprs[lock].kind = .Var { id }
+    stmts.push(named_let(mut b, lease, "map_held", id))
+    let call = add_node(mut b, e, .Call { path, targs, fun, args: given }, b.exprs[e].ty.clone())
+    b.blocks.push(bloodclaat.thir.Block { stmts, tail: call, scope: bloodclaat.thir.NONE, labelled: false, loc: bloodclaat.thir.no_loc() })
+    b.exprs[e].kind = .Block { id: b.blocks.len() - 1 }
+}
+
+/// Makes a gap of each guard of a map that does not end before anything else is done: what lives as
+/// long as it does must be the map's own method and `or_insert`, derefs and plain operators, and
+/// what it answers must hold no reference.
+priv fn refuse_overlapping(mut b: bloodclaat.thir.Body, mut guards: Vec<u64>) {
+    let parents: Map<u64, u64> = chain_parents(b)
+    let kept: Vec<u64> = []
+    for g in guards {
+        let of_map = b.exprs[g].ty.args.len() == 1 && b.exprs[g].ty.args[0].is_std("HashMap") && b.exprs[g].kind is .Call { args, .. } && b.exprs[args[0]].ty.peel().is_std("Slot") && maps_method(b, g) != bloodclaat.thir.NONE
+        if !of_map {
+            kept.push(g)
+            continue
+        }
+        let method = maps_method(b, g)
+        let top = g
+        let above = g
+        while parents.lookup(above) is .Some(p) {
+            above = p
+            if !(b.exprs[p].kind is .Borrow { .. } | .Coerce { .. } | .Wrap { .. }) { top = p }
+            if b.exprs[p].kind is .Match { .. } | .If { .. } { break }
+        }
+        if !answers_reference(b.exprs[top].ty) && alone(b, top, method, parents) {
+            kept.push(g)
+            continue
+        }
+        let .Call { path, .. } = b.exprs[method].kind.clone() else { continue }
+        // The whole of `entry(..).or_insert(..)`, so that it is what the gap names.
+        let at = method
+        if parents.lookup(method) is .Some(p) && b.exprs[p].kind is .Call { path: outer, .. } && last_name(outer) == "or_insert" { at = p }
+        b.exprs[at].kind = .Unknown { name: "a guard from `DashMap::${last_name(path)}` that may outlive another use of the map" }
+    }
+    guards = kept
+}
+
+/// The method call of a map that `guard` was taken for.
+priv fn maps_method(b: bloodclaat.thir.Body, guard: u64) -> u64 {
+    for e in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[e].kind else { continue }
+        if args.len() == 0 || !path.starts_with("std::collections::hash::map::") { continue }
+        if b.exprs[args[0]].kind is .Call { path: inside, args: of, .. } && inside == "bc::held" && b.exprs[of[0]].kind is .Borrow { of: lent, .. } && lent == guard { return e }
+    }
+    bloodclaat.thir.NONE
+}
+
+/// Which expression each one's value goes on into, as `name_temporaries` follows it.
+priv fn chain_parents(b: bloodclaat.thir.Body) -> Map<u64, u64> {
+    let parents: Map<u64, u64> = Map.new()
+    for e in 0..b.exprs.len() {
+        let child = match b.exprs[e].kind.clone() {
+            .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Deref { of } | .Field { of, .. } | .Index { of, .. } => of,
+            .Call { args, .. } => if args.len() > 0 { args[0] } else { bloodclaat.thir.NONE },
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => lhs,
+            .Match { on, .. } => on,
+            .Is { value, .. } => value,
+            .If { cond, .. } => if b.exprs[strip(b, cond)].kind is .Is { .. } { cond } else { bloodclaat.thir.NONE },
+            _ => bloodclaat.thir.NONE,
+        }
+        if child != bloodclaat.thir.NONE { parents.insert(child, e) }
+    }
+    parents
+}
+
+priv fn answers_reference(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind is .Ref | .RefMut { return true }
+    for a in t.args { if answers_reference(a) { return true } }
+    false
+}
+
+/// Whether nothing under `e` could use the map again while the guard of `method` lives.
+priv fn alone(b: bloodclaat.thir.Body, e: u64, method: u64, parents: Map<u64, u64>) -> bool {
+    if e >= b.exprs.len() { return true }
+    let under: Vec<u64> = []
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Deref { of } | .Field { of, .. } | .Cast { of } => under.push(of),
+        .Var { .. } | .Bool { .. } | .Int { .. } | .Float { .. } | .Char { .. } | .Text { .. } | .Scalar { .. } | .Const { .. } | .Continue { .. } => {}
+        .Binary { lhs, rhs, .. } | .Logic { lhs, rhs, .. } | .Assign { lhs, rhs } | .OpAssign { lhs, rhs, .. } => {
+            under.push(lhs)
+            under.push(rhs)
+        }
+        .Unary { arg, .. } => under.push(arg),
+        .Break { value, .. } | .Return { value } => under.push(value),
+        .If { cond, yes, no } => {
+            under.push(cond)
+            under.push(yes)
+            under.push(no)
+        }
+        .Is { value, .. } => under.push(value),
+        .Match { on, arms, .. } => {
+            under.push(on)
+            for a in arms {
+                under.push(b.arms[a].guard)
+                under.push(b.arms[a].body)
+            }
+        }
+        .Block { id } => {
+            for s in b.blocks[id].stmts {
+                match b.stmts[s].kind.clone() {
+                    .Eval { expr } => under.push(expr),
+                    .Let { init, otherwise, .. } => {
+                        under.push(init)
+                        if otherwise != bloodclaat.thir.NONE { return false }
+                    }
+                }
+            }
+            under.push(b.blocks[id].tail)
+        }
+        .Tuple { items } => for i in items { under.push(i) },
+        .Adt { fields, base, .. } => {
+            for f in fields { under.push(f.value) }
+            under.push(base)
+        }
+        .Zst { .. } => {}
+        .Call { path, args, .. } => {
+            // The chain from the lock to the method and on: the lock itself, the method, the
+            // `or_insert` of an entry and derefs of what they answer.
+            let name: str = last_name(path)
+            // A call of the standard library that is given only numbers and text reaches no map.
+            let plain = (path.starts_with("std::") || path.starts_with("alloc::") || path.starts_with("core::")) && args.all { a => is_data(b.exprs[a].ty) }
+            if !(plain || path.starts_with("bc::") || e == method || name is "deref" | "deref_mut" || name == "or_insert" && args.len() == 2 && strip(b, args[0]) == method) { return false }
+            for a in args { under.push(a) }
+        }
+        _ => return false,
+    }
+    for x in under { if !alone(b, x, method, parents) { return false } }
+    true
+}
+
+priv fn is_data(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind is .Ref | .RefMut { return t.args.len() == 1 && is_data(t.args[0]) }
+    if t.is_std("Option") || t.is_std("Result") || t.is_std("ControlFlow") { return t.args.all { a => is_data(a) } }
+    t.kind is .Prim | .Str | .Never || t.is_std("String") || t.is_std("Infallible") || t.kind == .Tuple && t.args.len() == 0
+}
+
+// `cpp_demangle`, a mapped crate: `Symbol::new` and `demangle`, with the options they have when
+// none are given, are `runtime/demangle.blood`'s. The two are renamed to `cppsym::` as they are
+// read (`thir/reading.blood`); anything else of the crate stays what it is, and is a gap.
+
+pub fn World.call_demangle(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, args: Vec<u64>) -> Out {
+    let name = last_name(path)
+    if args.len() != 1 { return c.problem("cpp_demangle's $name with arguments") }
+    if name is "demangle" { return atom("${c.rt(w, "cpp_demangled")}(${w.expr(b, mut c, args[0], false).flat()})") }
+    let read: bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel().to_owned()
+    if !(read.kind == .Str || read.is_std("String")) { return c.problem("cpp_demangle's Symbol::new of what is not text") }
+    atom("${c.rt(w, "cpp_symbol")}(${w.expr(b, mut c, args[0], false).flat()})")
+}
+
+// `rkyv`, a mapped crate: `to_bytes` and `from_bytes` are written out for the type they are given,
+// byte for byte the format of rkyv 0.8 as its default features have it. Read off a struct whose
+// fields are lists of unsigned numbers or of tuples of them; anything else is a gap. What the
+// derive writes, the `Archived` type and the resolver among it, is left out.
+//
+// Each list's items are written first, in the order of the fields, aligned and with zeros between.
+// The struct stands last: per list where it starts, relative to there, and its length. Reading
+// checks what `bytecheck` does: that the struct fits and is aligned, and that each list lies behind
+// the one before and in front of the struct.
+
+pub fn World.archive_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
+    let writes = path == "rkyv::api::high::to_bytes"
+    if !writes && path != "rkyv::api::high::checked::from_bytes" { return .None }
+    let out: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if args.len() != 1 || out.args.len() == 0 { return .None }
+    let of = if writes { b.exprs[args[0]].ty.peel().to_owned() } else { out.args[0].clone() }
+    let name = if writes { "to_bytes" } else { "from_bytes" }
+    let .Some(fields) = w.archived_fields(of) else { return .Some(c.problem("$name of ${of.name}, whose archive is not written here")) }
+    let given = w.expr(b, mut c, args[0], false)
+    let pre: str = given.pre.clone()
+    let value: str = given.bare(ATOM)
+    if value.contains("(") {
+        let held = c.fresh("value")
+        pre = "${pre}let $held = $value\n"
+        value = held
+    }
+    let answer = w.ty(mut c, out.clone())
+    let refused = "$answer.Err(${c.rt(w, "ArchiveError")} {})"
+    let root = fields.len() * 8
+    if writes {
+        let into = c.fresh("archive")
+        let text = "let $into: Vec<u8> = []\n"
+        let firsts: Vec<(str, str)> = []
+        for f in fields {
+            let first = c.fresh("first")
+            let n = c.fresh("n")
+            let list = "$value.${f.name}"
+            text = "$text${c.rt(w, "pad_to")}(mut $into, ${f.align})\nlet $first = $into.len()\nfor $n in 0..$list.len() {\n"
+            for k in 0..f.parts.len() {
+                let part = if f.tuple { "$list[$n].$k" } else { "$list[$n]" }
+                let bits = f.parts[k] * 8
+                if f.tuple { text = "$text${c.rt(w, "pad_to")}(mut $into, ${f.parts[k]})\n" }
+                text = "$text${if bits == 8 { "$into.push($part)" } else { "${c.rt(w, "put_u$bits")}(mut $into, $part)" }}\n"
+            }
+            if f.tuple { text = "$text${c.rt(w, "pad_to")}(mut $into, ${f.align})\n" }
+            text = "$text}\n"
+            firsts.push((first, "$list.len()"))
+        }
+        text = "$text${c.rt(w, "pad_to")}(mut $into, 4)\n"
+        for (first, len) in firsts { text = "$text${c.rt(w, "put_archived_vec")}(mut $into, $first, $len)\n" }
+        // Past what an `i32` reaches back, Rust refuses too.
+        return .Some(Out { pre: "$pre$text", s: "if $into.len() > 0x7fff_ffff {\n$refused\n} else {\n$answer.Ok($into)\n}", p: 0 })
+    }
+    let bytes = c.fresh("given")
+    pre = "${pre}let $bytes = $value\n"
+    let at = c.fresh("root")
+    let spans: Vec<(str, str)> = []
+    for _ in fields { spans.push((c.fresh("first"), c.fresh("len"))) }
+    let made = ""
+    let parts: Vec<str> = []
+    for i in 0..fields.len() {
+        let f: view Listed = fields[i]
+        let list = c.fresh("list")
+        let n = c.fresh("n")
+        let place = "${spans[i].0} + $n * ${f.size}"
+        let items: Vec<str> = []
+        let offset = 0u64
+        for size in f.parts {
+            offset = round_up(offset, size)
+            let from = if offset == 0 { place.clone() } else { "$place + $offset" }
+            items.push(if size == 1 { "$bytes[$from]" } else { "${c.rt(w, "le_u${size * 8}")}($bytes, $from)" })
+            offset += size
+        }
+        let item = if f.tuple { "(${std.text.join(items, ", ")})" } else { items[0].clone() }
+        made = "${made}let $list: ${f.ty} = []\nfor $n in 0..${spans[i].1} {\n$list.push($item)\n}\n"
+        parts.push("${f.name}: $list")
+    }
+    let text = "$made$answer.Ok(${w.ty(mut c, of)} { ${std.text.join(parts, ", ")} })"
+    for k in 0..fields.len() {
+        let i = fields.len() - 1 - k
+        let start = if i == 0 { "0" } else { "${spans[i - 1].0} + ${spans[i - 1].1} * ${fields[i - 1].size}" }
+        text = "match ${c.rt(w, "archived_vec")}($bytes, $at + ${i * 8}, $start, $at, ${fields[i].size}, ${fields[i].align}) {\n.None => $refused,\n.Some((${spans[i].0}, ${spans[i].1})) => {\n$text\n}\n}"
+    }
+    .Some(Out { pre, s: "if $bytes.len() < $root || ($bytes.len() - $root) % 4 != 0 {\n$refused\n} else {\nlet $at = $bytes.len() - $root\n$text\n}", p: 0 })
+}
+
+/// A field that is a list, as its archive holds it.
+struct Listed {
+    name: str
+    /// The list's type as the translation writes it.
+    ty: str
+    /// The bytes of each number of an item: one, or those of a tuple.
+    parts: Vec<u64>
+    tuple: bool
+    size: u64
+    align: u64
+}
+
+/// The fields of `t`, if its archive is one written here.
+priv fn World.archived_fields(w: World, t: bloodclaat.thir.Ty) -> Option<Vec<Listed>> {
+    if t.kind != .Adt { return .None }
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE { return .None }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || d.generics.len() != 0 || d.variants[0].shape != .Named || d.variants[0].fields.len() == 0 { return .None }
+    // Without the derive's own type, the impls are written by hand, and may write anything.
+    let derived = (w.types_in.lookup(d.module) ?? []).any { k => w.krate.types[k].name == "Archived${d.name}" }
+    if !derived { return .None }
+    // `#[rkyv(..)]` can change what a field is written as.
+    for line in d.at.line..d.at.end + 1 { if w.line(d.at.file, line).contains("rkyv(") { return .None } }
+    let quiet = Cx.new(d.module, "")
+    let fields: Vec<Listed> = []
+    for n in 0..d.variants[0].fields.len() {
+        if w.numbered_field(i, n) || w.cut_field(i, n) || w.omitted(i, n) { return .None }
+        let f: view bloodclaat.thir.Ty = d.variants[0].fields[n].ty
+        if !f.is_std("Vec") || f.args.len() == 0 { return .None }
+        let item: view bloodclaat.thir.Ty = f.args[0]
+        let tuple = item.kind == .Tuple
+        let parts: Vec<u64> = []
+        let numbers: Vec<bloodclaat.thir.Ty> = []
+        if tuple { for a in item.args { numbers.push(a.clone()) } } else { numbers.push(item.to_owned()) }
+        for part in numbers {
+            if part.kind != .Prim || !(part.name is "u8" | "u16" | "u32" | "u64") { return .None }
+            parts.push(part.bits() / 8)
+        }
+        if parts.len() == 0 { return .None }
+        let size = 0u64
+        let align = 1u64
+        for part in parts {
+            size = round_up(size, part) + part
+            align = std.num.max(align, part)
+        }
+        fields.push(Listed { name: field_name(d.variants[0], n), ty: w.ty(mut quiet, f.to_owned()), parts, tuple, size: round_up(size, align), align })
+    }
+    .Some(fields)
+}
+
+/// Whether type `i` is one that `#[derive(Archive)]` writes beside the type it is derived for.
+pub fn World.archive_type(w: World, i: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let of: str = if d.name.starts_with("Archived") { d.name[8..].clone() } else if d.name.ends_with("Resolver") { d.name[..d.name.len() - 8].clone() } else { return false }
+    (w.types_in.lookup(d.module) ?? []).any { k =>
+        let s: view bloodclaat.krate.TypeDef = w.krate.types[k]
+        s.name == of && s.at.file == d.at.file && d.at.line + 3 >= s.at.line && d.at.line <= s.at.end
     }
 }

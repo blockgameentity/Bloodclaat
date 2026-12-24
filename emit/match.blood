@@ -1,0 +1,562 @@
+namespace bloodclaat.emit
+
+/// Whether `e` is the `else { break }` a `while` turns into.
+priv fn just_breaks(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = strip(b, e)
+    if b.exprs[at].kind is .Block { id } {
+        let blk: view bloodclaat.thir.Block = b.blocks[id]
+        if blk.stmts.len() == 1 && blk.tail == bloodclaat.thir.NONE && b.stmts[blk.stmts[0]].kind is .Eval { expr } {
+            return b.exprs[strip(b, expr)].kind is .Break { .. } && b.exprs[at].loc.expanded
+        }
+    }
+    false
+}
+
+priv fn is_bool(b: bloodclaat.thir.Body, e: u64, want: bool) -> bool { b.exprs[strip(b, e)].kind is .Bool { yes } && yes == want }
+
+pub fn World.match_on(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, arms: Vec<u64>, typed: bool) -> Out {
+    let pats: Vec<bloodclaat.thir.Pat> = []
+    for a in arms { pats.push(b.arms[a].pat.clone()) }
+    c.unalias(w, b, on, pats)
+    if arms.len() == 3 && is_some_pat(b.arms[arms[0]].pat) && b.arms[arms[0]].guard != bloodclaat.thir.NONE && is_some_pat(b.arms[arms[1]].pat) && b.arms[arms[1]].guard == bloodclaat.thir.NONE && b.arms[arms[2]].guard == bloodclaat.thir.NONE && w.names_element(b, on) {
+        return w.guarded_arms(b, mut c, on, arms, typed)
+    }
+    if arms.len() == 2 && is_some_pat(b.arms[arms[0]].pat) && b.arms[arms[0]].guard != bloodclaat.thir.NONE && b.arms[arms[1]].guard == bloodclaat.thir.NONE && w.names_element(b, on) {
+        return w.guarded_slot(b, mut c, on, b.arms[arms[0]].pat, b.arms[arms[0]].guard, b.arms[arms[0]].body, b.arms[arms[1]].body, typed)
+    }
+    if arms.len() == 2 && is_some_pat(b.arms[arms[0]].pat) && b.arms[arms[0]].guard == bloodclaat.thir.NONE && w.lent_slot(b, mut c, on, b.exprs[b.arms[arms[0]].body].loc) is .Some(slot) {
+        return w.if_slot(b, mut c, move slot, b.arms[arms[0]].pat, b.arms[arms[0]].body, b.arms[arms[1]].body, typed, on)
+    }
+    // `None` written first, or `_` for it after it.
+    if arms.len() == 2 && is_none_pat(b.arms[arms[0]].pat) && is_some_pat(b.arms[arms[1]].pat) && b.arms[arms[0]].guard == bloodclaat.thir.NONE && b.arms[arms[1]].guard == bloodclaat.thir.NONE && w.lent_slot(b, mut c, on, b.exprs[b.arms[arms[1]].body].loc) is .Some(slot) {
+        return w.if_slot(b, mut c, move slot, b.arms[arms[1]].pat, b.arms[arms[1]].body, b.arms[arms[0]].body, typed, on)
+    }
+    let s = w.expr(b, mut c, on, false)
+    let split = chained(b, arms)
+    // `matches!`
+    if arms.len() == 2 && split == 0 {
+        let a: view bloodclaat.thir.Arm = b.arms[arms[0]]
+        let z: view bloodclaat.thir.Arm = b.arms[arms[1]]
+        if is_bool(b, a.body, true) && is_bool(b, z.body, false) && z.pat.kind is .Wild {
+            // What the pattern takes is named by where it lies: nothing here declares it.
+            let outer = std.mem.take(mut c.binds)
+            let t = if b.exprs[strip(b, on)].kind is .Tuple { items } { w.test_written_tuple(b, mut c, items, a.pat) } else { w.test(mut c, s, a.pat) }
+            let _ = std.mem.replace(mut c.binds, outer)
+            if a.guard == bloodclaat.thir.NONE { return t }
+            let g = w.expr(b, mut c, a.guard, false)
+            // The guard reads what the pattern binds, so the lines the test needs go before both.
+            return Out { pre: t.pre.clone(), s: "${t.bare(8)} && ${g.under(9)}", p: 8 }
+        }
+    }
+    let pre = s.pre.clone()
+    if !(b.exprs[strip(b, on)].kind is .Var { id } && c.lent_params.contains(id)) && writes_taken_out(b, on, arms) { return c.problem("write through a `&mut` taken out of an Option the function was given") }
+    let placed = split > 0
+    for a in arms { if by_place(b.arms[a].pat) { placed = true } }
+    for a in arms { if by_place(b.arms[a].pat) && reached(b, on) { return c.problem("`ref mut` into what a raw pointer points at") } }
+    if placed && !is_place(b, on) {
+        let key = c.fresh("key")
+        let ty = if is_open(b, on) { ": ${w.ty(mut c, b.exprs[on].ty)}" } else { "" }
+        pre.push("let $key$ty = ${s.s}\n")
+        s = atom(key)
+    }
+    if c.after_call.lookup(on) is .Some(line) {
+        let name = c.fresh("called")
+        pre.push("let $name = ${s.s}\n$line\n")
+        s = atom("move $name")
+    }
+    // A field of what a `&` parameter lends, matched to answer a reference: Blood binds a copy of
+    // what such a match takes, unless the field is named as a view first.
+    if lends_field(b, on, arms) {
+        let held = c.fresh("held")
+        pre.push("let $held: view ${w.ty(mut c, b.exprs[place_of(b, on)].ty)} = ${s.s}\n")
+        s = atom(held)
+    }
+    if split > 0 { return Out { pre, s: w.guard_chain(b, mut c, on, s.s.clone(), arms, split, typed), p: 0 } }
+    Out { pre, s: w.arms(b, mut c, on, s, arms, 0, typed), p: 0 }
+}
+
+/// Whether a match on `on` answers a `&` out of a field of a `&` parameter.
+priv fn lends_field(b: bloodclaat.thir.Body, on: u64, arms: Vec<u64>) -> bool {
+    let .Field { of, .. } = b.exprs[place_of(b, on)].kind else { return false }
+    let from = place_of(b, of)
+    b.exprs[from].kind is .Var { .. } && b.exprs[from].ty.kind == .Ref && arms.any { n => b.exprs[b.arms[n].body].ty.kind == .Ref }
+}
+
+/// `match s { .. }` over `arms`. The first `tried` of them are only there to keep it exhaustive.
+pub fn World.arms(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, move s: Out, arms: Vec<u64>, tried: u64, typed: bool) -> str {
+    // A copy made for the match to take apart is given up to it.
+    let copied = b.exprs[strip(b, on)].kind is .Moved { flag, .. } && flag == bloodclaat.thir.NONE
+    let consumed = !w.copies(b.exprs[on].ty) && (is_place(b, on) || copied) && b.exprs[on].ty.kind != .Ref && b.exprs[on].ty.kind != .RefMut && moves_out(w, b, arms)
+    let out = "match ${if consumed { "move " } else { "" }}${head(s.bare(1))} {\n"
+    let conditional = false
+    // A match on an uninhabited type, which the placeholder variant never reaches.
+    if arms.len() == 0 { out.push("_ => ${c.rt(w, "panic")}(\"unreachable\"),\n") }
+    let taken: Set<str> = Set.new()
+    // An arm that never answers takes its type from the others.
+    let valued = arms.any { n => { let t: view bloodclaat.thir.Ty = b.exprs[b.arms[n].body].ty
+        !t.is_unit() && t.kind != .Never } }
+    // What the arms so far match whatever else holds.
+    let matched: Vec<bloodclaat.thir.Pat> = []
+    for n in 0..arms.len() {
+        let a: view bloodclaat.thir.Arm = b.arms[arms[n]]
+        // A last arm with nothing left to take, as the one for an enum that may get more variants:
+        // Rust lets it stand and Blood refuses it.
+        if n + 1 == arms.len() && a.guard == bloodclaat.thir.NONE && exhausts(w, matched) { break }
+        if a.guard == bloodclaat.thir.NONE { matched.push(a.pat.clone()) }
+        c.loc = a.loc.clone()
+        let note = w.comments(mut c, a.loc)
+        // Alternatives that test different things each get an arm.
+        let pats: Vec<bloodclaat.thir.Pat> = []
+        let shown = if n < tried { unbound(a.pat) } else { a.pat.clone() }
+        match shown.kind {
+            .Or { pats: each } if !native(shown) && binds_names(shown) => for p in each { pats.push(p.clone()) },
+            _ => pats.push(shown.clone()),
+        }
+        for i in 0..pats.len() {
+            let last = n + 1 == arms.len() && i + 1 == pats.len() && a.guard == bloodclaat.thir.NONE
+            let stores = ""
+            let called: Option<u64> = if borrows_payload(pats[i]) && a.guard == bloodclaat.thir.NONE { seen_by_call(b, on, pats[i], a.body) } else { .None }
+            let written: Vec<(u64, u64)> = if borrows_payload(pats[i]) && a.guard == bloodclaat.thir.NONE && called is .None { replacing(w, b, on, a.loc) } else { [] }
+            let flag = ""
+            let arm = if called is .Some(scrutinee) {
+                let (pattern, lines, store) = w.taken_copy(b, mut c, on, pats[i])
+                stores = lines
+                c.after_call.insert(scrutinee, store)
+                pattern
+            } else if written.len() > 0 {
+                let (pattern, lines, cleared) = w.replaced_copy(b, mut c, on, pats[i], a.loc, written)
+                stores = lines
+                flag = cleared
+                pattern
+            } else if borrows_payload(pats[i]) && a.guard == bloodclaat.thir.NONE {
+                let (pattern, lines) = w.write_back(b, mut c, on, pats[i], a.loc)
+                stores = lines
+                pattern
+            } else if by_place(pats[i]) {
+                w.require(mut c, s.bare(ATOM), pats[i])
+                "_"
+            } else {
+                w.pat(mut c, pats[i])
+            }
+            let conds = std.mem.take(mut c.conds)
+            let binds = std.mem.take(mut c.binds)
+            c.preview(binds)
+            // Whatever reaches the last arm matches it, or Rust would not have accepted the `match`.
+            if last {
+                if conditional && !binds_names(pats[i]) { arm = "_" }
+                conds = []
+            }
+            if conds.len() > 0 { conditional = true }
+            if a.guard != bloodclaat.thir.NONE {
+                c.guard = true
+                let g = w.expr(b, mut c, a.guard, false)
+                c.guard = false
+                conds.push(if conds.len() == 0 { g.flat() } else { g.under(8) })
+            }
+            if conds.len() > 0 {
+                let guard = std.text.join(conds, " && ")
+                // Blood takes no view in a guard, and a whole list is as long as its view.
+                if s.s.ends_with("[..]") && names_only(s.s[..s.s.len() - 4].clone()) { guard = guard.replace("${s.s}.len()", "${s.s[..s.s.len() - 4]}.len()") }
+                arm = "$arm if $guard"
+            }
+            // Rust lets a later arm repeat an earlier one, as two constants of one value do; Blood does not.
+            if conds.len() == 0 && arm != "_" && !binds_names(pats[i]) && !taken.insert(arm.clone()) { continue }
+            let own = if stores.len() == 0 { w.mutable_bindings(c, pats[i]) } else { "" }
+            let lets = "$stores${c.settle(binds)}$own"
+            let typed_here = typed || valued && diverges(b, a.body)
+            // A `panic` that answers nothing has no type to take from the arms beside it.
+            let nothing = if b.exprs[a.body].ty.is_unit() { "<()>" } else { "" }
+            let body = if n < tried { "${c.rt(w, "panic")}$nothing(\"unreachable\")" } else if lets.len() == 0 { w.arm_body(b, mut c, a.body, typed_here) } else { "{\n$lets${w.tail(b, mut c, a.body, typed_here)}}" }
+            if called is .Some(scrutinee) && c.after_call.remove(scrutinee) is .Some(line) && !body.contains(line) { let _ = c.problem("`ref mut` binding into an enum") }
+            // Every one of the assignments has to have cleared the flag.
+            if flag.len() > 0 && body.split("$flag = false").len() <= written.len() { let _ = c.problem("`ref mut` binding into an enum") }
+            out.push("$note$arm => $body,\n")
+            note = ""
+        }
+        // `if let () = () { .. } else { .. }` and its like: no later arm is reached, and Blood refuses one.
+        if a.guard == bloodclaat.thir.NONE && takes_all(a.pat) { break }
+    }
+    out.push("}")
+    out
+}
+
+/// Whether every value matches one of `pats`, as far as their variants show it.
+priv fn exhausts(w: World, pats: Vec<bloodclaat.thir.Pat>) -> bool {
+    let each: Vec<bloodclaat.thir.Pat> = []
+    for p in pats {
+        if takes_all(p) { return true }
+        if p.kind is .Or { pats: alternatives } { for q in alternatives { each.push(q.clone()) } } else { each.push(p.clone()) }
+    }
+    let count: u64 = 0
+    for p in each {
+        if takes_all(p) { return true }
+        if p.kind is .Variant { .. } {
+            let i = w.local_type(p.ty)
+            count = if p.ty.is_std("Option") || p.ty.is_std("Result") { 2 } else if i != bloodclaat.thir.NONE { w.krate.types[i].variants.len() } else { 0 }
+        }
+    }
+    if count == 0 { return false }
+    for v in 0..count {
+        // The one field that some pattern of the variant looks into, and what each looks for there.
+        let field: u64 = bloodclaat.thir.NONE
+        let inside: Vec<bloodclaat.thir.Pat> = []
+        let whole = false
+        for p in each {
+            let .Variant { index, subs, fields, .. } = p.kind else { continue }
+            if index != v { continue }
+            let looks: u64 = 0
+            for k in 0..subs.len() {
+                if takes_all(subs[k]) { continue }
+                looks += 1
+                if field == bloodclaat.thir.NONE { field = fields[k] }
+                if field == fields[k] { inside.push(subs[k].clone()) } else { looks += 1 }
+            }
+            if looks == 0 { whole = true }
+            if looks > 1 { return false }
+        }
+        if !whole && (inside.len() == 0 || !exhausts(w, inside)) { return false }
+    }
+    true
+}
+
+/// Whether every value matches `p`.
+priv fn takes_all(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Wild => true,
+        .Bind { sub, .. } => sub.len() == 0 || takes_all(sub[0]),
+        .Leaf { subs, .. } => subs.all { s => takes_all(s) },
+        _ => false,
+    }
+}
+
+/// Whether some arm binds a payload that has to leave the matched value.
+priv fn moves_out(w: World, b: bloodclaat.thir.Body, arms: Vec<u64>) -> bool {
+    for a in arms { if takes(w, b.arms[a].pat) { return true } }
+    false
+}
+
+priv fn takes(w: World, p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Bind { by_ref, .. } => !by_ref && !w.copies(p.ty) && p.ty.kind != .Ref && p.ty.kind != .RefMut,
+        .Variant { subs, .. } | .Leaf { subs, .. } => {
+            for s in subs { if takes(w, s) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn World.arm_body(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: bool) -> str {
+    let at = strip(b, e)
+    let inner = only(b, e)
+    let plain = match b.exprs[inner].kind {
+        .Assign { .. } | .OpAssign { .. } => false,
+        .Block { .. } => false,
+        _ => true,
+    }
+    let note = w.comments(mut c, b.exprs[inner].loc)
+    if plain && note.len() == 0 || b.exprs[at].kind is .Tuple { .. } {
+        let v = w.value(b, mut c, inner, typed)
+        // An arm takes an expression, which a `let` is not.
+        if v.pre.len() == 0 && !v.s.starts_with("let ") { return if v.s == "()" { "{}" } else { v.s.clone() } }
+        return "{\n${v.pre}${v.s}\n}"
+    }
+    let s = w.braces(b, mut c, e, typed)
+    if note.len() > 0 { "{\n$note${s[1..]}" } else { s }
+}
+
+/// The type to write on a `let`. A borrowed array literal keeps its length.
+pub fn World.let_ty(w: World, b: bloodclaat.thir.Body, mut c: Cx, init: u64, ty: bloodclaat.thir.Ty) -> str {
+    let t = ty.peel()
+    if t.kind == .Slice && b.exprs[place_of(b, init)].kind is .Array { items } { return "[${w.ty(mut c, t.args[0])}; ${items.len()}]" }
+    if t.kind == .Slice && b.exprs[place_of(b, init)].kind is .Repeat { count, .. } { return "[${w.ty(mut c, t.args[0])}; $count]" }
+    w.ty(mut c, ty)
+}
+
+/// `if let` on a tuple or a struct, which Blood's `is` does not take: a `match`.
+pub fn World.if_tuple(w: World, b: bloodclaat.thir.Body, mut c: Cx, value: u64, pat: bloodclaat.thir.Pat, yes: u64, no: u64, typed: bool) -> Out {
+    let v = w.expr(b, mut c, value, false)
+    let outer = std.mem.take(mut c.conds)
+    let pattern = w.pat(mut c, pat)
+    let conds = std.mem.replace(mut c.conds, outer)
+    let lets = c.settle(std.mem.take(mut c.binds))
+    let ty: view bloodclaat.thir.Ty = b.exprs[yes].ty
+    let valued = !b.exprs[yes].ty.is_unit() && ty.kind != .Never
+    let yes_typed = typed || valued && diverges(b, yes)
+    let then = w.braces(b, mut c, yes, yes_typed)
+    if lets.len() > 0 { then = "{\n$lets${w.tail(b, mut c, yes, yes_typed)}}" }
+    let other: str = if no == bloodclaat.thir.NONE { "{}" } else { w.braces(b, mut c, no, typed || valued && diverges(b, no)) }
+    let guard: str = if conds.len() == 0 { "" } else { " if ${all_of(conds).s}" }
+    // `if let () = ()`, as generated code has it, never reaches its `else`, and Blood refuses such an arm.
+    let fallback: str = if conds.len() == 0 && takes_all(pat) { "" } else { "\n_ => $other" }
+    Out { pre: v.pre.clone(), s: "match ${head(v.bare(1))} {\n$pattern$guard => $then$fallback\n}", p: 0 }
+}
+
+/// `let x = if let Some(x) = e { x } else { return }`, or the same as a `match`: a `let else`
+/// written out, which says where the `&mut` it binds points.
+pub fn World.opened_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, init: u64) -> Option<str> {
+    let .Bind { name, id, .. } = pat.kind else { return .None }
+    // What is opened, the pattern that opens it, what it answers with and what happens otherwise.
+    let (on, opening, taken, other) = match b.exprs[init].kind {
+        .If { cond, yes, no } if no != bloodclaat.thir.NONE => {
+            let .Is { value, pat: opening } = b.exprs[strip(b, cond)].kind.clone() else { return .None }
+            (value, opening, yes, no)
+        }
+        .Match { on, arms, .. } if arms.len() == 2 => {
+            let first: view bloodclaat.thir.Arm = b.arms[arms[0]]
+            let second: view bloodclaat.thir.Arm = b.arms[arms[1]]
+            if first.guard != bloodclaat.thir.NONE || second.guard != bloodclaat.thir.NONE || !binds_nothing(second.pat) { return .None }
+            (on, first.pat.clone(), first.body, second.body)
+        }
+        _ => return .None,
+    }
+    if b.exprs[only(b, other)].ty.kind != .Never { return .None }
+    let renamed = renamed_binding(opening, b.exprs[only(b, taken)].kind, name, id) ?? return .None
+    let keyed = b.clone()
+    keyed.blocks.push(bloodclaat.thir.Block { stmts: [], tail: other, scope: bloodclaat.thir.NONE, labelled: false, loc: b.exprs[other].loc.clone() })
+    .Some(w.bind_let(keyed, mut c, renamed, on, keyed.blocks.len() - 1))
+}
+
+/// `Some(x)` with the name and local of another, if `answer` is that `x`.
+priv fn renamed_binding(p: bloodclaat.thir.Pat, answer: bloodclaat.thir.Kind, name: str, id: u64) -> Option<bloodclaat.thir.Pat> {
+    let renamed = p.clone()
+    match renamed.kind {
+        .Deref { sub } => {
+            let under = renamed_binding(sub[0].clone(), answer, name, id) ?? return .None
+            renamed.kind = .Deref { sub: [under] }
+        }
+        .Variant { path, index, subs, fields } => {
+            if subs.len() != 1 { return .None }
+            let part = subs[0].clone()
+            let .Bind { id: bound, by_ref, mutable, sub, .. } = part.kind.clone() else { return .None }
+            if sub.len() > 0 || !(answer is .Var { id: read } && read == bound) { return .None }
+            part.kind = .Bind { name: name.clone(), id, by_ref, mutable, sub }
+            renamed.kind = .Variant { path, index, subs: [part], fields }
+        }
+        _ => return .None,
+    }
+    .Some(renamed)
+}
+
+priv fn binds_nothing(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Wild => true,
+        .Deref { sub } => binds_nothing(sub[0]),
+        .Variant { subs, .. } => subs.len() == 0,
+        _ => false,
+    }
+}
+
+/// Whether the `&mut` local `id` is only ever read through, which makes it a shared borrow by
+/// another name: a copy of what it points at then answers as it does.
+priv fn only_read(b: bloodclaat.thir.Body, id: u64) -> bool {
+    let through: Set<u64> = Set.new()
+    for x in b.exprs {
+        match x.kind {
+            .Deref { of } => { let _ = through.insert(strip(b, of)) }
+            .Borrow { unique, of } => if unique && starts_from(b, of, id) { return false },
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => if starts_from(b, lhs, id) { return false },
+            _ => {}
+        }
+    }
+    for i in 0..b.exprs.len() {
+        if b.exprs[i].kind is .Var { id: read } && read == id && !through.contains(i) { return false }
+    }
+    true
+}
+
+priv fn starts_from(b: bloodclaat.thir.Body, e: u64, id: u64) -> bool {
+    match b.exprs[place_of(b, e)].kind {
+        .Var { id: read } => read == id,
+        .Field { of, .. } | .Index { of, .. } => starts_from(b, of, id),
+        _ => false,
+    }
+}
+
+/// `if a && b { yes } else { no }` as `if a { if b { yes } else { no } } else { no }`, the problem
+/// that the chain was found to have being forgotten.
+pub fn World.nested_if(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: bool) -> Option<Out> {
+    let .If { cond, yes, no } = b.exprs[e].kind else { return .None }
+    let .Logic { and, lhs, rhs } = b.exprs[strip(b, cond)].kind else { return .None }
+    if !and { return .None }
+    let _ = c.problems.pop() ?? Problem { what: "", file: "", line: 0, item: "" }
+    let _ = std.mem.take(mut c.binds)
+    let split = b.clone()
+    let inner = push(mut split, .If { cond: rhs, yes, no }, split.exprs[e].ty.clone(), e)
+    split.exprs[e].kind = .If { cond: lhs, yes: inner, no }
+    .Some(w.control(split, mut c, e, typed))
+}
+
+/// The first argument of the call that `e` is.
+priv fn args_of(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    if b.exprs[strip(b, e)].kind is .Call { args, .. } { return args[0] }
+    e
+}
+
+priv fn is_none_pat(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Variant { path, index, .. } => path == "std::Option" && index == 0,
+        _ => false,
+    }
+}
+
+// `match` guards with effects, which Blood refuses in a `match`. The arms up to the last such guard
+// become an `if` chain, tried in order as Rust tries them.
+
+/// How many leading arms have to be tried one by one: those up to the last whose guard has effects or
+/// makes a slice, or whose pattern only an `if` can write.
+pub fn chained(b: bloodclaat.thir.Body, arms: Vec<u64>) -> u64 {
+    let count: u64 = 0
+    for n in 0..arms.len() {
+        let a: view bloodclaat.thir.Arm = b.arms[arms[n]]
+        if a.guard != bloodclaat.thir.NONE && (has_effects(b, b.exprs[a.guard].loc) || makes_slice(b, b.exprs[a.guard].loc)) || needs_is(a.pat) { count = n + 1 }
+    }
+    count
+}
+
+/// Whether `p` binds a name inside an enum that is reached through a place or a `name @`, which only
+/// an `is` in an `if` condition can do.
+priv fn needs_is(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Deref { sub } => needs_is(sub[0]),
+        .Bind { sub, .. } => sub.len() > 0 && binds_names(sub[0]),
+        .Variant { subs, .. } => {
+            for q in subs { if needs_is(q) { return true } }
+            false
+        }
+        .Leaf { .. } | .Slice { .. } => by_place(p) && binds_in_enum(p),
+        .Or { pats } => {
+            for q in pats { if needs_is(q) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn binds_in_enum(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Variant { .. } => binds_names(p),
+        .Deref { sub } => binds_in_enum(sub[0]),
+        .Bind { sub, .. } => sub.len() > 0 && binds_in_enum(sub[0]),
+        .Leaf { subs, .. } => {
+            for q in subs { if binds_in_enum(q) { return true } }
+            false
+        }
+        .Slice { prefix, suffix, .. } => {
+            for q in prefix { if binds_in_enum(q) { return true } }
+            for q in suffix { if binds_in_enum(q) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// `p` without the names it binds, for an arm that is only there to keep a `match` exhaustive.
+pub fn unbound(p: bloodclaat.thir.Pat) -> bloodclaat.thir.Pat {
+    let kind: bloodclaat.thir.PatKind = match p.kind {
+        .Bind { sub, .. } => if sub.len() > 0 { return unbound(sub[0]) } else { .Wild },
+        .Variant { path, index, subs, fields } => .Variant { path: path.clone(), index, subs: unbound_all(subs), fields: fields.clone() },
+        .Leaf { subs, fields } => .Leaf { subs: unbound_all(subs), fields: fields.clone() },
+        .Or { pats } => .Or { pats: unbound_all(pats) },
+        .Deref { sub } => .Deref { sub: unbound_all(sub) },
+        .Slice { prefix, rest, suffix } => .Slice { prefix: unbound_all(prefix), rest: unbound_all(rest), suffix: unbound_all(suffix) },
+        _ => return p.clone(),
+    }
+    bloodclaat.thir.Pat { kind, ty: p.ty.clone(), loc: p.loc.clone() }
+}
+
+priv fn unbound_all(pats: Vec<bloodclaat.thir.Pat>) -> Vec<bloodclaat.thir.Pat> {
+    let out: Vec<bloodclaat.thir.Pat> = []
+    for p in pats { out.push(unbound(p)) }
+    out
+}
+
+/// Whether the source at `guard` turns an array or a `Vec` into a slice, which Blood refuses in a
+/// `match` guard.
+priv fn makes_slice(b: bloodclaat.thir.Body, guard: bloodclaat.thir.Loc) -> bool {
+    for i in 0..b.exprs.len() {
+        let x: view bloodclaat.thir.Expr = b.exprs[i]
+        if x.ty.kind != .Ref || x.ty.args[0].kind != .Slice || !within(x.loc, guard) { continue }
+        let made = match x.kind {
+            .Coerce { how, .. } => how == "Unsize",
+            .Call { path, .. } => path.contains("::Deref"),
+            _ => false,
+        }
+        if made { return true }
+    }
+    false
+}
+
+/// Whether the source at `guard` may assign, borrow mutably or call something that needs a service.
+priv fn has_effects(b: bloodclaat.thir.Body, guard: bloodclaat.thir.Loc) -> bool {
+    for i in 0..b.exprs.len() {
+        let x: view bloodclaat.thir.Expr = b.exprs[i]
+        if !within(x.loc, guard) { continue }
+        let effect = match x.kind {
+            .Assign { .. } | .OpAssign { .. } => true,
+            .Borrow { unique, .. } => unique,
+            .Call { path, .. } => !path.starts_with("core::") && !path.starts_with("std::") && !path.starts_with("alloc::")
+                || path.contains("::atomic::") || path.contains("::fs::") || path.contains("::env::") || path.contains("::io::")
+                || path.contains("::time::") || path.contains("::process::") || path.contains("::path::Path::"),
+            _ => false,
+        }
+        if effect { return true }
+    }
+    false
+}
+
+/// The `if` chain for the first `split` arms of `arms`, over the place spelled `place`. What none of
+/// them takes falls to an ordinary `match` of the rest.
+pub fn World.guard_chain(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, place: str, arms: Vec<u64>, split: u64, typed: bool) -> str {
+    let out = ""
+    for n in 0..split {
+        let a: view bloodclaat.thir.Arm = b.arms[arms[n]]
+        c.loc = a.loc.clone()
+        let note = w.comments(mut c, a.loc)
+        // Each alternative is tried on its own, running the guard again, as Rust does.
+        let pats: Vec<bloodclaat.thir.Pat> = []
+        alternatives(a.pat, mut pats)
+        for p in pats {
+            c.chain = true
+            w.require(mut c, place, p)
+            c.chain = false
+            let conds = std.mem.take(mut c.conds)
+            let binds = std.mem.take(mut c.binds)
+            c.preview(binds)
+            if a.guard != bloodclaat.thir.NONE {
+                let g = w.expr(b, mut c, a.guard, false)
+                let cond = if g.pre.len() > 0 { "{\n${g.pre}${g.s}\n}" } else if conds.len() > 0 { g.under(8) } else { g.s.clone() }
+                conds.push(cond)
+            }
+            if conds.len() == 0 { conds.push("true") }
+            let lets = c.settle(binds)
+            let body = w.tail(b, mut c, a.body, typed)
+            out.push("if ${head(std.text.join(conds, " && "))} {\n$note$lets$body} else ")
+            note = ""
+        }
+    }
+    let rest: Vec<u64> = []
+    // The arms already tried stay where they have no guard, so the `match` is as exhaustive as Rust's.
+    let tried: u64 = 0
+    for n in 0..arms.len() {
+        if n >= split || b.arms[arms[n]].guard == bloodclaat.thir.NONE {
+            if n < split { tried += 1 }
+            rest.push(arms[n])
+        }
+    }
+    let last: view bloodclaat.thir.Arm = b.arms[rest[rest.len() - 1]]
+    if rest.len() == 1 && tried == 0 && last.guard == bloodclaat.thir.NONE && last.pat.kind is .Wild {
+        out.push(w.braces(b, mut c, last.body, typed))
+    } else {
+        out.push("{\n${w.arms(b, mut c, on, atom(place), rest, tried, typed)}\n}")
+    }
+    out
+}
+
+priv fn alternatives(p: bloodclaat.thir.Pat, mut into: Vec<bloodclaat.thir.Pat>) {
+    if p.kind is .Or { pats } {
+        for q in pats { alternatives(q, mut into) }
+    } else {
+        into.push(p.clone())
+    }
+}

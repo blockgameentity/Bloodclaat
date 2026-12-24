@@ -1,0 +1,450 @@
+namespace bloodclaat.emit
+
+/// Makes the relative source paths of `b` start at `root`, so that they name one file among all crates'.
+priv fn rooted_at(mut b: bloodclaat.thir.Body, root: str) {
+    for i in 0..b.exprs.len() { rooted_loc(mut b.exprs[i].loc, root) }
+    for i in 0..b.stmts.len() { rooted_loc(mut b.stmts[i].loc, root) }
+    for i in 0..b.arms.len() { rooted_loc(mut b.arms[i].loc, root) }
+    for i in 0..b.blocks.len() { rooted_loc(mut b.blocks[i].loc, root) }
+}
+
+priv fn rooted_loc(mut l: bloodclaat.thir.Loc, root: str) {
+    if l.file.len() > 0 && !l.file.starts_with("/") { l.file = std.path.join(root, l.file) }
+}
+
+/// Something the translator does not handle yet.
+pub struct Problem {
+    pub what: str
+    pub file: str
+    pub line: u64
+    pub item: str
+}
+
+/// A generated expression. `pre` holds lines that must run first; `p` is how tightly `s` binds.
+pub struct Out {
+    pub pre: str
+    pub s: str
+    pub p: u64
+}
+
+pub const ATOM: u64 = 20
+
+/// A closure that became a function: its name, and the variables it closed over.
+struct Lifted {
+    name: str
+    captures: Vec<u64>
+    muts: Vec<bool>
+}
+
+/// The state of one function's translation.
+pub struct Cx {
+    /// How deep the type being written is in the parameters that associated types add.
+    pub projecting: u64
+    /// The parameters of the call being written that are lent as `&mut Option<T>`: see `optional.blood`.
+    pub lent_args: Vec<u64>,
+    /// The lists that hold what is lent by a copy, and their element types: see `prefix.blood`.
+    pub lend_held: Vec<(str, str)>,
+    /// The parameters of the function being written that are.
+    pub lent_params: Set<u64>,
+    pub module: str
+    pub item: str
+    /// The parameters the item being written declares.
+    pub declared: Vec<bloodclaat.krate.Generic>
+    /// How each Rust local is spelled now. An alias spells out the place it borrows.
+    pub names: Map<u64, str>
+    pub rust_names: Map<u64, str>
+    pub tys: Map<u64, bloodclaat.thir.Ty>
+    /// First words of live aliases: a new local must not take one of these names.
+    pub roots: Set<str>
+    pub closures: Map<u64, u64>
+    /// The closures that answer a chain, by local: its path. Each call writes the chain where it stands.
+    pub chain_closures: Map<u64, str>
+    /// The chains a cursor is being made of, by body and expression.
+    pub opening: Set<str>
+    /// Iterator chains held in a local, written out where the local is consumed.
+    pub chains: Map<u64, Pipe>
+    /// Set while such a chain is built, so that what it reads is read now.
+    pub storing: bool
+    /// Set in the `next` of an iterator object, whose counts are its fields.
+    pub object: bool
+    /// The items of the chain built next, where code of std alone collects them: its sides can be
+    /// listed in turn.
+    pub listing: Option<bloodclaat.thir.Ty>
+    /// Parameters bounded by `Fn`: they can be called and passed on, not stored.
+    pub callables: Set<u64>
+    /// How the function being written spells its answer, where the signature says it.
+    pub answer: str
+    /// Answers to hand over as copies of what they show.
+    pub copied: Set<u64>
+    /// The function each stored closure became.
+    pub boxes: Map<str, str>
+    /// Set while lifting a closure that takes over what it captured.
+    pub keeps: bool
+    /// The captures of the closure being lifted that it owns and so ends.
+    pub owned: Vec<(u64, bloodclaat.thir.Ty)>
+    /// Locals bound to a returned closure.
+    pub bound: Map<u64, Held>
+    /// Function values already computed, by the expression that made them.
+    pub saved: Map<u64, str>
+    /// Structs a value that nothing reads is being written for, so that one holding itself ends.
+    pub placeholders: Set<str>
+    /// Slice parameters that are pointed further into themselves.
+    pub cursors: Map<u64, Cursor>
+    /// Closure parameter to the thread-local it stands for.
+    pub statics: Map<u64, str>
+    /// Statics lent to the call being written, by path, and what each is called there.
+    pub sites: Map<str, str>
+    /// Locals that borrow a part of such a static, spelled as it is where it is lent.
+    pub site_alias: Map<u64, str>
+    /// The names that stand for an element of C storage being walked, with its index there.
+    pub element_at: Map<u64, str>
+    /// A local that holds `as_chunks_mut().0`: the slice it cuts, and how long a piece is.
+    pub pieces: Map<u64, (str, u64)>
+    pub lifted: Vec<Lifted>
+    pub lifted_text: Vec<str>
+    pub loops: Vec<Level>
+    /// What the pattern being written tests, and the names it takes. See `binding.blood`.
+    pub conds: Vec<str>
+    pub binds: Vec<Binding>
+    pub hints: Map<str, str>
+    pub counter: u64
+    /// The type parameters of the function being written, as its head spells them.
+    pub heads: Vec<str>
+    /// The hasher of the hand-written `hash` being translated, a number here.
+    pub hasher: u64
+    pub wraps: bool
+    /// Associated types spelled as parameters, which the item then has to declare.
+    pub assoc: Set<str>
+    /// What the trait that declares an added associated type asks of it, by the parameter's name.
+    pub asked: Map<str, Vec<bloodclaat.thir.Ty>>
+    /// In a declaration: the only associated types it has a parameter for.
+    pub only: Set<str>
+    pub closed: bool
+    /// In a method of an `impl`: as `closed`, for the parameters added for associated types.
+    pub closed_added: bool
+    /// Writing the signature of a stub, which has to be the trait's: no projection of `Self` either.
+    pub stubbing: bool
+    /// A call in this function answers something that borrows its arguments.
+    pub lent: bool
+    /// A `match` guard is being written: Blood refuses a narrowing cast there.
+    pub guard: bool
+    /// Conditions are for an `if` chain, so `is` may bind names in them.
+    pub chain: bool
+    /// Bindings of a pattern over a place its holder may leave: each is a value of its own.
+    pub unaliased: Set<u64>
+    /// Each `&mut &[u8]` parameter that is an `rt.HeldSlice`, by the name of the holder.
+    pub held_slices: Map<u64, str>
+    pub problems: Vec<Problem>
+    /// Gaps that leave the rest of the function standing: each panics where it is reached.
+    pub soft: Vec<Problem> = []
+    /// Items used from other modules, which must therefore be public.
+    pub uses: Set<str>
+    /// What this function uses, and what the closures lifted out of it use.
+    pub effect: Effect
+    pub inner: Map<str, Effect>
+    pub loc: bloodclaat.thir.Loc
+    /// Lines whose comments are already out.
+    pub noted: Set<u64>
+    /// Comments waiting for the statement they belong to.
+    pub pending: str
+    /// The expression whose value the statement being written throws away.
+    pub discards: u64
+    /// What goes back into a guard's value before it is released, by the guard's local.
+    pub backs: Map<u64, Vec<(u64, str)>>
+    /// By the scrutinee of a `match`: what to do once it is worked out, before it is taken apart.
+    pub after_call: Map<u64, str>
+    /// By an assignment: the flag it clears, so that no copy is stored back over it.
+    pub overwrites: Map<u64, str>
+    /// Lines that go before a statement or a last expression, by `statement_key` or `last_key`.
+    pub restores: Map<str, str>
+    /// The expressions that may make a struct holding a `&mut`, its value being handed back.
+    pub holding: Set<str>
+    /// The source from the end of the statement being written to the end of its block.
+    pub after: bloodclaat.thir.Loc
+    /// Locals to keep alive to where Rust drops them, and the `body id` of lists whose address may be taken.
+    pub kept: Set<u64>
+    pub addressed: Set<str>
+    /// By body and call: the local whose address the call uses, to be named once more after it.
+    pub at_once: Map<str, u64>
+    /// Locals that live in memory, named by their address.
+    pub pinned: Set<u64>
+    pub machine: Machine
+}
+
+pub fn Cx.new(module: str, item: str) -> Cx {
+    // By name, one to a line, so that two changes meet rarely.
+    Cx {
+        projecting: 0,
+        addressed: Set.new(),
+        answer: "",
+        after: bloodclaat.thir.no_loc(),
+        after_call: Map.new(),
+        asked: Map.new(),
+        assoc: Set.new(),
+        at_once: Map.new(),
+        backs: Map.new(),
+        binds: [],
+        bound: Map.new(),
+        boxes: Map.new(),
+        callables: Set.new(),
+        chain: false,
+        chain_closures: Map.new(),
+        chains: Map.new(),
+        closed: false,
+        closed_added: false,
+        closures: Map.new(),
+        conds: [],
+        copied: Set.new(),
+        counter: 0,
+        cursors: Map.new(),
+        declared: [],
+        discards: bloodclaat.thir.NONE,
+        effect: Effect.new(),
+        element_at: Map.new(),
+        guard: false,
+        hasher: bloodclaat.thir.NONE,
+        heads: [],
+        held_slices: Map.new(),
+        hints: Map.new(),
+        holding: Set.new(),
+        inner: Map.new(),
+        item: item.clone(),
+        keeps: false,
+        kept: Set.new(),
+        lent: false,
+        lent_args: [],
+        lend_held: [],
+        lent_params: Set.new(),
+        lifted: [],
+        lifted_text: [],
+        loc: bloodclaat.thir.no_loc(),
+        loops: [],
+        machine: Machine.new(),
+        module: module.clone(),
+        names: Map.new(),
+        noted: Set.new(),
+        object: false,
+        listing: Option<bloodclaat.thir.Ty>.None,
+        only: Set.new(),
+        opening: Set.new(),
+        overwrites: Map.new(),
+        owned: [],
+        pending: "",
+        pieces: Map.new(),
+        pinned: Set.new(),
+        placeholders: Set.new(),
+        problems: [],
+        restores: Map.new(),
+        roots: Set.new(),
+        rust_names: Map.new(),
+        saved: Map.new(),
+        site_alias: Map.new(),
+        sites: Map.new(),
+        statics: Map.new(),
+        storing: false,
+        stubbing: false,
+        tys: Map.new(),
+        unaliased: Set.new(),
+        uses: Set.new(),
+        wraps: false,
+    }
+}
+
+pub fn Cx.problem(mut c: Cx, what: str) -> Out {
+    c.problems.push(Problem { what: what.clone(), file: c.loc.file.clone(), line: c.loc.line, item: c.item.clone() })
+    atom("UNSUPPORTED")
+}
+
+/// Reports `what` and answers a panic of type `of` in its place: a path the program may never take
+/// stops it loudly if taken, and everything else in the function goes on working.
+pub fn World.unsupported_path(w: World, mut c: Cx, what: str, of: bloodclaat.thir.Ty) -> Out {
+    c.soft.push(Problem { what: what.clone(), file: c.loc.file.clone(), line: c.loc.line, item: c.item.clone() })
+    atom("${c.rt(w, "panic")}<${w.ty(mut c, of)}>(\"${c.item} reached what is not translated\")")
+}
+
+pub fn atom(s: str) -> Out { Out { pre: "", s: s.clone(), p: ATOM } }
+
+pub fn bind(s: str, p: u64) -> Out { Out { pre: "", s: s.clone(), p } }
+
+/// `o` as an operand of something that binds at `p`.
+pub fn Out.under(o: Out, p: u64) -> str { if o.p < p { "(${o.flat()})" } else { o.flat() } }
+
+/// The value of `o` alone, for whoever carries its leading lines along: writing those twice would run them twice.
+pub fn Out.bare(o: Out, p: u64) -> str { if o.p < p { "(${o.s})" } else { o.s.clone() } }
+
+/// `o` as a single expression, its leading lines wrapped in a block.
+pub fn Out.flat(o: Out) -> str { if o.pre.len() == 0 { o.s.clone() } else { "{\n${o.pre}${o.s}\n}" } }
+
+/// `victory::op::Op` to `victory.op.Op`.
+pub fn dotted(path: str) -> str { path.replace("::", ".") }
+
+const KEYWORDS: [str; 44] = [
+    "all", "assert", "break", "bundle", "catch", "const", "continue", "defer", "else", "ensures", "enum", "errdefer", "extern",
+    "fail", "fails", "false", "fn", "for", "fork", "if", "impl", "in", "is", "layer", "let", "linear", "loop", "match", "move", "mut",
+    "namespace", "needs", "provide", "race", "recur", "region", "requires", "return", "scope", "service", "struct", "test", "trait", "try",
+]
+
+/// A Rust name as a Blood one.
+pub fn ident(name: str) -> str {
+    if name == "self" { return "this" }
+    // `this` is what `self` is called.
+    if name == "this" { return "this_" }
+    // Blood reserves `copy` even written raw.
+    if name == "copy" { return "copy_" }
+    for k in KEYWORDS { if k == name { return "r#$name" } }
+    if name is "true" | "type" | "view" | "where" | "while" | "dyn" { return "r#$name" }
+    name.clone()
+}
+
+/// A name, or names run together, as part of a longer one, where `r#` cannot stand.
+pub fn unraw(name: str) -> str { name.replace("r#", "") }
+
+/// A path from inside `module`: siblings go by their short name, everything else in full.
+pub fn World.spell(w: World, mut c: Cx, module: str, name: str) -> str {
+    // A local of the same name would hide a sibling.
+    if module == c.module && !c.has_local(name) { return name.clone() }
+    c.uses.insert("$module::$name")
+    // Blood looks below the current namespace first.
+    if w.krate.type_at.contains("${c.module}::$module::$name") { let _ = c.problem("$module::$name is hidden by a module of the same name") }
+    "${dotted(module)}.$name"
+}
+
+pub fn Cx.rt(mut c: Cx, w: World, name: str) -> str {
+    let _ = c.effect.calls.insert("rt::$name")
+    "${w.krate.name}.rt.$name"
+}
+
+/// Whether a local goes by `name`.
+pub fn Cx.has_local(c: Cx, name: str) -> bool { c.names.values_view().any() { n => n == name } }
+
+/// A name no other local has.
+pub fn Cx.fresh(mut c: Cx, base: str) -> str {
+    c.counter += 1
+    "${base}_${c.counter}"
+}
+
+/// How std's `Result` is named where `c` writes: a type of the module by that name hides it.
+pub fn World.std_result(w: World, c: Cx) -> str {
+    for i in w.types_in.lookup(c.module) ?? [] { if w.krate.types[i].name == "Result" { return "std.Result" } }
+    "Result"
+}
+
+/// Gives local `id` a name of its own and answers it.
+pub fn Cx.declare(mut c: Cx, id: u64, name: str, ty: bloodclaat.thir.Ty) -> str {
+    // A guard declared again is a statement written again: what the first writing left is in no text.
+    let _ = c.backs.remove(id)
+    let own = ident(name)
+    // A `Debug` builder writes to the formatter by its name, which a local must not take from it.
+    if c.roots.contains(own) || c.hints.lookup("builder") is .Some(to) && to == own { own = c.fresh(name) }
+    // Blood reads a capitalised name in a pattern as a path, not as a new local.
+    if own.len() > 0 && own.byte(0) >= 'A' && own.byte(0) <= 'Z' { own = "v_$own" }
+    c.names.insert(id, own.clone())
+    c.rust_names.insert(id, name.clone())
+    c.tys.insert(id, ty.clone())
+    own
+}
+
+/// Makes local `id` another spelling of `place`.
+pub fn Cx.alias(mut c: Cx, id: u64, name: str, place: str, ty: bloodclaat.thir.Ty) {
+    c.names.insert(id, place.clone())
+    c.rust_names.insert(id, name.clone())
+    c.tys.insert(id, ty.clone())
+    c.keep(place)
+}
+
+/// Stops later locals from shadowing any word of `place`.
+pub fn Cx.keep(mut c: Cx, place: str) {
+    let word = ""
+    for i in 0..=place.len() {
+        let b: u8 = if i < place.len() { place.byte(i) } else { ' ' }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' {
+            word.push_ascii(b)
+        } else {
+            if word.len() > 0 { c.roots.insert(word) }
+            word = ""
+            if b == '.' && i > 0 { return }
+        }
+    }
+}
+
+/// The type with identity `path`.
+/// Whether Rust copies `t`.
+pub fn World.rust_copy(w: World, t: bloodclaat.thir.Ty) -> bool {
+    if is_span(t) { return true }
+    match t.kind {
+        .Prim | .Ref | .Ptr | .Never | .FnPtr | .FnDef => true,
+        .Param => t.name.ends_with("/c"),
+        .Array | .Tuple => {
+            for a in t.args { if !w.rust_copy(a) { return false } }
+            true
+        }
+        .Adt => {
+            if t.is_std("Option") || t.is_std("Result") || t.is_std("Bound") || t.is_std("MaybeUninit") || t.is_std("Wrapping") {
+                for a in t.args { if !w.rust_copy(a) { return false } }
+                return true
+            }
+            if t.name is "std::Ordering" | "std::FpCategory" | "std::NonNull" | "std::PhantomData" | "std::Layout" | "std::FmtError" | "std::BorrowMutError" || system_copies(t.name) || copied_error(t.name) || vector_struct(t.name).len() > 0 { return true }
+            let i = w.type_def(t.name)
+            for a in t.args { if !w.rust_copy(a) { return false } }
+            i != bloodclaat.thir.NONE && w.krate.types[i].derives.contains("std::Copy")
+        }
+        _ => false,
+    }
+}
+
+/// Whether Blood copies the translated `t`. Text never copies there.
+pub fn World.copies(w: World, t: bloodclaat.thir.Ty) -> bool {
+    match t.kind {
+        .Prim | .Never | .Ptr | .FnPtr => true,
+        .Param => t.name.ends_with("/c"),
+        .Ref => t.args.len() == 1 && w.copies(t.args[0]),
+        .Array | .Tuple => {
+            for a in t.args { if !w.copies(a) { return false } }
+            true
+        }
+        .Adt => {
+            if t.is_std("Option") || t.is_std("Result") || t.is_std("Bound") || t.is_std("MaybeUninit") || t.is_std("Wrapping") || t.is_std("RandomState") {
+                for a in t.args { if !w.copies(a) { return false } }
+                return true
+            }
+            if t.name is "std::Ordering" | "std::FpCategory" | "std::NonNull" | "std::PhantomData" | "std::Layout" | "std::FmtError" | "std::BorrowMutError" || system_copies(t.name) || copied_error(t.name) || vector_struct(t.name).len() > 0 { return true }
+            let i = w.type_def(t.name)
+            for a in t.args { if !w.copies(a) { return false } }
+            i != bloodclaat.thir.NONE && w.type_copies(i)
+        }
+        _ => false,
+    }
+}
+
+pub fn World.type_copies(w: World, i: u64) -> bool {
+    let d = w.krate.types[i]
+    if !d.derives.contains("std::Copy") || w.headers.contains(d.path) { return false }
+    if (d.generics.any { g => !g.is_const }) && w.lends_param(d.path) { return false }
+    let names: Vec<str> = []
+    for g in d.generics { names.push(g.name.clone()) }
+    for v in d.variants {
+        for f in v.fields {
+            // The parameters are judged where the type is used, by its arguments.
+            let ty = f.ty.clone()
+            mark_param(mut ty, names)
+            if !w.copies(ty) { return false }
+        }
+    }
+    true
+}
+
+/// Whether a method of one of the program's traits answers `path` with a reference to a value of a
+/// type parameter through `&self`. Blood would lend it from a copy of a `Copy` type, which is gone
+/// when the method returns.
+priv fn World.lends_param(w: World, path: str) -> bool {
+    for t in w.krate.traits {
+        let lends = t.methods.any { m =>
+            m.has_self && m.params.len() > 0 && m.params[0].kind == .Ref && m.output.kind == .Ref && m.output.args.len() == 1 && m.output.args[0].kind == .Param
+        }
+        if !lends { continue }
+        for n in w.blocks_of(t.path) {
+            if w.krate.trait_impls[n].self_ty.name == path { return true }
+        }
+    }
+    false
+}

@@ -1,4 +1,4 @@
-/// `std::process::Command` and what it answers (`process.c`).
+/// `std::process::Command` and what it answers (`system.c`).
 namespace bloodclaat.rt
 
 pub shareable extern service Procs {
@@ -273,3 +273,273 @@ pub fn child_close(move c: Child) needs { std.os.Libc } {
         .None => {}
     }
 }
+
+// `std::env` and `std::process`. A value that is not UTF-8 stops the program: it has no `str`.
+
+pub enum VarError {
+    NotPresent
+    NotUnicode(str)
+}
+
+pub fn env_var_os(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(bytes) = std.sys.Env.var_bytes(name) else { return .None }
+    try { .Some(bytes.to_str()?) } catch { std.Malformed { .. } => panic<Option<str>>("environment variable is not UTF-8") }
+}
+
+pub fn env_var(name: str) -> Result<str, VarError> needs { std.sys.Env } {
+    match env_var_os(name) {
+        .Some(v) => .Ok(v),
+        .None => .Err(.NotPresent),
+    }
+}
+
+/// `std::process::exit`: Linux keeps the low byte of the status.
+pub fn process_exit<T>(code: i32) -> T needs { std.sys.Process } {
+    std.sys.Process.exit((code & 255).to_u8())
+    panic<T>("exit returned")
+}
+
+/// `std::thread::sleep`, rounded to what Blood's clock takes.
+pub fn thread_sleep(d: Duration) needs { std.sys.Clock } {
+    let most: u64 = 9_000_000_000
+    let secs = if d.secs < most { d.secs } else { most }
+    std.sys.Clock.sleep(std.time.Duration { ns: (secs * 1_000_000_000 + d.nanos.to_u64()).to_i64() })
+}
+
+/// `main` returned an error.
+pub fn main_failed(shown: str) -> u8 needs { std.sys.Stdio } {
+    eprint("Error: $shown\n")
+    1
+}
+
+pub fn process_id() -> u32 needs { std.sys.Process } { std.sys.Process.pid() }
+
+pub fn env_temp_dir() -> str needs { std.sys.Env } { env_var_os("TMPDIR") ?? "/tmp" }
+
+/// Rust panics on a name or value the C library cannot hold.
+pub fn env_set_var(name: str, value: str) needs { bloodclaat.rt.Mem } {
+    if name.len() == 0 || name.contains("=") || name.contains("\u{0}") || value.contains("\u{0}") { panic<()>("failed to set environment variable") }
+    if bloodclaat.rt.Mem.setenv(std.bytes.of_str(name).view_of(), std.bytes.of_str(value).view_of()) != 0 { panic<()>("failed to set environment variable") }
+}
+
+pub fn env_remove_var(name: str) needs { bloodclaat.rt.Mem } {
+    if name.len() == 0 || name.contains("=") || name.contains("\u{0}") || bloodclaat.rt.Mem.unsetenv(std.bytes.of_str(name).view_of()) != 0 { panic<()>("failed to remove environment variable") }
+}
+
+/// The NUL-ended strings of `bytes`.
+priv fn strings_of(bytes: Vec<u8>, what: str) -> Vec<str> {
+    let all: str = try { bytes.to_str()? } catch { std.Malformed { .. } => panic<str>("$what is not UTF-8") }
+    let out: Vec<str> = []
+    for part in std.text.split_views(all, "\0") { out.push(part.to_owned()) }
+    // The last string's end begins no further one.
+    if out.len() > 0 { let _ = out.try_pop() }
+    out
+}
+
+/// What `std::env::args` gives, the program's name first.
+pub fn env_args() -> Vec<str> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read("/proc/self/cmdline")? } catch { std.sys.IoError { .. } => panic<Vec<u8>>("the arguments cannot be read") }
+    strings_of(bytes, "an argument")
+}
+
+/// What `std::env::vars` gives: the environment as `set_var` has left it.
+pub fn env_vars() -> Vec<(str, str)> needs { bloodclaat.rt.Mem } {
+    let none: Vec<u8> = []
+    let room = bloodclaat.rt.Mem.environment(mut none[0..])
+    let bytes: Vec<u8> = Vec.filled<u8>(room, 0u8)
+    let _ = bloodclaat.rt.Mem.environment(mut bytes[0..])
+    let out: Vec<(str, str)> = []
+    for entry in strings_of(bytes, "an environment variable") {
+        let .Some(at) = (try entry.find("=")).ok() else { continue }
+        out.push((entry[..at].clone(), entry[at + 1..].clone()))
+    }
+    out
+}
+
+/// `std::env::split_paths`: what lies between the colons, empty parts too.
+pub fn env_split_paths(paths: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split_views(paths, ":") { out.push(part.to_owned()) }
+    out
+}
+
+pub struct JoinPathsError {}
+
+impl bloodclaat.rt.Display for JoinPathsError {
+    fn fmt_display(this: JoinPathsError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { f.write_str("path segment contains separator `:`") }
+}
+
+impl bloodclaat.rt.Debug for JoinPathsError {
+    fn fmt_debug(this: JoinPathsError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { f.write_str("JoinPathsError { inner: JoinPathsError }") }
+}
+
+pub fn env_join_paths(paths: [str]) -> Result<str, JoinPathsError> {
+    for p in paths { if p.contains(":") { return .Err(JoinPathsError {}) } }
+    .Ok(std.text.join(paths.to_vec(), ":"))
+}
+
+// Descriptors and files. An owned one is closed where Rust drops it, which the translation does.
+
+@derive(Show)
+pub struct OwnedFd { pub fd: i32 }
+@derive(Show)
+pub struct File { pub fd: i32 }
+
+/// What Rust bounds by `AsFd`. Its method is not called `as_fd`: Blood's library asks for a method of that
+/// name on any type, and a package with one loses the library's stored results in each build (0.0.22).
+pub trait AsFd { fn fd_number(this: Self) -> i32 }
+impl AsFd for i32 { fn fd_number(this: i32) -> i32 { this } }
+impl AsFd for OwnedFd { fn fd_number(this: OwnedFd) -> i32 { this.fd } }
+impl AsFd for File { fn fd_number(this: File) -> i32 { this.fd } }
+impl AsFd for Stream { fn fd_number(this: Stream) -> i32 { this.fd } }
+
+pub fn ownedfd_from_raw_fd(fd: i32) -> OwnedFd { OwnedFd { fd } }
+pub fn ownedfd_as_raw_fd(o: OwnedFd) -> i32 { o.fd }
+pub fn ownedfd_as_fd(o: OwnedFd) -> i32 { o.fd }
+pub fn ownedfd_into_raw_fd(move o: OwnedFd) -> i32 { o.fd }
+pub fn ownedfd_close(move o: OwnedFd) needs { std.os.Libc } { close_fd(o.fd) }
+
+pub fn file_from_raw_fd(fd: i32) -> File { File { fd } }
+pub fn file_as_raw_fd(f: File) -> i32 { f.fd }
+pub fn file_as_fd(f: File) -> i32 { f.fd }
+pub fn file_into_raw_fd(move f: File) -> i32 { f.fd }
+pub fn file_close(move f: File) needs { std.os.Libc } { close_fd(f.fd) }
+
+pub fn stream_as_raw_fd(s: Stream) -> i32 { s.fd }
+pub fn stream_as_fd(s: Stream) -> i32 { s.fd }
+
+priv fn opened(path: str, flags: i32) -> Result<File, IoError> needs { std.os.Libc } {
+    match open_fd(path, flags) {
+        .Ok(fd) => .Ok(File { fd }),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn file_open(path: str) -> Result<File, IoError> needs { std.os.Libc } { opened(path, 0) }
+/// Write only, truncating, as `File::create` opens.
+pub fn file_create(path: str) -> Result<File, IoError> needs { std.os.Libc } { opened(path, 577) }
+/// Read and write, failing when the file is there already.
+pub fn file_create_new(path: str) -> Result<File, IoError> needs { std.os.Libc } { opened(path, 194) }
+
+pub fn file_write(mut f: File, bytes: [u8]) -> Result<u64, IoError> needs { std.os.Libc } {
+    loop {
+        let got: Result<i64, std.os.Errno> = try std.os.Libc.write(f.fd, bytes)
+        match got {
+            .Ok(n) => return .Ok(n.to_u64()),
+            .Err(e) => if e.code != std.os.EINTR { return .Err(io_error_from_raw_os_error(e.code)) },
+        }
+    }
+}
+
+pub fn file_write_all(mut f: File, bytes: [u8]) -> Result<(), IoError> needs { std.os.Libc } { write_fd(f.fd, bytes) }
+pub fn file_write_fmt(mut f: File, text: str) -> Result<(), IoError> needs { std.os.Libc } { write_fd(f.fd, std.bytes.of_str(text)) }
+pub fn file_flush(mut f: File) -> Result<(), IoError> { .Ok(()) }
+pub fn file_read(mut f: File, mut into: [u8]) -> Result<u64, IoError> needs { std.os.Libc } { read_fd(f.fd, mut into) }
+pub fn file_read_to_end(mut f: File, mut into: Vec<u8>) -> Result<u64, IoError> needs { std.os.Libc } { drain_fd(f.fd, mut into) }
+
+pub fn file_read_to_string(mut f: File, mut into: str) -> Result<u64, IoError> needs { std.os.Libc } {
+    let bytes: Vec<u8> = []
+    let got = drain_fd(f.fd, mut bytes)
+    let text = try std.text.from_utf8(bytes)
+    match text {
+        .Ok(t) => into.push(t),
+        .Err(_) => return .Err(not_utf8()),
+    }
+    got
+}
+
+impl Debug for OwnedFd {
+    fn fmt_debug(this: OwnedFd, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.out.push("OwnedFd { fd: ${this.fd} }")
+        .Ok(())
+    }
+}
+
+pub fn file_from_ownedfd(move o: OwnedFd) -> File { File { fd: o.fd } }
+pub fn ownedfd_from_file(move f: File) -> OwnedFd { OwnedFd { fd: f.fd } }
+
+pub enum SeekFrom {
+    Start(u64)
+    End(i64)
+    Current(i64)
+}
+
+pub fn file_seek(mut f: File, to: SeekFrom) -> Result<u64, IoError> needs { std.os.FdAtSys } {
+    let (offset, whence) = match to {
+        // Past what an offset holds is as invalid as before the start.
+        .Start(n) => (if n > 0x7fffffffffffffff { -1i64 } else { n.to_i64() }, 0i32),
+        .Current(n) => (n, 1i32),
+        .End(n) => (n, 2i32),
+    }
+    let got: Result<i64, std.os.Errno> = try std.os.FdAtSys.lseek(f.fd, offset, whence)
+    match got {
+        .Ok(at) => .Ok(at.to_u64()),
+        .Err(e) => .Err(io_error_from_raw_os_error(e.code)),
+    }
+}
+
+pub fn file_stream_position(mut f: File) -> Result<u64, IoError> needs { std.os.FdAtSys } { file_seek(mut f, .Current(0)) }
+
+pub fn file_rewind(mut f: File) -> Result<(), IoError> needs { std.os.FdAtSys } {
+    match file_seek(mut f, .Start(0)) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn file_read_exact(mut f: File, mut into: [u8]) -> Result<(), IoError> needs { std.os.Libc } {
+    let done: u64 = 0
+    while done < into.len() {
+        match read_fd(f.fd, mut into[done..]) {
+            .Ok(n) => {
+                if n == 0 { return .Err(std_error(.UnexpectedEof, "failed to fill whole buffer")) }
+                done += n
+            }
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(())
+}
+
+/// `std::os::unix::fs::FileExt`, which reads and writes at an offset without moving the file's.
+pub fn file_read_at(f: File, mut into: [u8], at: u64) -> Result<u64, IoError> needs { bloodclaat.rt.Mem } {
+    let n = bloodclaat.rt.Mem.read_at(f.fd, mut into, at)
+    if n < 0 { .Err(io_error_from_raw_os_error((0 - n).to_i32())) } else { .Ok(n.to_u64()) }
+}
+
+pub fn file_write_at(f: File, from: [u8], at: u64) -> Result<u64, IoError> needs { bloodclaat.rt.Mem } {
+    let n = bloodclaat.rt.Mem.write_at(f.fd, from, at)
+    if n < 0 { .Err(io_error_from_raw_os_error((0 - n).to_i32())) } else { .Ok(n.to_u64()) }
+}
+
+pub fn file_read_exact_at(f: File, mut into: [u8], at: u64) -> Result<(), IoError> needs { bloodclaat.rt.Mem } {
+    let done: u64 = 0
+    while done < into.len() {
+        match file_read_at(f, mut into[done..], at + done) {
+            .Ok(n) => {
+                if n == 0 { return .Err(std_error(.UnexpectedEof, "failed to fill whole buffer")) }
+                done += n
+            }
+            .Err(e) => if e.kind != .Interrupted { return .Err(e.clone()) },
+        }
+    }
+    .Ok(())
+}
+
+pub fn file_write_all_at(f: File, from: [u8], at: u64) -> Result<(), IoError> needs { bloodclaat.rt.Mem } {
+    let done: u64 = 0
+    while done < from.len() {
+        match file_write_at(f, from[done..], at + done) {
+            .Ok(n) => {
+                if n == 0 { return .Err(std_error(.WriteZero, "failed to write whole buffer")) }
+                done += n
+            }
+            .Err(e) => if e.kind != .Interrupted { return .Err(e.clone()) },
+        }
+    }
+    .Ok(())
+}
+
+/// `IsTerminal` for the standard streams and files.
+pub fn stream_is_terminal(s: Stream) -> bool needs { bloodclaat.rt.Mem } { bloodclaat.rt.Mem.is_terminal(s.fd) }
+pub fn file_is_terminal(f: File) -> bool needs { bloodclaat.rt.Mem } { bloodclaat.rt.Mem.is_terminal(f.fd) }

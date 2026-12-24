@@ -1,0 +1,510 @@
+namespace bloodclaat.emit
+
+/// The type `dyn t.name` is written as.
+pub fn World.dyn_type(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> str {
+    if fmt_trait(t.name) is .Some(which) { return w.fmt_dyn_type(mut c, which) }
+    if is_write_dyn(t) { return w.write_dyn_type(mut c) }
+    if is_any(t) { return w.any_type(mut c) }
+    if is_error(t) { return w.error_type(mut c) }
+    if is_iter_dyn(t) { return w.iter_dyn_type(mut c, t.args[0]) }
+    if t.name.len() == 0 || t.name.starts_with("dyn ") { return w.untranslated(mut c, "type kind dyn ${t.name}") }
+    let why = w.dyn_refusal(t.name)
+    if why.len() > 0 { return w.untranslated(mut c, "dyn ${t.name}: $why") }
+    let (module, name) = dyn_name(t.name)
+    // Marks the trait as needing its enum, whichever module asks.
+    c.uses.insert("dyn ${t.name}")
+    w.spell(mut c, module, name)
+}
+
+/// `of` seen as the `dyn` type `to`.
+pub fn World.unsize(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, to: bloodclaat.thir.Ty, typed: bool) -> Out {
+    let from: view bloodclaat.thir.Ty = b.exprs[of].ty
+    let target: view bloodclaat.thir.Ty = to.peel()
+    if is_counted(target) && target.args[0].kind == .Dyn && !is_counted(from.peel()) { return c.problem("an `Arc` seen as `dyn` after it was made") }
+    // A slice says nothing of the type of a number that is repeated to fill it, nor of a float
+    // written in an array given as one.
+    if target.kind == .Slice && b.exprs[place_of(b, of)].kind is .Repeat { .. } | .Array { .. } && repeated_number(b, place_of(b, of), false) { return w.expr(b, mut c, of, false) }
+    if is_any(target) { return w.any_unsize(b, mut c, of, typed) }
+    if is_error(target) { return w.error_unsize(b, mut c, of, typed) }
+    if is_iter_dyn(target) { return w.iter_unsize(b, mut c, of, target.args[0].clone()) }
+    if target.kind != .Dyn || from.peel().kind == .Dyn { return w.expr(b, mut c, of, typed) }
+    if fmt_trait(target.name) is .Some(which) { return w.fmt_unsize(b, mut c, of, which, typed) }
+    if is_boxed_fn(to) { return if to.kind == .Dyn { w.boxed(b, mut c, of, target.args.clone(), target.name.contains("ops::FnOnce<")) } else { c.problem("borrowed `dyn Fn` kept as a value") } }
+    if from.kind == .Ref && w.static_held(b, mut c, target.name, of) is .Some(variant) { return atom("${w.dyn_type(mut c, target)}.$variant") }
+    // The enum holds the value, so what changes through it has to be its only copy.
+    if from.kind == .RefMut { return c.problem("a `&mut` of a value as `&mut dyn`") }
+    // What is only written keeps nothing of the value.
+    if from.peel().kind == .Adt && w.type_def(from.peel().name) != bloodclaat.thir.NONE && !w.implements(target.name, from.peel().name) && w.renderer(target.name) is .Some((over, method)) {
+        let t: view bloodclaat.krate.Trait = w.krate.traits[over]
+        let spelled = w.dyn_type(mut c, target)
+        c.uses.insert("dyn ${target.name} $RENDERED")
+        let held = w.value(b, mut c, of, true)
+        let f = c.fresh("shown")
+        let done = c.fresh("done")
+        let lines = "let $f = ${c.rt(w, "Formatter")}.new(${c.rt(w, "Spec")} {})\nlet $done = ${w.spell(mut c, t.module, t.name)}.${ident(method)}(${held.s}, mut $f)\n"
+        return Out { pre: held.pre.clone(), s: "{\n$lines$spelled.$RENDERED(${c.rt(w, "rendered")}(move $f, $done))\n}", p: ATOM }
+    }
+    if from.kind == .Ref && w.shares(from.peel(), mut Set.new()) { return c.problem("a shared cell as `&dyn`") }
+    let i = if from.peel().kind == .Adt { w.type_def(from.peel().name) } else { bloodclaat.thir.NONE }
+    let own = i != bloodclaat.thir.NONE && w.implementers(target.name).contains(i)
+    let variant = if own { w.variant_of(target.name, i) } else { w.std_held(target.name, from) ?? w.generic_held(mut c, target.name, from.peel()) ?? "" }
+    if variant.len() == 0 { return c.problem("${from.peel().name} as dyn ${target.name}") }
+    if own && w.site_type(i) { return c.problem("a value with atomics, no static, as dyn") }
+    // The enum gets a variant for a standard type only when something is turned into it.
+    if !own && variant.starts_with("Std_") { c.uses.insert("dyn ${target.name} $variant") }
+    let spelled = w.dyn_type(mut c, target)
+    let held = w.value(b, mut c, of, true)
+    // A `str` may be a `String`'s, which the `dyn` value does not take.
+    let kept = if from.peel().kind == .Str && !held.s.starts_with("\"") { "${held.bare(ATOM)}.clone()" } else { held.s.clone() }
+    Out { pre: held.pre.clone(), s: "$spelled.$variant($kept)", p: ATOM }
+}
+
+/// Whether a value of `t` can change through a shared borrow.
+pub fn World.shares(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    // What a handle leads to is in its slab, whoever copies the handle.
+    if is_handle(t) || is_weak(t) { return false }
+    // Copies of such a struct reach the same cells.
+    if w.site_struct(t) { return false }
+    // As do those that share a shared atomic's cell.
+    if t.is_std("SharedAtomic") || t.is_std("ArcAtomic") { return false }
+    if t.kind == .Adt && (t.name.ends_with("Cell") || t.name.contains("Atomic") || t.name.ends_with("Mutex") || t.name.ends_with("Lock") || t.name.ends_with("::Once") || t.name.ends_with("::Condvar") || t.name.ends_with("::Barrier")) { return true }
+    for a in t.args { if w.shares(a, mut seen) { return true } }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !seen.insert(w.krate.types[i].path.clone()) { return false }
+    for v in w.krate.types[i].variants { for f in v.fields { if w.shares(f.ty, mut seen) { return true } } }
+    false
+}
+
+/// Whether the end of some value behind `dyn path` runs a `Drop` implementation.
+pub fn World.dyn_droppy(w: World, path: str, mut seen: Set<str>) -> bool {
+    for i in w.implementers(path) {
+        if w.droppy(bloodclaat.thir.Ty { kind: .Adt, name: w.krate.types[i].path.clone() }, mut seen) { return true }
+    }
+    false
+}
+
+/// Whether a variant's field declared `&'static dyn` can hold the value itself: it is never
+/// dropped, and no value behind it keeps in place what a copy would split.
+pub fn World.lasts_as_value(w: World, t: bloodclaat.thir.Ty) -> bool {
+    if t.kind != .Ref || t.args.len() != 1 || t.args[0].kind != .Dyn || is_payload(t.args[0]) || is_boxed_fn(t.args[0]) { return false }
+    for i in w.implementers(t.args[0].name) {
+        if w.keeps_in_place(bloodclaat.thir.Ty { kind: .Adt, name: w.krate.types[i].path.clone() }, mut Set.new()) { return false }
+    }
+    true
+}
+
+priv fn World.keeps_in_place(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> bool {
+    if t.kind == .Ref { return false }
+    if interior(t) { return true }
+    for a in t.args { if w.keeps_in_place(a, mut seen) { return true } }
+    let of = w.type_def(t.name)
+    if t.kind != .Adt || of == bloodclaat.thir.NONE || !seen.insert(of) { return false }
+    for v in w.krate.types[of].variants { for f in v.fields { if w.keeps_in_place(f.ty, mut seen) { return true } } }
+    false
+}
+
+/// Lines that drop the `dyn` value held at `place`.
+pub fn World.dyn_dispose(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> str {
+    let (module, held) = dyn_name(t.name)
+    c.called(module, "$held.dispose")
+    "${w.dyn_type(mut c, t)}.dispose(move $place)\n"
+}
+
+/// The enum and `impl` blocks of each trait that something sees as `dyn`, by module.
+pub fn World.dyn_decls(w: World, moved: Set<str>, mut out: Output) -> Map<str, str> {
+    let decls: Map<str, str> = Map.new()
+    for t in w.krate.traits {
+        if !out.uses.contains("dyn ${t.path}") { continue }
+        let text = decls.remove(t.module) ?? ""
+        text.push(w.dyn_decl(t.path, moved, mut out))
+        decls.insert(t.module.clone(), move text)
+    }
+    decls
+}
+
+priv fn World.dyn_decl(w: World, path: str, moved: Set<str>, mut out: Output) -> str {
+    let (module, name) = dyn_name(path)
+    let c = Cx.new(module, name)
+    let held: Vec<str> = []
+    let variants = ""
+    for i in w.implementers(path) {
+        if w.site_type(i) { continue }
+        let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+        held.push(w.variant_of(path, i))
+        variants.push("${w.variant_of(path, i)}(${w.spell(mut c, d.module, d.name)}),\n")
+    }
+    // A trait no type of the program implements keeps every variant, so that the enum has one.
+    for (variant, ty) in w.std_implementers(path) {
+        if !(out.uses.contains("dyn $path $variant") || w.implementers(path).len() == 0) { continue }
+        held.push(variant.clone())
+        variants.push("$variant(${w.ty(mut c, ty)}),\n")
+    }
+    let generic = "dyn+ $path|"
+    let made: Vec<str> = []
+    for u in out.uses.items_view() { if u.starts_with(generic) { made.push(u[generic.len()..].clone()) } }
+    std.slice.sort_by(mut made) { a, b => a.cmp(b) }
+    for u in made {
+        let cut = u.find("|") ?? continue
+        held.push(u[..cut].clone())
+        variants.push("${u[..cut]}(${u[cut + 1..]}),\n")
+    }
+    let named = "dyn@ $path|"
+    let statics: Map<str, str> = Map.new()
+    let kept: Vec<str> = []
+    for u in out.uses.items_view() { if u.starts_with(named) { kept.push(u[named.len()..].clone()) } }
+    std.slice.sort_by(mut kept) { a, b => a.cmp(b) }
+    for u in kept {
+        let cut = u.find("|") ?? continue
+        held.push(u[..cut].clone())
+        statics.insert(u[..cut].clone(), u[cut + 1..].clone())
+        variants.push("${u[..cut]},\n")
+    }
+    let rendered = w.renderer(path).is_some() && (out.uses.contains("dyn $path $RENDERED") || variants.len() == 0)
+    if rendered { variants.push("$RENDERED(str),\n") }
+    // Blood has no empty enum; nothing makes this variant.
+    if variants.len() == 0 { variants.push("Uninhabited\n") }
+    // Where every variant only names a static, the dyn is a number, copied as the reference in Rust is.
+    let numbers = statics.len() > 0 && !variants.contains("(")
+    let derive = if numbers { "@derive(Copy)\n" } else { "" }
+    let text = "\n/// Every `dyn ${last_name(path)}`.\n${derive}pub enum $name {\n$variants}\n"
+    let traits: Vec<u64> = []
+    w.with_supers(path, mut traits)
+    for i in traits {
+        let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+        let methods = ""
+        let plain = ""
+        for m in t.methods {
+            if m.generics.len() > 0 { continue }
+            if !moved.contains("${t.path}::${m.name}") {
+                methods.push(w.dispatch(mut c, t, m, name, held, [], rendered, statics))
+                continue
+            }
+            let calls: Vec<str> = []
+            for (_, self_ty) in w.dyn_held(path, out) {
+                if w.method_home(i, m.name, [self_ty.clone()]) is .Some((home, _, method)) {
+                    calls.push(w.spell(mut c, home, method))
+                } else {
+                    let _ = c.problem("a trait method with effects behind dyn ${last_name(path)}")
+                    calls.push("")
+                }
+            }
+            let live = live_statics(out.uses, path)
+            for n in calls.len()..held.len() {
+                let at = ""
+                for s in live {
+                    let of = bloodclaat.thir.Ty { kind: .Adt, name: s.of.clone() }
+                    if s.variant == held[n] && w.method_home(i, m.name, [of]) is .Some((home, _, method)) { at = w.spell(mut c, home, method) }
+                }
+                // A generic type's methods are those of the block that names it.
+                let tag = "dyn# $path|${held[n]}|"
+                for u in out.uses.items_view() {
+                    if !u.starts_with(tag) { continue }
+                    for k in w.blocks_of(path) {
+                        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[k]
+                        if block.self_ty.name == u[tag.len()..] && w.method_home(i, m.name, [block.self_ty.clone()]) is .Some((home, _, method)) { at = w.spell(mut c, home, method) }
+                    }
+                }
+                if at.len() == 0 && statics.lookup(held[n]).is_none() { let _ = c.problem("a trait method with effects behind dyn ${last_name(path)}") }
+                calls.push(at)
+            }
+            plain.push("\npub ${w.dispatch(mut c, t, m, name, held, calls, false, statics)}")
+        }
+        text.push("\nimpl ${w.spell(mut c, t.module, t.name)} for $name {\n$methods}\n$plain")
+    }
+    // A trait that requires `Debug` or `Display` is formatted as the value inside.
+    for how in ["debug", "display"] {
+        if w.dyn_writes(path, how) { text.push(w.dyn_format(mut c, path, name, how, out, statics)) }
+    }
+    if out.uses.contains("dyn address $path") { text.push(w.dyn_address(mut c, path, name, out.uses)) }
+    if w.dyn_droppy(path, mut Set.new()) { text.push(w.dyn_glue(path, mut out)) }
+    for u in c.uses.items_view() { out.uses.insert(u.clone()) }
+    for p in c.problems { out.problems.push(p.clone()) }
+    text
+}
+
+/// Whether `path` requires `Debug` or `Display`, as `how` says.
+pub fn World.dyn_writes(w: World, path: str, how: str) -> bool {
+    let traits: Vec<u64> = []
+    w.with_supers(path, mut traits)
+    let wanted = if how == "debug" { "Debug" } else { "Display" }
+    for i in traits {
+        for s in w.krate.traits[i].supers { if s.name == "std::$wanted" || s.name == "std::fmt::$wanted" { return true } }
+    }
+    false
+}
+
+/// The `Debug` or `Display` of the enum `name`.
+priv fn World.dyn_format(w: World, mut c: Cx, path: str, name: str, how: str, out: Output, statics: Map<str, str>) -> str {
+    let arms = ""
+    let held: Vec<str> = []
+    for (variant, ty) in w.dyn_held(path, out) {
+        if w.fmt_reaches(ty, mut Set.new()) { let _ = c.problem("$how of what is shared, behind dyn ${last_name(path)}") }
+        arms.push(".$variant(v) => ${w.write_value(mut c, ty, "v", how, "f")},\n")
+        held.push(variant.clone())
+    }
+    for u in out.uses.items_view() {
+        for tag in ["dyn+ $path|", "dyn@ $path|"] {
+            if !u.starts_with(tag) { continue }
+            let rest: str = u[tag.len()..].clone()
+            let cut = rest.find("|") ?? continue
+            let variant: str = rest[..cut].clone()
+            if tag.starts_with("dyn+") {
+                arms.push(".$variant(v) => v.fmt_$how(mut f),\n")
+            } else {
+                arms.push(".$variant => {\nlet v = ${static_read(statics.lookup(variant) ?? "").0}\nv.fmt_$how(mut f)\n},\n")
+            }
+        }
+    }
+    let ret = "Result<(), ${c.rt(w, "FmtError")}>"
+    let body = if arms.len() == 0 { "${c.rt(w, "panic")}<$ret>(\"no value of this exists\")" } else { "match this {\n$arms}" }
+    let written = if how == "debug" { "Debug" } else { "Display" }
+    "\nimpl ${c.rt(w, written)} for $name {\nfn fmt_$how(this: $name, mut f: ${c.rt(w, "Formatter")}) -> $ret {\n$body\n}\n}"
+}
+
+/// Method `m` of trait `t` for the enum `name`.
+priv fn World.dispatch(w: World, mut c: Cx, t: bloodclaat.krate.Trait, m: bloodclaat.krate.FnDef, name: str, held: Vec<str>, calls: Vec<str>, rendered: bool, statics: Map<str, str>) -> str {
+    let mode = w.trait_param(mut c, m.params[0]).0
+    let params: Vec<str> = ["${mode}this: $name"]
+    let args: Vec<str> = [if mode == "mut " { "mut inner" } else if mode == "move " { "move v" } else { "v" }]
+    for i in 1..m.params.len() {
+        let (how, ty) = w.trait_param(mut c, m.params[i])
+        params.push("${how}a$i: $ty")
+        args.push("${how}a$i")
+    }
+    let unit = m.output.is_unit()
+    let ret = if unit { "" } else { " -> ${w.ty(mut c, m.output)}" }
+    let list = std.text.join(args, ", ")
+    let through = "${w.spell(mut c, t.module, t.name)}.${ident(m.name)}"
+    let arms = ""
+    // What a static cannot answer is said once, however many of them there are.
+    let unread = ""
+    for i in 0..held.len() {
+        let variant: view str = held[i]
+        // A function that is not known was said to be a problem; what stands for it has to compile.
+        if i < calls.len() && calls[i].len() == 0 && statics.lookup(variant).is_none() {
+            arms.push(".$variant(_) => ${c.rt(w, "panic")}<${if unit { "()" } else { w.ty(mut c, m.output) }}>(\"not translated\"),\n")
+            continue
+        }
+        let call = "${if i < calls.len() { calls[i].clone() } else { through.clone() }}($list)"
+        let answer = if m.output.kind == .Ref && !w.copies(m.output) && !w.held_ref(m.output) { "$call.clone()" } else { call.clone() }
+        // A static is seen through the value it starts as, so only what nothing changes is read.
+        if statics.lookup(variant) is .Some(written) {
+            let (made, live) = static_read(written)
+            if !live && (!w.held_ref(m.output) || calls.len() > 0) {
+                if unread.len() == 0 {
+                    let _ = c.problem("a method of a static with atomics seen as dyn")
+                    unread = "${c.rt(w, "panic")}<${w.ty(mut c, m.output)}>(\"not translated\")"
+                }
+                arms.push(".$variant => $unread,\n")
+            } else {
+                arms.push(".$variant => {\nlet v = $made\n$answer\n},\n")
+            }
+            continue
+        }
+        arms.push(if mode != "mut " {
+            ".$variant(v) => $answer,\n"
+        } else if unit {
+            ".$variant(v) => {\nlet inner = v\n$call\nthis = .$variant(move inner)\n},\n"
+        } else {
+            ".$variant(v) => {\nlet inner = v\nlet result = $answer\nthis = .$variant(move inner)\nresult\n},\n"
+        })
+    }
+    if rendered { arms.push(".$RENDERED(v) => a1.write_str(v),\n") }
+    let head = if calls.len() == 0 { ident(m.name) } else { "$name.${ident(m.name)}" }
+    let clause = if calls.len() == 0 { "" } else { slot("${dyn_name(t.path).0}::$head") }
+    // A trait nothing implements: no value of its enum exists, and a `match` needs an arm.
+    if arms.len() == 0 { return "fn $head(${std.text.join(params, ", ")})$ret$clause {\n${c.rt(w, "panic")}<${if unit { "()" } else { w.ty(mut c, m.output) }}>(\"no value of this exists\")\n}\n" }
+    "fn $head(${std.text.join(params, ", ")})$ret$clause {\nmatch ${if mode == "" { "" } else { "move " }}this {\n$arms}\n}\n"
+}
+
+/// The function that drops whichever value the enum of `path` holds.
+priv fn World.dyn_glue(w: World, path: str, mut out: Output) -> str {
+    let (module, held) = dyn_name(path)
+    let name = "$held.dispose"
+    let c = Cx.new(module, name)
+    let arms = ""
+    let idle = out.uses.items_view().any() { u => u.starts_with("dyn+ $path|") || u.starts_with("dyn@ $path|") } || w.std_implementers(path).len() > 0 && (w.implementers(path).len() == 0 || out.uses.items_view().any() { u => u.starts_with("dyn $path Std_") })
+    if out.uses.contains("dyn $path $RENDERED") { idle = true }
+    for i in w.implementers(path) {
+        if w.site_type(i) { continue }
+        let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+        let ty = bloodclaat.thir.Ty { kind: .Adt, name: d.path.clone() }
+        if !w.needs_drop(ty) {
+            idle = true
+            continue
+        }
+        arms.push(".${w.variant_of(path, i)}(v) => {\n${w.dispose(mut c, ty, "v")}},\n")
+    }
+    for u in c.uses.items_view() { out.uses.insert(u.clone()) }
+    for p in c.problems { out.problems.push(p.clone()) }
+    out.effects.insert("$module::$name", c.effect.clone())
+    "\npub fn $name(move this: $held)${slot("$module::$name")} {\nmatch move this {\n$arms${if idle { "_ => {},\n" } else { "" }}}\n}\n"
+}
+
+/// Whether `a` and `b` are both references to one `dyn`.
+pub fn World.same_dyn(w: World, a: bloodclaat.thir.Ty, b: bloodclaat.thir.Ty) -> bool {
+    let _ = w
+    let x: view bloodclaat.thir.Ty = a.peel()
+    let y: view bloodclaat.thir.Ty = b.peel()
+    x.kind == .Dyn && y.kind == .Dyn && x.name == y.name
+}
+
+/// The variants of the enum of `path` with the type each holds, in the order it declares them.
+fn World.dyn_held(w: World, path: str, out: Output) -> Vec<(str, bloodclaat.thir.Ty)> {
+    let all: Vec<(str, bloodclaat.thir.Ty)> = []
+    for i in w.implementers(path) {
+        if w.site_type(i) { continue }
+        for n in w.blocks_of(path) {
+            let block: view bloodclaat.krate.Impl = w.krate.trait_impls[n]
+            if block.self_ty.kind != .Adt || w.type_def(block.self_ty.name) != i { continue }
+            all.push((w.variant_of(path, i), block.self_ty.clone()))
+            break
+        }
+    }
+    for (variant, ty) in w.std_implementers(path) {
+        if out.uses.contains("dyn $path $variant") || w.implementers(path).len() == 0 { all.push((variant.clone(), ty.clone())) }
+    }
+    all
+}
+
+/// The `unsize` behind an argument that lends a value of its own to a `&mut dyn`: what is lent.
+pub fn lent_to_dyn(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, bloodclaat.thir.Ty)> {
+    let x: view bloodclaat.thir.Expr = b.exprs[e]
+    match x.kind {
+        .Wrap { of } => lent_to_dyn(b, of),
+        .Borrow { of, .. } => lent_to_dyn(b, of),
+        .Deref { of } => if b.exprs[of].ty.kind == .Ptr { .None } else { lent_to_dyn(b, of) },
+        .Coerce { of, how } => {
+            if how != "Unsize" || x.ty.peel().kind != .Dyn || b.exprs[of].ty.kind != .RefMut || b.exprs[of].ty.peel().kind == .Dyn { return .None }
+            .Some((of, x.ty.peel().to_owned()))
+        }
+        _ => .None,
+    }
+}
+
+/// `&mut value` passed as `&mut dyn`. The enum takes the value for the call and hands it back after,
+/// which the borrow makes the same as lending it: nothing else can reach the value meanwhile.
+pub fn World.lend_dyn(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, target: bloodclaat.thir.Ty, mut pre: str, mut after: str) -> str {
+    let from: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
+    if !is_place(b, of) { return c.problem("a `&mut` of a value as `&mut dyn`").s.clone() }
+    let i = if from.kind == .Adt { w.type_def(from.name) } else { bloodclaat.thir.NONE }
+    let own = i != bloodclaat.thir.NONE && w.implementers(target.name).contains(i)
+    let variant = if own { w.variant_of(target.name, i) } else { w.std_held(target.name, from) ?? w.generic_held(mut c, target.name, from) ?? "" }
+    if variant.len() == 0 || w.droppy(from, mut Set.new()) || own && w.site_type(i) { return c.problem("a `&mut` of a value as `&mut dyn`").s.clone() }
+    if !own && variant.starts_with("Std_") { c.uses.insert("dyn ${target.name} $variant") }
+    let spelled = w.dyn_type(mut c, target)
+    let place = w.expr(b, mut c, of, false)
+    let at = place.under(ATOM)
+    let lent = c.fresh("lent")
+    let back = c.fresh("back")
+    // A list or an option leaves an empty one behind, so nothing is copied.
+    let taken = if from.is_std("Vec") { "std.mem.replace(mut $at, [])" } else if from.is_std("Option") { "std.mem.replace(mut $at, .None)" } else { "$at.clone()" }
+    pre.push("${place.pre}let $lent = $spelled.$variant($taken)\n")
+    after.push("if move $lent is .$variant($back) { $at = $back }\n")
+    "mut $lent"
+}
+
+/// Whether what is written out at `e`, a repeat or an array, holds numbers that only their slot
+/// types: a float anywhere in it, or an integer that is repeated.
+priv fn repeated_number(b: bloodclaat.thir.Body, e: u64, repeated: bool) -> bool {
+    match b.exprs[strip(b, e)].kind {
+        .Repeat { value, .. } => repeated_number(b, value, true),
+        .Array { items } => items.len() > 0 && repeated_number(b, items[0], repeated),
+        .Float { .. } => true,
+        .Int { .. } => repeated,
+        _ => false,
+    }
+}
+
+// `&dyn Debug` and `&dyn Display`: an enum per trait with a variant for each type the program turns
+// into it, which the root module declares, each variant written as its type is. So the value is
+// formatted when and as the one who holds it asks, as in Rust.
+
+/// `Debug` or `Display` when `name` is that trait of the standard library.
+pub fn fmt_trait(name: str) -> Option<str> {
+    if name is "core::fmt::Debug" | "std::fmt::Debug" { return .Some("Debug") }
+    if name is "core::fmt::Display" | "std::fmt::Display" { return .Some("Display") }
+    .None
+}
+
+/// The enum that stands for `dyn` `of`, as the module of `c` writes it.
+pub fn World.fmt_dyn_type(w: World, mut c: Cx, of: str) -> str {
+    c.uses.insert("dyn-fmt $of")
+    w.spell(mut c, w.krate.name, "Dyn$of")
+}
+
+/// The value at `e`, a Rust `from`, as the enum of `of`.
+pub fn World.fmt_unsize(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, of: str, typed: bool) -> Out {
+    let from: view bloodclaat.thir.Ty = unwrapped(b.exprs[e].ty)
+    let what = if from.name.len() > 0 { from.name.clone() } else { "a value" }
+    // A `char` is its number in Blood, and would be written as one.
+    if names_a_char(from) { return c.problem("a `char` as dyn $of") }
+    if names_a_param(from) || w.shares(from, mut Set.new()) || w.droppy(from, mut Set.new()) { return c.problem("$what as dyn $of") }
+    // The arm of a `dyn` is pure, and a type whose formatting reads a cell has only a function for it.
+    if of == "Debug" && from.kind == .Adt && w.type_def(from.name) != bloodclaat.thir.NONE && w.fmt_reaches(from, mut Set.new()) {
+        return c.problem("Debug of ${last_name(from.name)} through a dyn, which needs effects")
+    }
+    // Spelled, and written, as the root module has it.
+    let at = Cx.new(w.krate.name, "Dyn$of")
+    let spelled = w.ty(mut at, from)
+    let how = if of == "Debug" { "debug" } else { "display" }
+    let arm = w.write_value(mut at, from, "x", how, "f")
+    if at.problems.len() > 0 { return c.problem("$what as dyn $of") }
+    for u in at.uses.items_view() { c.uses.insert(u.clone()) }
+    for call in at.effect.calls.items_view() { c.effect.calls.insert(call.clone()) }
+    let variant = "Of_"
+    for n in 0..spelled.len() {
+        let byte = spelled.byte(n)
+        variant.push(if byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9' { std.text.from_scalar(byte.to_u32()) } else { "_" })
+    }
+    c.uses.insert("dyn-fmt+ $of|$variant|$spelled\u{16}$arm")
+    let target = w.fmt_dyn_type(mut c, of)
+    let held = w.value(b, mut c, e, typed)
+    Out { pre: held.pre.clone(), s: "$target.$variant(${held.s})", p: ATOM }
+}
+
+fn names_a_char(t: bloodclaat.thir.Ty) -> bool {
+    if t.is_prim("char") { return true }
+    for a in t.args { if names_a_char(a) { return true } }
+    false
+}
+
+fn names_a_param(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind == .Param { return true }
+    for a in t.args { if names_a_param(a) { return true } }
+    false
+}
+
+/// The enums, for the root module.
+pub fn World.fmt_dyn_decls(w: World, out: Output) -> str {
+    let text = ""
+    for of in ["Debug", "Display"] {
+        if !out.uses.contains("dyn-fmt $of") { continue }
+        let marked = "dyn-fmt+ $of|"
+        let made: Vec<str> = []
+        for u in out.uses.items_view() { if u.starts_with(marked) { made.push(u[marked.len()..].clone()) } }
+        std.slice.sort_by(mut made) { a, b => a.cmp(b) }
+        let variants = ""
+        let arms = ""
+        let last = ""
+        for u in made {
+            let cut = u.find("|") ?? continue
+            let mid = u.find("\u{16}") ?? continue
+            let variant: str = u[..cut].clone()
+            // Crates write one type in one way.
+            if variant == last { continue }
+            last = variant.clone()
+            variants.push("$variant(${u[cut + 1..mid]}),\n")
+            arms.push(".$variant(x) => ${u[mid + 1..]},\n")
+        }
+        // Blood has no empty enum; nothing makes this variant.
+        if variants.len() == 0 {
+            variants = "Uninhabited\n"
+            arms = ".Uninhabited => .Ok(()),\n"
+        }
+        let rt = "${w.krate.name}.rt"
+        let how = if of == "Debug" { "debug" } else { "display" }
+        text.push("\n/// Every `&dyn $of`.\npub enum Dyn$of {\n$variants}\n\nimpl $rt.$of for Dyn$of {\nfn fmt_$how(this: Dyn$of, mut f: $rt.Formatter) -> Result<(), $rt.FmtError> {\nmatch this {\n$arms}\n}\n}\n")
+    }
+    text
+}

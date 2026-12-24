@@ -1,0 +1,446 @@
+namespace bloodclaat.emit
+
+/// The operations the program uses on the static at `path`: name, parameters, result.
+pub fn operations(path: str, n: Native, uses: Set<str>) -> Vec<(str, Vec<str>, str)> {
+    let t: str = n.elem.clone()
+    let all: Vec<(str, Vec<str>, str)> = [
+        ("get", [], t.clone()), ("set", ["v"], ""), ("load", [], t.clone()), ("store", ["v"], ""), ("swap", ["v"], t.clone()),
+        ("compare_exchange", ["expected", "v"], t.clone()), ("fetch_add", ["v"], t.clone()), ("fetch_sub", ["v"], t.clone()),
+        ("fetch_and", ["v"], t.clone()), ("fetch_or", ["v"], t.clone()), ("fetch_xor", ["v"], t.clone()),
+    ]
+    let out: Vec<(str, Vec<str>, str)> = []
+    if uses.contains("$path#address") { out.push(("address", [], "u64")) }
+    if n.memory { return out }
+    for (op, params, result) in all {
+        let name = if n.count > 0 && op is "get" | "set" { "${op}_at" } else { op.clone() }
+        if uses.contains("$path#$name") { out.push((name, params.clone(), result.clone())) }
+    }
+    out
+}
+
+/// The paths of the statics held in C, in a settled order.
+pub fn World.native_paths(w: World) -> Vec<str> {
+    let out: Vec<str> = []
+    w.natives.for_each { path, _ => out.push(path.clone()) }
+    out.sort()
+    out
+}
+
+/// The `extern service` the program reaches its statics through, empty when it touches none.
+pub fn World.native_service(w: World, uses: Set<str>) -> str {
+    let decls = ""
+    for path in w.native_paths() {
+        let .Some(n) = w.natives.lookup(path) else { continue }
+        for (op, params, result) in operations(path, n, uses) {
+            let typed: Vec<str> = []
+            if n.count > 0 && op != "address" { typed.push("i: u64") }
+            for p in params { typed.push("$p: ${n.elem}") }
+            let ret = if result.len() > 0 { " -> $result" } else { "" }
+            decls.push("fn ${w.operation(path, op)}(${std.text.join(typed, ", ")})$ret = \"bc_${w.krate.name}_${w.operation(path, op)}\"\n")
+        }
+    }
+    decls.push(w.local_decls(uses))
+    if decls.len() == 0 { return "" }
+    "\n/// The statics and thread-locals, held in $STATICS_C.\npub shareable extern service $SERVICE {\n$decls}\n"
+}
+
+priv fn c_literal(bits: u64, elem: str) -> str {
+    if bits <= 0x7fff_ffff { "$bits" } else { "(${c_type(elem)})${bits}ull" }
+}
+
+/// The C side of every static the program touches, empty when there is none.
+pub fn World.native_c(w: World, uses: Set<str>) -> str {
+    let out = ""
+    for path in w.native_paths() {
+        let .Some(n) = w.natives.lookup(path) else { continue }
+        let ops = operations(path, n, uses)
+        if ops.len() == 0 { continue }
+        out.push(definitions("bc_${w.krate.name}_${w.short_name(path)}", n, ops))
+    }
+    out.push(w.table_c())
+    let locals = w.local_c(uses)
+    out.push(locals)
+    out.push(w.own_c(uses))
+    if locals.len() > 0 || w.has_own_variables(uses) { out = "#include <pthread.h>\n#include <stdlib.h>\n#include <string.h>\n$out" }
+    if out.len() == 0 { return "" }
+    "/* Rust's statics, which Blood has no storage for. */\n#include <stdatomic.h>\n#include <stdint.h>\n$out"
+}
+
+priv fn definitions(id: str, n: Native, ops: Vec<(str, Vec<str>, str)>) -> str {
+    let t = c_type(n.elem)
+    let held = if n.elem == "bool" { "uint8_t" } else { t.clone() }
+    let values: Vec<str> = []
+    let zero = true
+    for v in n.init {
+        values.push(c_literal(v, n.elem))
+        if v != 0 { zero = false }
+    }
+    let init = if zero && n.count > 0 { "{0}" } else if n.count > 0 { "{${std.text.join(values, ", ")}}" } else { values[0].clone() }
+    let storage = "${if n.thread { "_Thread_local " } else { "" }}${if n.atomic { "_Atomic " } else { "" }}$held"
+    let extent = if n.count > 0 { "[${n.count}]" } else { "" }
+    let out = "\nstatic $storage $id$extent = $init;\n"
+    // A spawned thread starts from this again.
+    if n.thread { out.push("__attribute__((unused)) static const $held ${id}_start$extent = $init;\n") }
+    for (op, params, result) in ops {
+        let typed: Vec<str> = []
+        let place = "$id"
+        let check = ""
+        if n.count > 0 && op != "address" {
+            typed.push("uint64_t i")
+            place = "$id[i]"
+            check = "if (i >= ${n.count}) __builtin_trap(); "
+        }
+        for p in params { typed.push("$t $p") }
+        let list = if typed.len() == 0 { "void" } else { std.text.join(typed, ", ") }
+        let body = match op {
+            "address" => if n.count > 0 { "return (uint64_t)(uintptr_t)$id;" } else { "return (uint64_t)(uintptr_t)&$id;" },
+            "get" | "get_at" => "return $place;",
+            "set" | "set_at" => "$place = v;",
+            "load" => "return atomic_load(&$place);",
+            "store" => "atomic_store(&$place, v);",
+            "swap" => if n.atomic { "return atomic_exchange(&$place, v);" } else { "$held old = $place; $place = v; return old;" },
+            "compare_exchange" => "$held seen = expected; atomic_compare_exchange_strong(&$place, &seen, v); return seen;",
+            _ => "return atomic_$op(&$place, v);",
+        }
+        out.push("${if op == "address" { "uint64_t" } else if result.len() > 0 { t.clone() } else { "void" }} ${id}_$op($list) { $check$body }\n")
+    }
+    out
+}
+
+/// The thread-local held as memory that `e`, the parameter of its `with`, names.
+pub fn World.memory_static(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> Option<str> {
+    let at = place_of(b, e)
+    if at >= b.exprs.len() { return .None }
+    let .Var { id } = b.exprs[at].kind else { return .None }
+    let path = c.statics.lookup(id) ?? return .None
+    let native = w.natives.lookup(path) ?? return .None
+    if native.memory { .Some(path) } else { .None }
+}
+
+// Statics that C reads by address, such as a protocol's descriptions: integers, pointers, arrays
+// and `repr(C)` structs, pointing at each other. They are C data in `statics.c`, and Rust code
+// gets no more from them than their address.
+
+pub struct Table {
+    /// Its place in `krate.consts`, which names it in C.
+    pub at: u64
+    pub ctype: str
+    pub init: str
+    /// The tables it points at.
+    pub uses: Vec<str>
+    /// C declarations of what it points at in C libraries.
+    pub outside: Vec<str>
+    /// The functions of the program whose addresses it holds.
+    pub fns: Vec<u64>
+}
+
+/// What an initialiser points at.
+struct Reached {
+    uses: Vec<str>
+    outside: Vec<str>
+    /// The functions of the program it holds the addresses of.
+    fns: Vec<u64>
+}
+
+/// Makes a table of each static of the open crate that could not be a `const` and is one.
+pub fn Program.find_tables(mut p: Program, o: Open, here: Set<str>) {
+    let added: Vec<str> = []
+    for i in 0..p.krate.consts.len() {
+        let k: view bloodclaat.krate.ConstDef = p.krate.consts[i]
+        if !k.is_static || !here.contains(k.module) { continue }
+        let w = p.world(o)
+        let path = w.native_path(i)
+        if w.natives.contains(path) { continue }
+        let changing = k.mutable || w.changes(k.ty, 0)
+        let body = w.body(path)
+        if body.exprs.len() == 0 { continue }
+        let e = body.exprs.len() - 1
+        let .Some(ctype) = w.table_type(body.exprs[e].ty, 0) else { continue }
+        if !ctype.contains("void *") { continue }
+        let reached = Reached { uses: [], outside: [], fns: [] }
+        let .Some(init) = w.table_value(body, e, mut reached, 0) else { continue }
+        // A raw pointer to a function is no Blood constant: such a static is C data too.
+        if !changing && reached.fns.len() == 0 { continue }
+        p.tables.insert(path.clone(), Table { at: i, ctype, init, uses: reached.uses.clone(), outside: reached.outside.clone(), fns: reached.fns.clone() })
+        added.push(path)
+    }
+    // One that points at something that is no table is none either.
+    loop {
+        let dropped = false
+        for path in added {
+            let lost = if p.tables.lookup(path) is .Some(t) { p.lacks(t.uses) } else { false }
+            if lost {
+                let _ = p.tables.remove(path)
+                dropped = true
+            }
+        }
+        if !dropped { break }
+    }
+}
+
+priv fn Program.lacks(p: Program, uses: Vec<str>) -> bool {
+    for u in uses { if !p.tables.contains(u) { return true } }
+    false
+}
+
+/// The C type laid out as Rust lays out `t`, if C has one.
+priv fn World.table_type(w: World, t: bloodclaat.thir.Ty, depth: u64) -> Option<str> {
+    if depth > 8 { return .None }
+    if t.kind == .Ptr && t.args.len() == 1 && !(t.args[0].kind is .Slice | .Str | .Dyn) { return .Some("const void *") }
+    if t.kind == .FnPtr && t.name.len() > 0 { return .Some("const void *") }
+    if t.kind == .Prim { return if t.is_int() && t.bits() <= 64 || t.is_prim("bool") { if crossing(t) is .Some(x) { .Some(x.c.clone()) } else { .None } } else { .None } }
+    if t.kind == .Array && t.args.len() == 1 {
+        let n = (try std.num.parse_u64(t.name)).ok() ?? return .None
+        let of = w.table_type(t.args[0], depth + 1) ?? return .None
+        return .Some("struct { __typeof__($of) a[$n]; }")
+    }
+    if t.kind != .Adt { return .None }
+    if t.is_std("Option") && t.args.len() == 1 && t.args[0].kind == .FnPtr { return w.table_type(t.args[0], depth + 1) }
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE { return .None }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || d.variants.len() != 1 { return .None }
+    if d.variants[0].fields.len() == 0 { return .Some("char") }
+    // A struct of one field is laid out as the field.
+    if d.variants[0].fields.len() == 1 {
+        if d.generics.len() == 0 { return w.table_type(d.variants[0].fields[0].ty, depth + 1) }
+        // An array as long as a const argument says.
+        let only: view bloodclaat.thir.Ty = d.variants[0].fields[0].ty
+        if d.generics.len() == 1 && only.kind == .Array && only.args.len() == 1 && only.name == d.generics[0].name {
+            // The type of one copy is named for its value.
+            let mark = t.name.find("#") ?? return .None
+            let n = (try std.num.parse_u64(t.name[mark + 1..])).ok() ?? return .None
+            let of = w.table_type(only.args[0], depth + 1) ?? return .None
+            return .Some("struct { __typeof__($of) a[$n]; }")
+        }
+        if d.generics.len() == 1 && t.args.len() == 1 && d.variants[0].fields[0].ty.kind == .Param { return w.table_type(t.args[0], depth + 1) }
+        return .None
+    }
+    if d.generics.len() > 0 || d.repr.kind != "c" || d.repr.packed > 0 || d.repr.align > 0 { return .None }
+    let fields = ""
+    for n in 0..d.variants[0].fields.len() {
+        let of = w.table_type(d.variants[0].fields[n].ty, depth + 1) ?? return .None
+        fields.push("__typeof__($of) f$n; ")
+    }
+    .Some("struct { $fields}")
+}
+
+priv fn World.one_field(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && w.krate.types[i].variants.len() == 1 && w.krate.types[i].variants[0].fields.len() == 1
+}
+
+/// The C initialiser of the value `e`, or nothing where C cannot say the same.
+priv fn World.table_value(w: World, b: bloodclaat.thir.Body, e: u64, mut reached: Reached, depth: u64) -> Option<str> {
+    if e >= b.exprs.len() || depth > 40 { return .None }
+    let x = b.exprs[e].clone()
+    if x.ty.is_int() || x.ty.is_prim("bool") {
+        let bits: Vec<u64> = []
+        return if w.evaluate(b, e, mut bits, 0) && bits.len() == 1 { .Some("${bits[0]}ULL") } else { .None }
+    }
+    match x.kind {
+        .Wrap { of } | .Coerce { of, .. } => w.table_value(b, of, mut reached, depth + 1),
+        .Cast { of } => {
+            if w.table_function(b, of, mut reached) is .Some(label) { return .Some(label) }
+            let v = w.table_value(b, of, mut reached, depth + 1) ?? return .None
+            .Some(if b.exprs[of].ty.is_int() { "(const void *)$v" } else { v })
+        }
+        .Borrow { of, .. } | .RawBorrow { of } => w.table_place(b, of, mut reached, depth + 1),
+        .Static { path } => {
+            if path.contains("::{extern#") {
+                let name = last_name(path)
+                let label = w.shim_name("outside_$name")
+                reached.outside.push("extern char $label[] __asm__(\"$name\");\n")
+                return .Some("(const void *)$label")
+            }
+            let i = w.const_at.lookup(path) ?? return .None
+            reached.uses.push(w.native_path(i))
+            .Some("(const void *)&${w.table_symbol(i)}")
+        }
+        .Block { id } => if b.blocks[id].stmts.len() == 0 { w.table_value(b, b.blocks[id].tail, mut reached, depth + 1) } else { .None },
+        .Const { path, .. } => {
+            let body = w.body(path)
+            if body.stmts.len() > 0 || body.exprs.len() == 0 { return .None }
+            w.table_value(body, body.exprs.len() - 1, mut reached, depth + 1)
+        }
+        .Bytes { bytes } => {
+            let out = "(const void *)\""
+            for byte in bytes { out.push("\\${byte / 64}${byte / 8 % 8}${byte % 8}") }
+            out.push("\"")
+            .Some(out)
+        }
+        .Call { path, args, .. } => {
+            let name = last_name(path)
+            if args.len() == 0 && name is "null" | "null_mut" { return .Some("0") }
+            if args.len() == 1 && name is "as_ptr" | "as_mut_ptr" { return w.table_value(b, args[0], mut reached, depth + 1) }
+            .None
+        }
+        .Adt { fields, base, .. } => {
+            if base != bloodclaat.thir.NONE { return .None }
+            if x.ty.is_std("Option") { return if fields.len() == 0 { .Some("0") } else { w.table_value(b, fields[0].value, mut reached, depth + 1) } }
+            if fields.len() == 0 { return .Some("0") }
+            if fields.len() == 1 && w.one_field(x.ty) { return w.table_value(b, fields[0].value, mut reached, depth + 1) }
+            let parts: Vec<str> = []
+            for _ in 0..fields.len() { parts.push("") }
+            for f in fields {
+                if f.field >= parts.len() { return .None }
+                parts[f.field] = w.table_value(b, f.value, mut reached, depth + 1) ?? return .None
+            }
+            .Some("{${std.text.join(parts, ", ")}}")
+        }
+        .Array { items } => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(w.table_value(b, item, mut reached, depth + 1) ?? return .None) }
+            .Some("{{${std.text.join(parts, ", ")}}}")
+        }
+        .Repeat { value, count } => {
+            let n = (try std.num.parse_u64(count)).ok() ?? return .None
+            if n > 4096 { return .None }
+            let one = w.table_value(b, value, mut reached, depth + 1) ?? return .None
+            let parts: Vec<str> = []
+            for _ in 0..n { parts.push(one.clone()) }
+            .Some("{{${std.text.join(parts, ", ")}}}")
+        }
+        _ => .None,
+    }
+}
+
+/// The C address of the place `e`.
+priv fn World.table_place(w: World, b: bloodclaat.thir.Body, e: u64, mut reached: Reached, depth: u64) -> Option<str> {
+    if depth > 40 { return .None }
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } => w.table_place(b, of, mut reached, depth + 1),
+        .Deref { of } => w.table_value(b, of, mut reached, depth + 1),
+        .Field { of, .. } => if w.one_field(b.exprs[of].ty.peel()) { w.table_place(b, of, mut reached, depth + 1) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn World.table_symbol(w: World, i: u64) -> str { w.shim_name("table_$i") }
+
+/// The address of an immutable static that nothing can change, such as one that only serves to
+/// tell things apart: C holds a second copy of its value, and the address is that copy's. Every
+/// address of the static is the same one, and a read of the static is the `const`, which the
+/// copy equals.
+pub fn World.data_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Option<Out> {
+    let path = static_at(b, of) ?? return .None
+    let i = w.const_at.lookup(path) ?? return .None
+    let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+    if !k.is_static || k.mutable || k.ty.is_std("LocalKey") || w.natives.contains(path) || w.changes(k.ty, 0) || !w.dump.has(path) { return .None }
+    let body = w.body(path)
+    if body.exprs.len() == 0 { return .None }
+    let e = body.exprs.len() - 1
+    let ctype = w.table_type(body.exprs[e].ty, 0) ?? return .None
+    let reached = Reached { uses: [], outside: [], fns: [] }
+    let init = w.table_value(body, e, mut reached, 0) ?? return .None
+    if reached.uses.len() > 0 || reached.outside.len() > 0 { return .None }
+    let shim = w.shim_name("addr_data_$i")
+    let code = "uint64_t $shim(void) { static const __typeof__($ctype) it = $init; return (uint64_t)&it; }\n"
+    let call = w.shim(mut c, shim, [], "u64", code)
+    .Some(atom("${c.rt(w, "Ptr")} { addr: $call() }"))
+}
+
+/// The static that the place `e` is all of, seen through references to it.
+priv fn static_at(b: bloodclaat.thir.Body, e: u64) -> Option<str> {
+    let .Deref { of } = b.exprs[strip(b, e)].kind else { return .None }
+    match b.exprs[strip(b, of)].kind {
+        .Static { path } => .Some(path.clone()),
+        .Borrow { of: again, .. } => static_at(b, again),
+        _ => .None,
+    }
+}
+
+/// The table the place `e` is all of.
+pub fn World.placed_table(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<str> {
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } => w.placed_table(b, of),
+        .Deref { of } => w.pointed_table(b, of),
+        .Field { of, .. } => if w.one_field(b.exprs[of].ty.peel()) { w.placed_table(b, of) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The table the reference or pointer `e` points at.
+pub fn World.pointed_table(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<str> {
+    match b.exprs[e].kind.clone() {
+        // `unsafe { &TABLE }`.
+        .Block { id } => if b.blocks[id].stmts.len() == 0 { w.pointed_table(b, b.blocks[id].tail) } else { .None },
+        .Static { path } => if w.tables.contains(path) { .Some(path.clone()) } else { .None },
+        .Borrow { of, .. } | .RawBorrow { of } => w.placed_table(b, of),
+        .Wrap { of } | .Coerce { of, .. } | .Cast { of } => if b.exprs[of].ty.kind is .Ref | .RefMut | .Ptr { w.pointed_table(b, of) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn World.table_address(w: World, mut c: Cx, path: str) -> Out {
+    let .Some(t) = w.tables.lookup(path) else { return c.problem("static $path") }
+    let symbol = w.table_symbol(t.at)
+    let shim = w.shim_name("addr_table_${t.at}")
+    // The functions it and the tables it points at hold are exported, and kept by being named.
+    let held: Vec<u64> = []
+    let seen: Vec<str> = [path.clone()]
+    let n = 0
+    while n < seen.len() {
+        if w.tables.lookup(seen[n]) is .Some(one) {
+            for f in one.fns { if !held.contains(f) { held.push(f) } }
+            for u in one.uses { if !seen.contains(u) { seen.push(u.clone()) } }
+        }
+        n += 1
+    }
+    let params: Vec<str> = []
+    let taken: Vec<str> = []
+    let roots: Vec<str> = []
+    for n in 0..held.len() {
+        let f = held[n]
+        c.machine.exports.push(f)
+        params.push("keep$n: ${w.callback_type(f)}")
+        taken.push("void *keep$n")
+        roots.push(w.callback(mut c, f))
+    }
+    let taken = if taken.len() == 0 { "void" } else { std.text.join(taken, ", ") }
+    let code = "extern char ${shim}_to[] __asm__(\"$symbol\");\nuint64_t $shim($taken) { return (uint64_t)${shim}_to; }\n"
+    let call = w.shim(mut c, shim, params, "u64", code)
+    atom("${c.rt(w, "Ptr")} { addr: $call(${std.text.join(roots, ", ")}) }")
+}
+
+/// The C definitions of every table, declared first since they point both ways.
+pub fn World.table_c(w: World) -> str {
+    let paths: Vec<str> = []
+    w.tables.for_each { path, _ => paths.push(path.clone()) }
+    paths.sort()
+    let declared = ""
+    let defined = ""
+    let seen: Set<str> = Set.new()
+    for path in paths {
+        let .Some(t) = w.tables.lookup(path) else { continue }
+        for d in t.outside { if seen.insert(d.clone()) { declared.push(d) } }
+        let symbol = w.table_symbol(t.at)
+        declared.push("typedef __typeof__(${t.ctype}) ${symbol}_t;\nextern ${symbol}_t $symbol;\n")
+        defined.push("${symbol}_t $symbol = ${t.init};\n")
+    }
+    // What a number kept in a Rust value stands for.
+    let cases = ""
+    for path in paths {
+        let .Some(t) = w.tables.lookup(path) else { continue }
+        cases.push("case ${t.at}: return (uint64_t)&${w.table_symbol(t.at)};\n")
+    }
+    let numbered = if w.c_read.len() == 0 || cases.len() == 0 { "" } else { "uint64_t ${w.shim_name("table_numbered")}_in(uint64_t n) {\nswitch (n) {\n${cases}default: __builtin_trap();\n}\n}\n" }
+    "$declared$defined$numbered"
+}
+
+/// The C address of a function of the program that C can call, as a table of methods holds it.
+priv fn World.table_function(w: World, b: bloodclaat.thir.Body, e: u64, mut reached: Reached) -> Option<str> {
+    // `f as *const ()` makes a function pointer of the item on the way.
+    let at = strip(b, e)
+    while b.exprs[at].kind is .Coerce { of, .. } { at = strip(b, of) }
+    let .Zst { path, targs } = b.exprs[at].kind else { return .None }
+    let i = w.fn_at.lookup(path) ?? return .None
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if f.foreign || f.abi.len() == 0 || targs.len() > 0 { return .None }
+    let symbol = w.export_of(i)
+    if symbol.len() == 0 { return .None }
+    let label = w.shim_name("method_${reached.fns.len()}_$i")
+    reached.fns.push(i)
+    reached.outside.push("extern void $label(void) __asm__(\"$symbol\");\n")
+    .Some("(const void *)&$label")
+}

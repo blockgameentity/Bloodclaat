@@ -77,7 +77,7 @@ translator: `blood build -o bloodclaat`.
 
 - `thir/`: reads rustc's typed, macro-expanded function bodies
 - `krate.blood`: reads rustdoc JSON (items, docs, visibility)
-- `crates.blood`, `names.blood`: several crates into one package, and which item a path names
+- `crates.blood`, `crates.blood`: several crates into one package, and which item a path names
 - `emit/`: writes Blood
 - `runtime/`: helpers joined into the `rt` namespace of every translated package
 - `migrate/`: the manifest, writing over an earlier translation, and `bloodclaat migrate`

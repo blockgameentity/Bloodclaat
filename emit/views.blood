@@ -1,0 +1,440 @@
+namespace bloodclaat.emit
+
+/// A named constant.
+pub fn World.named(w: World, mut c: Cx, path: str, ty: bloodclaat.thir.Ty, targs: Vec<bloodclaat.thir.Ty>) -> Out {
+    // `const SIZE: usize = SIZE` in a const generic `impl` is the argument it is read with.
+    if w.param_consts.lookup(path) is .Some(n) && n < targs.len() && ty.is_int() && (try std.num.parse_u64(targs[n].name)).ok().is_some() { return atom("${targs[n].name}${w.ty(mut c, ty)}") }
+    if w.const_at.lookup(path) is .Some(i) {
+        let d: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+        c.called(d.module, w.const_name(d))
+        let spelled = w.spell(mut c, d.module, w.const_name(d))
+        return atom(if w.run_consts.contains(i) { "$spelled()" } else { spelled })
+    }
+    let name = last_name(path)
+    if name == "UNIX_EPOCH" && ty.is_std("SystemTime") { return atom("${c.rt(w, "systemtime_unix_epoch")}()") }
+    if name == "ZERO" && ty.is_std("Duration") { return atom("${c.rt(w, "duration_zero")}()") }
+    if name is "SUCCESS" | "FAILURE" && ty.is_prim("u8") { return atom(if name == "SUCCESS" { "0" } else { "1" }) }
+    // The least unsigned `NonZero` is one.
+    if name == "MIN" && ty.is_nonzero() && !ty.is_signed() { return atom("1${w.ty(mut c, ty)}") }
+    if path.starts_with("core::") || path.starts_with("std::") {
+        if name is "MAX" | "MIN" && ty.is_int() || ty.is_float() && name is "MAX" | "MIN" | "MIN_POSITIVE" | "EPSILON" | "INFINITY" | "NEG_INFINITY" | "NAN" | "PI" | "TAU" | "E" {
+            return atom(if is_wide(ty) { "${w.wide_type(mut c, ty)}.$name" } else { "std.${w.ty(mut c, ty)}.$name" })
+        }
+    }
+    // The translation runs on Linux on x86-64, as the runtime does.
+    if path == "std::env::consts::ARCH" { return atom("\"x86_64\"") }
+    if path == "std::env::consts::OS" { return atom("\"linux\"") }
+    if path.starts_with("core::") || path.starts_with("std::") { return w.num_const(mut c, path, ty) }
+    if ty.is_prim("bool") && w.asserted(path) { return atom("true") }
+    if w.declared_number(mut c, path, ty) is .Some(o) { return o }
+    // A constant declared inside a body is in no list of items, but its own body is in the dump.
+    if w.declared_in_body(path) { return w.anonymous(mut c, path, true) }
+    c.problem("constant $path")
+}
+
+/// Whether the item at `path` is declared inside another item's body.
+priv fn World.declared_in_body(w: World, path: str) -> bool {
+    let end = path.len() - last_name(path).len()
+    while end > 2 {
+        end -= 1
+        if path.byte(end) == ':' && path.byte(end - 1) == ':' && w.dump.has(path[..end - 1].clone()) { return w.dump.has(path) }
+    }
+    false
+}
+
+pub fn World.const_name(w: World, d: bloodclaat.krate.ConstDef) -> str {
+    let name = if d.owner.len() == 0 { ident(d.name) } else { "${last_name(d.owner)}.${d.name}" }
+    w.renamed.lookup("${d.at.id} ${d.module} $name") ?? name
+}
+
+/// One side of `&&` or `||`. The value a `let` tests may take statements of its own: they are
+/// written as a block where the value stands, so that the test, and what it binds, stay in the
+/// condition.
+pub fn World.side(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Out {
+    let at = strip(b, e)
+    let .Is { value, pat } = b.exprs[at].kind.clone() else { return w.expr(b, mut c, e, false) }
+    // One on a tuple written here is matched element by element, by the test itself.
+    if !binds_names(pat) || b.exprs[strip(b, value)].kind is .Tuple { .. } { return w.expr(b, mut c, e, false) }
+    let v = w.expr(b, mut c, value, false)
+    let held = if v.pre.len() > 0 || v.s.starts_with("{") { bind("({\n${v.pre}${v.s}\n})", 20) } else { v }
+    // `is` takes no bare name, so one in a chain is bound out of an `Option`: that is where it stands
+    // in the chain, after what guards the value.
+    if pat.kind is .Bind { .. } && takes_all(pat) && b.exprs[value].ty.kind != .RefMut { return Out { pre: "", s: "Option.Some(${held.flat()}) is .Some(${w.pat(mut c, pat)})", p: 9 } }
+    w.test(mut c, held, pat)
+}
+
+/// Whether `e` is a condition that binds a name, at its end if it is a block.
+pub fn binds_within(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[strip(b, e)].kind.clone() {
+        .Is { pat, .. } => binds_names(pat),
+        .Logic { lhs, rhs, .. } => binds_within(b, lhs) || binds_within(b, rhs),
+        // A condition that drops what it made holds its answer in a local, whose initialiser binds.
+        .Block { id } => b.blocks[id].tail != bloodclaat.thir.NONE && (binds_within(b, b.blocks[id].tail) || (b.blocks[id].stmts.any { s => b.stmts[s].kind is .Let { init, .. } && init != bloodclaat.thir.NONE && binds_within(b, init) })),
+        _ => false,
+    }
+}
+
+/// A `&mut [T]` is Blood's `[T]`, a view that writes reach the owner through, wherever it is kept.
+pub fn is_slice_mut(t: bloodclaat.thir.Ty) -> bool { t.kind == .RefMut && t.args.len() == 1 && t.args[0].kind == .Slice }
+
+/// Whether `path` names a function of the program, not of the standard library or the runtime.
+pub fn is_own(path: str) -> bool {
+    !(path.starts_with("std::") || path.starts_with("core::") || path.starts_with("alloc::") || path.starts_with("bc::"))
+}
+
+/// Blood writes through a returned view only once it has a name: the line that gives one to the
+/// call that the place `e` is reached through, if it is reached through one. The call is then that
+/// name, at `c.saved`, until the statement is written.
+pub fn World.name_view(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> str {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Field { of, .. } | .Index { of, .. } | .Borrow { of, .. } | .Deref { of } => w.name_view(b, mut c, of),
+        .Call { path, targs, fun, args } => {
+            if !is_slice_mut(b.exprs[at].ty) || !is_own(path) || c.saved.contains(at) { return "" }
+            let made = w.call(b, mut c, at, path, targs, fun, args, true)
+            let name = c.fresh("part")
+            let line = "${made.pre}let $name = ${made.s}\n"
+            c.saved.insert(at, name)
+            line
+        }
+        _ => "",
+    }
+}
+
+/// Names the call a part is answered out of, as `&self.bucket().key`: Blood lets a view of it
+/// leave the function only from a place that has a name.
+pub fn World.name_answered(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> str {
+    if !c.answer.contains("view ") { return "" }
+    let at = strip(b, e)
+    let part = b.exprs[at].kind is .Field { .. }
+    let under = at
+    loop {
+        match b.exprs[under].kind {
+            .Field { of, .. } | .Deref { of } | .Borrow { of, .. } => { under = strip(b, of) }
+            _ => break,
+        }
+    }
+    let .Call { path, targs, fun, args } = b.exprs[under].kind else { return "" }
+    if !part || b.exprs[under].ty.kind != .Ref || !is_own(path) || c.saved.contains(under) { return "" }
+    let made = w.call(b, mut c, under, path, targs, fun, args, true)
+    let name = c.fresh("whole")
+    let line = "${made.pre}let $name = ${made.s}\n"
+    c.saved.insert(under, name)
+    line
+}
+
+/// Whether the function `path` answers a view that writes reach an argument through: a part of
+/// what one of its `&mut` parameters leads to. Any other answer may be a view Blood only reads.
+pub fn World.lends_view(w: World, path: str, depth: u64) -> bool {
+    if depth > 4 || !w.has_body(path) { return false }
+    let b = w.body(path)
+    if b.exprs.len() == 0 || !w.lent_from(b, b.exprs.len() - 1, depth) { return false }
+    for i in 0..b.exprs.len() {
+        if b.exprs[i].kind is .Return { value } && value != bloodclaat.thir.NONE && !w.lent_from(b, value, depth) { return false }
+    }
+    true
+}
+
+priv fn World.lent_from(w: World, b: bloodclaat.thir.Body, e: u64, depth: u64) -> bool {
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } | .Field { of, .. } | .Index { of, .. } => w.lent_from(b, of, depth),
+        .Block { id } => b.blocks[id].tail != bloodclaat.thir.NONE && w.lent_from(b, b.blocks[id].tail, depth),
+        .Return { value } => value != bloodclaat.thir.NONE && w.lent_from(b, value, depth),
+        .Call { path, args, .. } => {
+            let parted = is_deref(short(path)) || short(path) == "core::ops::index::IndexMut::index_mut" || !is_own(path) && path.ends_with("::as_mut_slice")
+            args.len() > 0 && (parted || is_own(path) && w.lends_view(path, depth + 1)) && w.lent_from(b, args[0], depth)
+        }
+        .Var { id } => {
+            for p in b.params { if p.pat.kind is .Bind { id: bound, .. } && bound == id { return p.ty.kind == .RefMut } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Whether `e` is a slice of what a function of the program answers with. Blood lends no slice of a
+/// view that has no name, and the name cannot be given inside the expression that slices it.
+pub fn slices_answer(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => slices_answer(b, of),
+        .Call { path, args, .. } => short(path) == "core::ops::index::IndexMut::index_mut" && args.len() == 2 && called_view(b, args[0]),
+        .Index { of, .. } => b.exprs[e].ty.kind == .Slice && called_view(b, of),
+        _ => false,
+    }
+}
+
+priv fn called_view(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => called_view(b, of),
+        .Call { path, .. } => is_slice_mut(b.exprs[e].ty) && is_own(path) || slices_answer(b, e),
+        _ => slices_answer(b, e),
+    }
+}
+
+/// Whether `lhs = rhs` points a `&mut` local at the place it already names, which changes nothing.
+pub fn World.borrows_again(w: World, b: bloodclaat.thir.Body, mut c: Cx, lhs: u64, rhs: u64) -> bool {
+    let .Var { id } = b.exprs[strip(b, lhs)].kind else { return false }
+    if b.exprs[lhs].ty.kind != .RefMut || !is_place(b, place_of(b, rhs)) || w.changing_place(b, rhs) { return false }
+    let .Some(named) = c.names.lookup(id) else { return false }
+    let place = w.expr(b, mut c, place_of(b, rhs), true)
+    place.pre.len() == 0 && place.s == named
+}
+
+/// What the borrows around `e` are of: a literal is reborrowed on the way, or promoted and then borrowed.
+priv fn written_out(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let inside = under(b, e)
+    while true {
+        match b.exprs[inside].kind {
+            .Borrow { of: next, .. } => inside = under(b, next),
+            .Deref { of: next } => inside = under(b, next),
+            _ => break,
+        }
+    }
+    inside
+}
+
+/// An array borrowed as a slice in a branch of an `if` or `match` keeps its length in the type unless
+/// the slice is written, and the branches then differ: each such branch is marked. Where every one
+/// is an array written out, it is a list as it stands.
+pub fn slice_branches(mut b: bloodclaat.thir.Body) {
+    let groups: Vec<Vec<u64>> = []
+    for x in b.exprs {
+        if !(x.ty.kind == .Ref && x.ty.args.len() == 1 && x.ty.args[0].kind == .Slice) { continue }
+        match x.kind {
+            .If { yes, no, .. } => {
+                let ends: Vec<u64> = [yes]
+                if no != bloodclaat.thir.NONE { ends.push(no) }
+                groups.push(ends)
+            }
+            .Match { arms, .. } => {
+                let ends: Vec<u64> = []
+                for a in arms { ends.push(b.arms[a].body) }
+                groups.push(ends)
+            }
+            _ => {}
+        }
+    }
+    for ends in groups {
+        let marked: Vec<u64> = []
+        let stored = false
+        for e in ends {
+            let at = strip(b, e)
+            while b.exprs[at].kind is .Block { id } && b.blocks[id].tail != bloodclaat.thir.NONE { at = strip(b, b.blocks[id].tail) }
+            if b.exprs[at].kind is .Coerce { of, how } && how == "Unsize" && b.exprs[of].ty.kind == .Ref && b.exprs[of].ty.args[0].kind == .Array && b.exprs[of].ty.args[0].name != "0" {
+                marked.push(at)
+                if !(b.exprs[written_out(b, of)].kind is .Array { .. }) { stored = true }
+            }
+        }
+        if !stored { continue }
+        for at in marked {
+            if b.exprs[at].kind is .Coerce { of, .. } {
+                let of = of
+                b.exprs[at].kind = .Coerce { of, how: "UnsizeBranch" }
+            }
+        }
+    }
+}
+
+/// `xs.as_chunks::<N>().0`: the arrays of `N` the slice holds, and `.1` what is left over. Both only
+/// read `xs`, which nothing writes while they are held, so a copy of the elements stands for them.
+pub fn World.chunked(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Option<Out> {
+    let at = under(b, e)
+    while true {
+        match b.exprs[at].kind {
+            .Borrow { of: next, .. } => at = under(b, next),
+            .Deref { of: next } => at = under(b, next),
+            _ => break,
+        }
+    }
+    let .Field { of, index, .. } = b.exprs[at].kind else { return .None }
+    let .Call { path, args, .. } = b.exprs[under(b, of)].kind else { return .None }
+    if short(path) != "core::slice::as_chunks" || args.len() != 1 || index != 0 { return .None }
+    let ty: view bloodclaat.thir.Ty = b.exprs[at].ty
+    if !(ty.kind == .Ref && ty.args.len() == 1 && ty.args[0].kind == .Slice && ty.args[0].args.len() == 1) { return .None }
+    let chunk: view bloodclaat.thir.Ty = ty.args[0].args[0]
+    if !(chunk.kind == .Array && chunk.args.len() == 1 && w.rust_copy(chunk.args[0])) { return .None }
+    let n = std.text.parse_u64(chunk.name) ?? return .None
+    if n > 64 { return .None }
+    let xs = w.expr(b, mut c, args[0], false)
+    let from = c.fresh("whole")
+    let made = c.fresh("chunks")
+    let at = c.fresh("at")
+    let parts: Vec<str> = []
+    for i in 0..n { parts.push("$from[$at * $n + $i]") }
+    let spelled = w.ty(mut c, chunk)
+    let pre = "${xs.pre}let $from = ${xs.bare(ATOM)}\nlet $made: Vec<$spelled> = []\nfor $at in 0..$from.len() / ${w.piece_len(mut c, n)} {\n$made.push([${std.text.join(parts, ", ")}])\n}\n"
+    .Some(Out { pre, s: made, p: ATOM })
+}
+
+
+/// Whether `s` is a name, or a field reached from one, and nothing that makes a value.
+pub fn is_name(s: str) -> bool {
+    if s.len() == 0 || s.starts_with("\"") || s.byte(0) >= '0' && s.byte(0) <= '9' { return false }
+    for i in 0..s.len() {
+        let x = s.byte(i)
+        if !(x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' || x >= '0' && x <= '9' || x == '_' || x == '.' || x == '#') { return false }
+    }
+    true
+}
+
+// A `&mut [T]` parameter pointed further into itself. Blood cannot narrow a view and keep writing
+// through it, so the whole view stays, and where the part starts and ends is kept beside it.
+
+pub struct Cursor {
+    pub at: str
+    pub end: str
+}
+
+/// The local that `e` is, under the reborrows around it.
+priv fn local_of(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => local_of(b, of),
+        .Var { id } => .Some(id),
+        _ => .None,
+    }
+}
+
+/// The range, where `e` is that range of the slice local `id`.
+priv fn narrowing(b: bloodclaat.thir.Body, e: u64, id: u64) -> Option<u64> {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => narrowing(b, of, id),
+        .Index { of, at } => if b.exprs[e].ty.kind == .Slice && local_of(b, of) is .Some(of_id) && of_id == id { .Some(at) } else { .None },
+        .Call { path, args, .. } => {
+            if short(path) != "core::ops::index::IndexMut::index_mut" || args.len() != 2 { return .None }
+            if local_of(b, args[0]) is .Some(of_id) && of_id == id { .Some(args[1]) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// For a parameter that every assignment only narrows, the lines that start its two positions.
+pub fn World.cursor(w: World, b: bloodclaat.thir.Body, mut c: Cx, p: bloodclaat.thir.Param) -> str {
+    let .Bind { id, .. } = p.pat.kind else { return "" }
+    if !is_slice_mut(p.ty) { return "" }
+    let narrowed = false
+    for x in b.exprs {
+        match x.kind {
+            .Assign { lhs, rhs } => if local_of(b, lhs) is .Some(to) && to == id {
+                if narrowing(b, rhs, id) is .None { return "" }
+                narrowed = true
+            }
+            // A closure takes the view as it is when it is made.
+            .Closure { upvars, .. } => for u in upvars { if local_of(b, u) is .Some(of) && of == id { return "" } }
+            _ => {}
+        }
+    }
+    if !narrowed { return "" }
+    let .Some(name) = c.names.lookup(id) else { return "" }
+    let at = c.fresh("${name}_at")
+    let end = c.fresh("${name}_end")
+    c.names.insert(id, "$name[$at..$end]")
+    c.cursors.insert(id, Cursor { at: at.clone(), end: end.clone() })
+    "let $at: u64 = 0\nlet $end: u64 = $name.len()\n"
+}
+
+/// `x = &mut x[range]` for such a parameter: its positions move, after Rust's check.
+pub fn World.advance(w: World, b: bloodclaat.thir.Body, mut c: Cx, lhs: u64, rhs: u64) -> Option<Out> {
+    let id = local_of(b, lhs) ?? return .None
+    let cursor = c.cursors.lookup(id) ?? return .None
+    let at = cursor.at.clone()
+    let end = cursor.end.clone()
+    let range = narrowing(b, rhs, id) ?? return .None
+    let (lo, hi) = w.bounds(b, mut c, range, "$end - $at") ?? return .None
+    let from = c.fresh("from")
+    let to = c.fresh("to")
+    let panic = c.rt(w, "panic")
+    .Some(Out { pre: "let $from: u64 = $lo\nlet $to: u64 = $hi\nif $from > $to || $to > $end - $at { $panic<()>(\"slice index out of range\") }\n$end = $at + $to\n$at += $from\n", s: "()", p: ATOM })
+}
+
+// Mutable parts of lists. Blood lends one to a call and keeps none, so a part a local holds is its
+// range in the list it was taken from, written out at every use.
+
+/// The positions `lo..hi` of `place`, in the list itself where `place` is already a part of one.
+priv fn part_of(place: str, lo: str, hi: str) -> str {
+    if place.ends_with("]") {
+        let depth = 0u64
+        let at = place.len()
+        while at > 0 {
+            at -= 1
+            if place.byte(at) == ']' { depth += 1 }
+            if place.byte(at) == '[' {
+                depth -= 1
+                if depth == 0 { break }
+            }
+        }
+        let inside = place[at + 1..place.len() - 1].clone()
+        if (try inside.find("..")).ok() is .Some(dots) && dots > 0 {
+            let from = inside[..dots].clone()
+            return "${place[..at]}[$from + $lo..$from + $hi]"
+        }
+    }
+    "$place[$lo..$hi]"
+}
+
+/// `let (a, b) = list.split_at_mut(mid)`: the two names are the two ranges.
+pub fn World.split_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, subs: Vec<bloodclaat.thir.Pat>, init: u64) -> Option<str> {
+    let .Call { path, args, .. } = b.exprs[strip(b, init)].kind else { return .None }
+    if last_name(short(path)) != "split_at_mut" || !short(path).starts_with("core::slice::") || subs.len() != 2 || args.len() != 2 { return .None }
+    for s in subs { if !(s.kind is .Bind { .. } | .Wild) { return .None } }
+    for s in subs {
+        if s.kind is .Bind { id, .. } && !w.stays_put(b, id) { return .Some("${c.problem("a mutable part of a list that is kept").s}\n") }
+    }
+    let list = w.expr(b, mut c, args[0], false)
+    let r = list.bare(ATOM)
+    let mid = w.value(b, mut c, args[1], true)
+    let n = c.fresh("mid")
+    let pre = "${list.pre}${mid.pre}let $n: u64 = ${mid.s}\nif $n > $r.len() { ${c.rt(w, "panic")}<()>(\"mid > len\") }\n"
+    let parts: [str; 2] = [part_of(r, "0", n), part_of(r, n, "$r.len()")]
+    for i in 0..2 {
+        if subs[i].kind is .Bind { name, id, .. } { c.alias(id, name, parts[i], subs[i].ty) }
+    }
+    .Some(pre)
+}
+
+/// `list.get_mut(lo..hi)`, as a slot.
+pub fn World.part_slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, range: u64, r: str, move pre: str) -> Option<ElementSlot> {
+    let .Some((lo, hi)) = w.bounds(b, mut c, range, "$r.len()") else { return .None }
+    let from = c.fresh("from")
+    let to = c.fresh("to")
+    pre.push("let $from: u64 = $lo\nlet $to: u64 = $hi\n")
+    .Some(ElementSlot { pre, cond: "$from <= $to && $to <= $r.len()", inside: "", place: part_of(r, from, to) })
+}
+
+/// Whether `e` is local `id` itself, lent or not.
+priv fn names(b: bloodclaat.thir.Body, id: u64, e: u64) -> bool {
+    e != bloodclaat.thir.NONE && b.exprs[place_of(b, e)].kind is .Var { id: v } && v == id
+}
+
+/// Whether local `id`, a range of a list, is used only where the range can be written out. Kept
+/// anywhere else (a list, a field, another local, an answer) it would be a copy that loses writes.
+pub fn World.stays_put(w: World, b: bloodclaat.thir.Body, id: u64) -> bool {
+    for i in 0..b.exprs.len() {
+        match b.exprs[i].kind {
+            .Adt { fields, .. } => for f in fields { if names(b, id, f.value) { return false } },
+            .Tuple { items } => for x in items { if names(b, id, x) { return false } },
+            .Array { items } => for x in items { if names(b, id, x) { return false } },
+            .Assign { rhs, .. } => if names(b, id, rhs) { return false },
+            .Return { value } => if names(b, id, value) { return false },
+            .If { yes, no, .. } => if names(b, id, yes) || names(b, id, no) { return false },
+            .Call { path, args, .. } => for n in 0..args.len() { if names(b, id, args[n]) && !w.borrows_argument(path, n) { return false } },
+            _ => {}
+        }
+    }
+    for block in b.blocks { if names(b, id, block.tail) { return false } }
+    for arm in b.arms { if names(b, id, arm.body) { return false } }
+    for s in b.stmts { if s.kind is .Let { init, .. } && names(b, id, init) { return false } }
+    true
+}
+
+/// Whether argument `n` of a call of `path` is only lent for the call.
+priv fn World.borrows_argument(w: World, path: str, n: u64) -> bool {
+    if w.fn_at.lookup(path) is .Some(i) {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        return n < f.params.len() && f.params[n].kind is .Ref | .RefMut
+    }
+    let of: str = short(path)
+    for home in ["core::slice::", "core::ops::index::", "core::ops::deref::", "core::iter::", "core::cmp::", "core::fmt::", "core::array::", "alloc::slice::"] {
+        if of.starts_with(home) { return true }
+    }
+    false
+}

@@ -1,0 +1,407 @@
+namespace bloodclaat.emit
+
+pub fn World.empty(w: World, mut c: Cx, ty: bloodclaat.thir.Ty) -> str {
+    let t = ty.peel()
+    if t.is_std("String") { return "\"\"" }
+    if t.is_std("Vec") { return "[]" }
+    if t.args.len() > 0 {
+        let of = w.ty(mut c, t)
+        let head = of[..of.find("<") ?? of.len()].clone()
+        if shape(t).len() > 0 { return "$head.new${of[head.len()..]}()" }
+    }
+    c.problem("collect into ${t.name}").s
+}
+
+/// A chain consumed by `step`, as lines that leave the answer in a local.
+pub fn World.consume(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: str, args: Vec<u64>, ty: bloodclaat.thir.Ty) -> Out {
+    let from = if step is "rfind" | "rposition" | "rfold" | "next_back" { 1u64 } else { 0u64 }
+    if w.walk_adapter(b, mut c, step, args, ty) is .Some(o) { return o }
+    if step == "for_each" && own_items(b, args[0]) is .Some((of, numbered)) { return w.par_each_mut(b, mut c, of, numbered, args[1]) }
+    let listed: view bloodclaat.thir.Ty = ty.peel()
+    let lists = step == "collect" && listed.name.starts_with("std::") && listed.args.len() > 0 && b.exprs[strip(b, args[0])].kind is .Call { path: chained, .. } && chained == "core::iter::traits::iterator::Iterator::chain"
+    if lists { c.listing = .Some(listed.args[0].clone()) }
+    let p = w.pipe(b, mut c, args[0])
+    c.listing = .None
+    if p.parallel && !lends_items_mutably(b, args[0]) {
+        if step is "for_each" | "try_for_each" | "reduce" { return w.par_consume(b, mut c, step, args, ty, move p) }
+        p = w.gathered(b, mut c, move p)
+    } else if p.parallel && step is "reduce" {
+        return c.problem("rayon's reduce of items written through")
+    }
+    if from == 1 {
+        if p.len.len() == 0 || p.stages.len() > 0 { return c.problem("iterator method $step") }
+        p.len = hoist(mut c, mut p.pre, "count", "u64", p.len)
+        p.over = ""
+        p.at = moved_to(p.at, p.mark, "${p.len} - 1 - ${p.mark}")
+    }
+    // A search that answers a reference walks positions where it can: Blood lends an element of
+    // the list past the loop, and not the loop's own.
+    let inner = if ty.args.len() == 1 { ty.args[0].clone() } else { ty.clone() }
+    if step is "find" && inner.kind == .Ref && !w.copies(inner) && p.len.len() > 0 && p.stages.len() == 0 { p.over = "" }
+    let length = p.len.clone()
+    if step == "len" && p.stages.len() == 0 && p.len.len() > 0 { return Out { pre: p.pre.clone(), s: p.len.clone(), p: 16 } }
+    let m = p.mark.clone()
+    let (pre, l) = w.open_loop(b, mut c, move p)
+    let item = l.item.clone()
+    let spelled = w.ty(mut c, ty)
+    let stop = l.stop.clone()
+    let single = item.parts.len() == 0
+    match step {
+        "count" | "len" => {
+            let name = c.fresh("total")
+            answered(mut c, pre, l, m, name, spelled, "0", "$name += 1\n")
+        }
+        "sum" | "product" => {
+            if !ty.is_int() && !ty.is_float() { return c.problem("$step into ${ty.name}") }
+            if !single { return c.problem("$step of tuples") }
+            if ty.is_int() { c.wraps = true }
+            let name = c.fresh(if step == "sum" { "total" } else { "product" })
+            let first = if step == "sum" { if ty.is_float() { "-0.0" } else { "0" } } else if ty.is_float() { "1.0" } else { "1" }
+            answered(mut c, pre, l, m, name, spelled, first, "$name ${if step == "sum" { "+=" } else { "*=" }} ${item.s}\n")
+        }
+        "for_each" => {
+            let (text, o) = w.run_step(b, mut c, args[1], [item], false)
+            Out { pre: "$pre${close_pipe(mut c, l, "$text${o.s}\n", m)}", s: "()", p: ATOM }
+        }
+        "fold" | "rfold" => {
+            let init = w.value(b, mut c, args[1], true)
+            let path = closure_at(b, args[2])
+            if path.len() == 0 {
+                let acc = c.fresh("acc")
+                let call = w.fold_step(b, mut c, args[2], ty, acc, item.s)
+                return Out { pre: "$pre${init.pre}let $acc: $spelled = ${init.s}\n${close_pipe(mut c, l, "$acc = $call\n", m)}", s: acc, p: ATOM }
+            }
+            let body = w.body(path)
+            let params = closure_params(body)
+            if returns(body) {
+                let acc = c.fresh("acc")
+                let held = if w.copies(ty) { acc.clone() } else { "move $acc" }
+                let so_far = if w.rust_copy(params[0].ty) { acc.clone() } else { held }
+                let call = w.call_lifted(mut c, path, "$so_far, ${w.item_arg(params[1].ty, item)}")
+                return Out { pre: "$pre${init.pre}let $acc: $spelled = ${init.s}\n${close_pipe(mut c, l, "$acc = $call\n", m)}", s: acc, p: ATOM }
+            }
+            let acc: str = match params[0].pat.kind {
+                .Bind { name, id, .. } => c.declare(id, name, params[0].pat.ty),
+                _ => c.fresh("acc"),
+            }
+            let text = ""
+            if !(params[0].pat.kind is .Bind { .. } | .Wild) { text.push("let ${w.pat(mut c, params[0].pat)} = $acc\n") }
+            text.push(w.bind_item(mut c, params[1].pat, item))
+            let next = w.value(body, mut c, body.exprs.len() - 1, true)
+            text.push("${next.pre}$acc = ${next.s}\n")
+            c.keep(acc)
+            Out { pre: "$pre${init.pre}let $acc: $spelled = ${init.s}\n${close_pipe(mut c, l, text, m)}", s: acc, p: ATOM }
+        }
+        "unzip" => {
+            if ty.args.len() != 2 || ty.args[0].args.len() == 0 || ty.args[1].args.len() == 0 { return c.problem("unzip into ${ty.name}") }
+            let left = c.fresh("left")
+            let right = c.fresh("right")
+            let body = ""
+            let halves: Vec<Item> = []
+            for q in item.parts { halves.push(q.clone()) }
+            if halves.len() != 2 {
+                let pair = c.fresh("pair")
+                body.push("let $pair = ${item.s}\n")
+                halves = [Item { s: "$pair.0", owned: true }, Item { s: "$pair.1", owned: true }]
+            }
+            body.push(w.put(mut c, left, ty.args[0], halves[0].clone()))
+            body.push(w.put(mut c, right, ty.args[1], halves[1].clone()))
+            let first = "let $left: ${w.ty(mut c, ty.args[0])} = ${w.empty(mut c, ty.args[0])}\n"
+            let second = "let $right: ${w.ty(mut c, ty.args[1])} = ${w.empty(mut c, ty.args[1])}\n"
+            Out { pre: "$pre$first$second${close_pipe(mut c, l, body, m)}", s: "(move $left, move $right)", p: ATOM }
+        }
+        "partition" => {
+            if ty.args.len() != 2 { return c.problem("partition into ${ty.name}") }
+            let (text, o) = w.run_step(b, mut c, args[1], [item.clone()], false)
+            let chosen = c.fresh("chosen")
+            let rest = c.fresh("rest")
+            let first = "let $chosen: ${w.ty(mut c, ty.args[0])} = ${w.empty(mut c, ty.args[0])}\n"
+            let second = "let $rest: ${w.ty(mut c, ty.args[1])} = ${w.empty(mut c, ty.args[1])}\n"
+            let body = "${text}if ${head(o.flat())} {\n${w.put(mut c, chosen, ty.args[0], item.clone())}} else {\n${w.put(mut c, rest, ty.args[1], item)}}\n"
+            Out { pre: "$pre$first$second${close_pipe(mut c, l, body, m)}", s: "(move $chosen, move $rest)", p: ATOM }
+        }
+        "find" | "rfind" => {
+            let (text, o) = w.run_step(b, mut c, args[1], [item.clone()], false)
+            let name = c.fresh("found")
+            let inner = if ty.args.len() == 1 { ty.args[0].clone() } else { ty.clone() }
+            // Blood lets no borrow of an element outlive the loop, and one of these is a list.
+            if inner.peel().shared && inner.peel().is_std("Vec") { return c.problem("`find` of a shared list or an IoSlice") }
+            answered(mut c, pre, l, m, name, spelled, ".None", "${text}if ${head(o.flat())} {\n$name = .Some(${w.found(mut c, item, inner, m)})\n$stop\n}\n")
+        }
+        "find_map" => {
+            let (text, o) = w.run_step(b, mut c, args[1], [item], true)
+            let name = c.fresh("found")
+            let hit = c.fresh("hit")
+            answered(mut c, pre, l, m, name, spelled, ".None", "${text}if ${o.under(10)} is .Some($hit) {\n$name = .Some($hit)\n$stop\n}\n")
+        }
+        "any" | "all" => {
+            let (text, o) = w.run_step(b, mut c, args[1], [item], false)
+            let name = c.fresh("found")
+            let cond = if step == "all" { "!${o.under(18)}" } else { o.flat() }
+            answered(mut c, pre, l, m, name, spelled, if step == "all" { "true" } else { "false" }, "${text}if ${head(cond)} {\n$name = ${if step == "all" { "false" } else { "true" }}\n$stop\n}\n")
+        }
+        "position" | "rposition" => {
+            let (text, o) = w.run_step(b, mut c, args[1], [item], false)
+            let name = c.fresh("found")
+            let at = c.fresh("position")
+            // Searched from the back, and still counted from the front.
+            let place = if step == "rposition" { "$length - 1 - $at" } else { at.clone() }
+            Out { pre: "${pre}let $name: $spelled = .None\nlet $at: u64 = 0\n${close_pipe(mut c, l, "${text}if ${head(o.flat())} {\n$name = .Some($place)\n$stop\n}\n$at += 1\n", m)}", s: name, p: ATOM }
+        }
+        "min" | "max" | "last" | "next" | "next_back" | "reduce" | "nth" | "min_by_key" | "max_by_key" | "min_by" | "max_by" => w.pick(b, mut c, step, args, ty, move l, pre, m),
+        "collect" => w.collect(b, mut c, args, ty, move l, pre, m),
+        "try_fold" | "try_for_each" => w.try_fold(b, mut c, step, args, ty, move l, pre, m),
+        _ => c.problem("iterator method $step"),
+    }
+}
+
+/// The loop, with the local it leaves its answer in declared before it.
+priv fn answered(mut c: Cx, pre: str, l: Looping, m: str, name: str, spelled: str, first: str, body: str) -> Out {
+    Out { pre: "${pre}let $name: $spelled = $first\n${close_pipe(mut c, l, body, m)}", s: name.clone(), p: ATOM }
+}
+
+/// `item` with the loop's own element, `mark`, replaced by a copy of it. A value that changes
+/// through a shared borrow is left as it is, since its copy would be another object.
+priv fn World.unlent(w: World, mut c: Cx, item: Item, ty: bloodclaat.thir.Ty, mark: str) -> Item {
+    let out = item.clone()
+    let of: view bloodclaat.thir.Ty = ty.peel()
+    for i in 0..out.parts.len() {
+        let part = if i < of.args.len() { of.args[i].clone() } else { ty.clone() }
+        out.parts[i] = w.unlent(mut c, out.parts[i].clone(), part, mark)
+    }
+    if out.parts.len() == 0 && out.s == mark && !w.copies(ty) && !w.shares(of, mut Set.new()) {
+        out.s = "${c.rt(w, "owned")}($mark)"
+        out.value = true
+    }
+    out
+}
+
+/// An item as the payload of the `Option` a search answers.
+pub fn World.found(w: World, mut c: Cx, seen: Item, ty: bloodclaat.thir.Ty, mark: str) -> str {
+    // What the loop lends ends with its turn: the answer keeps a copy.
+    let item = w.unlent(mut c, seen, ty, mark)
+    // An item of a list the chain made for itself cannot be lent past the loop.
+    // Text is the exception: an `Option<str>` holds its own, and no view of a list.
+    if ty.kind == .Ref && ty.peel().kind == .Str && item.parts.len() == 0 && !item.owned && item.s.ends_with("]") { return "${item.s}.clone()" }
+    if ty.kind == .Ref && !w.copies(ty) && item.parts.len() == 0 && !item.owned { return item.s.clone() }
+    w.kept(item, ty)
+}
+
+/// The consumers that choose one item.
+pub fn World.pick(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: str, args: Vec<u64>, ty: bloodclaat.thir.Ty, move l: Looping, pre: str, m: str) -> Out {
+    let spelled = w.ty(mut c, ty)
+    let item = l.item.clone()
+    let inner = if ty.args.len() == 1 { ty.args[0].clone() } else { ty.clone() }
+    let stop = l.stop.clone()
+    let name = c.fresh("found")
+    let value = w.found(mut c, item, inner, m)
+    let before = "let $name: $spelled = .None\n"
+    let body: str = match step {
+        "last" => "$name = .Some($value)\n",
+        "next" | "next_back" => "$name = .Some($value)\n$stop\n",
+        "nth" => {
+            let n = w.expr(b, mut c, args[1], true)
+            let limit = hoist(mut c, mut before, "nth", "u64", n.s)
+            before = "${n.pre}$before"
+            let seen = w.counter(mut c, mut before, "seen")
+            "if $seen == $limit {\n$name = .Some($value)\n$stop\n}\n$seen += 1\n"
+        }
+        "min" | "max" => "${c.rt(w, "keep_$step")}(mut $name, $value)\n",
+        "min_by_key" | "max_by_key" => {
+            let best = c.fresh("best")
+            let key = c.fresh("key")
+            let (text, o) = w.run_step(b, mut c, args[1], [item], true)
+            before = "let $best = ${c.rt(w, "Best")}.new()\n"
+            let out = "${text}let $key = ${o.s}\n$best.${step[..3]}($key, $value)\n"
+            return Out { pre: "$pre$before${close_pipe(mut c, l, out, m)}", s: "$best.item()", p: ATOM }
+        }
+        "reduce" | "min_by" | "max_by" => {
+            let so_far = c.fresh("so_far")
+            let next = c.fresh("next")
+            let (text, o) = w.run_step(b, mut c, args[1], [Item { s: so_far.clone() }, Item { s: next.clone() }], true)
+            let choose = match step {
+                "reduce" => "$name = .Some(${o.s})\n",
+                "min_by" => "if ${o.under(10)} == .Greater { $name = .Some($next) }\n",
+                _ => "if ${o.under(10)} != .Greater { $name = .Some($next) }\n",
+            }
+            "let $next = $value\nif $name is .Some($so_far) {\n$text$choose} else {\n$name = .Some($next)\n}\n"
+        }
+        _ => c.problem("iterator method $step").s,
+    }
+    Out { pre: "$pre$before${close_pipe(mut c, l, body, m)}", s: name, p: ATOM }
+}
+
+pub fn World.collect(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>, ty: bloodclaat.thir.Ty, move l: Looping, pre: str, m: str) -> Out {
+    let item = l.item.clone()
+    let stop = l.stop.clone()
+    let wrapped = ty.is_std("Result") || ty.is_std("Option")
+    let target = if wrapped { ty.args[0].clone() } else { ty.clone() }
+    let spelled = w.ty(mut c, target)
+    let name = c.fresh("out")
+    if !wrapped && w.own_collector(target, "std::FromIterator", "from_iter") is .Some(n) {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        let .Some(to) = listed_param(f, 0) else { return c.problem("collect into ${target.name}") }
+        let of: view bloodclaat.thir.Ty = to.args[0]
+        let list = c.fresh("items")
+        let annotated = if is_generic(of) { "" } else { ": Vec<${w.ty(mut c, of.peel())}>" }
+        let body = "$list.push(${w.kept(item, of.peel())})\n"
+        let filled = close_pipe(mut c, l, body, m)
+        c.called(f.module, w.fn_name(f))
+        return Out { pre: "${pre}let $list$annotated = []\n$filled", s: "${w.spell(mut c, f.module, w.fn_name(f))}(move $list)", p: ATOM }
+    }
+    let before = "let $name: $spelled = ${w.empty(mut c, target)}\n"
+    if !wrapped {
+        let body = w.put(mut c, name, target, item)
+        return Out { pre: "$pre$before${close_pipe(mut c, l, body, m)}", s: name, p: ATOM }
+    }
+    if item.parts.len() > 0 { return c.problem("collect of tuples into ${ty.name}") }
+    let good = c.fresh("good")
+    let body = w.put(mut c, name, target, Item { s: good.clone() })
+    let failed = c.fresh("failed")
+    if ty.is_std("Option") {
+        before.push("let $failed = false\n")
+        let text = "let .Some($good) = ${item.s} else {\n$failed = true\n$stop\n}\n$body"
+        let option = c.fresh("result")
+        let after = "let $option: ${w.ty(mut c, ty)} = if $failed { .None } else { .Some($name) }\n"
+        return Out { pre: "$pre$before${close_pipe(mut c, l, text, m)}$after", s: option, p: ATOM }
+    }
+    let why = c.fresh("why")
+    before.push("let $failed: Option<${w.ty(mut c, ty.args[1])}> = .None\n")
+    let text = "match ${item.s} {\n.Ok($good) => {\n$body}\n.Err($why) => {\n$failed = .Some($why)\n$stop\n}\n}\n"
+    let result = c.fresh("result")
+    let after = "let $result: ${w.ty(mut c, ty)} = if $failed is .Some($why) { .Err($why) } else { .Ok($name) }\n"
+    Out { pre: "$pre$before${close_pipe(mut c, l, text, m)}$after", s: result, p: ATOM }
+}
+
+priv fn World.try_fold(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: str, args: Vec<u64>, ty: bloodclaat.thir.Ty, move l: Looping, pre: str, m: str) -> Out {
+    if !ty.is_std("Result") && !ty.is_std("Option") { return c.problem("$step answering ${ty.name}") }
+    let item = l.item.clone()
+    let stop = l.stop.clone()
+    let folds = step == "try_fold"
+    let acc = c.fresh("acc")
+    let before = ""
+    if folds {
+        let init = w.value(b, mut c, args[1], true)
+        before = "${init.pre}let $acc: ${w.ty(mut c, ty.args[0])} = ${init.s}\n"
+    }
+    let name = c.fresh("result")
+    let failed = c.fresh("failed")
+    let option = ty.is_std("Option")
+    let good = c.fresh("good")
+    let why = c.fresh("why")
+    before.push(if option { "let $failed = false\n" } else { "let $failed: Option<${w.ty(mut c, ty.args[1])}> = .None\n" })
+    let items: Vec<Item> = []
+    if folds { items.push(Item { s: acc.clone() }) }
+    items.push(item)
+    let (text, o) = w.run_step(b, mut c, args[args.len() - 1], items, true)
+    let keep = if folds { "$acc = $good\n" } else { "" }
+    let bound = if folds { good.clone() } else { "_" }
+    let body = if option {
+        "${text}match ${o.s} {\n.Some($bound) => {\n$keep}\n.None => {\n$failed = true\n$stop\n}\n}\n"
+    } else {
+        "${text}match ${o.s} {\n.Ok($bound) => {\n$keep}\n.Err($why) => {\n$failed = .Some($why)\n$stop\n}\n}\n"
+    }
+    let done = if folds { acc.clone() } else { "()" }
+    let spelled = w.ty(mut c, ty)
+    let after = if option {
+        "let $name: $spelled = if $failed { .None } else { .Some($done) }\n"
+    } else {
+        "let $name: $spelled = if $failed is .Some($why) { .Err($why) } else { .Ok($done) }\n"
+    }
+    Out { pre: "$pre$before${close_pipe(mut c, l, body, m)}$after", s: name, p: ATOM }
+}
+
+/// The stored chain `e` names, as the local's number.
+priv fn chain_of(b: bloodclaat.thir.Body, c: Cx, e: u64) -> u64 {
+    let .Var { id } = b.exprs[place_of(b, e)].kind else { return bloodclaat.thir.NONE }
+    if c.chains.contains(id) { id } else { bloodclaat.thir.NONE }
+}
+
+priv fn is_iterator(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind != .Adt || !t.name.starts_with("std::") { return false }
+    t.name[5..] is "Iter" | "IterMut" | "IntoIter" | "Map" | "Filter" | "FilterMap" | "Enumerate" | "Zip" | "Chain" | "Rev" | "Skip" | "Take" | "StepBy" | "TakeWhile" | "SkipWhile" | "MapWhile" | "Inspect" | "FlatMap" | "Flatten" | "Copied" | "Cloned" | "Chunks" | "ChunksExact" | "ChunksMut" | "ChunksExactMut" | "Windows" | "Keys" | "Values" | "ValuesMut" | "Chars" | "Bytes" | "Peekable" | "Fuse" | "Split" | "SplitN" | "SplitTerminator" | "SplitInclusive" | "RSplit" | "RSplitN" | "SplitWhitespace" | "SplitAsciiWhitespace" | "Lines" | "Matches" | "MatchIndices" | "CharIndices"
+}
+
+priv fn is_remainder(path: str) -> bool {
+    path is "core::slice::iter::remainder" | "core::slice::iter::into_remainder"
+}
+
+/// Keeps `let it = chain` as a chain, to be written where it is consumed. Rust consumes an iterator
+/// once; a local that is stepped with `next` gets a cursor instead.
+pub fn World.defer(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, init: u64) -> Option<str> {
+    if !is_iterator(b.exprs[init].ty) {
+        // A range that is lent to be stepped is an iterator as any other.
+        if !b.exprs[init].ty.is_std("Range") || w.lent_on(b, id).len() == 0 { return .None }
+        let p = w.pipe(b, mut c, init)
+        return if p.bad { .None } else { w.object(b, mut c, id, name, init, p) }
+    }
+    if b.exprs[init].ty.name is "std::Peekable" | "std::Fuse" || !consumed_once(b, id) { return w.stored_cursor(b, mut c, id, name, init) }
+    c.storing = true
+    let p = w.pipe(b, mut c, init)
+    c.storing = false
+    // An index into the source could move before the loop runs, and so could a count.
+    if p.bad || p.over.contains("[") || p.len.contains("[") { return .None }
+    for s in p.stages {
+        if s.kind is "take" | "skip" | "step_by" && !(b.exprs[place_of(b, s.arg)].kind is .Int { .. }) { return .None }
+    }
+    let pre = std.mem.take(mut p.pre)
+    c.chains.insert(id, anchored(move p, b.path))
+    .Some(pre)
+}
+
+priv fn consumed_once(b: bloodclaat.thir.Body, id: u64) -> bool {
+    let asked: Set<u64> = Set.new()
+    for x in b.exprs {
+        if x.kind is .Call { path, args, .. } && is_remainder(short(path)) {
+            let at = strip(b, args[0])
+            let _ = asked.insert(if b.exprs[at].kind is .Borrow { of, .. } { place_of(b, of) } else { place_of(b, at) })
+        }
+    }
+    let uses: Vec<u64> = []
+    for i in 0..b.exprs.len() {
+        if b.exprs[i].kind is .Var { id: v } && v == id && !asked.contains(i) { uses.push(i) }
+    }
+    if uses.len() != 1 { return false }
+    let borrowed = false
+    for x in b.exprs {
+        if x.kind is .Borrow { of, .. } && place_of(b, of) == uses[0] { borrowed = true }
+    }
+    // `for x in &mut it` runs it to the end, once, if the loop is not itself repeated.
+    !borrowed || loops_beside(b, id, uses[0])
+}
+
+/// Whether a `for` over `&mut` the use stands in the same block as the local's `let`.
+priv fn loops_beside(b: bloodclaat.thir.Body, id: u64, used: u64) -> bool {
+    for block in b.blocks {
+        let here = false
+        for s in block.stmts {
+            match b.stmts[s].kind {
+                .Let { pat, .. } => if pat.kind is .Bind { id: v, .. } && v == id { here = true },
+                .Eval { expr } => if here && loops_over(b, expr, used) { return true },
+            }
+        }
+        if here && block.tail != bloodclaat.thir.NONE && loops_over(b, block.tail, used) { return true }
+    }
+    false
+}
+
+priv fn loops_over(b: bloodclaat.thir.Body, e: u64, used: u64) -> bool {
+    let .Match { on, for_loop, .. } = b.exprs[strip(b, e)].kind else { return false }
+    if !for_loop { return false }
+    let at = strip(b, on)
+    // `into_iter`, and `by_ref` inside it.
+    while b.exprs[at].kind is .Call { args, .. } && args.len() == 1 { at = strip(b, args[0]) }
+    b.exprs[at].kind is .Borrow { of, .. } && place_of(b, of) == used
+}
+
+/// The `Option` that `next` or `peek` on the local answers somewhere in `b`.
+priv fn stepped(b: bloodclaat.thir.Body, id: u64) -> u64 {
+    for i in 0..b.exprs.len() {
+        if b.exprs[i].kind is .Call { path, args, .. } && args.len() == 1 && last_name(short(path)) is "next" | "next_back" | "peek" {
+            let at = strip(b, args[0])
+            let of = if b.exprs[at].kind is .Borrow { of, .. } { of } else { at }
+            if b.exprs[place_of(b, of)].kind is .Var { id: v } && v == id { return i }
+        }
+    }
+    bloodclaat.thir.NONE
+}

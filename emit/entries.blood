@@ -374,3 +374,109 @@ priv fn unit_block(mut b: bloodclaat.thir.Body, like: u64, expr: u64) -> u64 {
     b.blocks.push(bloodclaat.thir.Block { stmts: [entry_stmt(mut b, expr)], tail: empty, scope: bloodclaat.thir.NONE, labelled: false, loc: b.exprs[like].loc.clone() })
     push_node(mut b, like, .Block { id: b.blocks.len() - 1 }, unit)
 }
+
+// Writing into a `BTreeMap` through the `&mut` that `entry(k).or_*` or `get_mut(&k).unwrap()`
+// hand out. Blood lends no value of its ordered map to be changed, so the value is taken out and
+// put back where the borrow ends, which nothing can tell apart: Rust lets nothing else see the map
+// meanwhile.
+
+/// A call that answers such a `&mut`.
+pub struct TreeCall {
+    pub map: u64
+    pub key: u64
+    /// `or_insert`, `or_insert_with`, `or_default` or `get_mut`.
+    how: str
+    /// What `or_insert` and `or_insert_with` are given.
+    given: u64
+}
+
+pub fn tree_call(b: bloodclaat.thir.Body, at: u64) -> Option<TreeCall> {
+    let .Call { path, args, .. } = b.exprs[at].kind else { return .None }
+    let name = last_name(short(path))
+    let given = if args.len() > 1 { args[1] } else { bloodclaat.thir.NONE }
+    let (how, lender) = if name is "unwrap" | "expect" {
+        ("get_mut", strip(b, args[0]))
+    } else if name is "or_insert" | "or_insert_with" | "or_default" {
+        (name, strip(b, args[0]))
+    } else {
+        return .None
+    }
+    let .Call { path: inner, args: of, .. } = b.exprs[lender].kind else { return .None }
+    let lent = short(inner)
+    let right = if how == "get_mut" { lent == "alloc::collections::btree::map::get_mut" } else { lent.ends_with("::entry") }
+    if !right || of.len() != 2 || !b.exprs[of[0]].ty.peel().is_std("BTreeMap") || b.exprs[of[0]].ty.peel().args.len() < 2 { return .None }
+    .Some(TreeCall { map: of[0], key: of[1], how: how.clone(), given })
+}
+
+/// The value taken out of the map: what to run first, the map, the local the key is in and the
+/// value itself. Nothing when the map is no place that can be named twice.
+pub struct Taken {
+    pre: str
+    map: str
+    key: str
+    value: str
+}
+
+pub fn World.take_from_tree(w: World, b: bloodclaat.thir.Body, mut c: Cx, t: TreeCall) -> Option<Taken> {
+    if !is_place(b, t.map) || w.slot_of(b, c, place_of(b, t.map)) is .Some(_) || w.part_behind_pointer(b, place_of(b, t.map)) { return .None }
+    let pre = ""
+    let map = w.frozen(b, mut c, place_of(b, t.map), mut pre)
+    let of: view bloodclaat.thir.Ty = b.exprs[t.map].ty.peel()
+    let key = c.fresh("key")
+    // `get_mut` is lent its key, which going back in needs a copy of.
+    let k = if t.how.starts_with("get_mut") {
+        let at: view bloodclaat.thir.Ty = of.args[0]
+        let seen = w.expr(b, mut c, t.key, true).flat()
+        Out { pre: "", s: if w.copies(at) { seen } else { "$seen.clone()" }, p: ATOM }
+    } else {
+        w.value(b, mut c, t.key, true)
+    }
+    pre.push("${k.pre}let $key = ${k.s}\n")
+    let missing = match t.how {
+        "get_mut" => "${c.rt(w, "panic")}<${w.ty(mut c, of.args[1])}>(\"called `Option::unwrap()` on a `None` value\")",
+        "get_mut_or_leave" => "return .None",
+        "or_insert_with" => w.apply(b, mut c, t.given, [], true).body,
+        "or_default" => {
+            let v = w.default_of(mut c, of.args[1])
+            "${v.pre}${v.s}"
+        }
+        _ => {
+            // The value is worked out whether it is needed or not.
+            let v = w.value(b, mut c, t.given, true)
+            let given = c.fresh("given")
+            pre.push("${v.pre}let $given: ${w.ty(mut c, of.args[1])} = ${v.s}\n")
+            given
+        }
+    }
+    let value = "match $map.remove($key) {\n.Some(found) => found,\n.None => {\n$missing\n},\n}"
+    .Some(Taken { pre, map, key, value })
+}
+
+/// `e`, which works on the value of `t`, found at `at` in it.
+pub fn World.through_tree(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, at: u64, t: TreeCall, typed: bool) -> Out {
+    let .Some(taken) = w.take_from_tree(b, mut c, t) else { return c.problem("a `&mut` into a `BTreeMap` that is no place") }
+    let found = c.fresh("found")
+    let id = (1u64 << 42) + at
+    let own = c.declare(id, found, b.exprs[at].ty.peel().to_owned())
+    let value = if own.starts_with("mut ") { own[4..].clone() } else { own.clone() }
+    let reading = b.clone()
+    reading.exprs[at].kind = .Var { id }
+    let inner = w.expr(reading, mut c, e, typed)
+    atom("{\n${taken.pre}let $own = ${taken.value}\ndefer { ${taken.map}.insert(${taken.key}, $value) }\n${inner.pre}${inner.s}\n}")
+}
+
+/// The element an `if let`, `match` or `let else` at `e` opens, `body` being what it is bound for:
+/// that of a list or a hash map, or of an ordered map that `body` cannot look at meanwhile.
+pub fn World.lent_slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, body: bloodclaat.thir.Loc) -> Option<ElementSlot> {
+    let at = strip(b, e)
+    let .Call { path, args, .. } = b.exprs[at].kind else { return .None }
+    if short(path) != "alloc::collections::btree::map::get_mut" || args.len() != 2 || escapes(w, b, c, args[0], body) { return w.slot(b, mut c, e) }
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    if !on.is_std("BTreeMap") || on.args.len() < 2 { return .None }
+    let t = TreeCall { map: args[0], key: args[1], how: "get_mut", given: bloodclaat.thir.NONE }
+    let taken = w.take_from_tree(b, mut c, t) ?? return .None
+    let found = c.fresh("slot")
+    let held = c.fresh("found")
+    let own = c.fresh("own")
+    .Some(ElementSlot { pre: "${taken.pre}let $found = ${taken.map}.remove(${taken.key})\n", cond: "$found is .Some($held)", inside: "let $own = $held\ndefer { ${taken.map}.insert(${taken.key}, $own) }\n", place: own })
+}

@@ -300,3 +300,241 @@ pub fn Slab.cell_into_inner<T: std.Storable>(mut s: Slab<T>, move h: bloodclaat.
         },
     }
 }
+
+// Atomic operations Rust has and Blood's `std` lacks. Blood's atomics take no type parameter,
+// so the caller says how to read and how to exchange.
+
+/// Replaces the value with `next` of it and answers the old one: `fetch_xor`, `fetch_max` and the like.
+pub fn update<T: std.Copy>(move first: T, next: T -> T, exchange: (T, T) -> (T, bool)) -> T {
+    loop (old: T = move first) {
+        let (seen, stored) = exchange(old, next(old))
+        if stored { break old }
+        continue(move seen)
+    }
+}
+
+/// `fetch_update`: as `update`, until `next` declines.
+pub fn try_update<T: std.Copy>(move first: T, next: T -> Option<T>, exchange: (T, T) -> (T, bool)) -> Result<T, T> {
+    loop (old: T = move first) {
+        let .Some(new) = next(old) else { break .Err(old) }
+        let (seen, stored) = exchange(old, new)
+        if stored { break .Ok(old) }
+        continue(move seen)
+    }
+}
+
+/// What `compare_exchange` answers in Rust.
+pub fn exchanged<T: std.Copy>(r: (T, bool)) -> Result<T, T> { if r.1 { .Ok(r.0) } else { .Err(r.0) } }
+
+test "updates wrap the compare and exchange" {
+    let n: std.sync.Atomic<u32> = std.sync.Atomic.new(6u32)
+    let old = update(n.load(.Relaxed), { v => v ^ 3u32 }, { a, b => n.compare_exchange(a, b, .SeqCst, .Relaxed) })
+    assert old == 6u32
+    let kept = try_update(n.load(.Relaxed), { v => .None }, { a, b => n.compare_exchange(a, b, .SeqCst, .Relaxed) })
+    assert kept == .Err(5u32)
+}
+
+/// What Blood's `compare_exchange` answers, from the value a C one saw.
+pub fn paired<T: std.Copy + std.Eq>(seen: T, expected: T) -> (T, bool) {
+    let same = seen == expected
+    (seen, same)
+}
+
+/// Lets the thread that is making a value get on with it, before looking again.
+pub fn pause() {
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(50000u64)
+    std.sync.WaitFlag.close(move flag)
+}
+
+// `thread_local::ThreadLocal<RefCell<T>>`: the slot of each thread's value, by the thread's index.
+
+pub struct ThreadValues { pub at: Vec<Option<bloodclaat.rt.Handle>> }
+
+pub fn ThreadValues.empty() -> ThreadValues { ThreadValues { at: [] } }
+
+pub fn Slab.values_taken(mut s: Slab<ThreadValues>, at: u64) -> ThreadValues {
+    std.mem.replace(mut s.slots[at].value, .None) ?? bloodclaat.rt.panic<ThreadValues>("the values of a ThreadLocal are gone")
+}
+
+pub fn Slab.cell_thread_get(mut s: Slab<ThreadValues>, h: bloodclaat.rt.Handle, index: u64) -> Option<bloodclaat.rt.Handle> {
+    let v = s.values_taken(h.at)
+    let found: Option<bloodclaat.rt.Handle> = if index < v.at.len() { v.at[index] } else { .None }
+    s.slots[h.at].value = .Some(v)
+    found
+}
+
+pub fn Slab.cell_thread_set(mut s: Slab<ThreadValues>, h: bloodclaat.rt.Handle, index: u64, own: bloodclaat.rt.Handle) {
+    let v = s.values_taken(h.at)
+    while v.at.len() <= index { v.at.push(.None) }
+    v.at[index] = .Some(bloodclaat.rt.Handle { at: own.at })
+    s.slots[h.at].value = .Some(v)
+}
+
+// `slotmap`'s keys. A `SlotMap` is a map by key beside one of these, which gives keys as the crate
+// does: a slot and its version, the slot freed last used again first.
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct KeyData { pub idx: u64, pub version: u64 }
+
+/// `versions[i]` is that of the slot `i + 1`, odd while it is taken.
+pub struct SlotKeys { pub versions: Vec<u64>, pub free: Vec<u64> }
+
+pub fn slotkeys_new() -> SlotKeys { SlotKeys { versions: [], free: [] } }
+
+pub fn slotkeys_take(mut keys: SlotKeys) -> KeyData {
+    if keys.free.len() == 0 {
+        keys.versions.push(1)
+        return KeyData { idx: keys.versions.len(), version: 1 }
+    }
+    let idx = keys.free[keys.free.len() - 1]
+    let _ = keys.free.pop() ?? idx
+    keys.versions[idx - 1] += 1
+    KeyData { idx, version: keys.versions[idx - 1] }
+}
+
+/// Puts `key` in `map` and answers it.
+pub fn slotkeys_put<K: std.Clone + std.Eq + std.Hash, V>(mut map: Map<K, V>, key: K, move value: V) -> K {
+    let _ = map.insert(key.clone(), move value)
+    key.clone()
+}
+
+/// Frees the slot of `key` where `gone` says it was there.
+pub fn slotkeys_gave<V>(mut keys: SlotKeys, key: KeyData, move gone: Option<V>) -> Option<V> {
+    if gone is .Some(_) {
+        keys.versions[key.idx - 1] += 1
+        keys.free.push(key.idx)
+    }
+    gone
+}
+
+pub fn keydata_as_ffi(key: view KeyData) -> u64 { key.version * 4294967296 + key.idx }
+
+// `ringbuf`'s heap ring of `f32`, split into its two ends. An end is a number, and the ring lives
+// until both ends are dropped, when its slot is given to the next one.
+
+/// A ring that is not split yet is only its size.
+pub struct RingBuffer { pub cap: u64 }
+pub struct RingProd { pub n: u64 }
+pub struct RingCons { pub n: u64 }
+
+/// `len` of the values from `head` on, round `data`, are waiting.
+struct RingState { data: Vec<f32>, head: u64, len: u64, ends: u64 }
+
+pub shareable service Rings {
+    fn create(cap: u64) -> u64
+    fn push(n: u64, from: Vec<f32>) -> u64
+    fn pop(n: u64, max: u64) -> Vec<f32>
+    fn occupied(n: u64) -> u64
+    fn vacant(n: u64) -> u64
+    fn clear(n: u64) -> u64
+    fn drop_end(n: u64)
+}
+
+pub layer Rings.Store: Rings {
+    let rings: std.sync.Shared<std.sync.Mutex<Vec<RingState>>> = std.sync.Shared.new_mutex<Vec<RingState>>([]);
+    defer end_rings(move rings)
+
+    fn create(cap: u64) -> u64 {
+        let data: Vec<f32> = []
+        let i: u64 = 0
+        while i < cap {
+            data.push(0.0)
+            i += 1
+        }
+        rings.with_mutex { mut all =>
+            let at: u64 = 0
+            while at < all.len() && all[at].ends > 0 { at += 1 }
+            let made = RingState { data: move data, head: 0, len: 0, ends: 2 }
+            if at == all.len() { all.push(move made) } else { all[at] = move made }
+            at
+        }
+    }
+    fn push(n: u64, from: Vec<f32>) -> u64 {
+        rings.with_mutex { mut all =>
+            let cap = all[n].data.len()
+            let done: u64 = 0
+            while done < from.len() && all[n].len < cap {
+                let at = (all[n].head + all[n].len) % cap
+                all[n].data[at] = from[done]
+                all[n].len += 1
+                done += 1
+            }
+            done
+        }
+    }
+    fn pop(n: u64, max: u64) -> Vec<f32> {
+        rings.with_mutex { mut all =>
+            let out: Vec<f32> = []
+            let cap = all[n].data.len()
+            while out.len() < max && all[n].len > 0 {
+                out.push(all[n].data[all[n].head])
+                all[n].head = (all[n].head + 1) % cap
+                all[n].len -= 1
+            }
+            out
+        }
+    }
+    fn occupied(n: u64) -> u64 { rings.with_mutex { mut all => all[n].len } }
+    fn vacant(n: u64) -> u64 { rings.with_mutex { mut all => all[n].data.len() - all[n].len } }
+    fn clear(n: u64) -> u64 {
+        rings.with_mutex { mut all =>
+            let gone = all[n].len
+            all[n].head = 0
+            all[n].len = 0
+            gone
+        }
+    }
+    fn drop_end(n: u64) {
+        rings.with_mutex { mut all =>
+            all[n].ends -= 1
+            if all[n].ends == 0 { all[n].data = [] }
+        }
+    }
+}
+
+fn end_rings(move rings: std.sync.Shared<std.sync.Mutex<Vec<RingState>>>) {
+    std.sync.Shared.release_mutex_with(move rings) { move all => let _ = all.len() }
+}
+
+pub fn ringbuffer_new(cap: u64) -> RingBuffer {
+    if cap == 0 { bloodclaat.rt.panic<()>("a ring buffer of capacity 0") }
+    RingBuffer { cap }
+}
+
+pub fn ringbuffer_split(r: view RingBuffer) -> (RingProd, RingCons) needs { bloodclaat.rt.Rings } {
+    let n = bloodclaat.rt.Rings.create(r.cap)
+    (RingProd { n }, RingCons { n })
+}
+
+pub fn ringprod_push_slice(p: view RingProd, from: [f32]) -> u64 needs { bloodclaat.rt.Rings } {
+    let copy: Vec<f32> = []
+    let i: u64 = 0
+    while i < from.len() {
+        copy.push(from[i])
+        i += 1
+    }
+    bloodclaat.rt.Rings.push(p.n, copy)
+}
+
+pub fn ringcons_pop_slice(c: view RingCons, mut into: [f32]) -> u64 needs { bloodclaat.rt.Rings } {
+    let got = bloodclaat.rt.Rings.pop(c.n, into.len())
+    let i: u64 = 0
+    while i < got.len() {
+        into[i] = got[i]
+        i += 1
+    }
+    got.len()
+}
+
+pub fn ringcons_clear(c: view RingCons) -> u64 needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.clear(c.n) }
+
+pub fn ringprod_occupied_len(p: view RingProd) -> u64 needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.occupied(p.n) }
+pub fn ringprod_vacant_len(p: view RingProd) -> u64 needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.vacant(p.n) }
+pub fn ringprod_is_empty(p: view RingProd) -> bool needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.occupied(p.n) == 0 }
+pub fn ringcons_occupied_len(c: view RingCons) -> u64 needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.occupied(c.n) }
+pub fn ringcons_vacant_len(c: view RingCons) -> u64 needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.vacant(c.n) }
+pub fn ringcons_is_empty(c: view RingCons) -> bool needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.occupied(c.n) == 0 }
+
+pub fn ringprod_close(p: view RingProd) needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.drop_end(p.n) }
+pub fn ringcons_close(c: view RingCons) needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.drop_end(c.n) }

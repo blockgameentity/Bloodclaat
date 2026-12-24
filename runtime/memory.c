@@ -17,6 +17,7 @@
 #include <sys/file.h>
 #include <string.h>
 #include <time.h>
+#include <math.h>
 
 /* Rust's global allocator: `align` is a power of two, `size` not zero. */
 uint64_t bc_alloc(uint64_t size, uint64_t align) {
@@ -317,151 +318,6 @@ int32_t bc_flock(int32_t fd, int32_t operation) { return flock(fd, operation) ? 
 
 int32_t bc_set_len(int32_t fd, uint64_t len) { return ftruncate(fd, (off_t)len) ? errno : 0; }
 
-/* A C string of `len` bytes, or 0 where one of them is a NUL or there is no memory. */
-static char *terminated(const uint8_t *at, size_t len) {
-    char *s = memchr(at, 0, len) ? 0 : malloc(len + 1);
-    if (!s) return 0;
-    memcpy(s, at, len);
-    s[len] = 0;
-    return s;
-}
-
-int32_t bc_setenv(const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len) {
-    char *n = terminated(name, name_len), *v = terminated(value, value_len);
-    int32_t failed = !n || !v || setenv(n, v, 1);
-    free(n);
-    free(v);
-    return failed;
-}
-
-int32_t bc_chmod(const uint8_t *path, size_t path_len, uint32_t mode) {
-    char *p = terminated(path, path_len);
-    int32_t failed = !p || chmod(p, mode);
-    int why = errno;
-    free(p);
-    errno = why;
-    return failed;
-}
-
-int32_t bc_unsetenv(const uint8_t *name, size_t name_len) {
-    char *n = terminated(name, name_len);
-    int32_t failed = !n || unsetenv(n);
-    free(n);
-    return failed;
-}
-
-/* The two below answer the length of the path written to `out`, or a negated `errno`. */
-int64_t bc_read_link(const uint8_t *path, size_t len, uint8_t *out, size_t room) {
-    char *p = terminated(path, len);
-    if (!p) return -EINVAL;
-    ssize_t n = readlink(p, (char *)out, room);
-    int64_t got = n < 0 ? -errno : (size_t)n < room ? n : -ENAMETOOLONG;
-    free(p);
-    return got;
-}
-
-int64_t bc_canonicalize(const uint8_t *path, size_t len, uint8_t *out, size_t room) {
-    char full[PATH_MAX], *p = terminated(path, len);
-    if (!p) return -EINVAL;
-    int64_t got = -ENAMETOOLONG;
-    if (!realpath(p, full)) got = -errno;
-    else if (strlen(full) <= room) memcpy(out, full, got = strlen(full));
-    free(p);
-    return got;
-}
-
-int32_t bc_symlink(const uint8_t *target, size_t target_len, const uint8_t *link, size_t link_len) {
-    char *t = terminated(target, target_len), *l = terminated(link, link_len);
-    int32_t failed = !t || !l ? EINVAL : symlink(t, l) ? errno : 0;
-    free(t);
-    free(l);
-    return failed;
-}
-// The thread pool this thread is working for, as `par.blood` packs it.
-static _Thread_local uint64_t pool_held;
-
-uint64_t bc_pool(void) { return pool_held; }
-
-uint64_t bc_pool_swap(uint64_t held) {
-    uint64_t before = pool_held;
-    pool_held = held;
-    return before;
-}
-
-/* The count moved, or a negated `errno`. */
-int64_t bc_read_at(int32_t fd, uint8_t *into, size_t room, uint64_t at) {
-    ssize_t n = pread(fd, into, room, (off_t)at);
-    return n < 0 ? -errno : n;
-}
-
-int64_t bc_write_at(int32_t fd, const uint8_t *from, size_t len, uint64_t at) {
-    ssize_t n = pwrite(fd, from, len, (off_t)at);
-    return n < 0 ? -errno : n;
-}
-
-_Bool bc_is_terminal(int32_t fd) { return isatty(fd); }
-
-int32_t bc_hard_link(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
-    char *f = terminated(from, from_len), *t = terminated(to, to_len);
-    int32_t failed = !f || !t ? EINVAL : link(f, t) ? errno : 0;
-    free(f);
-    free(t);
-    return failed;
-}
-
-/* The "C" locale, whatever the program sets: Rust writes a decimal point. */
-static locale_t plain;
-__attribute__((constructor)) static void make_plain(void) { plain = newlocale(LC_ALL_MASK, "C", 0); }
-
-/* Only text Rust takes as a float comes here. */
-float bc_parse_f32(const uint8_t *at, size_t len) {
-    char *s = terminated(at, len);
-    float out = s ? strtof_l(s, 0, plain) : 0;
-    free(s);
-    return out;
-}
-
-/* `std::fs::copy`: the bytes copied, -errno, or INT64_MIN where `from` is no regular file. */
-static int64_t copy_between(const char *from, const char *to) {
-    int in = open(from, O_RDONLY | O_CLOEXEC);
-    if (in < 0) return -errno;
-    struct stat meta, made;
-    int64_t total = 0;
-    int out = -1;
-    if (fstat(in, &meta)) total = -errno;
-    else if (!S_ISREG(meta.st_mode)) total = INT64_MIN;
-    else if ((out = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, meta.st_mode & 07777)) < 0 || fstat(out, &made)) total = -errno;
-    else if (S_ISREG(made.st_mode) && fchmod(out, meta.st_mode & 07777)) total = -errno;
-    else {
-        char buffer[65536];
-        for (;;) {
-            ssize_t got = read(in, buffer, sizeof buffer);
-            if (got < 0 && errno == EINTR) continue;
-            if (got < 0) total = -errno;
-            if (got <= 0) break;
-            ssize_t done = 0;
-            while (done < got) {
-                ssize_t put = write(out, buffer + done, (size_t)(got - done));
-                if (put < 0 && errno != EINTR) break;
-                if (put > 0) done += put;
-            }
-            if (done < got) { total = -errno; break; }
-            total += got;
-        }
-    }
-    close(in);
-    if (out >= 0) close(out);
-    return total;
-}
-
-int64_t bc_copy_file(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
-    char *f = terminated(from, from_len), *t = terminated(to, to_len);
-    int64_t got = !f || !t ? -EINVAL : copy_between(f, t);
-    free(f);
-    free(t);
-    return got;
-}
-
 int32_t bc_sync(int32_t fd, _Bool data) { return (data ? fdatasync(fd) : fsync(fd)) ? errno : 0; }
 
 /* A slice header, {data, length}: Blood reads it through a pointer to have a `[T]` over that memory. */
@@ -502,215 +358,54 @@ void bc_cmpxchg16b(uint64_t at, uint64_t *io) {
                          : "memory", "cc");
 }
 
-/* Sockets. Each answers a descriptor, or the negated errno. A program in Rust ignores SIGPIPE, so a
- * write to a closed peer is an error. */
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/un.h>
+#define ONE(n) double bc_##n(double x) { return n(x); } float bc_##n##f(float x) { return n##f(x); }
+#define TWO(n) double bc_##n(double x, double y) { return n(x, y); } float bc_##n##f(float x, float y) { return n##f(x, y); }
 
-static int new_socket(int family) {
-    signal(SIGPIPE, SIG_IGN);
-    int fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    return fd < 0 ? -errno : fd;
+ONE(sin)
+ONE(cos)
+ONE(tan)
+ONE(asin)
+ONE(acos)
+ONE(atan)
+ONE(sinh)
+ONE(cosh)
+ONE(tanh)
+ONE(asinh)
+ONE(acosh)
+ONE(exp)
+ONE(exp2)
+ONE(expm1)
+ONE(log)
+ONE(log1p)
+ONE(log2)
+ONE(log10)
+TWO(atan2)
+TWO(pow)
+TWO(hypot)
+
+/* Rust links its own `cbrt`, which is correctly rounded; glibc's can be one unit off. */
+
+/* Whether the cube root of `x > 0` lies below the midpoint of `y` and the float above it. The
+   midpoint is `m * 2^(ye - 54)` with `m` odd, so its cube is never `x` itself. */
+static int above(double y, double x) {
+    int ye, xe;
+    uint64_t m = 2 * (uint64_t)ldexp(frexp(y, &ye), 53) + 1;
+    uint64_t of = (uint64_t)ldexp(frexp(x, &xe), 53);
+    unsigned __int128 square = (unsigned __int128)m * m;
+    unsigned __int128 low = (unsigned __int128)(uint64_t)square * m;
+    unsigned __int128 cube_over_2_64 = (square >> 64) * m + (low >> 64);
+    return (uint64_t)(cube_over_2_64 >> (xe - 3 * ye + 109 - 64)) >= of;
 }
 
-static int unix_address(const uint8_t *path, size_t len, struct sockaddr_un *a, socklen_t *size) {
-    memset(a, 0, sizeof *a);
-    a->sun_family = AF_UNIX;
-    if (memchr(path, 0, len) || len >= sizeof a->sun_path) return -1;
-    memcpy(a->sun_path, path, len);
-    *size = offsetof(struct sockaddr_un, sun_path) + len + 1;
-    return 0;
+double bc_cbrt(double x) {
+    if (x == 0 || !isfinite(x))
+        return cbrt(x);
+    double a = fabs(x), y = cbrt(a);
+    while (!above(y, a))
+        y = nextafter(y, INFINITY);
+    while (above(nextafter(y, 0), a))
+        y = nextafter(y, 0);
+    return copysign(y, x);
 }
 
-/* -2000 is a path no address holds, which Rust refuses before it asks. */
-int32_t bc_unix_socket(const uint8_t *path, size_t len, _Bool listens) {
-    struct sockaddr_un a;
-    socklen_t size;
-    if (unix_address(path, len, &a, &size)) return -2000;
-    int fd = new_socket(AF_UNIX);
-    if (fd < 0) return fd;
-    int failed = listens ? bind(fd, (struct sockaddr *)&a, size) || listen(fd, -1) : connect(fd, (struct sockaddr *)&a, size);
-    if (failed) {
-        int e = errno;
-        close(fd);
-        return -e;
-    }
-    return fd;
-}
-
-int32_t bc_socket_pair(uint8_t *out) {
-    signal(SIGPIPE, SIG_IGN);
-    int fds[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds)) return -errno;
-    memcpy(out, fds, sizeof fds);
-    return 0;
-}
-
-/* -1000 less the code of getaddrinfo, when the name is not found. */
-int32_t bc_tcp_socket(const uint8_t *host, size_t len, uint16_t port, _Bool listens) {
-    char *name = terminated(host, len);
-    if (!name) return -EINVAL;
-    char service[8];
-    snprintf(service, sizeof service, "%u", port);
-    struct addrinfo hints = {0}, *found = 0;
-    hints.ai_socktype = SOCK_STREAM;
-    int code = getaddrinfo(name, service, &hints, &found);
-    free(name);
-    if (code) return -1000 - (code < 0 ? -code : code);
-    int got = -EINVAL;
-    for (struct addrinfo *a = found; a; a = a->ai_next) {
-        int fd = new_socket(a->ai_family);
-        if (fd < 0) { got = fd; continue; }
-        int one = 1;
-        if (listens) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-        if (listens ? !bind(fd, a->ai_addr, a->ai_addrlen) && !listen(fd, 128) : !connect(fd, a->ai_addr, a->ai_addrlen)) {
-            got = fd;
-            break;
-        }
-        got = -errno;
-        close(fd);
-    }
-    freeaddrinfo(found);
-    return got;
-}
-
-int32_t bc_socket_resolve_error(int32_t code, uint8_t *out, size_t room) {
-    const char *text = gai_strerror(-code);
-    size_t len = strlen(text);
-    if (len > room) len = room;
-    memcpy(out, text, len);
-    return len;
-}
-
-int32_t bc_socket_accept(int32_t fd) {
-    int got;
-    do got = accept4(fd, 0, 0, SOCK_CLOEXEC); while (got < 0 && errno == EINTR);
-    return got < 0 ? -errno : got;
-}
-
-/* The address of one end as Rust prints it, and its port. */
-static int64_t printed_address(struct sockaddr_storage *s, socklen_t size, uint8_t *out, size_t room, uint8_t *port);
-
-int64_t bc_socket_name(int32_t fd, _Bool peer, uint8_t *out, size_t room, uint8_t *port) {
-    struct sockaddr_storage s;
-    socklen_t size = sizeof s;
-    memset(&s, 0, sizeof s);
-    if (peer ? getpeername(fd, (struct sockaddr *)&s, &size) : getsockname(fd, (struct sockaddr *)&s, &size)) return -errno;
-    return printed_address(&s, size, out, room, port);
-}
-
-static int64_t printed_address(struct sockaddr_storage *s, socklen_t size, uint8_t *out, size_t room, uint8_t *port) {
-    char text[256] = "";
-    uint16_t number = 0;
-    if (s->ss_family == AF_UNIX) {
-        struct sockaddr_un *u = (struct sockaddr_un *)s;
-        size_t len = size - offsetof(struct sockaddr_un, sun_path);
-        if (size <= offsetof(struct sockaddr_un, sun_path)) snprintf(text, sizeof text, "(unnamed)");
-        else if (!u->sun_path[0]) snprintf(text, sizeof text, "\"%.*s\" (abstract)", (int)len - 1, u->sun_path + 1);
-        else snprintf(text, sizeof text, "\"%.*s\" (pathname)", (int)strnlen(u->sun_path, len), u->sun_path);
-    } else {
-        char host[NI_MAXHOST];
-        if (getnameinfo((struct sockaddr *)s, size, host, sizeof host, 0, 0, NI_NUMERICHOST)) return -EINVAL;
-        number = ntohs(s->ss_family == AF_INET6 ? ((struct sockaddr_in6 *)s)->sin6_port : ((struct sockaddr_in *)s)->sin_port);
-        snprintf(text, sizeof text, s->ss_family == AF_INET6 ? "[%s]:%u" : "%s:%u", host, number);
-    }
-    size_t len = strlen(text);
-    if (len > room) len = room;
-    memcpy(out, text, len);
-    memcpy(port, &number, sizeof number);
-    return len;
-}
-
-int32_t bc_socket_shutdown(int32_t fd, int32_t how) { return shutdown(fd, how) ? errno : 0; }
-
-int32_t bc_socket_nonblocking(int32_t fd, _Bool on) {
-    int flags = fcntl(fd, F_GETFL);
-    return flags < 0 || fcntl(fd, F_SETFL, on ? flags | O_NONBLOCK : flags & ~O_NONBLOCK) ? errno : 0;
-}
-
-int32_t bc_socket_nodelay(int32_t fd, _Bool on) {
-    int v = on;
-    return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &v, sizeof v) ? errno : 0;
-}
-
-int32_t bc_socket_timeout(int32_t fd, _Bool sends, uint64_t secs, uint32_t nanos) {
-    struct timeval t = {0};
-    t.tv_sec = secs > INT64_MAX ? INT64_MAX : secs;
-    t.tv_usec = nanos / 1000;
-    if ((secs || nanos) && !t.tv_sec && !t.tv_usec) t.tv_usec = 1;
-    return setsockopt(fd, SOL_SOCKET, sends ? SO_SNDTIMEO : SO_RCVTIMEO, &t, sizeof t) ? errno : 0;
-}
-
-int32_t bc_socket_dup(int32_t fd) {
-    int got = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    return got < 0 ? -errno : got;
-}
-
-int32_t bc_socket_broadcast(int32_t fd, _Bool on) {
-    int v = on;
-    return setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &v, sizeof v) ? errno : 0;
-}
-
-/* The addresses a name and a port stand for, or -1000 less the code of getaddrinfo. */
-static int datagram_addresses(const uint8_t *host, size_t len, uint16_t port, struct addrinfo **found) {
-    char *name = terminated(host, len);
-    if (!name) return -EINVAL;
-    char service[8];
-    snprintf(service, sizeof service, "%u", port);
-    struct addrinfo hints = {0};
-    hints.ai_socktype = SOCK_DGRAM;
-    int code = getaddrinfo(name, service, &hints, found);
-    free(name);
-    return code ? -1000 - (code < 0 ? -code : code) : 0;
-}
-
-int32_t bc_udp_socket(const uint8_t *host, size_t len, uint16_t port) {
-    struct addrinfo *found = 0;
-    int got = datagram_addresses(host, len, port, &found);
-    if (got) return got;
-    got = -EINVAL;
-    for (struct addrinfo *a = found; a; a = a->ai_next) {
-        int fd = socket(a->ai_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        if (fd < 0) { got = -errno; continue; }
-        if (!bind(fd, a->ai_addr, a->ai_addrlen)) { got = fd; break; }
-        got = -errno;
-        close(fd);
-    }
-    freeaddrinfo(found);
-    return got;
-}
-
-int32_t bc_udp_toward(int32_t fd, const uint8_t *host, size_t len, uint16_t port, const uint8_t *data, size_t size, _Bool connects) {
-    struct addrinfo *found = 0;
-    int got = datagram_addresses(host, len, port, &found);
-    if (got) return got;
-    ssize_t n;
-    if (connects) n = connect(fd, found->ai_addr, found->ai_addrlen);
-    else do n = sendto(fd, data, size, MSG_NOSIGNAL, found->ai_addr, found->ai_addrlen); while (n < 0 && errno == EINTR);
-    got = n < 0 ? -errno : (int)n;
-    freeaddrinfo(found);
-    return got;
-}
-
-int64_t bc_udp_send(int32_t fd, const uint8_t *data, size_t size) {
-    ssize_t n;
-    do n = send(fd, data, size, MSG_NOSIGNAL); while (n < 0 && errno == EINTR);
-    return n < 0 ? -errno : n;
-}
-
-int64_t bc_udp_receive(int32_t fd, uint8_t *into, size_t size, uint8_t *text, size_t room, uint8_t *port, size_t port_size, uint8_t *length, size_t length_size) {
-    struct sockaddr_storage s;
-    socklen_t from = sizeof s;
-    memset(&s, 0, sizeof s);
-    ssize_t n;
-    do n = recvfrom(fd, into, size, 0, (struct sockaddr *)&s, &from); while (n < 0 && errno == EINTR);
-    if (n < 0) return -errno;
-    int64_t written = printed_address(&s, from, text, room, port);
-    uint16_t short_length = written < 0 ? 0 : written;
-    memcpy(length, &short_length, sizeof short_length);
-    return n;
-}
+float bc_cbrtf(float x) { return (float)bc_cbrt(x); }

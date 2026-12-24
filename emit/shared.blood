@@ -1,0 +1,511 @@
+/// `Arc<T>` and `Rc<T>` whose holders cannot each have a copy, because `T` has a `Drop` or changes
+/// through a shared reference: a handle to one slot of `T`'s slab, counted as a cell's is. The type is
+/// rewritten as the program is read, so that everything after sees a handle.
+namespace bloodclaat.emit
+
+pub fn is_counted(t: bloodclaat.thir.Ty) -> bool { t.is_std("Counted") }
+
+/// Rewrites every such type in `t`, saying whether there was one.
+pub fn World.count_ty(w: World, mut t: bloodclaat.thir.Ty) -> bool {
+    // A function of a struct that answers a borrowed atomic of its width answers the field's cell.
+    if t.kind == .FnPtr && t.name.len() == 0 && t.args.len() == 2 {
+        let inner = w.answers_cell(t.args[0], t.args[1])
+        if inner.len() > 0 {
+            t.args[1] = bloodclaat.thir.Ty { kind: .Adt, name: "std::SharedAtomic", args: [bloodclaat.thir.Ty.prim(inner)] }
+            return true
+        }
+    }
+    if t.is_std("Cell") && t.args.len() == 1 && w.thread_cells.contains(cell_key(t)) {
+        t = bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: t.args.clone() }
+        let _ = w.count_ty(mut t)
+        return true
+    }
+    if t.is_std("RefCell") && t.args.len() == 1 && w.thread_cells.contains(cell_key(t.args[0])) {
+        t = bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: t.args.clone() }
+        let _ = w.count_ty(mut t)
+        return true
+    }
+    let found = false
+    for i in 0..t.args.len() {
+        // One that answers false has changed nothing, so no copy is made to try on.
+        if w.count_ty(mut t.args[i]) { found = true }
+    }
+    // A `Weak` names what it points to without the `Arc`.
+    if t.is_std("Weak") && t.args.len() > 0 {
+        let held = bloodclaat.thir.shared(t.args[0].clone())
+        if w.counts(held) {
+            t = bloodclaat.thir.Ty { kind: .Adt, name: "std::WeakHandle", args: [t.args[0].clone()] }
+            return true
+        }
+    }
+    // An `Arc` of an atomic alone needs no slot: the address of its cell is all a holder has.
+    if t.shared && atomic_of(t).len() > 0 {
+        t = bloodclaat.thir.Ty { kind: .Adt, name: "std::ArcAtomic", args: [bloodclaat.thir.Ty.prim(atomic_of(t))] }
+        return true
+    }
+    if !w.counts(t) { return found }
+    let held = t.clone()
+    held.shared = false
+    t = bloodclaat.thir.Ty { kind: .Adt, name: "std::Counted", args: [held] }
+    true
+}
+
+/// A generic value can be counted only where what needs counting is a slot it owns: the handle is the
+/// same whatever the parameters are, and what uses it is copied per type.
+priv fn World.counts(w: World, t: bloodclaat.thir.Ty) -> bool { t.shared && (!generic(t) || w.owns_slot(t, mut Set.new())) && !w.splits(t) }
+
+/// Whether a value of `t` owns a slot, itself or in a field.
+priv fn World.owns_slot(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    if is_slot(t) { return true }
+    if is_handle(t) || is_weak(t) { return false }
+    if (t.args.any { a => w.owns_slot(a, mut seen) }) { return true }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !seen.insert(w.krate.types[i].path.clone()) { return false }
+    for v in w.krate.types[i].variants { for field in v.fields { if w.owns_slot(field.ty, mut seen) { return true } } }
+    false
+}
+
+priv fn World.count_pat(w: World, mut p: bloodclaat.thir.Pat) {
+    let _ = w.count_ty(mut p.ty)
+    let subs: Vec<bloodclaat.thir.Pat> = match p.kind {
+        .Bind { sub, .. } => sub.clone(),
+        .Variant { subs, .. } => subs.clone(),
+        .Leaf { subs, .. } => subs.clone(),
+        .Or { pats } => pats.clone(),
+        .Deref { sub } => sub.clone(),
+        _ => return,
+    }
+    for i in 0..subs.len() { w.count_pat(mut subs[i]) }
+    p.kind = match p.kind.clone() {
+        .Bind { name, id, by_ref, mutable, .. } => .Bind { name, id, by_ref, mutable, sub: subs },
+        .Variant { path, index, fields, .. } => .Variant { path, index, subs, fields },
+        .Leaf { fields, .. } => .Leaf { subs, fields },
+        .Or { .. } => .Or { pats: subs },
+        _ => .Deref { sub: subs },
+    }
+}
+
+/// The types of a body as it is read.
+pub fn World.count_body(w: World, mut b: bloodclaat.thir.Body) {
+    for i in 0..b.params.len() {
+        let _ = w.count_ty(mut b.params[i].ty)
+        w.count_pat(mut b.params[i].pat)
+    }
+    for i in 0..b.exprs.len() {
+        let _ = w.count_ty(mut b.exprs[i].ty)
+        // A generic function is told the same types as its arguments have.
+        if b.exprs[i].kind is .Call { targs, .. } && targs.len() > 0 && b.exprs[i].kind.clone() is .Call { path, targs, fun, args } {
+            let counted = targs.clone()
+            let found = false
+            for k in 0..counted.len() { if w.count_ty(mut counted[k]) { found = true } }
+            if found { b.exprs[i].kind = .Call { path, targs: counted, fun, args } }
+        }
+        if b.exprs[i].kind is .Is { .. } && b.exprs[i].kind.clone() is .Is { value, pat } {
+            let counted = pat.clone()
+            w.count_pat(mut counted)
+            b.exprs[i].kind = .Is { value, pat: counted }
+        }
+    }
+    for i in 0..b.stmts.len() {
+        if b.stmts[i].kind is .Let { .. } && b.stmts[i].kind.clone() is .Let { pat, init, otherwise } {
+            let counted = pat.clone()
+            w.count_pat(mut counted)
+            b.stmts[i].kind = .Let { pat: counted, init, otherwise }
+        }
+    }
+    for i in 0..b.arms.len() { w.count_pat(mut b.arms[i].pat) }
+    for i in 0..b.exprs.len() {
+        if !(b.exprs[i].kind is .Field { .. }) { continue }
+        let .Field { of, variant, index } = b.exprs[i].kind.clone() else { continue }
+        let on: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
+        let d = if on.kind == .Adt { w.type_def(on.name) } else { bloodclaat.thir.NONE }
+        if d == bloodclaat.thir.NONE || variant >= w.krate.types[d].variants.len() || index >= w.krate.types[d].variants[variant].fields.len() { continue }
+        let declared = w.krate.types[d].variants[variant].fields[index].ty.clone()
+        if declared.is_std("SharedAtomic") || is_slot(declared) && b.exprs[i].ty.is_std("RefCell") { b.exprs[i].ty = declared }
+    }
+}
+
+/// The traits of each `Weak<dyn ..>` that `t` names.
+priv fn weak_dyns(t: bloodclaat.thir.Ty, mut found: Set<str>) {
+    if t.is_std("Weak") && t.args.len() == 1 && t.args[0].peel().kind == .Dyn { let _ = found.insert(t.args[0].peel().name.clone()) }
+    for a in t.args { weak_dyns(a, mut found) }
+}
+
+/// The types that the declarations of the program name. A type that turns out to hold a handle may
+/// have a `Drop` to run through it, so this goes on until no more are found.
+pub fn Program.count_shared(mut p: Program, name: str) {
+    p.find_thread_cells()
+    for i in 0..p.krate.types.len() {
+        for v in p.krate.types[i].variants { for f in v.fields { weak_dyns(f.ty, mut p.weak_dyns) } }
+    }
+    for i in 0..p.krate.fns.len() {
+        for t in p.krate.fns[i].params { weak_dyns(t, mut p.weak_dyns) }
+        weak_dyns(p.krate.fns[i].output, mut p.weak_dyns)
+    }
+    for _ in 0..8u64 {
+        let w = p.world(Open.none(name))
+        let changed: Vec<(u64, u64, u64, bloodclaat.thir.Ty)> = []
+        for i in 0..p.krate.types.len() {
+            for v in 0..p.krate.types[i].variants.len() {
+                for f in 0..p.krate.types[i].variants[v].fields.len() {
+                    let ty = p.krate.types[i].variants[v].fields[f].ty.clone()
+                    if w.count_ty(mut ty) { changed.push((i, v, f, ty)) }
+                }
+            }
+        }
+        if changed.len() == 0 { break }
+        for (i, v, f, ty) in changed { p.krate.types[i].variants[v].fields[f].ty = ty.clone() }
+    }
+    let fns: Vec<(u64, Vec<bloodclaat.thir.Ty>, bloodclaat.thir.Ty)> = []
+    let consts: Vec<(u64, bloodclaat.thir.Ty)> = []
+    let w = p.world(Open.none(name))
+    for i in 0..p.krate.fns.len() {
+        let params = p.krate.fns[i].params.clone()
+        let output = p.krate.fns[i].output.clone()
+        let found = w.count_ty(mut output)
+        for n in 0..params.len() { if w.count_ty(mut params[n]) { found = true } }
+        if found { fns.push((i, params, output)) }
+    }
+    for i in 0..p.krate.consts.len() {
+        let ty = p.krate.consts[i].ty.clone()
+        if w.count_ty(mut ty) { consts.push((i, ty)) }
+    }
+    for (i, params, output) in fns {
+        p.krate.fns[i].params = params.clone()
+        p.krate.fns[i].output = output.clone()
+    }
+    for (i, ty) in consts { p.krate.consts[i].ty = ty.clone() }
+    // What an `impl` gives its trait, as in `impl Mover<Arc<Chunk>> for Gate`, and what a trait declares.
+    let heads: Vec<(u64, Vec<bloodclaat.thir.Ty>)> = []
+    let methods: Vec<(u64, Vec<bloodclaat.thir.Ty>)> = []
+    let declared: Vec<(u64, u64, Vec<bloodclaat.thir.Ty>, bloodclaat.thir.Ty)> = []
+    let w = p.world(Open.none(name))
+    for i in 0..p.krate.trait_impls.len() {
+        let args = p.krate.trait_impls[i].trait_args.clone()
+        if w.count_all(mut args) { heads.push((i, args)) }
+    }
+    for i in 0..p.krate.fns.len() {
+        let args = p.krate.fns[i].trait_args.clone()
+        if w.count_all(mut args) { methods.push((i, args)) }
+    }
+    for i in 0..p.krate.traits.len() {
+        for m in 0..p.krate.traits[i].methods.len() {
+            let params = p.krate.traits[i].methods[m].params.clone()
+            let output = p.krate.traits[i].methods[m].output.clone()
+            let found = w.count_ty(mut output)
+            if w.count_all(mut params) || found { declared.push((i, m, params, output)) }
+        }
+    }
+    for (i, args) in heads { p.krate.trait_impls[i].trait_args = args.clone() }
+    for (i, args) in methods { p.krate.fns[i].trait_args = args.clone() }
+    for (i, m, params, output) in declared {
+        p.krate.traits[i].methods[m].params = params.clone()
+        p.krate.traits[i].methods[m].output = output.clone()
+    }
+    p.share_atoms(name)
+}
+
+/// [`World.count_ty`] of each of `types`: whether any was rewritten.
+priv fn World.count_all(w: World, mut types: Vec<bloodclaat.thir.Ty>) -> bool {
+    let found = false
+    for n in 0..types.len() { if w.count_ty(mut types[n]) { found = true } }
+    found
+}
+
+/// A struct that a slot holds is read out of it by copying, and Blood has no second name for an
+/// atomic. So atomic fields become `std::SharedAtomic`, the address of a cell of its own that the
+/// copies share. Which structs are ever held only the bodies of every crate could say, and those are
+/// not all loaded at once, so every struct's fields are rewritten but a static's, which is one value
+/// for good, and one with a `repr`, whose layout the program may count on.
+priv fn Program.share_atoms(mut p: Program, name: str) {
+    p.find_identities()
+    p.share_thread_cells()
+    p.share_owned_cells()
+    p.share_pooled_atomics()
+    let w = p.world(Open.none(name))
+    let fixed: Set<u64> = Set.new()
+    for i in 0..p.krate.consts.len() { w.find_static(p.krate.consts[i].ty, mut fixed) }
+    // A static declared inside a function, as a macro's callsite is, is in no list. What one starts as is
+    // made by a `const fn`, and holds references to what describes it. Any other such static is a gap.
+    for f in p.krate.fns {
+        let made = if f.output.is_std("Self") { f.on } else { f.output }
+        if f.is_const && w.holds_reference(made) { w.find_static(made, mut fixed) }
+    }
+    let changed: Vec<(u64, u64, Vec<bloodclaat.thir.Ty>)> = []
+    for i in 0..p.krate.types.len() {
+        if fixed.contains(i) && !p.identities.contains(p.krate.types[i].path) || p.krate.types[i].is_enum || p.krate.types[i].repr.kind != "rust" { continue }
+        for f in 0..p.krate.types[i].variants[0].fields.len() {
+            let ty: view bloodclaat.thir.Ty = p.krate.types[i].variants[0].fields[f].ty
+            let inner = atomic_of(ty)
+            if inner.len() > 0 { changed.push((i, f, [bloodclaat.thir.Ty.prim(inner)])) }
+            // The address, and a mark that tells a pointer from a number. The pointee is left out: it is
+            // often the struct itself.
+            if pointer_in(ty) is .Some(_) { changed.push((i, f, [bloodclaat.thir.Ty.prim("u64"), bloodclaat.thir.Ty.prim("ptr")])) }
+        }
+    }
+    for (i, f, args) in changed {
+        p.krate.types[i].variants[0].fields[f].ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::SharedAtomic", args: args.clone() }
+    }
+}
+
+/// Whether a field of the struct `t` is a reference.
+priv fn World.holds_reference(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    i != bloodclaat.thir.NONE && w.krate.types[i].variants.any { v => v.fields.any { f => f.ty.kind is .Ref | .RefMut } }
+}
+
+/// Adds the program's types that the initializer of a constant or a static of type `t` can lay out.
+/// What a handle leads to, what is made on first use and what a collection will hold are made as the
+/// program runs.
+priv fn World.find_static(w: World, t: bloodclaat.thir.Ty, mut found: Set<u64>) {
+    if t.kind == .Ptr || is_handle(t) || is_weak(t) { return }
+    for later in ["Arc", "Rc", "Weak", "Box", "Vec", "VecDeque", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "OnceLock", "OnceCell", "LazyLock", "LazyCell"] {
+        if t.is_std(later) { return }
+    }
+    if t.kind == .Dyn {
+        for n in w.blocks_of(t.name) { w.find_static(w.krate.trait_impls[n].self_ty, mut found) }
+        return
+    }
+    for a in t.args { w.find_static(a, mut found) }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !found.insert(i) { return }
+    for v in w.krate.types[i].variants { for f in v.fields { w.find_static(f.ty, mut found) } }
+}
+
+// `std::sync::mpsc` and `crossbeam_channel`. An end of a channel is a number (`runtime/channel.blood`), ended where Rust
+// drops it, and a message waits in a slot of the slab of its type.
+
+/// Whether `name` is an end of a channel.
+pub fn is_end(name: str) -> bool { system_type(name) is "Sender" | "Receiver" }
+
+pub fn is_receiver(t: bloodclaat.thir.Ty) -> bool { t.kind == .Adt && system_type(t.name) == "Receiver" }
+
+/// A call into one of the two channel libraries, if `path` is one.
+pub fn World.call_channel(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
+    let beam = path.starts_with("crossbeam_channel::")
+    if !beam && !path.starts_with("std::sync::mpsc::") { return .None }
+    let errors = if beam { "Beam" } else { "" }
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    match last_name(path) {
+        "channel" | "unbounded" => .Some(atom("${c.rt(w, "channel_unbounded")}()")),
+        "sync_channel" | "bounded" => .Some(atom("${c.rt(w, "channel_bounded")}(${w.value(b, mut c, args[0], true).flat()})")),
+        "send" | "try_send" | "oneshot_send" => {
+            if args.len() != 2 || !ty.is_std("Result") { return .Some(c.problem("call to $path")) }
+            let value: view bloodclaat.thir.Ty = b.exprs[args[1]].ty
+            let end = w.value(b, mut c, args[0], false)
+            let sent = w.value(b, mut c, args[1], true)
+            let put = w.cell_op(mut c, value, "put")
+            let (slot, outcome) = (c.fresh("slot"), c.fresh("sent"))
+            let back = w.message(mut c, value, slot)
+            // `tokio`'s oneshot answers the value back as it is.
+            let body = if last_name(path) == "oneshot_send" {
+                "let $outcome: ${w.ty(mut c, ty)} = if ${c.rt(w, "channel_send")}(${end.s}, $slot) { .Ok(()) } else { .Err($back) }"
+            } else if last_name(path) == "send" {
+                "let $outcome: ${w.ty(mut c, ty)} = if ${c.rt(w, "channel_send")}(${end.s}, $slot) { .Ok(()) } else { .Err(${c.rt(w, "${errors}SendError")}<${w.ty(mut c, value)}> { value: $back }) }"
+            } else {
+                let (how, kept) = (c.fresh("how"), c.fresh("kept"))
+                "let $how = ${c.rt(w, "channel_try_send")}(${end.s}, $slot)\nlet $outcome: ${w.ty(mut c, ty)} = if $how == 0 { .Ok(()) } else {\nlet $kept = $back\nif $how == 1 { .Err(.Full($kept)) } else { .Err(.Disconnected($kept)) }\n}"
+            }
+            let text = "{\nlet $slot = $put(${sent.s}).at\n$body\n$outcome\n}"
+            .Some(Out { pre: "${end.pre}${sent.pre}", s: text, p: ATOM })
+        }
+        "recv" | "try_recv" | "recv_timeout" => {
+            if !ty.is_std("Result") { return .Some(c.problem("call to $path")) }
+            let value: view bloodclaat.thir.Ty = ty.args[0]
+            let end = w.value(b, mut c, args[0], false)
+            let wait = if args.len() > 1 { ", ${w.value(b, mut c, args[1], true).flat()}" } else { "" }
+            let (slot, why, answer) = (c.fresh("slot"), c.fresh("why"), c.fresh("received"))
+            let got = w.message(mut c, value, slot)
+            let receive = c.rt(w, "channel_${last_name(path)}")
+            let arms = if wait.len() == 0 && last_name(path) == "recv" { ".Some($slot) => .Ok($got),\n.None => .Err(${c.rt(w, "${errors}RecvError")} {}),\n" } else { ".Ok($slot) => .Ok($got),\n.Err($why) => .Err(${if beam { "${c.rt(w, "beam_${last_name(path)}")}($why)" } else { why.clone() }}),\n" }
+            .Some(Out { pre: end.pre.clone(), s: "{\nlet $answer: ${w.ty(mut c, ty)} = match $receive(${end.s}$wait) {\n$arms}\n$answer\n}", p: ATOM })
+        }
+        // `tokio::time::timeout` of a receive (`emit/tasks.blood`): its `recv` answers an `Option`, its oneshot a `Result`.
+        "recv_within" => {
+            if args.len() != 2 || !ty.is_std("Result") { return .Some(c.problem("a `timeout` of a receive")) }
+            let inner: view bloodclaat.thir.Ty = ty.args[0]
+            let optional = inner.is_std("Option")
+            if !optional && !inner.is_std("Result") { return .Some(c.problem("a `timeout` of a receive")) }
+            let value: view bloodclaat.thir.Ty = inner.args[0]
+            let end = w.value(b, mut c, args[0], false)
+            let wait = w.value(b, mut c, args[1], true)
+            let (slot, answer) = (c.fresh("slot"), c.fresh("received"))
+            let got = w.message(mut c, value, slot)
+            let receive = c.rt(w, "channel_recv_timeout")
+            let (some, none) = if optional { (".Some($got)", ".None") } else { (".Ok($got)", ".Err(${c.rt(w, "RecvError")} {})") }
+            let arms = ".Ok($slot) => .Ok($some),\n.Err(.Disconnected) => .Ok($none),\n.Err(.Timeout) => .Err(()),\n"
+            .Some(Out { pre: "${end.pre}${wait.pre}", s: "{\nlet $answer: ${w.ty(mut c, ty)} = match $receive(${end.s}, ${wait.s}) {\n$arms}\n$answer\n}", p: ATOM })
+        }
+        "len" | "is_empty" | "is_full" => {
+            if args.len() != 1 || !is_end(b.exprs[args[0]].ty.peel().name) { return .Some(c.problem("call to $path")) }
+            let end = w.value(b, mut c, args[0], false)
+            let of = std.text.lower(system_type(b.exprs[args[0]].ty.peel().name))
+            .Some(Out { pre: end.pre.clone(), s: "${c.rt(w, "${of}_${last_name(path)}")}(${end.s})", p: ATOM })
+        }
+        _ => .Some(c.problem("call to $path")),
+    }
+}
+
+/// The message of type `t` taken out of the slot `at`, which is then free.
+pub fn World.message(w: World, mut c: Cx, t: bloodclaat.thir.Ty, at: str) -> str {
+    "(${w.cell_op(mut c, t, "release")}(${c.rt(w, "Handle")} { at: $at }) ?? ${c.rt(w, "panic")}<${w.ty(mut c, t)}>(\"a message received twice\"))"
+}
+
+/// Lines that end the receiver at `place` of messages of type `t` that have drop work.
+pub fn World.dispose_receiver(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> str {
+    let (slot, left) = (c.fresh("slot"), c.fresh("left"))
+    let message = w.message(mut c, t, slot)
+    "loop {\nmatch ${c.rt(w, "channel_try_recv")}($place) {\n.Ok($slot) => {\nlet $left = $message\n${w.dispose(mut c, t, left)}},\n.Err(_) => break,\n}\n}\n${c.rt(w, "receiver_close")}(move $place)\n"
+}
+
+/// The messages of the receiver `e` as they come, by `recv` or `try_recv`, until it answers none.
+pub fn World.received(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, by: str) -> Pipe {
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty.peel()
+    let end = w.expr(b, mut c, e, false)
+    let (slot, m) = (c.fresh("slot"), mark(mut c))
+    let message = w.message(mut c, ty.args[0], slot)
+    let receive = c.rt(w, "channel_$by")
+    let (found, none) = if by == "recv" { (".Some($slot)", ".None") } else { (".Ok($slot)", ".Err(_)") }
+    pulled(end.pre.clone(), m, "match $receive(${end.s}) {\n$found => .Some($message),\n$none => .None,\n}")
+}
+
+// `thread_local::ThreadLocal<RefCell<T>>` as `runtime/cells.blood`'s, in a slot of its own as a lock
+// is. Each thread's value is a cell of `T`'s slab, so that a borrow of it is a copy of its handle. A `RefCell<T>`
+// is then such a handle wherever the program names it.
+
+/// The `std` name of `ThreadLocal`.
+pub fn thread_values_type(path: str, args: Vec<bloodclaat.thir.Ty>) -> Option<bloodclaat.thir.Ty> {
+    if !(path is "thread_local::ThreadLocal") || args.len() != 1 || !(args[0].is_std("RefCell") || args[0].is_std("Slot")) || args[0].args.len() != 1 { return .None }
+    let held = bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [args[0].args[0].clone()] }
+    .Some(bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [bloodclaat.thir.Ty { kind: .Adt, name: "std::ThreadValues", args: [held] }] })
+}
+
+priv fn is_thread_values(t: bloodclaat.thir.Ty) -> bool { t.is_std("Slot") && t.args.len() == 1 && t.args[0].is_std("ThreadValues") }
+
+/// The `bc::` operation that `name`, called on a value of type `on` or answering `ty`, is of a `ThreadLocal`.
+pub fn thread_op(name: str, on: bloodclaat.thir.Ty, ty: bloodclaat.thir.Ty) -> str {
+    if is_thread_values(ty) && name is "thread_local::new" | "core::default::Default::default" { return "thread_new" }
+    if !is_thread_values(on) { return "" }
+    match name {
+        "thread_local::get" => "thread_get",
+        "thread_local::get_or_default" => "thread_get_or_default",
+        _ => "thread_other",
+    }
+}
+
+/// The `T` of every `ThreadLocal<RefCell<T>>` that a struct holds.
+pub fn Program.find_thread_cells(mut p: Program) {
+    p.find_local_cells()
+    for d in p.krate.types {
+        for v in d.variants {
+            for f in v.fields {
+                if is_thread_values(f.ty) { let _ = p.thread_cells.insert(cell_key(f.ty.args[0].args[0].args[0])) }
+            }
+        }
+    }
+}
+
+/// The structs of the program that are a thread-local's value and are not cloned.
+priv fn Program.thread_roots(p: Program) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in p.krate.consts {
+        if !k.ty.is_std("LocalKey") || k.ty.args.len() != 1 || k.ty.args[0].kind != .Adt { continue }
+        if p.krate.type_at.lookup(k.ty.args[0].name) is .Some(i) && p.rewritable(i) { out.push(i) }
+    }
+    out
+}
+
+priv fn Program.rewritable(p: Program, i: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = p.krate.types[i]
+    !d.is_enum && d.repr.kind == "rust" && d.generics.len() == 0 && !d.derives.contains("std::Clone")
+}
+
+/// The struct at `root` and those it holds by value, if none derives anything: what a derive makes
+/// would read a slot where it means the value.
+priv fn Program.plain_tree(p: Program, root: u64) -> Vec<u64> {
+    let found: Vec<u64> = [root]
+    let seen: Set<u64> = Set.new()
+    let _ = seen.insert(root)
+    let next: u64 = 0
+    while next < found.len() {
+        let i = found[next]
+        next += 1
+        if p.krate.types[i].derives.len() > 0 { return [] }
+        for f in p.krate.types[i].variants[0].fields {
+            if f.ty.kind == .Adt && p.krate.type_at.lookup(f.ty.name) is .Some(inner) && p.rewritable(inner) && seen.insert(inner) { found.push(inner) }
+        }
+    }
+    found
+}
+
+/// The structs kept per thread whose `RefCell`s and `Cell`s of numbers become cells of their own.
+pub fn Program.thread_structs(p: Program) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for root in p.thread_roots() {
+        if seen.insert(root) { out.push(root) }
+        for i in p.plain_tree(root) { if seen.insert(i) { out.push(i) } }
+    }
+    out
+}
+
+/// The cells of a struct kept per thread that are no plain numbers, and those in its arrays: each
+/// becomes a slot, which every copy of the struct reaches. Such a type is then a slot wherever the
+/// program names it, so one that a struct deriving `Clone` has is left as it is: a clone would share.
+priv fn Program.find_local_cells(mut p: Program) {
+    let found: Set<str> = Set.new()
+    for root in p.thread_roots() {
+        for i in p.plain_tree(root) {
+            for f in p.krate.types[i].variants[0].fields {
+            let ty: view bloodclaat.thir.Ty = f.ty
+            if ty.is_std("Cell") && ty.args.len() == 1 && ty.args[0].kind != .Prim { let _ = found.insert(cell_key(ty)) }
+            if ty.kind == .Array && ty.args.len() == 1 && ty.args[0].is_std("Cell") { let _ = found.insert(cell_key(ty.args[0])) }
+            }
+        }
+    }
+    for d in p.krate.types {
+        if !d.derives.contains("std::Clone") { continue }
+        for v in d.variants { for f in v.fields { forget_cells(f.ty, mut found) } }
+    }
+    for key in found.items_view() { let _ = p.thread_cells.insert(key.clone()) }
+}
+
+priv fn forget_cells(t: bloodclaat.thir.Ty, mut found: Set<str>) {
+    if t.is_std("Cell") { let _ = found.remove(cell_key(t)) }
+    for a in t.args { forget_cells(a, mut found) }
+}
+
+/// A `bc::thread_` call.
+pub fn World.call_thread_values(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op: str, args: Vec<u64>) -> Out {
+    if op == "thread_new" {
+        let values = b.exprs[e].ty.args[0].clone()
+        if w.needs_drop(values.args[0].args[0].clone()) { return c.problem("a ThreadLocal of values with drop work") }
+        return atom("${w.cell_op(mut c, values, "put")}(${c.rt(w, "ThreadValues")}.empty())")
+    }
+    if op == "thread_other" { return c.problem("a method of ThreadLocal that is not translated") }
+    let on = b.exprs[place_of(b, args[0])].ty.peel().to_owned()
+    let first = w.expr(b, mut c, args[0], true)
+    let a = first.bare(ATOM)
+    let values = on.args[0].clone()
+    let get = w.cell_op(mut c, values.clone(), "thread_get")
+    let index = "${c.rt(w, "Mem")}.thread_index()"
+    c.need("${w.krate.name}.rt.Mem")
+    if op == "thread_get" { return Out { pre: first.pre.clone(), s: "$get($a, $index)", p: ATOM } }
+    let set = w.cell_op(mut c, values.clone(), "thread_set")
+    let t = values.args[0].args[0].clone()
+    let put = w.cell_op(mut c, t.clone(), "put")
+    let made = w.default_of(mut c, t).s.clone()
+    let values_at = c.fresh("values")
+    let at = c.fresh("at")
+    let own = c.fresh("own")
+    Out { pre: first.pre.clone(), s: "{\nlet $values_at = $a\nlet $at = $index\nmatch $get($values_at, $at) {\n.Some(held) => held,\n.None => {\nlet $own = $put($made)\n$set($values_at, $at, $own)\n$own\n}\n}\n}", p: ATOM }
+}
+
+/// What [`Program.find_thread_cells`] knows a type by: a `RefCell<Vec<u8>>` kept per thread does not make
+/// a handle of every `RefCell<Vec<_>>`.
+pub fn cell_key(t: bloodclaat.thir.Ty) -> str {
+    let key: str = "${t.name}"
+    // A body names the allocator that a declaration leaves out.
+    for a in t.args { if !a.name.ends_with("::Global") { key = "$key<${cell_key(a)}" } }
+    key
+}

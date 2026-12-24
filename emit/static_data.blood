@@ -271,3 +271,250 @@ pub fn World.table_of_number(w: World, mut c: Cx, value: str) -> str {
     let at = c.fresh("table")
     "{\nlet $at: Option<${c.rt(w, "Ptr")}> = match $value {\n.Some(n) => .Some(${c.rt(w, "Ptr")} { addr: $call(n) }),\n.None => .None,\n}\n$at\n}"
 }
+
+// `LazyLock`, `Once` and lock statics. Their values live in a
+// generated `Globals` service and cross it as copies, which answers as Rust does because nothing
+// can change a value through the shared reference Rust lends.
+
+/// A static whose value is made while the program runs.
+pub struct Global {
+    /// The type of the value held.
+    pub value: bloodclaat.thir.Ty
+    /// The module of the static, which a function body may be deeper than.
+    pub module: str
+    /// The body and argument that make a lazy value, empty for a cell the program fills.
+    pub body: str
+    pub maker: u64
+    /// A `Once`: only how far it has got is kept.
+    pub once: bool = false
+    /// A `static mut`, which the program replaces.
+    pub mutable: bool = false
+}
+
+pub const GLOBALS: str = "Globals"
+
+/// The static at `i` in `krate.consts`, whose body is `body`, if the service can hold it.
+pub fn Program.find_global(mut p: Program, o: Open, i: u64, path: str, body: bloodclaat.thir.Body) {
+    let k: view bloodclaat.krate.ConstDef = p.krate.consts[i]
+    if !k.is_static && !k.ty.is_std("LocalKey") { return }
+    let e = body.exprs.len() - 1
+    let whole = body.exprs[e].ty.clone()
+    let value = whole.clone()
+    let from = ""
+    let maker = bloodclaat.thir.NONE
+    let once = whole.is_std("Once")
+    if k.mutable {
+        // One that C can hold, or reads by its address, is kept there.
+        let w = p.world(o)
+        let i = if whole.kind == .Adt { w.type_def(whole.name) } else { bloodclaat.thir.NONE }
+        if i == bloodclaat.thir.NONE || w.krate.types[i].repr.kind != "rust" || w.has_pointers(whole, mut Set.new()) { return }
+        from = body.path.clone()
+    } else if once {
+        value = bloodclaat.thir.Ty { kind: .Tuple }
+    } else if k.is_static && (is_slot(whole) || p.world(o).identity_value(whole) || p.world(o).locks_only(whole, 0)) {
+        from = body.path.clone()
+    } else if (whole.is_std("LazyLock") || whole.is_std("LazyCell")) && whole.args.len() > 0 {
+        value = whole.args[0].clone()
+        let .Call { args, .. } = body.exprs[place_of(body, e)].kind.clone() else { return }
+        if args.len() != 1 { return }
+        from = body.path.clone()
+        maker = args[0]
+    } else {
+        return
+    }
+    let w = p.world(o)
+    // A lock changes in its slot, which the copies here only name, and a static is never dropped.
+    if value.kind == .Ptr || !w.copies_stand(value, 0) { return }
+    // The service holds only what Blood can pass between threads, which a function in a field is not.
+    if w.holds_function(value, 0) { return }
+    p.globals.insert(path.clone(), Global { value, module: k.module.clone(), body: from, maker, once, mutable: k.mutable })
+}
+
+/// Whether a static of type `t` is locks and what never changes, or an array or struct of such: a
+/// copy of it has the same slots, so it is the same object wherever a reference to it goes.
+pub fn World.locks_only(w: World, t: bloodclaat.thir.Ty, depth: u64) -> bool {
+    if depth > 8 { return false }
+    if is_slot(t) { return true }
+    if t.kind == .Array && t.args.len() == 1 { return w.locks_only(t.args[0], depth + 1) }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || w.droppers.contains(w.krate.types[i].path) { return false }
+    let locks = false
+    for f in w.krate.types[i].variants[0].fields {
+        if w.locks_only(f.ty, depth + 1) { locks = true } else if !w.unchanging(f.ty, mut Set.new()) { return false }
+    }
+    locks
+}
+
+/// Whether a copy of a static's value `t` stands for it: nothing in it changes but what a
+/// lock's slot holds, which the copy only names.
+priv fn World.copies_stand(w: World, t: bloodclaat.thir.Ty, depth: u64) -> bool {
+    if is_slot(t) { return true }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i != bloodclaat.thir.NONE && depth < 8 && !w.krate.types[i].is_enum && !w.droppers.contains(w.krate.types[i].path) {
+        let all = true
+        for f in w.krate.types[i].variants[0].fields { if !w.copies_stand(f.ty, depth + 1) { all = false } }
+        return all
+    }
+    // What would end it never comes: a static is not dropped, and replacing one ends the old value.
+    !w.changes(t, 0)
+}
+
+/// Whether a struct of the program that `t` is or holds keeps a Rust function pointer in a field.
+priv fn World.holds_function(w: World, t: bloodclaat.thir.Ty, depth: u64) -> bool {
+    // A C function pointer is its address.
+    // The service holds a lock's handle, not what its slot holds.
+    if is_slot(t) { return false }
+    if t.kind == .FnPtr && t.name.len() == 0 { return true }
+    if depth > 8 { return false }
+    for a in t.args { if w.holds_function(a, depth + 1) { return true } }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE { return false }
+    for v in w.krate.types[i].variants { for f in v.fields { if w.holds_function(f.ty, depth + 1) { return true } } }
+    false
+}
+
+/// The global `e` names: the static itself, or the parameter of a thread-local's `with`.
+pub fn World.global_of(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> Option<str> {
+    if e >= b.exprs.len() { return .None }
+    let at = place_of(b, e)
+    let path = match b.exprs[at].kind {
+        .Deref { of } => match b.exprs[strip(b, of)].kind {
+            .Static { path } => path.clone(),
+            _ => return .None,
+        },
+        .Var { id } => c.statics.lookup(id) ?? return .None,
+        _ => return .None,
+    }
+    if w.globals.contains(path) { .Some(path) } else { .None }
+}
+
+/// `module::NAME` to the name of one of the service's functions.
+fn World.global_op(w: World, mut c: Cx, path: str, op: str) -> str {
+    let service = "${w.krate.name}.$GLOBALS"
+    c.need(service)
+    c.uses.insert("$path#global")
+    "$service.${w.operation(path, op)}"
+}
+
+/// The value of the lazy global at `path`, made on the first call.
+pub fn World.force(w: World, mut c: Cx, path: str) -> Out {
+    let .Some(g) = w.globals.lookup(path) else { return c.problem("static $path") }
+    let name = force_name(g.module, path)
+    // Whatever making the value needs, its caller needs too.
+    c.called(g.module, name)
+    atom("${w.spell(mut c, g.module, name)}()")
+}
+
+/// The function of module `module` that answers the static or thread-local at `path`.
+pub fn force_name(module: str, path: str) -> str { "${symbol(bloodclaat.layout.swap(path[module.len() + 2..].clone(), "::", "__"))}_force" }
+
+/// A call on a global: the methods of the cell or lazy value it is.
+pub fn World.call_global(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>, typed: bool) -> Option<Out> {
+    if args.len() == 0 { return .None }
+    let path = w.global_of(b, c, args[0]) ?? return .None
+    let .Some(g) = w.globals.lookup(path) else { return .None }
+    // Its methods are the struct's own.
+    if w.identity_value(g.value) { return .None }
+    // What is done to a static lock is done to the slot it names.
+    if w.locks_only(g.value, 0) && !(name is "force" | "deref") { return .None }
+    if g.body.len() > 0 {
+        return .Some(if name is "force" | "deref" { w.force(mut c, path) } else { c.problem("call to $name on a lazy static") })
+    }
+    if g.once { return .Some(w.call_once(b, mut c, path, name, args)) }
+    .Some(c.problem("call to $name on a static cell"))
+}
+
+
+/// `Once::call_once` and `is_completed`. Calling it again from inside, which Rust hangs on, panics.
+priv fn World.call_once(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, name: str, args: Vec<u64>) -> Out {
+    if name == "is_completed" { return atom("${w.global_op(mut c, path, "done")}()") }
+    if name != "call_once" { return c.problem("call to Once::$name") }
+    let f = w.apply(b, mut c, args[1], [], false)
+    let begin = w.global_op(mut c, path, "begin")
+    let end = w.global_op(mut c, path, "end")
+    atom("match $begin() {\n0u8 => {\n${f.body}\n$end()\n},\n1u8 => ${c.rt(w, "panic")}<()>(\"Once entered while it runs\"),\n_ => {},\n}")
+}
+
+/// The function that makes a lazy global on first use, or a comment saying it is missing.
+pub fn World.force_text(w: World, mut c: Cx, path: str, g: Global) -> Option<str> {
+    let body = w.body(g.body)
+    let value = if g.maker == bloodclaat.thir.NONE {
+        w.tail(body, mut c, body.exprs.len() - 1, true)
+    } else {
+        w.apply(body, mut c, g.maker, [], true).body
+    }
+    let ty = w.ty(mut c, g.value)
+    let get = w.global_op(mut c, path, "get")
+    let fill = w.global_op(mut c, path, "fill")
+    let name = force_name(g.module, path)
+    let claim = w.global_op(mut c, path, "claim")
+    let pause = c.rt(w, "pause")
+    .Some("fn $name() -> $ty ${slot("${g.module}::$name")} {\nloop {\nif $get() is .Some(found) { return found }\nif $claim() {\nreturn $fill({\n${value.trim()}\n})\n}\n$pause()\n}\n}\n")
+}
+
+/// The paths of the globals the program touches, in a settled order.
+priv fn World.used_globals(w: World, uses: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    w.globals.for_each { path, _ => if uses.contains("$path#global") { out.push(path.clone()) } }
+    out.sort()
+    out
+}
+
+/// A layer function's body: `body` run on the slot `held` of a `t`.
+priv fn lock(t: str, held: str, result: str, body: str) -> str {
+    "std.sync.Shared.with_mutex<$t, $result>($held, |mut slot: $t| -> $result {\n$body\n})\n"
+}
+
+/// The `Globals` service and the layer behind it, empty when the program touches none.
+pub fn World.global_service(w: World, mut c: Cx, uses: Set<str>) -> str {
+    let decls = ""
+    let fields = ""
+    let ops = ""
+    let (tables, held_tables, table_ops) = w.identity_tables(mut c, uses)
+    decls.push(tables)
+    fields.push(held_tables)
+    ops.push(table_ops)
+    for path in w.used_globals(uses) {
+        let .Some(g) = w.globals.lookup(path) else { continue }
+        let t = w.ty(mut c, g.value)
+        let held = "held_${w.short_name(path)}"
+        if g.once {
+            fields.push("let $held: std.sync.Shared<std.sync.Mutex<u8>> = std.sync.Shared.new_mutex<u8>(0u8);\n")
+            let begin = w.operation(path, "begin")
+            decls.push("fn $begin() -> u8\n")
+            ops.push("fn $begin() -> u8 {\n${lock("u8", held, "u8", "let was = slot\nif was == 0u8 { slot = 1u8 }\nwas")}}\n")
+            let end = w.operation(path, "end")
+            decls.push("fn $end()\n")
+            ops.push("fn $end() {\n${lock("u8", held, "()", "slot = 2u8")}}\n")
+            let done = w.operation(path, "done")
+            decls.push("fn $done() -> bool\n")
+            ops.push("fn $done() -> bool {\n${lock("u8", held, "bool", "slot == 2u8")}}\n")
+            continue
+        }
+        fields.push("let $held: std.sync.Shared<std.sync.Mutex<Option<$t>>> = std.sync.Shared.new_mutex<Option<$t>>(.None);\n")
+        let get = w.operation(path, "get")
+        decls.push("fn $get() -> Option<$t>\n")
+        ops.push("fn $get() -> Option<$t> {\n${lock("Option<$t>", held, "Option<$t>", "slot.clone()")}}\n")
+        if g.body.len() > 0 {
+            // One thread makes a lazy value.
+            let claimed = "claimed_${w.short_name(path)}"
+            fields.push("let $claimed: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false);\n")
+            let claim = w.operation(path, "claim")
+            decls.push("fn $claim() -> bool\n")
+            ops.push("fn $claim() -> bool {\n${lock("bool", claimed, "bool", "let first = !slot\nslot = true\nfirst")}}\n")
+        }
+        let fill = w.operation(path, "fill")
+        decls.push("fn $fill(move v: $t) -> $t\n")
+        ops.push("fn $fill(move v: $t) -> $t {\n${lock("Option<$t>", held, t, "if slot is .None { slot = .Some(v.clone()) }\nslot.clone() ?? v.clone()")}}\n")
+        if g.mutable {
+            let set = w.operation(path, "set")
+            decls.push("fn $set(move v: $t)\n")
+            ops.push("fn $set(move v: $t) {\n${lock("Option<$t>", held, "()", "slot = .Some(v.clone())")}}\n")
+        }
+    }
+    if decls.len() == 0 { return "" }
+    "\n/// The statics whose values are made while the program runs.\npub ${shareable(uses)}service $GLOBALS {\n$decls}\n\npub layer $GLOBALS.Store: $GLOBALS {\n$fields$ops}\n"
+}
+
+/// Whether the program needs the `Globals` service.
+pub fn World.uses_global(w: World, uses: Set<str>) -> bool { w.used_globals(uses).len() > 0 || w.noted(uses).len() > 0 }

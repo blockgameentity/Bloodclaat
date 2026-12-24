@@ -38,7 +38,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `&CStr`, `CString`, `c"..."` | `rt.CStr`, the bytes before the NUL, usable in a constant; `as_ptr` is a permanent copy in C memory, one for each content (`memory.c`); `from_ptr` copies the bytes; `into_raw` and `from_raw` are gaps |
 | `&T`, `&mut T` parameter | plain parameter, `mut` parameter |
 | local `&mut` alias | another spelling of the place it borrows (`Cx.alias`) |
-| an `Option<&mut T>` parameter of a plain function that is written through (`emit/optional_mut.blood`) | as `&mut Option<T>`: the callee stores back what it writes; the caller gives a copy of the place of `Some(&mut place)` and puts it back after the call, or lends on its own such parameter. Gaps: any other argument, a `T` with drop work, the function as a value; in trait methods, closures, answers, `&mut Option<&mut T>` and any other use of the parameter, a write is a gap |
+| an `Option<&mut T>` parameter of a plain function that is written through (`emit/optional.blood`) | as `&mut Option<T>`: the callee stores back what it writes; the caller gives a copy of the place of `Some(&mut place)` and puts it back after the call, or lends on its own such parameter. Gaps: any other argument, a `T` with drop work, the function as a value; in trait methods, closures, answers, `&mut Option<&mut T>` and any other use of the parameter, a write is a gap |
 | generic functions, types and `impl` blocks | the same; see Generics below |
 | trait, `impl Trait for`, associated type and constant | trait, `impl`, extra trait parameter, function; see Generics below |
 | `Box<T>` | `T`; `Box<[T]>` is `Vec<T>` |
@@ -52,7 +52,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `ahash` | mapped: `AHashMap` and `AHashSet` are `std`'s `HashMap` and `HashSet`, whose order neither promises. A gap: its hashers used directly |
 | `ringbuf` | mapped: a `HeapRb<f32>` is its size until `split`, which makes one slot of the runtime with two numbered ends; `push_slice`, `pop_slice`, `clear`, `occupied_len`, `vacant_len`, `is_empty`. The slot is given back when both ends are dropped. A gap: rings of other values and every other call |
 | `slotmap` | mapped: a `SlotMap<K, V>` is a `HashMap<K, V>` beside the allocator of its keys, a slot and its version with the slot freed last used again first, so `get`, `get_mut`, `remove`, indexing and the end of its values are a map's; `insert`, `len`, `is_empty`, `contains_key`, `Key::data` and `KeyData::as_ffi`. A gap: iteration, which would not keep the order of the slots, `IndexMut` and every other call |
-| `hashbrown` | mapped: `HashMap` and `HashSet` are `std`'s. `HashTable<T>` is `rt.HashTable<T>` (`runtime/hash_table.blood`): open addressing over slots that hold the places of values kept dense, with their hashes, so the hasher closure is never called; a bucket's number is its slot's. A probe is written out where it is called, `eq` inlined in a walk of the buckets of one hash. An entry is its bucket or, vacant, its hash, and is asked of the table it was taken from. A `&mut` into the table may only be written through and read. A gap: values with drop work, shared handles or cells; an entry whose table is not seen; `raw` |
+| `hashbrown` | mapped: `HashMap` and `HashSet` are `std`'s. `HashTable<T>` is `rt.HashTable<T>` (`runtime/tables.blood`): open addressing over slots that hold the places of values kept dense, with their hashes, so the hasher closure is never called; a bucket's number is its slot's. A probe is written out where it is called, `eq` inlined in a walk of the buckets of one hash. An entry is its bucket or, vacant, its hash, and is asked of the table it was taken from. A `&mut` into the table may only be written through and read. A gap: values with drop work, shared handles or cells; an entry whose table is not seen; `raw` |
 | `parking_lot` and `lock_api` | mapped crates: their `Mutex`, `RwLock`, guards and `parking_lot`'s `Condvar` are those of `std`. `try_lock`, `try_read` and `try_write` answer the guard or nothing, their `_for` forms try until the time is out, and `into_inner` takes the value out of its slot. A dependency's impls of `lock_api`'s traits, raw locks of its own, are left out. `MutexGuard::unlocked` lets the slot go, runs the closure and takes it again. A gap: `map`, `get_mut`, and a raw mutex used by itself, whose slot nothing would free: a lock's slot is freed with the value that owns it, as a `Mutex` field's is |
 | `dashmap` | a mapped crate: a `DashMap` is a `Mutex` around a `HashMap`, its methods `new`, `default`, `contains_key`, `get`, `get_mut`, `entry(..).or_insert`, `len`, `is_empty`; any other is a gap by name. One lock where Rust has one a shard, so a guard is followed only where nothing but plain operators (and calls of std on numbers and text) happens while it lives and it answers no reference: otherwise Rust might go on where the translation would wait for ever, and that is a gap. A call of `len` and the like has the lock for itself alone. Order of iteration is promised by neither. `parking_lot_core`, which only it and `parking_lot` use, is left out with it |
 | `anyhow` | a mapped crate: an `Error` is the `dyn Error` enum, a context on it the variant `Context` of message and cause, so `source` is the chain (`anyhow.blood`). `new`, `msg`, `?`, `anyhow!`, `bail!`, `ensure!`, `context`, `with_context`, `chain`, `root_cause`, `source`, `downcast_ref`, `is`, `{}`, `{:#}`, `{:?}` and `main` answering one print as the crate does with `RUST_BACKTRACE` unset: there are no backtraces. Gaps: any other method, `{:#?}`, a downcast to a text, a message that is itself an error or, outside `context` on a `Result`, one with a source, the error as a `dyn Error` of its own, values with drop work or shared handles. `{:?}` of a context taken out of `chain` panics, as does `{:#?}` of a value that holds the error |
@@ -63,11 +63,11 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | closure passed to a call | inline `{ x => .. }`; one bound to a local or returning early becomes a function taking its captures |
 | function that only returns a closure | a function that takes the closure's parameters after its own; the arguments are held where the closure goes |
 | `F: Fn`, `impl Fn`, `&dyn Fn` parameter | parameter of type `(A) -> B`, which can be called and passed on but not stored; a `let` that only renames it is it |
-| a `Box<dyn Fn>` parameter that its function stores (`emit/kept_params.blood`): as a field, in std's collections, a channel or a thread, returned, or captured by a closure so stored | the `dyn Fn` enum, into which callers coerce what they give; a trait's methods keep the closure form
-| rayon (`rayon`, `rayon_core` are mapped crates) | a parallel chain is its iterator chain, with the items made by `std.tasks` over ranges of positions (`runtime/par.blood`) and then consumed in order: the first error is the one by position, and `try_for_each` and `collect` into a `Result` run every item. `install` and the pool's thread count are kept per thread (`memory.c`). Of `current_thread_index` only `is_some` and `is_none` translate: an index no two running tasks share is not kept. `for_each` over `par_iter_mut` alone (or numbered) cuts the list with `par_for_chunks_mut`; any other chain over `par_iter_mut` runs one item after another. Thread names and start handlers are not applied: Blood's workers are shared |
-| a mutable part of a list: `&mut s[a..b]`, `split_at_mut`, `chunks_mut`, `get_mut(a..b)` | passed to a call as `mut s[a..b]`, which Blood lends; one a local holds is that range of the list at every use (`emit/parts.blood`), which keeps each use a write to the list itself. `as_chunks_mut().0` held by a local is the slice and the length of a piece: a walk gives the pieces, `x[i] = piece` copies it in, and any other use is reported |
+| a `Box<dyn Fn>` parameter that its function stores (`emit/writeback.blood`): as a field, in std's collections, a channel or a thread, returned, or captured by a closure so stored | the `dyn Fn` enum, into which callers coerce what they give; a trait's methods keep the closure form
+| rayon (`rayon`, `rayon_core` are mapped crates) | a parallel chain is its iterator chain, with the items made by `std.tasks` over ranges of positions (`runtime/thread.blood`) and then consumed in order: the first error is the one by position, and `try_for_each` and `collect` into a `Result` run every item. `install` and the pool's thread count are kept per thread (`memory.c`). Of `current_thread_index` only `is_some` and `is_none` translate: an index no two running tasks share is not kept. `for_each` over `par_iter_mut` alone (or numbered) cuts the list with `par_for_chunks_mut`; any other chain over `par_iter_mut` runs one item after another. Thread names and start handlers are not applied: Blood's workers are shared |
+| a mutable part of a list: `&mut s[a..b]`, `split_at_mut`, `chunks_mut`, `get_mut(a..b)` | passed to a call as `mut s[a..b]`, which Blood lends; one a local holds is that range of the list at every use (`emit/views.blood`), which keeps each use a write to the list itself. `as_chunks_mut().0` held by a local is the slice and the length of a piece: a walk gives the pieces, `x[i] = piece` copies it in, and any other use is reported |
 | function item, `fn(..)` pointer | `fn(A) -> B` value, or a closure literal around the call where Blood needs one. Where a function a pointer type holds needs services, which no Blood `fn` value captures, the type is a `u64` and a call through it goes to a generated function that calls the one the number stands for. A type that also holds a closure or a generic function, or that a generic `fn` type could stand for (one of parameters alone counts in its own crate only), stays a `fn` type and its effectful functions gaps. A function with such a generic pointer type for a parameter is copied per type, so that the shape does not stand |
-| `impl<F: Fn() -> W, W> Trait for F`, met by a `fn` pointer type given as a type argument | that pointer type is a struct around the number, and the `impl` is written for it, once per type the program gives (`emit/type_blocks.blood`); a closure where such a type is wanted is refused by `blood check` |
+| `impl<F: Fn() -> W, W> Trait for F`, met by a `fn` pointer type given as a type argument | that pointer type is a struct around the number, and the `impl` is written for it, once per type the program gives (`emit/trait_calls.blood`); a closure where such a type is wanted is refused by `blood check` |
 | a function that answers `impl Iterator`, or names its `Filter`, `Map` or `FilterMap` as a trait's associated type, its body `let`s of names or tuples and a pipeline, also one declared inside another function | written out at each call that walks it, so its closures run when Rust runs them; the function itself is not written, and another use of its answer is a gap. But one that only filters a slice by functions that change nothing and cannot panic is also written as the function listing what it yields, a `Vec` of copies, which such a use (the iterator handed on as an argument) gets |
 | `dyn Trait` | enum `DynTrait` of every implementer, with `impl Trait` (and each supertrait) handing calls on, and `Debug` or `Display` where the trait requires it; see Traits |
 | `dyn Debug`, `dyn Display` | enum `DynDebug` / `DynDisplay` in the root module with a variant for each type turned into it, written as that type is; `char`, values that change through a borrow or have drop work, and type parameters are gaps |
@@ -96,12 +96,12 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `Metadata`, `FileType`, `DirEntry` | runtime structs filled by the same system calls; `read_dir` lists the whole directory at once, as a `Vec` |
 | binary crate, `fn main` | `rust_main`, run by a generated `main` that provides every service and answers Rust's exit status |
 | `u128`, `i128` | struct of two halves in `runtime/` |
-| transcendental float methods | glibc's libm through `rt.Libm` (`math.c`), which Rust calls too; `cbrt`, which Rust links itself, is rounded correctly there |
+| transcendental float methods | glibc's libm through `rt.Libm` (`memory.c`), which Rust calls too; `cbrt`, which Rust links itself, is rounded correctly there |
 | `NonZero<T>` | `T`, marked so that `new` answers `None`, `try_from` errors and `MIN` is one |
 | raw pointer, `NonNull` | `rt.Ptr`, the address alone; arithmetic takes Rust's element size |
 | an atomic method on a place behind a raw pointer, or on `from_ptr` | `rt.Mem.atomic_*` on the address, C's atomics, always sequentially consistent |
 | `slice::from_raw_parts` of numbers or pointers | a copy of the memory, where the function cannot answer with it; where it may, a view of the memory itself (a slice header read through `std.ffi.MutPtr`), which Blood only lets be read. `_mut` of numbers or pointers, handed straight to a function of the program that makes no raw pointer and answers no borrow, or written by `copy_from_slice`, is a copy written back once the call returns (a write is not seen in memory before that), and a gap otherwise. Of a struct, a list read field by field, only where the function cannot answer with it |
-| a trait method that only makes an `Option<&T>` into `*const T` (ash's `RawPtr`), by its body (`emit/optional_lent.blood`) | no code; a C call given its answer is written once for `Some`, lending the struct as any `&T`, and once for `None`, with null. Any other use of the pointer, a second such argument, or a struct C cannot read is a gap |
+| a trait method that only makes an `Option<&T>` into `*const T` (ash's `RawPtr`), by its body (`emit/optional.blood`) | no code; a C call given its answer is written once for `Some`, lending the struct as any `&T`, and once for `None`, with null. Any other use of the pointer, a second such argument, or a struct C cannot read is a gap |
 | `(*p).field`, `(*p).array[i]`, `*p` of a struct | the address is `p` plus an offset: Rust's layout for `repr(C)` and `transparent`, fields by falling alignment for the rest. Read and written part by part; `&mut` of one, and `ref mut` into one, are gaps A `&str` there is read as a copy of its bytes, and written with its bytes in memory that is never freed |
 | `as_ptr`, `as_mut_ptr` on a list or local array of numbers, or of structs C can lay out | the buffer's address, taken by a C shim; `defer rt.keep(list)` holds it to Rust's drop point. A borrowed list's only where the pointer cannot outlive the call (C is taken to keep none); a local that borrows such a list, or a range of it, counts as the list; a moved list and a `str` are gaps |
 | `&'a x` given to a function that answers with a C-laid struct holding pointers and living by `'a` (`emit/lend.blood`) | the function takes the address where it goes straight into a field; a caller keeps its own local to the end of its scope (`defer rt.keep`). Temporaries, subslices, references in locals or fields, reassigned or given-away locals, closures, and parameters the function may hand on are gaps |
@@ -113,7 +113,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `std::alloc` | C `malloc` through `rt.Mem` (`memory.c`), which the program's entry point provides |
 | `as_ptr` on a borrowed slice or list | where it goes straight to a C call, which keeps no pointer, cannot outlive the function, or every reached caller lends the list as it lies (`emit/lent.blood`, see Spans), who then keeps it to the end of its scope; otherwise a gap, as Blood frees a list at its last use |
 | `&raw` of a whole local struct C can lay out, and `ptr::from_ref`, `from_mut` | the local is kept where it is to the end of its scope and its own address is given, so what C writes through it is read back; a struct that copies may be assigned again, as that writes it where it lies; a local bound by a tuple pattern is kept like any other; through a reference parameter it is a gap |
-| `&raw` of a reference parameter, or a field of it, that the body answers or stores (a builder linking its own nodes into a `p_next` chain), or holds in a struct it builds | the parameter lends, found in a pass over every crate before any is written (`emit/held.blood`): callers keep what they pass where it is, and the address is that of their value. A function that hands its parameter on to one that keeps it, and has a pointer of its own that leaves, lends too. A caller that cannot keep it is a gap |
+| `&raw` of a reference parameter, or a field of it, that the body answers or stores (a builder linking its own nodes into a `p_next` chain), or holds in a struct it builds | the parameter lends, found in a pass over every crate before any is written (`emit/deref.blood`): callers keep what they pass where it is, and the address is that of their value. A function that hands its parameter on to one that keeps it, and has a pointer of its own that leaves, lends too. A caller that cannot keep it is a gap |
 | `&raw` of a number or pointer local, or parameter read only, passed to C | a list of one holding it, read back where C writes; C that keeps the pointer is not seen |
 | `size_of`, `align_of` | the number Rust gives, only where `repr` or the language fixes it |
 | `asm!` | a C function of GNU extended `asm` per block; the translator picks the registers and writes their names into the template; blocks naming `rsp` or `rbp` are gaps. The address of a local number or field (`in(reg) &mut x87`) is that of a list of one the block is given, read back where it may write |
@@ -137,7 +137,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `std::ffi::c_int` and kin | the x86-64 Linux integer |
 | a union of integers, floats and thin pointers | a struct of its bits; reading and writing a field takes its bytes of them |
 | a union with a C struct or an array among its fields, as `XEvent` | a struct of its words; a field is read and written at its C offsets, as a copy, and a write through a field (`u.key.x = 1`, `as_mut`) is a reported gap |
-| a value lent to a C struct that no local holds (what a pattern binds, `from_ref` of a field, a range), shared and of numbers, pointers or C structs that copy | a copy in a list the function holds to its end, where neither its answer nor a `&mut` parameter can hold the struct (`emit/lend_copy.blood`): Rust does not let the value change while the struct lives |
+| a value lent to a C struct that no local holds (what a pattern binds, `from_ref` of a field, a range), shared and of numbers, pointers or C structs that copy | a copy in a list the function holds to its end, where neither its answer nor a `&mut` parameter can hold the struct (`emit/prefix.blood`): Rust does not let the value change while the struct lives |
 | a function that only prefetches (`_mm_prefetch`) | left out where it is called, with the local that held its address: a hint changes nothing a program can see |
 | any other union without type parameters, as `memchr`'s `SearcherKind` | an enum with a variant for each field; writing a field makes that variant, reading the one written answers it, and reading another panics, naming both. A union with a field that is read and never written is meant to be reinterpreted, and stays a reported gap |
 | immutable `static` | `const` |
@@ -169,8 +169,8 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | a reference made from a raw pointer only to reach fields, `(&*p).refs` or `let fence = &*p.cast::<Fence>()` | the fields of `*p`, read and written where they are; one passed on whole stays a gap. A `let x = &mut *p` whose `x` only reaches fields, or reads or replaces the whole, is the pointer `p` itself, whatever `p` is. `&mut *p`, or of a part of it, handed to a function of the program is a copy passed as `mut` and written back when it returns, since Rust lets nothing else reach the place meanwhile; a gap where the function never returns or the value is not read and written whole |
 | `*(&n as *const u64 as *const [u8; 8])`, `*(p as *const f32 as *const u32)`: a number of at most 64 bits read through a pointer as another number or as bytes of the same size, as `byteorder` does | the bits of the value, little-endian, as `transmute` gives them; only where it is read, so a write through such a pointer stays a gap |
 | a struct that is boxed and made raw (`Box::into_raw(Box::new(T { .. }))`) | its address in C memory, the one representation of `&T`, `&mut T` and pointers to it in the whole program (`emit/resident.blood`); see "Structs at their C address" |
-| a `repr(C, align(16))` `Copy` struct that raw pointers lead to, as `CONTEXT` | `&T` and `&mut T` of it are `rt.Ptr` in the whole program, and a borrowed local is a C block aligned as Rust says; the value stays the plain record, written `@repr(C)` with what it holds (`emit/aligned.blood`) |
-| `*const Header`, where structs that begin with `Header` (its fields, or one of it), all `repr(C)`, are cast back from it: a table of handlers of many kinds (`emit/headers.blood`) | `Header` itself, held by value, with the whole it began (`Header_Whole`, an enum of those structs). `Box::into_raw(Box::new(whole)) as *const Header` copies the leading fields and keeps the whole; `&*(p as *const Whole)` reads it where it is, and panics where it is another kind |
+| a `repr(C, align(16))` `Copy` struct that raw pointers lead to, as `CONTEXT` | `&T` and `&mut T` of it are `rt.Ptr` in the whole program, and a borrowed local is a C block aligned as Rust says; the value stays the plain record, written `@repr(C)` with what it holds (`emit/memory.blood`) |
+| `*const Header`, where structs that begin with `Header` (its fields, or one of it), all `repr(C)`, are cast back from it: a table of handlers of many kinds (`emit/given.blood`) | `Header` itself, held by value, with the whole it began (`Header_Whole`, an enum of those structs). `Box::into_raw(Box::new(whole)) as *const Header` copies the leading fields and keeps the whole; `&*(p as *const Whole)` reads it where it is, and panics where it is another kind |
 | `num::Wrapping` of an integer | `rt.Wrapping`, its operators written out on the number it holds |
 | `&raw` of an immutable `static` that nothing can change, as one that only serves as an identity | a second copy of its value in C, whose address every `&raw` of the static answers; reads are still the `const`, which the copy equals |
 | `OnceLock`, `OnceCell`, in a value or a `static` | a slot of the slab that starts empty; `get_or_init` claims the empty slot and runs the initialiser outside the lock, and the others wait; `LazyLock` statics claim theirs the same way. A panic ends the program, so none is left half made |
@@ -197,7 +197,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 
 | Rust | Blood |
 |---|---|
-| a `&mut [T]` a function answers with, or a struct keeps | Blood's `[T]`, a view, which writes reach the owner through. One kept in a struct is lent to it (`rt.lent(mut v[1..])`), and a call's is named before it is written through. A call's answer counts only where the function visibly lends a part of a `&mut` parameter: any other view Blood may only read, and a slice of an answer cannot be lent, so both are gaps. Blood cannot point such a view further along and keep writing: a parameter that is only ever pointed further into itself (`dst = &mut dst[n..]`) keeps the whole view with its start and end beside it (`emit/cursor.blood`), and assigning any other is a gap |
+| a `&mut [T]` a function answers with, or a struct keeps | Blood's `[T]`, a view, which writes reach the owner through. One kept in a struct is lent to it (`rt.lent(mut v[1..])`), and a call's is named before it is written through. A call's answer counts only where the function visibly lends a part of a `&mut` parameter: any other view Blood may only read, and a slice of an answer cannot be lent, so both are gaps. Blood cannot point such a view further along and keep writing: a parameter that is only ever pointed further into itself (`dst = &mut dst[n..]`) keeps the whole view with its start and end beside it (`emit/views.blood`), and assigning any other is a gap |
 | `let x = &mut a.b[i]`, `v.get_mut(i).unwrap()`, `v.get_unchecked_mut(i)` | `x` is another spelling of the element; the index is worked out once |
 | `v.get_mut(i).ok_or(e)?` of a list, a range of one or a map, with `ok_or_else`, `context` and `with_context` | the element where there is one; else the same `?` over an empty `Option` returns what the adapters make of it |
 | `v.get_mut(i).and_then(Option::take)`, `.map(std::mem::take)` | what is taken out of the element where there is one, `None` where there is not |
@@ -251,12 +251,12 @@ a lock guard, that value is named first and the statement becomes a block, at wh
 
 A function that answers a `&mut` of an element of one list of its argument, which element being found as
 it runs (find the thread, or add it and answer the last), is translated to answer the element's number
-(`emit/numbered.blood`). Its caller takes the number in a `let` before the statement and names the
+(`emit/slots.blood`). Its caller takes the number in a `let` before the statement and names the
 element. The right side of an assignment is taken before that, as Rust takes it; a statement that does
 anything else first is a gap. Such a function used as a value is not handled.
 
 One that chooses among fields of its argument, as a tally's `counter(t, stage, k)`, has its references
-made the fields' numbers, types and all (`emit/chosen_field.blood`): arrays, `match` and `nth` move
+made the fields' numbers, types and all (`emit/chosen.blood`): arrays, `match` and `nth` move
 numbers as they moved references. The caller names the field by an `if` for each. Only a body that does
 nothing with them but move them, among fields of one number type; an answer that is only read is the
 number of the field picked, not a &mut.
@@ -292,7 +292,7 @@ use, the statements from its `let` to there become a block: the `defer` then run
 every `return` and `?`. A value with drop work or a view, a `&mut dyn` passed on into the field, and a
 making that may fail while the owner outlives the body are gaps.
 
-A `&mut dyn fmt::Write` field is kept the same way, in an enum of its own (`DynWrite`, `emit/kept_write.blood`), whose only
+A `&mut dyn fmt::Write` field is kept the same way, in an enum of its own (`DynWrite`, `emit/kept_dyn.blood`), whose only
 variant so far is the `String`; any other writer behind it is a gap. A struct of the program whose `fmt::Write` only hands
 on to such a field stands for its cell: a `&mut` of it kept in another is a copy of the handle, calls of `fmt::Write` on
 it go to the cell, and its `impl` is not written (a bound on `fmt::Write` does not take it). A struct that keeps only
@@ -330,7 +330,7 @@ and stopping early runs no more of them. Nothing proves a closure pure to list a
 - Passed by `&mut`, it is the struct as `mut`. A chain kept in a local and lent so is an object from its `let`, whatever it runs, as what the call takes is gone from it. A function taking `impl Iterator` or `I: Iterator` is copied for each such struct, by
   the copier of free functions (`emit/type_copies.blood`).
 - An adapter may name a function of the program instead of writing a closure, as `map(Tag::new)`: it captures nothing.
-- `Box<dyn Iterator<Item = X>>` is one enum for each `X` (`emit/iter_dyn.blood`), declared in the root module with a variant for the object
+- `Box<dyn Iterator<Item = X>>` is one enum for each `X` (`emit/iter.blood`), declared in the root module with a variant for the object
   of each chain boxed as one, and a `next` that hands on to it. No variant holds a view: an object has its own list of what is left of its
   source and copies of its captures, so one enum serves chains that borrow in Rust and chains that own. A boxed chain that no object can be
   made of, or one that owns items with drop work, is a gap.
@@ -339,7 +339,7 @@ and stopping early runs no more of them. Nothing proves a closure pure to list a
 
 ## Spans: a list lent into a struct that moves
 
-Built (`emit/spans.blood`) for a plain struct whose owned data is its own or of a struct it holds, and
+Built (`emit/lent.blood`) for a plain struct whose owned data is its own or of a struct it holds, and
 that a signature puts in another type. Gaps: a pattern that binds such a field, writing one, a generic
 struct or enum, and a view in one struct with the owned data in the one around it.
 
@@ -436,7 +436,7 @@ and a call through `T: Debug` or `dyn Debug` of a moved impl is refused by `bloo
 ## Where a call was made
 
 A `#[track_caller]` function that takes nothing and answers a `&'static Location` can only ask where it was called,
-so each call of it is written as that place, a `rt.Location` (`emit/caller.blood`), and so is `Location::caller()`
+so each call of it is written as that place, a `rt.Location` (`emit/effects.blood`), and so is `Location::caller()`
 elsewhere. In a longer `#[track_caller]` function it is a gap. A call a macro made is where the macro was invoked,
 which the dump does not say: the source is lexed up to what the caller wrote into the macro, and the one `path!`
 group open there is the invocation. No such thing written, more than one group open, or no source at hand: a gap.
@@ -556,7 +556,7 @@ Reported: a call that gives such a parameter a closure, or a bare parameter from
 is not yet copied.
 
 An `impl` of a program trait over its type's parameters (`impl<T> Value for DisplayValue<T>`) with a method that sees
-a value naming one as `dyn Debug` or `dyn Display` is written once for each type given (`emit/type_blocks.blood`): the
+a value naming one as `dyn Debug` or `dyn Display` is written once for each type given (`emit/trait_calls.blood`): the
 enum needs a variant per type. Any expression holding such a type asks for its copy, and types Blood spells alike share
 one. A use of a type no copy is written for, as one that only generic code ever holds, is refused by `blood check`.
 
@@ -566,7 +566,7 @@ have drop work themselves.
 
 **Drops in generic code.** What ends a value depends on its type, and Blood has nothing that would say
 so for a parameter. So a generic function is left generic only if it is a *keeper*: it hands on every
-value of a parameter's type it comes to own, or never owns one (`emit/silent.blood`); what it drops of
+value of a parameter's type it comes to own, or never owns one (`emit/drop_ends.blood`); what it drops of
 other types is the same whatever the argument. A call that gives any other generic function a type with
 drop work goes to a copy for the types with drop work, where the drops are placed as in any function;
 the calls in the copy ask for further copies the same way. Callers that give no such type keep the
@@ -612,7 +612,7 @@ and `collect` into a list, over `map`, `filter`,
 
 **A value bound after its `let`.** Blood has no local without a value. A `let x;` with drop work that one
 `match` later binds, in its only arm that goes on (`parenthesized!` of `syn`), becomes the `let`: the `match`
-answers `x` beside what it answered (`emit/late.blood`). Any other late binding with drop work is a gap. A field
+answers `x` beside what it answered (`emit/temporary.blood`). Any other late binding with drop work is a gap. A field
 with drop work moves out of its value where no other part of the value has drop work.
 
 **A local taken on only some paths.** A `match` or `if let` that takes a whole local by its pattern takes a
@@ -649,14 +649,14 @@ takes, over an enum other than `Option`, that is a gap: Blood lends what such an
 - A value of an implementer's type passed by value is `move`d, or cloned where Rust copies it. Of a
   type parameter it goes through `rt.owned`: Blood counts what `clone` answers there as borrowed.
 
-A method that needs effects is left out too, since Blood keeps traits pure (`emit/effectful.blood`): when
+A method that needs effects is left out too, since Blood keeps traits pure (`emit/unlisted.blood`): when
 any implementation needs a service, each type has the method as a plain `Type.method` with `needs`, a call
 on a known type goes there and a call on `dyn` to `DynTrait.method`. Which methods move shows only with
 the whole call graph, so calls and methods are written both ways.
 
 A call on a type parameter reaches a moved method only from a copy of the caller for its types (as for
 `std::io` below), and copies are chosen before the effects are known. So they are estimated first
-(`emit/estimate.blood`): one pass over every body marks what reaches a std path or an expression the emitter
+(`emit/output.blood`): one pass over every body marks what reaches a std path or an expression the emitter
 answers with a `needs`, or a trait method that some implementation of is marked, to a fixed point. A generic
 caller of a marked method is copied for its types; where no implementation is marked nothing is copied. A copy
 too many translates the same. A method the estimate missed stays a gap, never a wrong answer, and
@@ -679,7 +679,7 @@ name for the whole package. Tuples, arrays, slices, `()` and `str` are named so 
 
 An `impl` Blood cannot hold beside another (a second one of a trait for what it has as one type, as
 `Pow<u16>` beside `Pow<u8>` for `u64`, or one for a reference) has its methods as plain functions, and
-a call whose types are known goes to its own (`emit/apart.blood`). A trait's one impl for text, written for `&str`, is an `impl` for `str`, which a generic caller finds. Where one for `str` or `String` stands beside it, a generic caller would find that one, so the pair is a gap.
+a call whose types are known goes to its own (`emit/generic_types.blood`). A trait's one impl for text, written for `&str`, is an `impl` for `str`, which a generic caller finds. Where one for `str` or `String` stands beside it, a generic caller would find that one, so the pair is a gap.
 
 Reported, not translated: blanket impls, and impls for references or second ones with parameters,
 constants or generic methods (unless a second one translates to the same code as the first).
@@ -723,7 +723,7 @@ dependencies first.
 
 An item's identity is its key and definition path, which is what DefIds and rustdoc's `paths` print (the
 crate hash in a DefId tells two builds apart). Types, constructors and patterns in a dump are printed by a
-path the item is reachable at instead; `names.blood` follows those through `use` items and the direct
+path the item is reachable at instead; `crates.blood` follows those through `use` items and the direct
 dependencies. That path starts with the crate's own name even where the program gave the crate another, so of two
 versions of one crate it is the one the program knows by that name, and the other for what only the other has. In a
 body that uses the same type of both, the renamed one's is taken for the first's. A `use` of an item of `std`, as a crate that offers `Arc` under a path of its own has, leads to the
@@ -816,7 +816,7 @@ out. A scoped thread that changes a local it borrows, a scope passed on to anoth
 
 A future does nothing until it is awaited, and runs once, so one awaited where it is made is what it runs: `f(x).await` is the call
 `f(x)`, `async fn f(a) -> T` is `fn f(a) -> T` (its body is the block the Rust function only makes), an async block awaited where it is
-written is that block, and `futures::executor::block_on` runs what it is given (`emit/asynchronous.blood`). Nothing is started early: a
+written is that block, and `futures::executor::block_on` runs what it is given (`emit/tasks.blood`). Nothing is started early: a
 future kept to be awaited later, and an async closure, are reported.
 
 A method that answers `Pin<Box<dyn Future<Output = T>>>`, as `async_trait` writes an `async fn` of a trait, is read as that
@@ -830,7 +830,7 @@ a panic in a task ends the program, so there is no `JoinError`; a program's thre
 number of tasks; what still runs when `main` returns is ended with the process, not dropped; a `thread_local` is one for each task.
 
 `tokio::select!` of receives (`mpsc`, `oneshot`), `JoinHandle`s and `sleep`s stays in its task: nothing is polled on the side and no future is made. The
-runtime looks at each source without waiting and sleeps until a send, a channel's end or a deadline wakes it (`emit/select.blood`,
+runtime looks at each source without waiting and sleeps until a send, a channel's end or a deadline wakes it (`emit/tasks.blood`,
 `rt.select_ready`), so only the arm that wins takes a message. Guards are read once, a pattern such as `Some(v)` that the channel's end
 does not match disables its arm, a task's end wakes whoever waits on its handle, and the arms are asked in source order under `biased`, else from one that changes. Any other future in an
 arm, and a pattern that asks more of the message than to be one, is reported.
@@ -851,12 +851,12 @@ on a channel of no capacity it succeeds only while a receiver is blocked waiting
 
 ## Processes
 
-`std::process::Command` is a runtime struct that `posix_spawn` starts (`runtime/process.c`), looking a bare name up on the `PATH` the
+`std::process::Command` is a runtime struct that `posix_spawn` starts (`runtime/system.c`), looking a bare name up on the `PATH` the
 child gets and ignoring `SIGPIPE` here as a Rust program does, so a child that stops reading is an error and not the end of this one.
 `output` reads both pipes as either has something. `Child` and its pipes close their descriptors where Rust drops them. `envs`,
 `arg0`, `pre_exec`, `uid`, `Stdio::from` and reading a `Command` back are gaps.
 
-`BufReader` and `BufWriter` are runtime structs over a descriptor (`runtime/buffered.blood`), made from a `File`, a standard stream
+`BufReader` and `BufWriter` are runtime structs over a descriptor (`runtime/io.blood`), made from a `File`, a standard stream
 or a child's pipe, with Rust's buffer size, or the one `with_capacity` asks for, and its flush points; over anything else (a slice, a `Cursor`, `&File`, the program's own
 reader) they are a gap. A `for` over `lines()` closes the descriptor at the end of the enclosing scope, not of the loop. `bytes`,
 `split`, `fill_buf`, `consume`, `get_ref` and `into_inner` are gaps.
@@ -887,22 +887,22 @@ nothing, then notes what it found on one thread, in the order of the bodies. Wha
 ## Blood versions
 
 Blood is pre-alpha and each release may break the one before. One constant, `BLOOD_VERSION` in
-`migrate/version.blood`, names the release Bloodclaat is written for; `package.blood`, the flake, CI
+`migrate/migrate.blood`, names the release Bloodclaat is written for; `package.blood`, the flake, CI
 and the README repeat it (`tests/versions`), and every translated package is pinned to it.
 
 `bloodclaat.json` in a translated package holds the translator's version and commit, the Blood and
 Rust versions, and for each crate its name, version and the hash of its dump and JSON, then the hash of
 each generated file. Nothing in it depends on the machine or the time, so the same input gives the
-same file. `place` (in `migrate/manifest.blood`) uses the hashes to write over an earlier translation:
+same file. `place` (in `migrate/source.blood`) uses the hashes to write over an earlier translation:
 equal files are not touched, files no longer made are removed, and if a person changed or deleted one,
 nothing is written without `--force`. Files nobody listed are never touched.
 
-`bloodclaat migrate` applies the steps of `migrate/steps.blood` in order. A step is a table: full
+`bloodclaat migrate` applies the steps of `migrate/migrate.blood` in order. A step is a table: full
 paths that moved (renamed wherever written, since Blood has no imports), paths whose meaning changed
 (reported), and what only `blood check` can find (printed). It reads tokens, so comments and strings
 stay, and code in `${..}` is code. It never guesses: a package that declares the namespace of a moved
 name itself is told, not rewritten. A change that a table cannot say gets a function over the tokens
-of `migrate/lex.blood` beside `apply`.
+of `migrate/migrate.blood` beside `apply`.
 
 A new Blood version, in one commit: run `tools/next-blood X.Y.Z`, add the step from the release's
 `UPGRADE.md`, `api-diff.txt` and what breaks, with a case in `tests/migrations`, move `BLOOD_VERSION`
@@ -1022,7 +1022,7 @@ crate's tables, and drops the text. A body is decoded at each ask (`World.thir`)
   it is read back. A variant left out does not compile. A field does not either, as long as it has no
   default, so give the types of `thir/body.blood` none. `Ty` is kept whole.
 - What is asked of a body without reading it is a method of `Dump`, answered when the body was packed
-  (`thir/dump.blood`), from the text (`thir/asks.blood`). Nothing else sees the text.
+  (`thir/dump.blood`), from the text (`thir/dump.blood`). Nothing else sees the text.
 - With `BLOODCLAAT_CHECK_PACK` set, a run traps on a body that does not come back from its bytes as it
   was parsed. `tests/run` sets it.
 
@@ -1041,8 +1041,8 @@ exit code, the report, and each Rust source it read with its hash.
   foreign or older one counts as none.
 - Files with the same text are not touched and files no longer made are removed, with the folders
   that leaves empty (`migrate.place`).
-- With `--cache DIR` (off without it) each crate's dump is kept there packed (`dumpcache.blood`,
-  `thir/disk.blood`), and a later run over the same dump neither parses it nor looks at its text;
+- With `--cache DIR` (off without it) each crate's dump is kept there packed (`runs.blood`,
+  `thir/dump.blood`), and a later run over the same dump neither parses it nor looks at its text;
   only its bytes are hashed, for the key of the run. An entry's name is the hash of what goes into it:
   the translator binary, the renames, the names of the crate's types and the dump. No option and
   nothing else of the program goes into a packed dump: what is reached and what is chosen are worked
@@ -1065,7 +1065,7 @@ those values, or a kept crate goes stale without anyone seeing it.
 `sharded_slab` is **mapped, not translated**, as `arc_swap` is: it is a lock-free allocator on raw pointers, and
 `tracing_subscriber`'s `Registry` keeps its spans in one.
 
-- `Pool<T>` is a slot of its own, as a `Mutex` is, holding a pool of the runtime (`runtime/span_pool.blood`): the
+- `Pool<T>` is a slot of its own, as a `Mutex` is, holding a pool of the runtime (`runtime/thread.blood`): the
   entries, a generation for each, how many guards each has, which are waiting to be cleared, and the free ones.
   Every holder of the handle sees one pool.
 - Translated: `new`, `default`, `create_with` (`T::default()`, or a freed value as `Clear` left it, then the

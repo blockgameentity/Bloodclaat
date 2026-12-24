@@ -1,0 +1,506 @@
+namespace bloodclaat.emit
+
+pub fn World.walk_call(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, name: str, args: Vec<u64>) {
+    // What `queue_for` made: the list moves, and no iterator of it is a value of its own.
+    if name == "bc::queued" {
+        // Or the list itself, where `lists_stepped` queued it.
+        for list in w.items_taken(b, args[0]) ?? [args[0]] { w.walk(mut b, mut p, list, true) }
+        return
+    }
+    if name is "core::mem::drop" | "core::mem::forget" && w.needs_drop(b.exprs[args[0]].ty) {
+        w.walk(mut b, mut p, args[0], true)
+        let ty = b.exprs[args[0]].ty.clone()
+        let (let_at, id) = binding(mut b, mut p, if name == "core::mem::drop" { "dropped" } else { "forgotten" }, ty, args[0])
+        let stmts: Vec<u64> = [let_at]
+        if name == "core::mem::drop" {
+            let of = push(mut b, .Var { id }, ty, e)
+            let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), e)
+            stmts.push(statement(mut b, gone))
+        }
+        into_block(mut b, e, move stmts, bloodclaat.thir.NONE)
+        return
+    }
+    // `into_iter().map(into_inner).collect()`: each lock ends its own slot and hands on its value.
+    if unlocked_list(b, e, name, args) is .Some(list) { return w.walk(mut b, mut p, list, true) }
+    // `select!` only looks at what it is given.
+    if name.starts_with("bc::select ") || name == "bc::timeout_join" {
+        for a in args { w.walk(mut b, mut p, a, false) }
+        return
+    }
+    // A new thread takes what its closure moves.
+    if name is "std::thread::functions::spawn" | "std::thread::builder::spawn" {
+        for a in args {
+            let at = place_of(b, a)
+            let moved: Vec<u64> = match b.exprs[at].kind.clone() {
+                .Closure { upvars, .. } => upvars,
+                _ => [a],
+            }
+            for u in moved { w.walk(mut b, mut p, u, true) }
+        }
+        return
+    }
+    // The closure run with a lock let go runs once too.
+    if name == "bc::unlocked_run" && w.moved_straight(b, args[1]) is .Some(upvars) {
+        w.walk(mut b, mut p, args[0], false)
+        for u in upvars { w.walk(mut b, mut p, u, true) }
+        return
+    }
+    // The closure a thread-local is given runs once, where it stands: what it moves is gone to it.
+    if last_name(name) is "with" | "try_with" && args.len() == 2 && b.exprs[args[0]].ty.peel().is_std("LocalKey") && w.moved_straight(b, args[1]) is .Some(upvars) {
+        for u in upvars { w.walk(mut b, mut p, u, true) }
+        return
+    }
+    // `lines` reads through the buffer where it is, which ends with the scope it was in.
+    if name == "alloc::io::buf_read::BufRead::lines" && is_buffer(b.exprs[args[0]].ty) { return w.walk(mut b, mut p, args[0], false) }
+    // A receiver a `for` takes ends with the scope it was in, which `for_loop` sees to.
+    // One of a `&mut` only lends what it goes through.
+    if name == "core::iter::traits::collect::IntoIterator::into_iter" && (is_receiver(b.exprs[args[0]].ty) || b.exprs[args[0]].ty.kind == .RefMut) { return w.walk(mut b, mut p, args[0], false) }
+    if w.consumed(mut b, mut p, e, name, args) { return w.walk(mut b, mut p, e, true) }
+    if w.whole_chain(b, e, name, args) is .Some(parts) {
+        for part in parts { w.walk(mut b, mut p, part, true) }
+        return
+    }
+    // What is drained into another list is taken to its end, so nothing is left to drop.
+    if w.drained_into(b, name, args) is .Some(parts) {
+        for part in parts { w.walk(mut b, mut p, part, true) }
+        return
+    }
+    let elements = args.len() > 0 && name.starts_with("alloc::vec::") && w.needs_drop(b.exprs[args[0]].ty.peel())
+    if !elements && !w.builds_chain(b, name, args) && !w.handed_on(b, name, args) { p.give_up(e, "a call that may drop a value with drop work") }
+    for a in args { w.walk(mut b, mut p, a, true) }
+    if !elements { return }
+    match last_name(name) {
+        "push" | "len" | "is_empty" | "pop" | "insert" | "remove" | "swap_remove" | "deref" | "deref_mut" | "retain" | "from_vec" | "into_vec" | "inline_size" => {}
+        // These move items or only make room.
+        "append" | "reserve" | "reserve_exact" | "capacity" | "shrink_to" | "shrink_to_fit" => {}
+        "extend" if w.only_moves(b, name, args) => {}
+        "clear" => {
+            let ty = b.exprs[args[0]].ty.peel().to_owned()
+            let empty = push(mut b, .Array { items: [] }, ty, e)
+            let taken = push(mut b, .Replace { place: args[0], with: empty }, ty, e)
+            let (let_at, id) = binding(mut b, mut p, "cleared", ty, taken)
+            let of = push(mut b, .Var { id }, ty, e)
+            let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), e)
+            let s = statement(mut b, gone)
+            into_block(mut b, e, [let_at, s], bloodclaat.thir.NONE)
+        }
+        _ => p.give_up(e, "a `Vec` method that may drop elements"),
+    }
+}
+
+/// Whether `name` is a `Result` method that hands one side on and uses up only the other, which has
+/// no drop work: as a value, or in the closure it calls.
+priv fn World.passes_side(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<u64>) -> bool {
+    if args.len() == 0 { return false }
+    let ty: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+    // `flatten` moves the inner `Option` out of the outer one.
+    if name == "core::option::flatten" { return true }
+    // A constructor moves what it is given into what it makes.
+    if name is "core::option::map" | "core::result::map" && args.len() == 2 && constructs(b, args[1]) { return true }
+    if !ty.is_std("Result") || ty.args.len() != 2 { return false }
+    if name is "core::result::map_err" | "core::result::or_else" | "core::result::unwrap_or_else" { return !w.needs_drop(ty.args[1]) }
+    // The translation of `ok` and `err` ends the side it throws away.
+    if name is "core::result::ok" | "core::result::err" { return true }
+    name is "core::result::map" | "core::result::and_then" && !w.needs_drop(ty.args[0])
+}
+
+/// Whether `e` is a tuple struct or variant given by name, as a function.
+priv fn constructs(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let ty: view bloodclaat.thir.Ty = b.exprs[strip(b, e)].ty
+    ty.kind == .FnDef && ty.name.ends_with("::{constructor#0}")
+}
+
+priv fn is_buffer(t: bloodclaat.thir.Ty) -> bool { t.kind == .Adt && system_type(t.name) is "BufReader" | "BufWriter" }
+
+priv fn is_buffer_call(b: bloodclaat.thir.Body, name: str, args: Vec<u64>) -> bool {
+    let how: view str = last_name(name)
+    if !name.starts_with("alloc::io::buffered::") || !(how == "new" && args.len() == 1 || how == "with_capacity" && args.len() == 2) { return false }
+    let t: view bloodclaat.thir.Ty = b.exprs[args[args.len() - 1]].ty
+    t.kind == .Adt && system_type(t.name) is "UnixStream" | "TcpStream" | "File" | "ChildStdin" | "ChildStdout" | "ChildStderr"
+}
+
+/// Whether every value with drop work that call `name` can reach stays owned by someone.
+priv fn World.handed_on(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<u64>) -> bool {
+    if name.starts_with("bc::") { return true }
+    // A thread-local takes what is put in and answers what it takes out; `set` drops what it had.
+    if name is "std::thread::local::set" | "std::thread::local::replace" | "std::thread::local::take" { return true }
+    // The value is moved into C memory, or the pointer to it given up.
+    if name.starts_with("resident::") || name.starts_with("handle::") { return true }
+    // What is sent is moved into the channel, or handed back.
+    if name is "std::sync::mpsc::send" | "std::sync::mpsc::oneshot_send" | "std::sync::mpsc::try_send" | "crossbeam_channel::channel::send" | "crossbeam_channel::channel::try_send" { return true }
+    // The runtime takes the child and ends its pipes.
+    if name == "std::process::wait_with_output" { return true }
+    // A wait hands the guard it took back, and a join takes the thread.
+    if name is "std::sync::poison::condvar::wait" | "std::sync::poison::condvar::wait_timeout" | "std::sync::poison::condvar::wait_while" | "std::sync::poison::condvar::wait_timeout_while" | "std::thread::join_handle::join" { return true }
+    // A buffer takes the descriptor it is made over, and `lines` the buffer.
+    if is_buffer_call(b, name, args) { return true }
+    // A map takes what is put in and answers what it takes out.
+    if name.starts_with("std::collections::hash::map::") && last_name(name) is "insert" | "remove" | "get" | "get_mut" | "contains_key" | "len" | "is_empty" | "values" | "iter" | "keys" { return true }
+    if name.starts_with("core::mem::") || name.starts_with("alloc::boxed::") || name.starts_with("alloc::intrinsics::") || name.starts_with("core::clone::") || name.starts_with("core::convert::") || name.starts_with("core::ops::try_trait::") || name.starts_with("core::ops::deref::") { return true }
+    if name is "core::slice::iter" | "core::slice::iter_mut" | "core::option::unwrap" | "core::option::expect" | "core::option::take" | "core::option::replace" | "core::option::is_some" | "core::option::is_none" | "core::option::as_ref" | "core::option::as_mut" | "core::result::unwrap" | "core::result::expect" | "core::result::unwrap_err" | "core::result::expect_err" { return true }
+    // A count given up for a raw pointer is never taken back here.
+    if last_name(name) == "into_raw" && (name.starts_with("alloc::sync::") || name.starts_with("alloc::rc::") || name.starts_with("alloc::rcs::")) { return true }
+    // The number goes on owning the descriptor.
+    if name.starts_with("std::os::fd::") && last_name(name) == "into_raw_fd" { return true }
+    if w.only_moves(b, name, args) { return true }
+    if w.passes_side(b, name, args) { return true }
+    if w.moves_across(b, name, args) { return true }
+    if w.only_lends(b, name, args) { return true }
+    for a in args {
+        let ty: view bloodclaat.thir.Ty = b.exprs[a].ty
+        // No method of a descriptor type drops the one it is lent.
+        if ty.kind == .RefMut && ty.peel().kind == .Adt && system_closes(ty.peel().name) { continue }
+        if ty.kind != .Ref && w.needs_drop(ty.peel()) { return false }
+    }
+    true
+}
+
+/// Whether `name` is a method that only moves values on to their next owner: nothing ends in it.
+pub fn World.only_moves(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<u64>) -> bool {
+    let _ = w
+    if name is "alloc::collections::vec_deque::push_back" | "alloc::collections::vec_deque::push_front" | "alloc::collections::vec_deque::pop_front" | "alloc::collections::vec_deque::pop_back" { return true }
+    // A cell holds what it is made of.
+    if name == "core::cell::new" { return true }
+    // A list's iterator moves an item out; what it still holds is seen to where the `for` is.
+    if name is "core::iter::traits::iterator::Iterator::next" | "core::iter::traits::double_ended::DoubleEndedIterator::next_back" && args.len() == 1 && (b.exprs[args[0]].ty.peel().is_std("IntoIter") || b.exprs[args[0]].ty.peel().is_std("Drain") || b.exprs[args[0]].ty.peel().is_std("Map") || b.exprs[args[0]].ty.peel().is_std("Enumerate") || is_object(b.exprs[args[0]].ty.peel())) { return true }
+    // A list takes every item of another; an iterator of the program's may hold more than it yields.
+    if !(name is "core::iter::traits::collect::Extend::extend" | "alloc::vec::extend") || args.len() != 2 { return false }
+    let to: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    let from: view bloodclaat.thir.Ty = b.exprs[args[1]].ty
+    // One of std that owns or drains is taken to its end, and an `Option` is one item.
+    (to.is_std("Vec") || to.is_std("VecDeque")) && (from.kind == .Array || from.is_std("Vec") || from.is_std("VecDeque") || from.is_std("Drain") || from.is_std("IntoIter") || from.is_std("Option"))
+}
+
+/// Whether an argument is a closure or a function of the program, which ends what it takes by value.
+/// One of std's, as `drop` handed on as a value, would not be seen to.
+pub fn World.takes_by_value(w: World, b: bloodclaat.thir.Body, args: Vec<u64>, n: u64) -> bool {
+    if args.len() <= n { return false }
+    let f: view bloodclaat.thir.Ty = b.exprs[args[n]].ty
+    // These of std's keep what they are given.
+    f.kind == .Closure || f.kind == .FnDef && w.fn_at.contains(f.name)
+}
+
+/// Whether call `name` ends nothing with drop work, though it is given a value that holds some: it
+/// only lends through a `&mut`, or what it could throw away has no drop work.
+priv fn World.only_lends(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<u64>) -> bool {
+    if args.len() == 0 { return false }
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+    let lent = on.kind == .RefMut
+    // Writing takes bytes, and a `&mut` to where they go.
+    if name is "core::io::write::Write::write" | "core::io::write::Write::write_all" | "core::io::write::Write::write_fmt" | "core::io::write::Write::flush" { return lent }
+    if name == "core::ops::index::IndexMut::index_mut" { return lent }
+    if name.starts_with("std::collections::hash::map::") || name.starts_with("alloc::collections::btree::map::") {
+        let of: view bloodclaat.thir.Ty = on.peel()
+        // The key that is not stored, or that goes with what is taken out, is dropped.
+        let keyed = of.args.len() > 0 && w.needs_drop(of.args[0])
+        return match last_name(name) {
+            "get" | "get_mut" | "values_mut" | "iter_mut" | "range" | "range_mut" | "shrink_to" => true,
+            "insert" | "remove" => !keyed,
+            "entry" | "or_default" => !keyed,
+            "or_insert_with" => !keyed && w.takes_by_value(b, args, 1),
+            "or_insert" => !keyed && args.len() == 2 && !w.needs_drop(b.exprs[args[1]].ty),
+            _ => false,
+        }
+    }
+    // The value is stored, and the closure makes one only where there is none.
+    // What it is given to make one with takes nothing, so one of std's will do.
+    if name == "core::option::get_or_insert_with" { return lent && args.len() == 2 && b.exprs[args[1]].ty.kind is .Closure | .FnDef }
+    // The value and the error are passed on; only the context that goes unused ends.
+    if name == "anyhow::Context::with_context" { return w.takes_by_value(b, args, 1) }
+    if name == "anyhow::Context::context" { return args.len() == 2 && !w.needs_drop(b.exprs[args[1]].ty) }
+    if name is "core::option::unwrap_or_default" | "core::option::flatten" { return true }
+    name is "core::option::is_some_and" | "core::option::is_none_or" && w.takes_by_value(b, args, 1)
+}
+
+/// Whether `name` is a method of `Option` or `Result` that moves what it is given into its answer or
+/// its closure, and ends nothing with drop work on the way: the side it throws away has none.
+priv fn World.moves_across(w: World, b: bloodclaat.thir.Body, name: str, args: Vec<u64>) -> bool {
+    let option = name.starts_with("core::option::")
+    if !(option || name.starts_with("core::result::")) || args.len() == 0 { return false }
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+    if !(on.is_std("Option") || on.is_std("Result")) || on.args.len() == 0 { return false }
+    let held = w.needs_drop(on.args[0])
+    let lost = on.args.len() > 1 && w.needs_drop(on.args[1])
+    let takes = w.takes_by_value(b, args, 1)
+    match last_name(name) {
+        "unwrap_or_else" | "or_else" => !lost || takes,
+        "ok_or" => !w.needs_drop(b.exprs[args[1]].ty),
+        "ok_or_else" => true,
+        "unwrap_or" => !lost && !w.needs_drop(b.exprs[args[1]].ty),
+        "ok" | "err" => true,
+        // What the predicate refuses is ended where it is refused.
+        "filter" => option && w.takes_by_value(b, args, 1),
+        "map_err" => !lost || takes,
+        "map" | "and_then" => !held || takes,
+        // The default that goes unused ends where it was made.
+        "map_or" => !lost && args.len() == 3 && !w.needs_drop(b.exprs[args[1]].ty) && w.takes_by_value(b, args, 2),
+        "map_or_else" => (!lost || takes) && w.takes_by_value(b, args, 2),
+        _ => false,
+    }
+}
+
+/// The new value is made, then the old one dropped, then the new one stored.
+pub fn World.walk_assign(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, lhs: u64, rhs: u64) {
+    w.walk(mut b, mut p, rhs, true)
+    w.walk(mut b, mut p, lhs, false)
+    let ty = b.exprs[lhs].ty.clone()
+    if !w.needs_drop(ty) || p.gap.is_some() { return }
+    let target = strip(b, lhs)
+    // A `static mut` that is replaced gives up its old value once the new one is in.
+    if w.replaced_static(b, target) is .Some(_) {
+        let (let_at, old) = binding(mut b, mut p, "old", ty, lhs)
+        let copy = b.exprs[e].clone()
+        b.exprs.push(move copy)
+        let stored = statement(mut b, b.exprs.len() - 1)
+        let of = push(mut b, .Var { id: old }, ty, e)
+        let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), e)
+        into_block(mut b, e, [let_at, stored, statement(mut b, gone)], bloodclaat.thir.NONE)
+        return
+    }
+    if b.exprs[target].kind is .Deref { of } && b.exprs[of].ty.kind == .Ptr { return p.give_up(e, "writing a value with drop work through a raw pointer") }
+    let local: u64 = bloodclaat.thir.NONE
+    let id: u64 = 0
+    if b.exprs[target].kind is .Var { id: v } && p.at.lookup(v) is .Some(n) {
+        local = n
+        id = v
+    }
+    let state = if local == bloodclaat.thir.NONE { 0 } else { p.flow.state(id) }
+    let stmts: Vec<u64> = []
+    if state == 1 {
+        let copy = b.exprs[e].clone()
+        b.exprs.push(move copy)
+        stmts.push(statement(mut b, b.exprs.len() - 1))
+    } else {
+        let taken = push(mut b, .Replace { place: lhs, with: rhs }, ty, e)
+        let (let_at, old) = binding(mut b, mut p, "old", ty, taken)
+        let of = push(mut b, .Var { id: old }, ty, e)
+        let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), e)
+        if state == 2 {
+            p.locals[local].flagged = true
+            p.locals[local].drops.push(gone)
+        }
+        stmts.push(let_at)
+        stmts.push(statement(mut b, gone))
+    }
+    if local != bloodclaat.thir.NONE {
+        let revive = push(mut b, .Tuple { items: [] }, unit(), e)
+        into_block(mut b, revive, [], bloodclaat.thir.NONE)
+        p.locals[local].revivals.push(revive)
+        stmts.push(statement(mut b, revive))
+        let _ = p.flow.gone.remove(id)
+    }
+    into_block(mut b, e, move stmts, bloodclaat.thir.NONE)
+}
+
+/// Whether a `let` of this chain of conditions takes something with drop work, or lends a part of
+/// what it matches to be changed.
+priv fn World.chain_splits(w: World, b: bloodclaat.thir.Body, cond: u64) -> bool {
+    match b.exprs[strip(b, cond)].kind {
+        .Logic { and, lhs, rhs } => and && (w.chain_splits(b, lhs) || w.chain_splits(b, rhs)),
+        .Is { pat, .. } => w.takes_drop(pat) || borrows_payload(pat),
+        _ => false,
+    }
+}
+
+/// Writes `if a && let p = x { .. }` without an `else` as one `if` in the other, where a `let` takes a
+/// value with drop work or borrows mutably: each then ends, and hands back, as that of a lone `if let`.
+pub fn World.unchain(w: World, mut b: bloodclaat.thir.Body, e: u64) {
+    loop {
+        let .If { cond, no, .. } = b.exprs[e].kind.clone() else { return }
+        if no != bloodclaat.thir.NONE || !w.chain_splits(b, cond) || !split_chain(mut b, e) { return }
+    }
+}
+
+/// Writes `if a && b { .. }` as `if a { if b { .. } }`, taking the last of the chain off. It has no
+/// `else`.
+pub fn split_chain(mut b: bloodclaat.thir.Body, e: u64) -> bool {
+    let .If { cond, yes, no } = b.exprs[e].kind.clone() else { return false }
+    let .Logic { lhs, rhs, and } = b.exprs[strip(b, cond)].kind.clone() else { return false }
+    if !and || no != bloodclaat.thir.NONE { return false }
+    let inner = push(mut b, .If { cond: rhs, yes, no }, unit(), e)
+    let body = push(mut b, .Tuple { items: [] }, unit(), e)
+    into_block(mut b, body, [], inner)
+    // What the outer `if` guards starts at the rest of the chain, not at the whole.
+    let loc = b.exprs[yes].loc.clone()
+    loc.line = b.exprs[rhs].loc.line
+    loc.col = b.exprs[rhs].loc.col
+    b.exprs[body].loc = loc
+    b.exprs[e].kind = .If { cond: lhs, yes: body, no }
+    true
+}
+
+/// Whether a value of `ty` that does not match `pat` has nothing to drop: the other variants of its
+/// enum hold nothing with drop work.
+priv fn World.rest_bare(w: World, ty: bloodclaat.thir.Ty, pat: bloodclaat.thir.Pat) -> bool {
+    if ty.is_std("Option") { return true }
+    let .Variant { index, .. } = pat.kind else { return false }
+    if ty.is_std("Result") { return ty.args.len() == 2 && index < 2 && !w.needs_drop(ty.args[1 - index]) }
+    let i = if ty.kind == .Adt { w.type_def(ty.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].generics.len() > 0 || w.has_drop(i) { return false }
+    for n in 0..w.krate.types[i].variants.len() {
+        if n == index { continue }
+        for f in w.krate.types[i].variants[n].fields { if w.needs_drop(f.ty) { return false } }
+    }
+    true
+}
+
+pub fn World.walk_if(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, cond: u64, yes: u64, no: u64) {
+    let asked = strip(b, cond)
+    let bound: Option<bloodclaat.thir.Pat> = .None
+    // The local a `let` condition takes from: whatever does not match holds nothing to drop.
+    let from: Option<u64> = .None
+    let asking = 0u64
+    if b.exprs[asked].kind.clone() is .Is { value: on, pat } && w.takes_drop(pat) {
+        // Only a temporary or a whole local, and only where the other shapes hold nothing to drop.
+        let ty = b.exprs[on].ty.clone()
+        let scrutinee = strip(b, on)
+        if b.exprs[scrutinee].kind is .Var { id } && !w.leaves(pat) {
+            from = .Some(id)
+            asking = scrutinee
+        }
+        if from is .None && (lasting(b, on) || w.leaves(pat)) || !w.rest_bare(ty, pat) { p.give_up(asked, "a `let` condition taking a value with drop work") }
+        w.walk(mut b, mut p, on, from is .None)
+        bound = .Some(pat.clone())
+    } else {
+        w.scope_temporaries(mut b, mut p, cond)
+        w.walk(mut b, mut p, cond, true)
+    }
+    if from is .Some(id) {
+        p.flow.gone.insert(id, 1)
+        if p.at.lookup(id) is .Some(n) { p.locals[n].takings.push((asking, yes)) }
+    }
+    let before = p.flow.fork()
+    p.scopes.push(Scope { locals: [], loop_of: bloodclaat.thir.NONE, exits: [] })
+    if bound is .Some(pat) {
+        let own = pat.clone()
+        w.declare_pat(mut b, mut p, mut own, bloodclaat.thir.NONE, yes, true)
+        let on = if b.exprs[asked].kind is .Is { value: v, .. } { v } else { asked }
+        b.exprs[asked].kind = .Is { value: on, pat: own }
+    }
+    p.close(b, yes)
+    w.walk(mut b, mut p, yes, true)
+    let drops = w.leave(mut b, mut p, p.scopes.len() - 1)
+    w.after(mut b, mut p, yes, drops)
+    let _ = p.scopes.pop() ?? Scope { locals: [], loop_of: 0, exits: [] }
+    let taken = p.flow.fork()
+    p.flow = before
+    p.close(b, no)
+    w.walk(mut b, mut p, no, true)
+    p.flow = join(taken, p.flow)
+}
+
+pub fn World.walk_match(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on: u64, arms: Vec<u64>, for_loop: bool) {
+    if is_try(b, on) { return w.walk_try(mut b, mut p, on, arms) }
+    let scrutinee = strip(b, on)
+    let place = lasting(b, on)
+    // A field that is all there is to end moves out whole, as to a name of its own.
+    if place && b.exprs[scrutinee].kind is .Field { .. } && (arms.any { i => w.takes_drop(b.arms[i].pat) }) && w.only_part(b, p, scrutinee) is .Some(_) { place = false }
+    let guarded = !b.exprs[on].ty.is_std("Option") && (arms.any { i => b.arms[i].guard != bloodclaat.thir.NONE && w.takes_drop(b.arms[i].pat) })
+    w.walk(mut b, mut p, on, for_loop || !place)
+    let before = p.flow.fork()
+    let out = Flow { gone: Map.new(), dead: true }
+    for i in arms {
+        p.flow = before.fork()
+        let arm = b.arms[i].clone()
+        if for_loop && w.leaves(arm.pat) && !w.name_item(mut p, mut arm.pat) { p.give_up(on, "a temporary with drop work") }
+        p.scopes.push(Scope { locals: [], loop_of: bloodclaat.thir.NONE, exits: [] })
+        let takes = w.takes_drop(arm.pat)
+        if takes && place {
+            if b.exprs[scrutinee].kind is .Var { id } && !w.leaves(arm.pat) {
+                p.flow.gone.insert(id, 1)
+                if p.at.lookup(id) is .Some(n) {
+                    p.locals[n].takings.push((scrutinee, arm.body))
+                    if guarded { p.locals[n].guarded = true }
+                }
+            } else {
+                p.give_up(on, "a pattern moving part of a value with drop work")
+            }
+        }
+        // A temporary that no arm takes over lasts to the end of the `match`.
+        // An arm that leaves the function or the loop may name what its `_` stands for: it ends where
+        // the temporary would, on the way out.
+        if !place && !for_loop && w.leaves(arm.pat) && !(b.exprs[strip(b, arm.body)].ty.kind == .Never && w.name_item(mut p, mut arm.pat)) { p.give_up(on, "a temporary with drop work") }
+        let pat = arm.pat.clone()
+        w.declare_pat(mut b, mut p, mut pat, bloodclaat.thir.NONE, arm.body, true)
+        b.arms[i].pat = pat
+        p.close(b, arm.body)
+        w.scope_temporaries(mut b, mut p, arm.body)
+        w.walk(mut b, mut p, arm.guard, true)
+        w.walk(mut b, mut p, arm.body, true)
+        let drops = w.leave(mut b, mut p, p.scopes.len() - 1)
+        w.after(mut b, mut p, arm.body, drops)
+        let _ = p.scopes.pop() ?? Scope { locals: [], loop_of: 0, exits: [] }
+        out = join(out, p.flow)
+    }
+    p.flow = out
+}
+
+/// Gives what a `for` leaves in `Some(_)`, or an arm in `Err(_)`, a name, so that it ends with the
+/// arm. False where only a part of it is left.
+priv fn World.name_item(w: World, mut p: Pass, mut pat: bloodclaat.thir.Pat) -> bool {
+    let .Variant { path, index, subs, fields } = pat.kind.clone() else { return false }
+    if subs.len() != 1 || !(subs[0].kind is .Wild) { return false }
+    let parts = subs.clone()
+    parts[0].kind = .Bind { name: p.unused("_item"), id: p.fresh(), by_ref: false, mutable: false, sub: [] }
+    pat.kind = .Variant { path: path.clone(), index, subs: parts, fields: fields.clone() }
+    true
+}
+
+/// What a `for` takes that it takes the items of, where they have drop work: a list, array or deque,
+/// or a list and the range that `drain` takes from it.
+pub fn World.items_taken(w: World, b: bloodclaat.thir.Body, on: u64) -> Option<Vec<u64>> {
+    let .Call { path, args, .. } = b.exprs[strip(b, on)].kind.clone() else { return .None }
+    if short(path) != "core::iter::traits::collect::IntoIterator::into_iter" || args.len() != 1 { return .None }
+    if b.exprs[strip(b, args[0])].kind.clone() is .Call { path: of, args: from, .. } {
+        if short(of) == "alloc::vec::drain" && from.len() == 2 { return if w.needs_drop(b.exprs[from[0]].ty.peel()) { .Some(from.clone()) } else { .None } }
+        // `for x in list.into_iter()`
+        if short(of) == "core::iter::traits::collect::IntoIterator::into_iter" { return w.items_taken(b, args[0]) }
+    }
+    let ty: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+    if !(ty.kind == .Array || ty.is_std("Vec") || ty.is_std("VecDeque")) || !w.needs_drop(ty) { return .None }
+    .Some([args[0]])
+}
+
+/// Writes the `for` at `e`, which takes items with drop work, as a loop that pops them off a queue
+/// held by a local. However the loop is left, what was not reached then ends with that local, in
+/// order, as it does with Rust's iterator.
+pub fn World.queue_for(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, on: u64, arms: Vec<u64>) -> bool {
+    let looped = b.arms[arms[0]].body
+    let .Loop { body } = b.exprs[strip(b, looped)].kind.clone() else { return false }
+    let at = strip(b, body)
+    if b.exprs[at].kind.clone() is .Block { id } {
+        let tail = b.blocks[id].tail
+        if tail != bloodclaat.thir.NONE { at = strip(b, tail) } else if b.blocks[id].stmts.len() > 0 && b.stmts[b.blocks[id].stmts[0]].kind.clone() is .Eval { expr } { at = strip(b, expr) }
+    }
+    let .Match { on: next, arms: turn, .. } = b.exprs[at].kind.clone() else { return false }
+    if turn.len() != 2 { return false }
+    let some = b.arms[turn[1]].pat.clone()
+    let .Variant { subs, .. } = some.kind.clone() else { return false }
+    let item = subs[0].ty.clone()
+    let ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::VecDeque", args: [item.clone()] }
+    let taken = push(mut b, .Call { path: "bc::queued", targs: [], fun: bloodclaat.thir.NONE, args: [on] }, ty.clone(), e)
+    let (let_at, id) = binding(mut b, mut p, "queued", ty.clone(), taken)
+    let queue = push(mut b, .Var { id }, ty.clone(), e)
+    let lent = push(mut b, .Borrow { unique: true, of: queue }, bloodclaat.thir.Ty { kind: .RefMut, args: [ty] }, e)
+    b.exprs[strip(b, next)].kind = .Call { path: "alloc::collections::vec_deque::pop_front", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }
+    if w.leaves(some) && w.name_item(mut p, mut some) { b.arms[turn[1]].pat = some }
+    // It is a plain `match` now, not the turn of a `for`.
+    b.exprs[at].kind = .Match { on: next, arms: turn.clone(), for_loop: false }
+    into_block(mut b, e, [let_at], looped)
+    true
+}
+
+/// `x?` hands `x` to the check, and only its early return leaves.
+priv fn World.walk_try(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, on: u64, arms: Vec<u64>) {
+    let call = strip(b, on)
+    if b.exprs[call].kind.clone() is .Call { args, .. } { w.walk(mut b, mut p, args[0], true) }
+    let before = p.flow.fork()
+    let out = Flow { gone: Map.new(), dead: true }
+    for i in arms {
+        p.flow = before.fork()
+        let body = b.arms[i].body
+        w.walk(mut b, mut p, body, true)
+        out = join(out, p.flow)
+    }
+    p.flow = out
+}

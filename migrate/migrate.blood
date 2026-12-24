@@ -155,65 +155,268 @@ priv fn copy_crates(of: Vec<Made>) -> Vec<Made> {
     out
 }
 
-/// All or nothing: every file is written beside its place before the first takes its place.
-priv fn write_all(dir: str, changes: Vec<Change>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let beside: Vec<str> = []
-    try {
-        for c in changes {
-            let at: str = std.path.join(dir, c.path)
-            let new = "$at.migrating"
-            beside.push(new.clone())
-            std.sys.write_text(new, c.new)?
-        }
-    } catch {
-        std.sys.IoError { kind, path } => {
-            for b in beside { try { std.sys.Fs.remove(b)? } catch { _ => {} } }
-            fail std.sys.IoError { kind, path }
-        }
-    }
-    for i in 0..changes.len() { std.sys.Fs.rename(beside[i], std.path.join(dir, changes[i].path))? }
+// What changed from each Blood version to the next, as far as it shows in a package's source.
+// A new version is a new entry at the end (docs/design.md, "Blood versions").
+
+pub struct Step {
+    pub from: str
+    pub to: str
+    /// Full paths that have a new name and otherwise mean the same: renamed wherever written.
+    pub moved: Vec<(str, str)>
+    /// Full paths whose meaning changed: every use is reported, none is rewritten.
+    pub watched: Vec<(str, str)>
+    /// What no reading of the source finds; `blood check` with the new version does.
+    pub notes: Vec<str>
 }
 
-/// The `.blood` files of the package in `dir`, as paths under it. A folder with a pin or a
-/// workspace of its own is another project.
-priv fn sources(dir: str, under: str, mut into: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let here: str = if under.len() == 0 { dir.clone() } else { std.path.join(dir, under) }
-    for e in std.sys.Fs.list(here)? {
-        let p: str = if under.len() == 0 { e.name.clone() } else { "$under/${e.name}" }
-        match e.kind {
-            .Dir => {
-                if e.name.starts_with(".") { continue }
-                let at: str = std.path.join(dir, p)
-                if std.sys.Fs.exists(std.path.join(at, "workspace.blood"))? { continue }
-                let manifest = text_of(std.path.join(at, "package.blood"))? ?? ""
-                if pin(manifest, lex(manifest)).is_some() { continue }
-                sources(dir, p, mut into)?
+pub fn steps() -> Vec<Step> {
+    [
+        Step {
+            from: "0.0.19"
+            to: "0.0.20"
+            moved: [
+                ("std.url.UrlView", "std.url.View"),
+                ("ui.engine.DisplayedDrag", "ui.engine.DisplayedRect"),
+                ("ui.engine.DisplayedInput", "ui.engine.DisplayedRect"),
+                ("ui.engine.drag_in_list", "ui.engine.rect_in_list"),
+                ("ui.engine.input_in_list", "ui.engine.rect_in_list"),
+            ]
+            watched: [
+                ("sql.sqlite.Memory", "now needs std.sys.Clock, so what provides it has to have it"),
+                ("sql.sqlite.MemoryWith", "now needs std.sys.Clock, so what provides it has to have it"),
+                ("sql.sqlite.Open", "now needs std.sys.Clock too, so what provides it has to have it"),
+            ]
+            notes: [
+                "a view of a Vec or of Bytes no longer goes straight to a generic that takes [T]: add .view_of()",
+                "the ownership checker refuses some code it took before (memory-safety fixes)",
+                "a call to a method no longer picks a private trait or one it cannot see",
+            ]
+        },
+        Step {
+            from: "0.0.20"
+            to: "0.0.21"
+            moved: [
+                ("std.sync.Mutex.with_try", "std.sync.Mutex.with"),
+            ]
+            watched: [
+                ("std.meta.value_stack", "is gone"),
+                ("std.meta.derive_dispatch", "now fails std.meta.Refused"),
+                ("msgpack.ExtHeader", "is gone"),
+                ("msgpack.Reader.read_ext_header", "is gone"),
+                ("otel.gzip_compress_with_scratch_into", "is gone"),
+                ("http.uring.TAG_SHIFT", "is private now"),
+                ("walk.DigBank.is_live", "is gone"),
+                ("walk.dig_gen", "is gone"),
+                ("walk.dig_slot", "is gone"),
+                ("walk.dig_slot_idx", "is gone"),
+                ("vt.Page.normalize_slots", "is gone"),
+            ]
+            notes: [
+                "with_try called on a Mutex (m.with_try) is with, which takes a closure that fails too",
+            ]
+        },
+        Step {
+            from: "0.0.21"
+            to: "0.0.22"
+            moved: [
+                ("cache.LoadingConfig", "cache.Loading.Config"),
+                ("cache.LoadingStats", "cache.Loading.Stats"),
+            ]
+            watched: [
+                ("bsqlite.ShmMap", "is sealed: read it with ShmMap.len and ShmMap.load_u32_le"),
+                ("regex.PatternInfo", "has five more fields that have to be given: mixed_anchor, has_lazy, has_choice, has_multiline and captures"),
+                ("http.HpackError", "has a new case, WorkLimit, for a match over all of them"),
+                ("std.dbg", "takes as its site only std.dbg_site() itself, not a number"),
+                ("std.test.expect_at", "takes as its site only std.dbg_site() itself, not a number"),
+            ]
+            notes: [
+                "a priv field of a struct in another package can no longer be read: call the accessor instead",
+                "a package that depends on pkg/quic has to grant it .Fs",
+                "a layer of your own for std.sys.Fs has to fill in Stat.nlink, or pkg/kv and pkg/bsqlite do not open files to write",
+            ]
+        },
+    ]
+}
+
+/// The steps that lead from `from` to `to`, or why none do.
+pub fn path(from: str, to: str) -> Result<Vec<Step>, str> {
+    if number(from) is .None || number(to) is .None { return .Err("not a version: ${if number(from) is .None { from } else { to }}") }
+    if older(to, from) { return .Err("$to is older than $from: there is no way back") }
+    let out: Vec<Step> = []
+    let at = from.clone()
+    let all = steps()
+    for s in move all {
+        if s.from != at || older(to, s.to) { continue }
+        at = s.to.clone()
+        out.push(s)
+    }
+    if at == to { .Ok(out) } else { .Err("no step from $at to $to is known (the first is from ${steps()[0].from}, the last to ${newest()})") }
+}
+
+/// The newest version there are steps to.
+pub fn newest() -> str {
+    let all = steps()
+    all[all.len() - 1].to.clone()
+}
+
+/// `X.Y.Z` as one number.
+fn number(v: str) -> Option<u64> {
+    let parts = v.split(".")
+    if parts.len() != 3 { return .None }
+    let n: u64 = 0
+    for p in parts {
+        let one = try { std.num.parse_u64(p)? } catch { _ => return .None }
+        n = n * 1000000 + one
+    }
+    .Some(n)
+}
+
+fn older(a: str, b: str) -> bool { (number(a) ?? 0) < (number(b) ?? 0) }
+
+// The versions Bloodclaat is, and is written for.
+
+/// The Blood version Bloodclaat is written for and writes packages for. `package.blood`, the
+/// flake, CI and the README name the same one (`tests/versions`); `steps` leads to it and beyond.
+pub const BLOOD_VERSION: str = "0.0.22"
+
+/// The translator's own version, the one in `package.blood`.
+pub const VERSION: str = "0.1.0"
+
+// The words and marks of Blood source, without comments and the text of strings.
+
+pub struct Tok {
+    /// Where it stands in the source, in bytes.
+    pub lo: u64
+    pub hi: u64
+    pub line: u64
+}
+
+/// The tokens of `src` in order: each word, number and mark, and the code that a string
+/// interpolates (`$name`, `${..}`). A string or character literal is one mark, its quote.
+pub fn lex(src: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let _ = code(std.bytes.of_str(src).view_of(), 0, 1, false, mut out)
+    out
+}
+
+/// Lexes from `at`, up to the `}` that closes an interpolation when `hole` is set. Answers where
+/// it stopped and on which line.
+priv fn code(s: [u8], at: u64, start_line: u64, hole: bool, mut out: Vec<Tok>) -> (u64, u64) {
+    let i = at
+    let line = start_line
+    let depth: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '\n' {
+            line += 1
+            i += 1
+        } else if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+        } else if c == '/' && i + 1 < s.len() && s[i + 1] == '/' {
+            while i < s.len() && s[i] != '\n' { i += 1 }
+        } else if c == '"' || c == '\'' {
+            out.push(Tok { lo: i, hi: i + 1, line })
+            let (to, on) = quoted(s, i + 1, line, c, mut out)
+            i = to
+            line = on
+        } else if c == 'r' && raw_hashes(s, i) is .Some(n) {
+            out.push(Tok { lo: i, hi: i + 1, line })
+            let (to, on) = raw_end(s, i + n + 2, line, n)
+            i = to
+            line = on
+        } else if (c == 'b' || c == 'c') && i + 1 < s.len() && s[i + 1] == '"' {
+            out.push(Tok { lo: i, hi: i + 2, line })
+            let (to, on) = plain_end(s, i + 2, line)
+            i = to
+            line = on
+        } else if word_byte(c) {
+            // `r#word` is the word, spelled so that it is no keyword.
+            if c == 'r' && i + 2 < s.len() && s[i + 1] == '#' && word_byte(s[i + 2]) { i += 2 }
+            let start = i
+            while i < s.len() && word_byte(s[i]) { i += 1 }
+            out.push(Tok { lo: start, hi: i, line })
+        } else {
+            if hole && c == '}' && depth == 0 { return (i + 1, line) }
+            if c == '{' { depth += 1 }
+            if c == '}' && depth > 0 { depth -= 1 }
+            out.push(Tok { lo: i, hi: i + 1, line })
+            i += 1
+        }
+    }
+    (i, line)
+}
+
+/// From just after the opening quote to just after the closing one, with the code of the holes.
+priv fn quoted(s: [u8], at: u64, start_line: u64, quote: u8, mut out: Vec<Tok>) -> (u64, u64) {
+    let i = at
+    let line = start_line
+    while i < s.len() {
+        let c = s[i]
+        if c == '\\' {
+            i += 2
+        } else if c == quote {
+            return (i + 1, line)
+        } else if quote == '"' && c == '$' && i + 1 < s.len() {
+            if s[i + 1] == '{' {
+                let (to, on) = code(s, i + 2, line, true, mut out)
+                i = to
+                line = on
+            } else if s[i + 1] == '$' {
+                i += 2
+            } else {
+                let from = i + 1
+                i = from
+                while i < s.len() && word_byte(s[i]) { i += 1 }
+                if i > from { out.push(Tok { lo: from, hi: i, line }) }
             }
-            .File => { if e.name.ends_with(".blood") { into.push(p) } }
-            _ => {}
+        } else {
+            if c == '\n' { line += 1 }
+            i += 1
         }
     }
+    (s.len(), line)
 }
 
-priv fn workspace_above(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let at = std.sys.Fs.resolve(dir)?
-    loop {
-        let up = try { std.path.parent(at)? } catch { _ => break .None }
-        if up == at || up.len() == 0 { break .None }
-        at = up
-        if std.sys.Fs.exists(std.path.join(at, "workspace.blood"))? { break .Some(at.clone()) }
+/// The end of a byte or C string, which interpolates nothing.
+priv fn plain_end(s: [u8], at: u64, start_line: u64) -> (u64, u64) {
+    let i = at
+    let line = start_line
+    while i < s.len() {
+        if s[i] == '\\' {
+            i += 2
+        } else if s[i] == '"' {
+            return (i + 1, line)
+        } else {
+            if s[i] == '\n' { line += 1 }
+            i += 1
+        }
     }
+    (s.len(), line)
 }
 
-/// Whether git knows of work in `dir` that it has not committed. Blood's own cache does not count.
-priv fn uncommitted(dir: str) -> bool needs { std.sys.Process } {
-    let git = std.sys.command("git")
-    for a in ["-C", dir.clone(), "status", "--porcelain", "--", ".", ":(exclude,glob)**/.blood/**"] { std.sys.arg(mut git, a) }
-    try {
-        let out = std.sys.Process.run(git)?
-        out.stdout.trim().len() > 0
-    } catch {
-        // No git, or no repository: there is nothing to compare with.
-        _ => false
+/// How many `#` the raw string that starts at `at` has, if one does.
+priv fn raw_hashes(s: [u8], at: u64) -> Option<u64> {
+    if at > 0 && word_byte(s[at - 1]) { return .None }
+    let i = at + 1
+    while i < s.len() && s[i] == '#' { i += 1 }
+    if i < s.len() && s[i] == '"' { .Some(i - at - 1) } else { .None }
+}
+
+priv fn raw_end(s: [u8], at: u64, start_line: u64, hashes: u64) -> (u64, u64) {
+    let i = at
+    let line = start_line
+    while i < s.len() {
+        if s[i] == '"' {
+            let n: u64 = 0
+            while n < hashes && i + 1 + n < s.len() && s[i + 1 + n] == '#' { n += 1 }
+            if n == hashes { return (i + 1 + hashes, line) }
+        }
+        if s[i] == '\n' { line += 1 }
+        i += 1
     }
+    (s.len(), line)
+}
+
+priv fn word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128
 }

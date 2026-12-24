@@ -1,0 +1,508 @@
+/// A run whose inputs are those of the last one into the same folder does nothing: see "Incremental
+/// runs" in docs/design.md.
+///
+/// What is kept stands beside the output folder, never inside the package: the key of everything the
+/// run read, the sources it read with their hashes, its exit code and its report.
+namespace bloodclaat.incremental
+
+/// What the last run into a folder left beside it.
+pub struct Run {
+    pub key: str
+    pub code: u8
+    /// Each source file read, and the hash of its text.
+    pub sources: Vec<(str, str)>
+    pub report: str
+}
+
+const HEAD: str = "bloodclaat-run 1 "
+
+/// The file kept for the output folder `out`.
+pub fn file_of(out: str) -> str {
+    let end = out.len()
+    while end > 1 && out.byte(end - 1) == '/' { end -= 1 }
+    "${out[..end]}.bloodclaat-run"
+}
+
+/// The key of a run that translates `crates` with the runtime in `runtime_dir`: the translator
+/// itself, what it was told, and every byte of the dumps, the JSON and the runtime.
+/// With it, the hash of each crate's dump.
+pub fn key(crates: Vec<bloodclaat.crates.Crate>, runtime_dir: str, told: str) -> (str, Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let all = "${of_file("/proc/self/exe")?}\n$told\n"
+    let names: Vec<str> = []
+    for f in std.sys.Fs.list(runtime_dir)? { names.push(f.name.clone()) }
+    names.sort()
+    for name in names { all.push("$name ${of_file(std.path.join(runtime_dir, name))?}\n") }
+    let numbers: Vec<u64> = []
+    for i in 0..crates.len() { numbers.push(i) }
+    let read = std.tasks.par_map_dynamic(numbers, 1) { i => try { (of_file(crates[i].dump)?, of_file(crates[i].doc)?) } }
+    let i = 0u64
+    let dumps: Vec<str> = []
+    for one in move read {
+        let (dump, doc) = one?
+        let c: view bloodclaat.crates.Crate = crates[i]
+        all.push("${c.id}\t${c.name}\t${c.root}\t${c.old}\t${c.dependency}\t${std.text.join(c.deps.clone(), " ")}\t${c.version}\t$dump\t$doc\n")
+        dumps.push(dump.clone())
+        i += 1
+    }
+    (bloodclaat.migrate.hash(all), dumps)
+}
+
+priv fn of_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    bloodclaat.migrate.hex(std.hash.xxh64(std.sys.Fs.read(path)?.view_of(), 0))
+}
+
+/// Each of `paths` with its hash, for the next run to compare.
+pub fn sources(paths: Set<str>) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sorted: Vec<str> = []
+    for p in paths.items_view() { sorted.push(p.clone()) }
+    sorted.sort()
+    let out: Vec<(str, str)> = []
+    for p in sorted { out.push((p.clone(), of_file(p)?)) }
+    out
+}
+
+/// The last run into `out`, if `key` is its key, the sources it read are as they were and the
+/// package is still as it wrote it. Anything else that stands there, or cannot be read, says nothing.
+pub fn last(out: str, key: str) -> Option<Run> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(text) = bloodclaat.migrate.text_of(file_of(out))? else { return .None }
+    let .Some(run) = parse(text) else { return .None }
+    if run.key != key { return .None }
+    for (path, hash) in run.sources {
+        if !std.sys.Fs.exists(path)? || of_file(path)? != hash { return .None }
+    }
+    let .Some(m) = bloodclaat.migrate.of(out)? else { return .None }
+    if bloodclaat.migrate.changed(out, m)?.len() > 0 { return .None }
+    .Some(run)
+}
+
+/// The file of `out`, open: a run locks it, so that a second one into the same folder waits. The lock
+/// goes with the process.
+pub fn hold(out: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = file_of(out)
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".")?
+    let fd = std.sys.Fs.open(file, std.sys.OpenHow.ReadWriteCreate)?
+    fd
+}
+
+/// Keeps `run` in the held file. A write that is cut short fails the checksum and counts as none.
+pub fn keep(held: std.os.Fd, run: Run) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.truncate(held, 0)?
+    std.sys.Fs.write_at(held, 0, std.bytes.of_str(render(run)).view_of())?
+    ()
+}
+
+fn render(run: Run) -> str {
+    let body = "${run.key}\n${run.code}\n${run.sources.len()}\n"
+    for (path, hash) in run.sources { body.push("$hash $path\n") }
+    body.push(run.report)
+    "$HEAD${bloodclaat.migrate.hash(body)}\n$body"
+}
+
+/// `.None` for a file that is not one of these, or not a whole one.
+fn parse(text: str) -> Option<Run> {
+    if !text.starts_with(HEAD) { return .None }
+    let first = text.find("\n") ?? return .None
+    let body: str = text[first + 1..].clone()
+    if bloodclaat.migrate.hash(body) != text[HEAD.len()..first] { return .None }
+    let at = 0u64
+    let key = line(body, mut at) ?? return .None
+    let code = std.text.parse_u64(line(body, mut at) ?? return .None) ?? return .None
+    let count = std.text.parse_u64(line(body, mut at) ?? return .None) ?? return .None
+    let sources: Vec<(str, str)> = []
+    for _ in 0..count {
+        let one = line(body, mut at) ?? return .None
+        let space = one.find(" ") ?? return .None
+        sources.push((one[space + 1..].clone(), one[..space].clone()))
+    }
+    .Some(Run { key, code: code.to_u8(), sources, report: body[at..].clone() })
+}
+
+/// The line of `s` at `at`, which is moved past it.
+priv fn line(s: str, mut at: u64) -> Option<str> {
+    let end = s.find_from("\n", at) ?? return .None
+    let out: str = s[at..end].clone()
+    at = end + 1
+    .Some(out)
+}
+
+test "a kept run is read back, and a cut or foreign file is not" {
+    let text = render(Run { key: "k", code: 3, sources: [("a b.rs", "00")], report: "one\ntwo\n" })
+    assert parse(text) is .Some(run) && run.key == "k" && run.code == 3 && run.sources.len() == 1 && run.report == "one\ntwo\n"
+    assert parse(text[..text.len() - 1].clone()).is_none()
+    assert parse("something else\n").is_none()
+}
+
+namespace bloodclaat.dumpcache
+
+// A dump packed, from its text or from where an earlier run kept it: see "Incremental runs" in
+// docs/design.md.
+//
+// An entry's name is the hash of everything that goes into it: the translator's own build,
+// the renames, the names of the crate's types and the dump's own hash. An entry that is not a whole
+// one is made again.
+
+pub struct Cache {
+    /// Empty when nothing is kept.
+    dir: str
+    /// The most bytes of entries left in `dir`.
+    limit: u64
+    /// Whether entries are not to be read, as with `--fresh`. They are still written.
+    fresh: bool
+    check: bool
+    renames: Map<str, str>
+    /// Which build of the translator this is, and the renames.
+    all: str
+    /// The types of each crate, by its key: they say which of its types are declared in functions.
+    types: Map<str, str>
+}
+
+pub fn Cache.new(dir: str, limit: u64, fresh: bool, check: bool, renames: Map<str, str>, types: Map<str, u64>) -> Cache needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = ""
+    let by_crate: Map<str, str> = Map.new()
+    if dir.len() > 0 {
+        // The translator's own build: any change to it reads every dump again.
+        all = bloodclaat.migrate.hex(std.hash.xxh64(std.sys.Fs.read("/proc/self/exe")?.view_of(), 0))
+        let pairs: Vec<str> = []
+        for k in renames.keys_view() { pairs.push("$k ${renames.lookup(k) ?? ""}") }
+        pairs.sort()
+        for p in pairs { all.push("\n$p") }
+        let named: Vec<str> = []
+        for k in types.keys_view() { named.push(k.clone()) }
+        named.sort()
+        for k in named {
+            let key: str = k[..k.find("::") ?? k.len()].clone()
+            let list = by_crate.lookup(key) ?? ""
+            list.push("\n$k")
+            by_crate.insert(key, list)
+        }
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    Cache { dir: dir.clone(), limit, fresh, check, renames: renames.clone(), all, types: by_crate }
+}
+
+/// Where the dump of the crate called `key` that hashes to `hash` is kept, or an empty string.
+pub fn Cache.file(c: Cache, key: str, hash: str) -> str {
+    if c.dir.len() == 0 { return "" }
+    let types = c.types.lookup(key) ?? ""
+    std.path.join(c.dir, "${bloodclaat.migrate.hash("${c.all}\n$types\n$hash")}.dump")
+}
+
+/// The dump kept at `file`.
+pub fn Cache.get(c: Cache, file: str) -> Option<bloodclaat.thir.Dump> needs { std.sys.Fs } {
+    if file.len() == 0 || c.fresh { return .None }
+    let bytes = (try std.sys.Fs.read(file)).ok() ?? return .None
+    bloodclaat.thir.Dump.restored(bytes.view_of())
+}
+
+/// The dump whose text is `text`, which is kept at `file`. A dump that cannot be written is only
+/// read again next time.
+pub fn Cache.make(c: Cache, file: str, move text: str, types: Map<str, u64>) -> bloodclaat.thir.Dump needs { std.sys.Fs } {
+    let raw = bloodclaat.thir.Raw.read(bloodclaat.thir.narrowed(bloodclaat.crates.rename(move text, c.renames))).apart(types)
+    let dump = bloodclaat.thir.Dump.pack(raw, c.check)
+    if file.len() > 0 {
+        // Under its name only once it is whole: another run may be reading.
+        let part = "$file.${std.perf.now_ns()}.part"
+        let written = try {
+            std.sys.Fs.write(part, dump.stored())?
+            std.sys.Fs.rename(part, file)?
+        }
+        if written is .Err(_) { let _ = try std.sys.Fs.remove(part) }
+    }
+    dump
+}
+
+/// Removes entries until those left fit the limit: first those this run did not use, the oldest first.
+pub fn Cache.trim(c: Cache, used: Set<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if c.dir.len() == 0 { return }
+    let found: Vec<(u64, i64, str, u64)> = []
+    let total = 0u64
+    for f in std.sys.Fs.list(c.dir)? {
+        if !(f.name.ends_with(".dump") || f.name.ends_with(".part")) { continue }
+        let path = std.path.join(c.dir, f.name)
+        let at = (try std.sys.Fs.stat(path)).ok() ?? continue
+        total += at.len
+        found.push((if used.contains(path) { 1u64 } else { 0u64 }, at.modified.ns, path, at.len))
+    }
+    found.sort()
+    for one in found {
+        if total <= c.limit { break }
+        let _ = try std.sys.Fs.remove(one.2)
+        total -= one.3
+    }
+}
+
+namespace bloodclaat.times
+
+// `--times`: the seconds each phase of a run took, or step of one, the memory held at most by its end and at it,
+// and the crates that took longest to open.
+
+pub struct Times {
+    pub on: bool
+    start: u64
+    last: u64
+    crate_from: u64
+    phases: Vec<str>
+    took: Map<str, u64>
+    held: Map<str, u64>
+    now: Map<str, u64>
+    crates: Vec<(u64, str)>
+}
+
+pub fn Times.new(on: bool) -> Times {
+    let now = std.perf.now_ns()
+    Times { on, start: now, last: now, crate_from: now, phases: [], took: Map.new(), held: Map.new(), now: Map.new(), crates: [] }
+}
+
+/// Counts the time since the last note to `phase`.
+pub fn Times.note(mut t: Times, phase: str) needs { std.sys.Fs } {
+    if !t.on { return }
+    t.lap(phase)
+    t.held.insert(phase.clone(), status_kb("VmHWM:"))
+    t.now.insert(phase.clone(), status_kb("VmRSS:"))
+}
+
+/// As `note` without looking at the memory, for a step inside a phase.
+pub fn Times.lap(mut t: Times, step: str) {
+    if !t.on { return }
+    let now = std.perf.now_ns()
+    if !t.took.contains(step) { t.phases.push(step.clone()) }
+    t.took.insert(step.clone(), (t.took.lookup(step) ?? 0) + now - t.last)
+    t.last = now
+}
+
+/// Starts the clock of the next crate.
+pub fn Times.next_crate(mut t: Times) { if t.on { t.crate_from = std.perf.now_ns() } }
+
+/// Notes `phase`, saying also which crate the time since `next_crate` went to.
+pub fn Times.note_crate(mut t: Times, phase: str, id: str) needs { std.sys.Fs } {
+    if !t.on { return }
+    t.crates.push((std.perf.now_ns() - t.crate_from, "$phase ${id}"))
+    t.note(phase)
+}
+
+pub fn Times.report(mut t: Times) needs { std.sys.Stdio } {
+    if !t.on { return }
+    for phase in t.phases {
+        let memory: str = if t.held.lookup(phase) is .Some(peak) { " ${peak / 1024} MB peak, ${(t.now.lookup(phase) ?? 0) / 1024} MB now " } else { "" }
+        std.sys.Stdio.eprintln("time: ${seconds(t.took.lookup(phase) ?? 0)} s,$memory $phase")
+    }
+    std.sys.Stdio.eprintln("time: ${seconds(std.perf.now_ns() - t.start)} s in all")
+    t.crates.sort()
+    let n = t.crates.len()
+    for i in 0..std.num.min(n, 10) {
+        let (took, what) = t.crates[n - 1 - i].clone()
+        std.sys.Stdio.eprintln("time: ${seconds(took)} s  $what")
+    }
+}
+
+priv fn seconds(ns: u64) -> str {
+    let tenths = ns / 100_000_000
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// What the line `name` of this process's status says in kB, or 0 where the system does not say.
+priv fn status_kb(name: str) -> u64 needs { std.sys.Fs } {
+    let status = (try std.sys.Fs.read_text("/proc/self/status")).ok() ?? return 0
+    let at = status.find(name) ?? return 0
+    let end = status.find_from(" kB", at) ?? return 0
+    std.text.parse_u64(status[at + name.len()..end].trim()) ?? 0
+}
+
+namespace bloodclaat.layout
+
+// Lays out generated code: the emitter writes lines, this indents them.
+
+/// `text` with every line indented four spaces per open bracket.
+pub fn indent(text: str) -> str {
+    let out = std.text.Builder.new()
+    let open: Vec<u64> = []
+    for raw in std.text.split_views(text, "\n") {
+        let line = raw.trim()
+        if line.len() == 0 {
+            out.push_str("\n")
+            continue
+        }
+        let depth = if open.len() == 0 { 0 } else { open[open.len() - 1] + 1 }
+        let lead = 0
+        while lead < line.len() && is_close(line.byte(lead)) && open.len() > lead {
+            depth = open[open.len() - 1 - lead]
+            lead += 1
+        }
+        for _ in 0..depth { out.push_str("    ") }
+        out.push_str(line)
+        out.push_str("\n")
+        track(line, depth, mut open)
+    }
+    out.finish()
+}
+
+priv fn is_close(b: u8) -> bool { b == '}' || b == ')' || b == ']' }
+
+priv fn track(line: str, depth: u64, mut open: Vec<u64>) {
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '/' && i + 1 < line.len() && line.byte(i + 1) == '/' { return }
+        if b == '"' {
+            i = string_end(line, i)
+        } else if b == '{' || b == '(' || b == '[' {
+            open.push(depth)
+        } else if is_close(b) && open.len() > 0 {
+            open.truncate(open.len() - 1)
+        }
+        i += 1
+    }
+}
+
+/// Where the string opening at `at` closes. An interpolation inside may hold strings of its own.
+priv fn string_end(line: str, at: u64) -> u64 {
+    let i = at + 1
+    let open: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '\\' {
+            i += 1
+        } else if b == '$' && i + 1 < line.len() && line.byte(i + 1) == '$' {
+            i += 1
+        } else if b == '$' && i + 1 < line.len() && line.byte(i + 1) == '{' {
+            open += 1
+            i += 1
+        } else if open > 0 && b == '{' {
+            open += 1
+        } else if open > 0 && b == '}' {
+            open -= 1
+        } else if b == '"' {
+            if open == 0 { break }
+            i = string_end(line, i)
+        }
+        i += 1
+    }
+    i
+}
+
+/// Joins `items` with `sep`, starting a new line whenever one would pass `width`.
+pub fn fill(items: Vec<str>, sep: str, width: u64) -> str {
+    let out = ""
+    let col: u64 = 0
+    for i in 0..items.len() {
+        let item: view str = items[i]
+        if i > 0 {
+            let lead = sep.starts_with(" ")
+            if col + item.len() > width {
+                if lead { out.push("\n${sep.trim()} ") } else { out.push("$sep\n") }
+                col = 0
+            } else {
+                out.push(if lead { sep } else { "$sep " })
+                col += sep.len() + 1
+            }
+        }
+        out.push(item)
+        col += item.len()
+    }
+    out
+}
+
+test "indent follows brackets and ignores the ones in strings" {
+    let got = indent("fn f() {\nif a {\ng(\"{\")\n} else {\nh([\n1,\n])\n}\n}")
+    assert got == "fn f() {\n    if a {\n        g(\"{\")\n    } else {\n        h([\n            1,\n        ])\n    }\n}\n"
+}
+
+test "indent reads strings inside interpolations" {
+    assert indent("f {\ng(\"$${h(\"//\")}\")\n}") == "f {\n    g(\"$${h(\"//\")}\")\n}\n"
+}
+
+test "fill breaks long lists" {
+    assert fill(["aa", "bb", "cc"], ",", 5) == "aa, bb,\ncc"
+    assert fill(["aa", "bb", "cc"], " | ", 5) == "aa | bb\n| cc"
+}
+
+/// `s` with every `from` replaced, as text of its own.
+pub fn swap(s: str, from: str, to: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(std.text.replace(s, from, to))
+    out.finish()
+}
+
+/// Blood takes names of at most 128 bytes, and the arguments of a generic type or function add up
+/// to more. `text` with each longer one cut and told apart by a hash of the whole, the same wherever
+/// it stands. Strings and comments stay as they are.
+pub fn shorten(text: str) -> str {
+    let out = std.text.Builder.new()
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '/' && i + 1 < text.len() && text.byte(i + 1) == '/' {
+            while i < text.len() && text.byte(i) != '\n' { i += 1 }
+        } else if b == '"' {
+            i = string_end(text, i) + 1
+        } else if b == '\'' && i + 2 < text.len() && text.byte(i + 1) == '"' {
+            i += 3
+        } else if in_name(b) {
+            let from = i
+            while i < text.len() && in_name(text.byte(i)) { i += 1 }
+            if i - from > 128 {
+                let h = 14695981039346656037u64
+                for j in from..i { h = (h ^ text.byte(j).to_u64()).wrapping_mul(1099511628211) }
+                out.push_str(text[kept..from])
+                out.push_str("${text[from..from + 100]}_$h")
+                kept = i
+            }
+        } else {
+            i += 1
+        }
+    }
+    out.push_str(text[kept..])
+    out.finish()
+}
+
+priv fn in_name(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' }
+
+test "shorten cuts a long name the same everywhere and leaves strings" {
+    let long = "a".repeat(200)
+    let got = shorten("fn $long() {\n$long(\"$long\") // $long\n}")
+    let cut = got[3..got.find("(") ?? 0].clone()
+    assert cut.len() <= 128
+    assert got == "fn $cut() {\n$cut(\"$long\") // $long\n}"
+}
+
+namespace bloodclaat
+
+/// Lists the problems from `from` on.
+priv fn report(p: bloodclaat.emit.Output, from: u64, mut said: str) {
+    for n in from..p.problems.len() { report_one(p, n, mut said) }
+}
+
+priv fn report_one(p: bloodclaat.emit.Output, n: u64, mut said: str) {
+    let x: view bloodclaat.emit.Problem = p.problems[n]
+    said.push("  ${x.file}:${x.line}: ${x.item}: ${x.what}\n")
+}
+
+/// One crate's count, and where its problems are listed.
+struct Tally {
+    at: u64
+    done: u64
+    total: u64
+    from: u64
+    to: u64
+}
+
+/// Every file beside `first` as one `rt` namespace of the translated package: those of the demangler, or the others.
+priv fn runtime_text(first: str, name: str, demangler: bool) -> str needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let dir = std.path.parent(first) ?? "."
+    let files: Vec<str> = []
+    for f in std.sys.Fs.list(dir)? { if f.name.ends_with(".blood") && f.name.starts_with("demangle") == demangler { files.push(f.name.clone()) } }
+    files.sort()
+    let out = ""
+    for f in files {
+        let text = read(std.path.join(dir, f))?
+        let head = "namespace bloodclaat.rt\n"
+        out.push(std.text.replace(text[(text.find(head) ?? 0) + head.len()..].clone(), "bloodclaat.rt.", "$name.rt."))
+    }
+    out
+}
+
+priv fn load(root: str, file: str, mut into: Map<str, Vec<str>>) needs { std.sys.Fs } fails { Refused } {
+    if file.len() == 0 || file.starts_with("/rustc/") || into.contains(file) { return }
+    into.insert(file.clone(), read(std.path.join(root, file))?.split("\n"))
+}

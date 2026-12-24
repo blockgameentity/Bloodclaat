@@ -1,0 +1,588 @@
+namespace bloodclaat.krate
+
+pub fn ty_of(v: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
+    if v.get_view("primitive") is .Some(p) {
+        let .Some(name) = p.as_str() else { return bloodclaat.thir.Ty { kind: .Other } }
+        if name == "str" { return bloodclaat.thir.Ty { kind: .Str } }
+        if name == "never" { return bloodclaat.thir.Ty { kind: .Never } }
+        return bloodclaat.thir.Ty { kind: .Prim, name }
+    }
+    if v.get_view("resolved_path") is .Some(p) { return named(p, x) }
+    if v.get_view("borrowed_ref") is .Some(r) {
+        let unique = r.get_view("is_mutable") is .Some(m) && m.as_bool() is .Some(true)
+        return bloodclaat.thir.Ty { kind: if unique { .RefMut } else { .Ref }, args: [ty_under(r, "type", x)] }
+    }
+    if v.get_view("raw_pointer") is .Some(r) {
+        let unique = r.get_view("is_mutable") is .Some(m) && m.as_bool() is .Some(true)
+        return bloodclaat.thir.Ty { kind: .Ptr, name: if unique { "mut" } else { "" }, args: [ty_under(r, "type", x)] }
+    }
+    if v.get_view("slice") is .Some(s) { return bloodclaat.thir.Ty { kind: .Slice, args: [ty_of(s, x)] } }
+    if v.get_view("array") is .Some(a) { return bloodclaat.thir.Ty { kind: .Array, name: text(a, "len"), args: [ty_under(a, "type", x)] } }
+    if v.get_view("tuple") is .Some(t) {
+        let args: Vec<bloodclaat.thir.Ty> = []
+        for i in 0..t.len() { if t.at_view(i) is .Some(e) { args.push(ty_of(e, x)) } }
+        return bloodclaat.thir.Ty { kind: .Tuple, args }
+    }
+    if v.get_view("generic") is .Some(g) {
+        let .Some(name) = g.as_str() else { return bloodclaat.thir.Ty { kind: .Other } }
+        return bloodclaat.thir.Ty { kind: .Param, name }
+    }
+    if v.get_view("qualified_path") is .Some(q) {
+        let on = ty_under(q, "self_type", x)
+        if on.kind == .Param { return bloodclaat.thir.Ty { kind: .Param, name: "${on.name}::${text(q, "name")}" } }
+    }
+    if v.get_view("function_pointer") is .Some(f) { return fn_pointer(f, x) }
+    if v.get_view("dyn_trait") is .Some(d) {
+        if d.get_view("traits") is .Some(list) && list.len() > 0 && list.at_view(0) is .Some(one) && one.get_view("trait") is .Some(t) {
+            if closure_bound([named(t, x)]) is .Some(c) { return c }
+        }
+        if boxed_item(d, x) is .Some(item) { return bloodclaat.thir.Ty { kind: .Dyn, name: bloodclaat.thir.ITERATOR, args: [item] } }
+        let name = dyn_trait(d, x)
+        let told = if name == "core::error::Error" { bloodclaat.thir.auto_told(dyn_names(d, x, "std::Send"), dyn_names(d, x, "std::Sync")) } else { "" }
+        return bloodclaat.thir.Ty { kind: .Dyn, name, told }
+    }
+    if v.get_view("impl_trait") is .Some(list) {
+        let bounds: Vec<bloodclaat.thir.Ty> = []
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(one) && one.get_view("trait_bound") is .Some(b) && b.get_view("trait") is .Some(t) { bounds.push(named(t, x)) }
+        }
+        if closure_bound(bounds) is .Some(c) { return c }
+        // Named so that a function that answers one is known.
+        if (bounds.any { t => t.name.ends_with("Iterator") }) { return bloodclaat.thir.Ty { kind: .Other, name: "impl Iterator" } }
+    }
+    bloodclaat.thir.Ty { kind: .Other }
+}
+
+/// The path of the one program trait in a `dyn`, or nothing.
+/// `X` of a `dyn Iterator<Item = X>`, which its bound holds beside the arguments.
+priv fn boxed_item(d: std.json.Value, x: Index) -> Option<bloodclaat.thir.Ty> {
+    let list = d.get_view("traits") ?? return .None
+    let one = list.at_view(0) ?? return .None
+    let t = one.get_view("trait") ?? return .None
+    if named(t, x).name != "std::Iterator" { return .None }
+    let args = t.get_view("args") ?? return .None
+    let angled = args.get_view("angle_bracketed") ?? return .None
+    let bounds = angled.get_view("constraints") ?? return .None
+    for i in 0..bounds.len() {
+        let .Some(bound) = bounds.at_view(i) else { continue }
+        if text(bound, "name") != "Item" { continue }
+        let binding = bound.get_view("binding") ?? continue
+        let equality = binding.get_view("equality") ?? continue
+        if equality.get_view("type") is .Some(item) { return .Some(ty_of(item, x)) }
+    }
+    .None
+}
+
+/// Whether the bounds of the `dyn` in `d` name the trait `name`.
+priv fn dyn_names(d: std.json.Value, x: Index, name: str) -> bool {
+    let .Some(list) = d.get_view("traits") else { return false }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(one) && one.get_view("trait") is .Some(t) && named(t, x).name == name { return true }
+    }
+    false
+}
+
+/// The `T` of a signature's `Pin<Box<dyn Future<Output = T>>>`: what `async_trait` makes of an
+/// `async fn`, and a method written that way by hand is one too.
+priv fn boxed_future(v: std.json.Value, x: Index) -> Option<bloodclaat.thir.Ty> {
+    let pinned = wrapped(v, "Pin") ?? return .None
+    let boxed = wrapped(pinned, "Box") ?? return .None
+    let d = boxed.get_view("dyn_trait") ?? return .None
+    let list = d.get_view("traits") ?? return .None
+    for i in 0..list.len() {
+        let .Some(one) = list.at_view(i) else { continue }
+        let t = one.get_view("trait") ?? continue
+        if !text(t, "path").ends_with("Future") { continue }
+        let args = t.get_view("args") ?? return .None
+        let angled = args.get_view("angle_bracketed") ?? return .None
+        let bounds = angled.get_view("constraints") ?? return .None
+        for k in 0..bounds.len() {
+            let .Some(bound) = bounds.at_view(k) else { continue }
+            if text(bound, "name") != "Output" { continue }
+            let binding = bound.get_view("binding") ?? continue
+            let equality = binding.get_view("equality") ?? continue
+            if equality.get_view("type") is .Some(output) { return .Some(ty_of(output, x)) }
+        }
+    }
+    .None
+}
+
+/// The one type given to the type `name` that `v` writes.
+priv fn wrapped(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    let path = v.get_view("resolved_path") ?? return .None
+    let written: view str = text(path, "path")
+    if written != name && !written.ends_with("::$name") { return .None }
+    let args = path.get_view("args") ?? return .None
+    let angled = args.get_view("angle_bracketed") ?? return .None
+    let list = angled.get_view("args") ?? return .None
+    if list.len() != 1 { return .None }
+    let given = list.at_view(0) ?? return .None
+    let ty = given.get_view("type") ?? return .None
+    .Some(ty.to_owned())
+}
+
+priv fn dyn_trait(d: std.json.Value, x: Index) -> str {
+    let .Some(list) = d.get_view("traits") else { return "" }
+    let synced = dyn_names(d, x, "std::Sync")
+    let found = ""
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(one) && one.get_view("trait") is .Some(t) {
+            let name = named(t, x).name
+            if name is "std::Send" | "std::Sync" | "std::Unpin" { continue }
+            // A program names no other trait beside it.
+            if name is "std::Error" | "core::error::Error" { return "core::error::Error" }
+            // With `Send` and no `Sync` it is the payload of a panic.
+            if name is "std::Any" | "std::any::Any" | "core::any::Any" && (list.len() == 1 || synced) { return "std::any::Any" }
+            // The formatting traits have an enum of their own.
+            let fmt = if name is "std::Debug" | "std::fmt::Debug" | "core::fmt::Debug" { "std::fmt::Debug" } else if name is "std::Display" | "std::fmt::Display" | "core::fmt::Display" { "std::fmt::Display" } else if name is "std::FmtWrite" | "std::fmt::Write" | "core::fmt::Write" { "std::fmt::Write" } else { "" }
+            if fmt.len() > 0 && found.len() == 0 && list.len() == 1 { return fmt }
+            if found.len() > 0 { return "" }
+            if name.starts_with("std::") { return "" }
+            found = name.clone()
+        }
+    }
+    found
+}
+
+priv fn fn_pointer(f: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
+    let args: Vec<bloodclaat.thir.Ty> = []
+    let abi = if f.get_view("header") is .Some(h) { abi_of(h) } else { "" }
+    if abi == "Rust" { abi = "" }
+    if f.get_view("sig") is .Some(sig) {
+        if sig.get_view("inputs") is .Some(ins) {
+            for i in 0..ins.len() { if ins.at_view(i) is .Some(pair) && pair.at_view(1) is .Some(t) { args.push(ty_of(t, x)) } }
+        }
+        args.push(result_of(sig, x))
+    }
+    bloodclaat.thir.Ty { kind: .FnPtr, name: abi, args }
+}
+
+priv fn result_of(sig: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
+    if sig.get_view("output") is .Some(o) && !o.is_null() { return ty_of(o, x) }
+    bloodclaat.thir.Ty { kind: .Tuple }
+}
+
+/// Writes `on` for `Self` in the signature of `f`.
+priv fn put_self(mut f: FnDef, on: bloodclaat.thir.Ty) {
+    for i in 0..f.params.len() { replace_self(mut f.params[i], on) }
+    replace_self(mut f.output, on)
+}
+
+pub fn replace_self(mut t: bloodclaat.thir.Ty, on: bloodclaat.thir.Ty) {
+    if t.kind == .Param && t.name == "Self" { t = on.clone() }
+    else { for i in 0..t.args.len() { replace_self(mut t.args[i], on) } }
+}
+
+/// Whether `t` is the type parameter `name`, or is made with it.
+priv fn names_param(t: bloodclaat.thir.Ty, name: str) -> bool {
+    t.kind == .Param && t.name == name || t.args.any { a => names_param(a, name) }
+}
+
+// Type parameters, their bounds, and generic type aliases, as rustdoc writes them.
+
+/// A type parameter of an item. Lifetimes leave no trace in Blood, so they are not read.
+pub struct Generic {
+    pub name: str
+    /// The traits it is bound by, as `Adt` paths with their arguments.
+    pub bounds: Vec<bloodclaat.thir.Ty>
+    /// `impl Trait` in argument position.
+    pub synthetic: bool
+    /// Named inside a parameter's type, as in `x: Wrapper<T>`, where no caller can hand over another type.
+    pub nested: bool = false
+    pub is_const: bool
+    /// Only there to name a closure type: its parameters are spelled `(A) -> B` instead.
+    pub closure: bool
+}
+
+/// What `type Name<params> = ty` stands for.
+pub struct Alias {
+    pub params: Vec<str>
+    pub ty: bloodclaat.thir.Ty
+    /// What stands for each parameter that is left out.
+    pub defaults: Vec<bloodclaat.thir.Ty> = []
+}
+
+/// The defaults of the type parameters under `inner`; `Other` for one without.
+pub fn read_defaults(inner: std.json.Value, x: Index) -> Vec<bloodclaat.thir.Ty> {
+    let out: Vec<bloodclaat.thir.Ty> = []
+    let .Some(g) = inner.get_view("generics") else { return out }
+    let .Some(ps) = g.get_view("params") else { return out }
+    for i in 0..ps.len() {
+        let .Some(p) = ps.at_view(i) else { continue }
+        let .Some(kind) = p.get_view("kind") else { continue }
+        if kind.get_view("lifetime") is .Some(_) { continue }
+        let made = bloodclaat.thir.Ty { kind: .Other }
+        if kind.get_view("type") is .Some(t) && t.get_view("default") is .Some(d) && !d.is_null() { made = ty_of(d, x) }
+        out.push(made)
+    }
+    out
+}
+
+/// The type and const parameters under `inner`, with the bounds of their `where` clauses.
+priv fn read_generics(inner: std.json.Value, x: Index) -> Vec<Generic> {
+    let out: Vec<Generic> = []
+    let .Some(g) = inner.get_view("generics") else { return out }
+    let .Some(ps) = g.get_view("params") else { return out }
+    for i in 0..ps.len() {
+        let .Some(p) = ps.at_view(i) else { continue }
+        let .Some(kind) = p.get_view("kind") else { continue }
+        if kind.get_view("lifetime") is .Some(_) { continue }
+        let one = Generic { name: text(p, "name"), bounds: [], synthetic: false, is_const: kind.get_view("const") is .Some(_), closure: false }
+        if kind.get_view("type") is .Some(t) {
+            one.synthetic = t.get_view("is_synthetic") is .Some(s) && s.as_bool() is .Some(true)
+            read_bounds(t, x, mut one.bounds)
+        }
+        out.push(move one)
+    }
+    read_where(inner, x, mut out)
+    out
+}
+
+/// Adds the bounds of the `where` clause under `inner` to those of `generics` it names. One on an
+/// associated type, `where A::Item: Debug`, is held by `A` as an `Other` type called `Item`.
+priv fn read_where(inner: std.json.Value, x: Index, mut generics: Vec<Generic>) {
+    let .Some(g) = inner.get_view("generics") else { return }
+    let .Some(wheres) = g.get_view("where_predicates") else { return }
+    for i in 0..wheres.len() {
+        let .Some(w) = wheres.at_view(i) else { continue }
+        let .Some(p) = w.get_view("bound_predicate") else { continue }
+        let .Some(t) = p.get_view("type") else { continue }
+        let item = ""
+        let on: view str = ""
+        if t.get_view("generic") is .Some(name) {
+            on = name.as_str() ?? ""
+        } else if t.get_view("qualified_path") is .Some(q) && q.get_view("self_type") is .Some(s) && s.get_view("generic") is .Some(name) {
+            on = name.as_str() ?? ""
+            item = text(q, "name")
+        }
+        for n in 0..generics.len() {
+            if generics[n].name != on { continue }
+            if item.len() == 0 {
+                read_bounds(p, x, mut generics[n].bounds)
+                continue
+            }
+            let bounds: Vec<bloodclaat.thir.Ty> = []
+            read_bounds(p, x, mut bounds)
+            for b in bounds { generics[n].bounds.push(bloodclaat.thir.Ty { kind: .Other, name: item.clone(), args: [b.clone()] }) }
+        }
+    }
+}
+
+/// Adds the traits of `v.bounds`, but for the `?Sized` kind.
+pub fn read_bounds(v: std.json.Value, x: Index, mut into: Vec<bloodclaat.thir.Ty>) {
+    let .Some(list) = v.get_view("bounds") else { return }
+    for i in 0..list.len() {
+        let .Some(one) = list.at_view(i) else { continue }
+        let .Some(b) = one.get_view("trait_bound") else { continue }
+        if text(b, "modifier") != "none" { continue }
+        if b.get_view("trait") is .Some(t) {
+            let bound = named(t, x)
+            read_bindings(t, x, mut bound)
+            into.push(move bound)
+        }
+    }
+}
+
+/// Adds each `Name = Type` of the bound `v` to `bound`'s arguments, as an `Other` type called `Name`.
+priv fn read_bindings(v: std.json.Value, x: Index, mut bound: bloodclaat.thir.Ty) {
+    let .Some(args) = v.get_view("args") else { return }
+    let .Some(angled) = args.get_view("angle_bracketed") else { return }
+    let .Some(list) = angled.get_view("constraints") else { return }
+    for i in 0..list.len() {
+        let .Some(one) = list.at_view(i) else { continue }
+        let .Some(binding) = one.get_view("binding") else { continue }
+        let .Some(equality) = binding.get_view("equality") else { continue }
+        bound.args.push(bloodclaat.thir.Ty { kind: .Other, name: text(one, "name"), args: [ty_under(equality, "type", x)] })
+    }
+}
+
+/// The function type a parameter bounded by `bounds` stands for, when they ask for nothing else
+/// a Blood closure lacks.
+pub fn closure_bound(bounds: Vec<bloodclaat.thir.Ty>) -> Option<bloodclaat.thir.Ty> {
+    let out: Option<bloodclaat.thir.Ty> = .None
+    for b in bounds {
+        match b.name {
+            "std::Fn" | "std::FnMut" | "std::FnOnce" => out = .Some(bloodclaat.thir.Ty { kind: .Callable, args: b.args.clone() }),
+            "std::Send" | "std::Sync" | "std::Sized" | "std::Unpin" | "std::Clone" | "std::Copy" => {}
+            _ => return .None,
+        }
+    }
+    out
+}
+
+/// Replaces the parameters that only name closure types with those types, and marks them.
+/// One that is also the result, or part of another type, is stored and stays as it is.
+priv fn read_closures(mut generics: Vec<Generic>, from: u64, mut params: Vec<bloodclaat.thir.Ty>, output: bloodclaat.thir.Ty) {
+    for i in from..generics.len() {
+        if closure_bound(generics[i].bounds) is .Some(sig) {
+            let name = generics[i].name.clone()
+            if nested(output, name, true) { continue }
+            let stored = false
+            for p in params { if nested(p.peel(), name, false) { stored = true } }
+            if stored { continue }
+            for n in 0..params.len() {
+                let p: view bloodclaat.thir.Ty = params[n].peel()
+                if p.kind == .Param && p.name == name { params[n] = sig.clone() }
+            }
+            generics[i].closure = true
+        }
+    }
+}
+
+/// A `fmt::Write` taken by value may be a `&mut` of the caller's, which has to see what is written:
+/// every one is lent.
+priv fn lend_writers(generics: Vec<Generic>, mut params: Vec<bloodclaat.thir.Ty>, output: bloodclaat.thir.Ty) {
+    for g in generics {
+        if !(g.bounds.any { b => b.name == "std::FmtWrite" }) || nested(output, g.name, true) { continue }
+        for n in 0..params.len() {
+            if params[n].kind == .Param && params[n].name == g.name { params[n] = bloodclaat.thir.Ty { kind: .RefMut, args: [params[n].clone()] } }
+        }
+    }
+}
+
+/// Whether the parameter type rustdoc writes as `t` is `impl fmt::Write`.
+pub fn impl_writer(t: std.json.Value, x: Index) -> bool {
+    let .Some(list) = t.get_view("impl_trait") else { return false }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(one) && one.get_view("trait_bound") is .Some(b) && b.get_view("trait") is .Some(of) && named(of, x).name == "std::FmtWrite" { return true }
+    }
+    false
+}
+
+/// Whether the parameter `name` stands in `t`; `whole` counts `t` itself.
+priv fn nested(t: bloodclaat.thir.Ty, name: str, whole: bool) -> bool {
+    if t.kind == .Param && t.name == name { return whole }
+    for a in t.args { if nested(a, name, true) { return true } }
+    false
+}
+
+/// `t` with each parameter in `params` replaced by the type at the same place in `args`.
+pub fn substitute(t: bloodclaat.thir.Ty, params: Vec<str>, args: Vec<bloodclaat.thir.Ty>) -> bloodclaat.thir.Ty {
+    if t.kind == .Param {
+        for i in 0..params.len() { if params[i] == t.name && i < args.len() { return args[i].clone() } }
+    }
+    let inner: Vec<bloodclaat.thir.Ty> = []
+    for a in t.args { inner.push(substitute(a, params, args)) }
+    bloodclaat.thir.Ty { kind: t.kind, name: t.name.clone(), args: inner }
+}
+
+// Traits and their implementations, as rustdoc writes them.
+
+/// A trait of this crate. Its methods have signatures here; default bodies are in the dump.
+pub struct Trait {
+    pub path: str
+    pub module: str
+    pub name: str
+    pub docs: str
+    pub generics: Vec<Generic>
+    pub supers: Vec<bloodclaat.thir.Ty>
+    /// Associated types, which become further parameters of the trait.
+    pub types: Vec<str>
+    /// The bounds of those that have any, as the `Symbol: ImageSymbol` of `type Symbol: ImageSymbol`.
+    pub type_bounds: Map<str, Vec<bloodclaat.thir.Ty>>
+    /// The default of each type parameter; `Other` for one without.
+    pub arg_defaults: Vec<bloodclaat.thir.Ty>
+    /// Associated constants, which become functions without parameters.
+    pub consts: Vec<ConstDef>
+    pub methods: Vec<FnDef>
+    /// The methods that have a default body, by name.
+    pub defaults: Set<str>
+    pub at: Where
+}
+
+/// One `impl Trait for Type` block of this crate.
+pub struct Impl {
+    pub of_trait: str
+    pub trait_args: Vec<bloodclaat.thir.Ty>
+    pub self_ty: bloodclaat.thir.Ty
+    pub module: str
+    pub generics: Vec<Generic>
+    /// What the block binds each associated type to.
+    pub types: Map<str, bloodclaat.thir.Ty>
+    pub at: Where
+}
+
+priv fn read_trait(list: Items, items: Map<str, u64>, it: std.json.Value, def: std.json.Value, module: str, mut k: Krate, x: Index) {
+    let name = text(it, "name")
+    let t = Trait {
+        path: "$module::$name", module: module.clone(), name, docs: text(it, "docs"), generics: read_generics(def, x), supers: [],
+        types: [], type_bounds: Map.new(), arg_defaults: read_defaults(def, x), consts: [], methods: [], defaults: Set.new(), at: where_of(it),
+    }
+    read_bounds(def, x, mut t.supers)
+    if def.get_view("items") is .Some(ids) {
+        for i in 0..ids.len() {
+            let .Some(at) = items.lookup(num_at(ids, i)) else { continue }
+            let m = entry(list, at)
+            let .Some(inner) = m.get_view("inner") else { continue }
+            if inner.get_view("function") is .Some(f) {
+                let method = read_fn(m, f, module, t.path, t.path, [], [], x)
+                if f.get_view("has_body") is .Some(b) && b.as_bool() is .Some(true) { t.defaults.insert(method.name.clone()) }
+                t.methods.push(method)
+            } else if inner.get_view("assoc_type") is .Some(a) {
+                t.types.push(text(m, "name"))
+                let bounds: Vec<bloodclaat.thir.Ty> = []
+                read_bounds(a, x, mut bounds)
+                if bounds.len() > 0 { t.type_bounds.insert(text(m, "name"), bounds) }
+            } else if inner.get_view("assoc_const") is .Some(c) {
+                t.consts.push(ConstDef { module: module.clone(), owner: t.path.clone(), name: text(m, "name"), docs: text(m, "docs"), public: true, ty: ty_under(c, "type", x), at: where_of(m) })
+            }
+        }
+    }
+    // Implementations for types of other crates are listed nowhere but here.
+    if def.get_view("implementations") is .Some(ids) {
+        for i in 0..ids.len() {
+            let .Some(at) = items.lookup(num_at(ids, i)) else { continue }
+            let block = entry(list, at)
+            let .Some(inner) = block.get_view("inner") else { continue }
+            let .Some(imp) = inner.get_view("impl") else { continue }
+            let on = self_type(imp)
+            if items.lookup(on) is .Some(n) && num(entry(list, n), "crate_id") == "0" && is_type(entry(list, n)) { continue }
+            let owner = owner_of(imp, x)
+            let derives: Vec<str> = []
+            read_impl(list, items, block, on, owner, module, mut derives, mut k, x)
+        }
+    }
+    k.traits.push(t)
+}
+
+/// The name the methods of an impl on a type of another crate go by.
+priv fn owner_of(imp: std.json.Value, x: Index) -> str {
+    let t = ty_under(imp, "for", x)
+    if t.name.len() > 0 { t.name.clone() } else { "foreign" }
+}
+
+/// Records the trait impl `imp`, and the associated types it binds.
+priv fn read_trait_impl(list: Items, items: Map<str, u64>, imp: std.json.Value, of_trait: str, trait_args: Vec<bloodclaat.thir.Ty>, module: str, at: Where, mut k: Krate, x: Index) {
+    let block = Impl {
+        of_trait: of_trait.clone(), trait_args: trait_args.clone(), self_ty: ty_under(imp, "for", x), module: module.clone(),
+        generics: read_generics(imp, x), types: Map.new(), at: at.clone(),
+    }
+    let on = block.self_ty.clone()
+    for g in 0..block.generics.len() {
+        for n in 0..block.generics[g].bounds.len() { replace_self(mut block.generics[g].bounds[n], on) }
+    }
+    if imp.get_view("items") is .Some(kids) {
+        for i in 0..kids.len() {
+            let .Some(n) = items.lookup(num_at(kids, i)) else { continue }
+            let m = entry(list, n)
+            let .Some(inner) = m.get_view("inner") else { continue }
+            if inner.get_view("assoc_type") is .Some(a) { block.types.insert(text(m, "name"), ty_under(a, "type", x)) }
+        }
+    }
+    k.trait_impls.push(move block)
+}
+
+priv fn fix_bounds(names: bloodclaat.names.Names, key: str, mut generics: Vec<Generic>) {
+    for i in 0..generics.len() {
+        for n in 0..generics[i].bounds.len() { names.fix(key, mut generics[i].bounds[n]) }
+    }
+}
+
+/// Follows the paths in the traits and impls to identities.
+priv fn fix_traits(mut k: Krate, key: str, names: bloodclaat.names.Names) {
+    for i in 0..k.traits.len() {
+        fix_bounds(names, key, mut k.traits[i].generics)
+        for n in 0..k.traits[i].supers.len() { names.fix(key, mut k.traits[i].supers[n]) }
+        for n in 0..k.traits[i].arg_defaults.len() { names.fix(key, mut k.traits[i].arg_defaults[n]) }
+        let bounded: Map<str, Vec<bloodclaat.thir.Ty>> = Map.new()
+        for name in k.traits[i].types {
+            let .Some(bounds) = k.traits[i].type_bounds.lookup(name) else { continue }
+            let fixed = bounds.clone()
+            for n in 0..fixed.len() { names.fix(key, mut fixed[n]) }
+            bounded.insert(name.clone(), fixed)
+        }
+        k.traits[i].type_bounds = bounded
+        for n in 0..k.traits[i].consts.len() { names.fix(key, mut k.traits[i].consts[n].ty) }
+        for n in 0..k.traits[i].methods.len() {
+            for p in 0..k.traits[i].methods[n].params.len() { names.fix(key, mut k.traits[i].methods[n].params[p]) }
+            names.fix(key, mut k.traits[i].methods[n].output)
+        }
+    }
+    for i in 0..k.trait_impls.len() {
+        fix_bounds(names, key, mut k.trait_impls[i].generics)
+        k.trait_impls[i].of_trait = names.resolve(key, k.trait_impls[i].of_trait)
+        names.fix(key, mut k.trait_impls[i].self_ty)
+        for n in 0..k.trait_impls[i].trait_args.len() { names.fix(key, mut k.trait_impls[i].trait_args[n]) }
+        let bound: Map<str, bloodclaat.thir.Ty> = Map.new()
+        k.trait_impls[i].types.for_each { name, ty =>
+            let fixed = ty.clone()
+            names.fix(key, mut fixed)
+            bound.insert(name.clone(), fixed)
+        }
+        k.trait_impls[i].types = bound
+    }
+}
+
+// Rustdoc's JSON read a part at a time. The tree of a whole document takes some six times its text,
+// and the allocator keeps that long after it is freed, so only one item's is built at a time.
+
+/// The items of one document's `index`, in its order, each as the text it stands in.
+pub struct Items {
+    text: str
+    ids: Vec<str>
+    at: Vec<(u64, u64)>
+}
+
+/// The members of the object that starts at `at` of `text`, which is known to be JSON: each key, and
+/// where its value starts and ends.
+fn members(text: str, at: u64) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    let i = blank(text, at)
+    if i >= text.len() || text.byte(i) != '{' { return out }
+    i = blank(text, i + 1)
+    while i < text.len() && text.byte(i) == '"' {
+        let end = past(text, i)
+        let key: str = text[i + 1..end - 1].clone()
+        // Past the colon.
+        let from = blank(text, blank(text, end) + 1)
+        let to = past(text, from)
+        out.push((key, from, to))
+        i = blank(text, to)
+        if text.byte(i) == ',' { i = blank(text, i + 1) }
+    }
+    out
+}
+
+/// The first byte at or after `at` that is no white space.
+fn blank(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\n' || text.byte(i) == '\t' || text.byte(i) == '\r') { i += 1 }
+    i
+}
+
+/// Where the value that starts at `at` ends.
+fn past(text: str, at: u64) -> u64 {
+    let i = at
+    let depth = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '"' {
+            i += 1
+            while text.byte(i) != '"' { i += if text.byte(i) == '\\' { 2u64 } else { 1u64 } }
+            if depth == 0 { return i + 1 }
+        } else if c == '{' || c == '[' {
+            depth += 1
+        } else if c == '}' || c == ']' {
+            // The end of what holds a number or a word.
+            if depth == 0 { return i }
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        } else if depth == 0 && c == ',' {
+            return i
+        }
+        i += 1
+    }
+    i
+}
+
+/// The tree of the text from `from` to `to`, a part of a document that parses as a whole.
+fn tree(text: str, from: u64, to: u64) -> std.json.Value {
+    (try std.json.Value.parse(text[from..to].clone())).ok() ?? .Null
+}
+
+test "a document is cut at its members" {
+    let text = "{\"a\":{\"b\":\"}\\\"\"},\"c\": [1,{}] ,\"d\":7}"
+    let found = members(text, 0)
+    assert found.len() == 3 && found[0].0 == "a" && found[2].0 == "d"
+    assert text[found[0].1..found[0].2] == "{\"b\":\"}\\\"\"}" && text[found[1].1..found[1].2] == "[1,{}]" && text[found[2].1..found[2].2] == "7"
+}

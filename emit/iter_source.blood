@@ -1,0 +1,449 @@
+namespace bloodclaat.emit
+
+/// A `range` call taken apart: the map and its two bounds, as Blood values.
+struct Between {
+    pre: str
+    map: str
+    from: str
+    to: str
+}
+
+priv fn World.between(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Option<Between> {
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    let key = w.ty(mut c, on.args[0])
+    for a in on.args {
+        if w.shares(a, mut Set.new()) {
+            let _ = c.problem("range over entries that can change while shared")
+            return .None
+        }
+    }
+    let r = w.expr(b, mut c, args[0], false)
+    let pre = r.pre.clone()
+    let xs = r.bare(ATOM)
+    let low: Option<u64> = .None
+    let high: Option<u64> = .None
+    let closed = false
+    let at = place_of(b, args[1])
+    match b.exprs[at].kind {
+        .Adt { path, fields, .. } => match path {
+            "std::Range" => { low = .Some(fields[0].value); high = .Some(fields[1].value) }
+            "std::RangeFrom" => { low = .Some(fields[0].value) }
+            "std::RangeTo" => { high = .Some(fields[0].value) }
+            "std::RangeToInclusive" => { high = .Some(fields[0].value); closed = true }
+            "std::RangeFull" => {}
+            _ => {
+                let _ = c.problem("range of a BTreeMap with these bounds")
+                return .None
+            }
+        },
+        .Call { path, args: ends, .. } => {
+            if !(short(path).ends_with("::RangeInclusive::new") || short(path).ends_with("ops::range::new")) {
+                let _ = c.problem("range of a BTreeMap with these bounds")
+                return .None
+            }
+            low = .Some(ends[0])
+            high = .Some(ends[1])
+            closed = true
+        }
+        _ => {
+                let _ = c.problem("range of a BTreeMap with these bounds")
+                return .None
+            }
+    }
+    let lo = ""
+    let hi = ""
+    if low is .Some(e) {
+        let o = w.value(b, mut c, e, true)
+        pre.push(o.pre)
+        lo = c.fresh("low")
+        pre.push("let $lo: $key = ${o.s}\n")
+    }
+    if high is .Some(e) {
+        let o = w.value(b, mut c, e, true)
+        pre.push(o.pre)
+        hi = c.fresh("high")
+        pre.push("let $hi: $key = ${o.s}\n")
+    }
+    // Rust panics on bounds that cross, where Blood answers nothing.
+    if lo.len() > 0 && hi.len() > 0 { pre.push("assert std.Ord.cmp($lo, $hi) != .Greater\n") }
+    let from = if lo.len() > 0 { "std.Bound.Included($lo.clone())" } else { "std.Bound.Unbounded" }
+    let to = if hi.len() > 0 { "std.Bound.${if closed { "Included" } else { "Excluded" }}($hi.clone())" } else { "std.Bound.Unbounded" }
+    .Some(Between { pre, map: xs.clone(), from, to })
+}
+
+/// `range` of a `BTreeMap` or `BTreeSet`: the entries between the bounds, in order. Only those are
+/// copied.
+pub fn World.window(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Pipe {
+    let map = shape(b.exprs[args[0]].ty) == "tree"
+    let .Some(of) = w.between(b, mut c, args) else { return bad(mut c, "range of a BTreeMap with these bounds") }
+    let list = c.fresh("window")
+    let pre = "${of.pre}let $list = ${of.map}.range_cloned(${of.from}, ${of.to})\n"
+    let m = mark(mut c)
+    let here = "$list[$m]"
+    let item = if map { Item { s: "", parts: [Item { s: "$here.0", owned: true }, Item { s: "$here.1", owned: true }] } } else { Item { s: here.clone(), owned: true } }
+    indexed(pre, m, "$list.len()", item)
+}
+
+/// How many bits an unsigned integer type has, or none for any other type.
+priv fn unsigned_bits(name: str) -> u64 {
+    match name { "u8" => 8, "u16" => 16, "u32" => 32, "u64" => 64, _ => 0 }
+}
+
+/// The highest number of so many bits.
+priv fn most_of(bits: u64) -> str {
+    match bits { 8 => "255", 16 => "65535", 32 => "4294967295", _ => "18446744073709551615" }
+}
+
+priv fn widened(of: str, bits: u64) -> str { if bits == 64 { of.clone() } else { "$of.to_u64()" } }
+
+priv fn narrowed(of: str, to: str, bits: u64) -> str { if bits == 64 { of.clone() } else { "$of.to_$to()" } }
+
+/// `range(..).next()` and `.next_back()`, which ask for one entry and not for the window. The first
+/// is where a walk of the range stops. `std` cannot ask for the last, so that is searched for, which
+/// takes keys that count: unsigned integers and pairs of them. Other keys copy the window.
+pub fn World.range_end(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Option<Out> {
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    if !(shape(on) is "tree" | "treeset") || on.args.len() == 0 { return .None }
+    let map = shape(on) == "tree"
+    let rank = ""
+    let back = ""
+    let top = ""
+    let key = w.ty(mut c, on.args[0])
+    if name == "next_back" {
+        let whole: view bloodclaat.thir.Ty = on.args[0]
+        let high = if whole.kind == .Tuple && whole.args.len() == 2 { w.ty(mut c, whole.args[0]) } else { "" }
+        let low = if high.len() > 0 { w.ty(mut c, whole.args[1]) } else { key.clone() }
+        let under = unsigned_bits(low)
+        let over = unsigned_bits(high)
+        if under == 0 || high.len() > 0 && over == 0 { return .None }
+        if high.len() == 0 {
+            top = "(0, ${most_of(under)})"
+            rank = "{ (k: $key) -> (u64, u64) => (0, ${widened("k", under)}) }"
+            back = "{ (first: u64, r: u64) -> $key => ${narrowed("r", low, under)} }"
+        } else {
+            top = "(${most_of(over)}, ${most_of(under)})"
+            rank = "{ (k: $key) -> (u64, u64) => (${widened("k.0", over)}, ${widened("k.1", under)}) }"
+            back = "{ (first: u64, r: u64) -> $key => (${narrowed("first", high, over)}, ${narrowed("r", low, under)}) }"
+        }
+    }
+    let .Some(of) = w.between(b, mut c, args) else { return .Some(atom("UNSUPPORTED")) }
+    let found = if name == "next" {
+        "${c.rt(w, if map { "first_in" } else { "first_in_set" })}(${of.map}, ${of.from}, ${of.to})"
+    } else {
+        "${c.rt(w, if map { "last_in" } else { "last_in_set" })}(${of.map}, ${of.from}, ${of.to}, $top, $rank, $back)"
+    }
+    .Some(Out { pre: of.pre.clone(), s: found, p: ATOM })
+}
+
+/// `option.iter()`, or an option walked as it stands: a list of none or one.
+pub fn World.optional(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Pipe {
+    let t: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
+    if t.args.len() == 0 || w.shares(t.args[0], mut Set.new()) { return bad(mut c, "iterator over items that can change while shared") }
+    let r = w.value(b, mut c, of, true)
+    let name = c.fresh("present")
+    let found = c.fresh("found")
+    let held = r.under(ATOM)
+    let made = r.pre.clone()
+    // An option written in place has no type a pattern would give it.
+    if held.starts_with(".") || held.contains(".Some(") || held.contains(".None") {
+        let option = c.fresh("option")
+        made.push("let $option: ${w.ty(mut c, t.to_owned())} = $held\n")
+        held = option
+    }
+    let pre = "${made}let $name: Vec<${w.ty(mut c, t.args[0])}> = []\nif $held is .Some($found) { $name.push($found) }\n"
+    over_slice(mut c, pre, name, false, true)
+}
+
+/// `iter::once(x)`: a list of one.
+pub fn World.single(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Pipe {
+    let t: view bloodclaat.thir.Ty = b.exprs[of].ty
+    if w.shares(t.peel(), mut Set.new()) { return bad(mut c, "iterator over items that can change while shared") }
+    let r = w.value(b, mut c, of, true)
+    let name = c.fresh("one")
+    let pre = "${r.pre}let $name: Vec<${w.ty(mut c, t.peel())}> = [${r.s}]\n"
+    over_slice(mut c, pre, name, false, true)
+}
+
+/// Whether `p` takes a tuple whole, each part a plain name or `_`.
+priv fn plain_tuple(p: bloodclaat.thir.Pat) -> bool {
+    let .Leaf { subs, .. } = p.kind else { return false }
+    p.ty.kind == .Tuple && subs.len() == p.ty.args.len() && subs.all { s => s.kind is .Wild | .Bind { by_ref: false, .. } && (if s.kind is .Bind { sub, .. } { sub.len() == 0 } else { true }) }
+}
+
+/// The body of function `i`, its tail and the `let`s before it, if it is written out wherever it is
+/// called: it answers `impl Iterator`, and binds plain names and returns at its end.
+pub fn World.written_at_uses(w: World, i: u64) -> Option<(str, u64, Vec<(bloodclaat.thir.Pat, u64)>)> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    // `Filter` and its kin are answered by the name of an associated type, as `Self::Ret`.
+    let iterator = f.output.name is "impl Iterator" | "std::Filter" | "std::Map" | "std::FilterMap"
+    if !iterator || f.generics.len() > 0 || f.of_trait.len() > 0 { return .None }
+    let .Some(where_) = w.fn_body.lookup(i) else { return .None }
+    if !w.has_body(where_) { return .None }
+    let body = w.body(where_)
+    if returns(body) { return .None }
+    let root = strip(body, body.exprs.len() - 1)
+    let tail = root
+    let lets: Vec<(bloodclaat.thir.Pat, u64)> = []
+    if body.exprs[root].kind is .Block { id } {
+        let blk: view bloodclaat.thir.Block = body.blocks[id]
+        if blk.tail == bloodclaat.thir.NONE { return .None }
+        for s in blk.stmts {
+            let .Let { pat, init, otherwise } = body.stmts[s].kind else { return .None }
+            if otherwise != bloodclaat.thir.NONE || init == bloodclaat.thir.NONE || !(pat.kind is .Bind { by_ref: false, .. } || plain_tuple(pat)) { return .None }
+            lets.push((pat.clone(), init))
+        }
+        tail = blk.tail
+    }
+    for p in body.params { if !(p.pat.kind is .Bind { by_ref: false, .. }) { return .None } }
+    .Some((where_.clone(), tail, lets))
+}
+
+/// A call of a function that answers `impl Iterator`, its body written out in place, so that the
+/// closures in it run when Rust runs them.
+priv fn World.written_out(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64) -> Option<Pipe> {
+    let answered: view str = b.exprs[at].ty.peel().name
+    if !(answered.contains("Opaque") || answered is "std::Filter" | "std::Map" | "std::FilterMap") { return .None }
+    let .Call { path, targs, args, .. } = b.exprs[place_of(b, at)].kind else { return .None }
+    let found: Option<u64> = if w.fn_at.lookup(path) is .Some(at) { .Some(at) } else { w.apart_fn(path, targs) }
+    let .Some(i) = found else { return .None }
+    let .Some((where_, tail, lets)) = w.written_at_uses(i) else { return .None }
+    let body = w.body(where_)
+    if body.params.len() != args.len() { return .None }
+    let pre = ""
+    for k in 0..args.len() {
+        let .Bind { name, id, .. } = body.params[k].pat.kind else { return .None }
+        let value = w.expr(b, mut c, args[k], false)
+        // A local lent to the function stands for its parameter: what the iterator yields may view
+        // it, and a copy made here would end first.
+        if body.params[k].pat.ty.kind == .Ref && b.exprs[place_of(b, args[k])].kind is .Var { .. } && value.pre.len() == 0 && is_simple(value.s) {
+            let _ = c.declare(id, name, body.params[k].pat.ty)
+            c.names.insert(id, value.s.clone())
+            continue
+        }
+        let own = c.fresh(name)
+        let _ = c.declare(id, name, body.params[k].pat.ty)
+        c.names.insert(id, own.clone())
+        pre.push("${value.pre}let $own = ${value.s}\n")
+    }
+    for (pat, init) in lets {
+        let value = w.value(body, mut c, init, false)
+        let parts: Vec<bloodclaat.thir.Pat> = if pat.kind is .Leaf { subs, .. } { subs.clone() } else { [pat.clone()] }
+        let names: Vec<str> = []
+        for part in parts {
+            if !(part.kind is .Bind { .. }) {
+                names.push("_")
+                continue
+            }
+            let .Bind { name, id, .. } = part.kind else { return .None }
+            let own = c.fresh(name)
+            let _ = c.declare(id, name, part.ty)
+            c.names.insert(id, own.clone())
+            names.push(own)
+        }
+        let bound = if pat.kind is .Leaf { .. } { "(${std.text.join(names, ", ")})" } else { names[0].clone() }
+        pre.push("${value.pre}let $bound = ${value.s}\n")
+    }
+    let p = w.pipe(body, mut c, tail)
+    p.pre = "$pre${p.pre}"
+    .Some(anchored(move p, where_))
+}
+
+/// A value that is iterated as it stands: a collection, a range or one of the crate's iterators.
+pub fn World.source(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64) -> Pipe {
+    let x = b.exprs[at].clone()
+    if is_receiver(x.ty.peel()) { return w.received(b, mut c, at, "recv") }
+    let t: view bloodclaat.thir.Ty = x.ty.peel()
+    // `for stream in listener.incoming()`: each turn accepts one more, without end.
+    if t.is_std("Incoming") && x.kind is .Call { path, args, .. } && args.len() == 1 && last_name(short(path)) == "incoming" {
+        let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+        let of = if on.is_std("UnixListener") { "unixlistener" } else { "tcplistener" }
+        let r = w.expr(b, mut c, args[0], false)
+        let m = mark(mut c)
+        let next = c.rt(w, "${of}_incoming")
+        return Pipe { pre: r.pre.clone(), mark: m.clone(), over: "", item: Item { s: m, owned: true }, len: "", at: Item { s: "" }, pull: "$next(${r.flat()})", endless: true }
+    }
+    match shape(t) {
+        "list" => return w.sliced(b, mut c, at, x.ty.kind == .RefMut),
+        _ if t.is_std("HashTable") => return w.table_values(b, mut c, at, if x.ty.kind == .RefMut { "iter_mut" } else if x.ty.kind == .Ref { "iter" } else { "drain" }),
+        "deque" => {
+            if x.ty.kind == .RefMut { return bad(mut c, "mutable iteration over a VecDeque") }
+            let r = w.expr(b, mut c, at, false)
+            let name = c.fresh("items")
+            return over_slice(mut c, "${r.pre}let $name = ${r.under(ATOM)}.to_vec()\n", name, false, true)
+        }
+        "map" | "tree" | "set" | "treeset" => return w.entries(b, mut c, if x.ty.kind == .RefMut { "iter_mut" } else { "iter" }, at),
+        _ => {}
+    }
+    if t.is_std("Option") && x.ty.kind != .RefMut { return w.optional(b, mut c, at) }
+    // `(n..)` ends where the type does, which is further than a loop can get.
+    if t.is_std("RangeFrom") && t.args.len() == 1 && b.exprs[place_of(b, at)].kind is .Adt { fields, .. } && fields.len() == 1 {
+        let from = w.expr(b, mut c, fields[0].value, true)
+        let spelled = w.ty(mut c, t.args[0])
+        let last = match spelled { "i32" => "2147483647", "i64" => "9223372036854775807", _ => if unsigned_bits(spelled) == 0 { "" } else { most_of(unsigned_bits(spelled)) } }
+        if last.len() == 0 { return bad(mut c, "iterator of type std::RangeFrom of $spelled") }
+        let p = over_range(mut c, from.pre.clone(), from.bare(16), "$last$spelled", false, spelled)
+        p.endless = true
+        return p
+    }
+    if t.is_std("Range") || t.is_std("RangeInclusive") {
+        // Nothing sees how far a range made on the spot has been taken.
+        let made = !is_place(b, at) && b.exprs[place_of(b, at)].ty.kind != .RefMut
+        if x.ty.kind == .RefMut && !made {
+            if !is_place(b, at) || !t.is_std("Range") { return bad(mut c, "iteration that advances a stored range") }
+            let r = w.expr(b, mut c, at, false)
+            let m = mark(mut c)
+            return Pipe { pre: r.pre.clone(), mark: m.clone(), over: "", item: Item { s: m }, len: "", at: Item { s: "" }, pull: range_next(r.under(ATOM), "next") }
+        }
+        let r = w.expr(b, mut c, at, false)
+        let pre = r.pre.clone()
+        let name = hoist(mut c, mut pre, "range", w.ty(mut c, t), r.bare(ATOM))
+        let spelled = w.ty(mut c, t.args[0])
+        return over_range(mut c, pre, "$name.start", "$name.end", t.is_std("RangeInclusive"), spelled)
+    }
+    if t.is_std("Option") {
+        let o = w.value(b, mut c, at, false)
+        let name = c.fresh("some")
+        return over_slice(mut c, "${o.pre}let $name = ${c.rt(w, "option_items")}(${o.s})\n", name, false, true)
+    }
+    if t.is_std("Result") && t.args.len() == 2 && !(x.ty.kind is .Ref | .RefMut) && !w.needs_drop(t.args[1]) {
+        let r = w.value(b, mut c, at, true)
+        let name = c.fresh("ok")
+        return over_slice(mut c, "${r.pre}let $name = ${c.rt(w, "result_items")}(${r.s})\n", name, false, true)
+    }
+    // The arguments and the environment, made at once.
+    if t.name is "std::Args" | "std::Vars" && b.exprs[place_of(b, at)].kind is .Call { path, args, .. } && args.len() == 0 {
+        let helper = c.rt(w, if t.name == "std::Args" { "env_args" } else { "env_vars" })
+        let name = c.fresh("given")
+        return over_slice(mut c, "let $name = $helper()\n", name, false, true)
+    }
+    if t.name == "std::SplitPaths" && b.exprs[place_of(b, at)].kind is .Call { args, .. } && args.len() == 1 {
+        let paths = w.expr(b, mut c, args[0], false)
+        let name = c.fresh("paths")
+        return over_slice(mut c, "${paths.pre}let $name = ${c.rt(w, "env_split_paths")}(${paths.s})\n", name, false, true)
+    }
+    // The causes of an error, made at once.
+    if t.name == "anyhow::Chain" {
+        let r = w.value(b, mut c, at, true)
+        let name = c.fresh("causes")
+        return over_slice(mut c, "${r.pre}let $name = ${r.s}\n", name, false, true)
+    }
+    if w.next_source(b, mut c, at) is .Some(p) { return p }
+    if w.written_out(b, mut c, at) is .Some(p) { return p }
+    bad(mut c, "iterator of type ${t.name}")
+}
+
+/// Over a slice.
+pub fn World.sliced(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, unique: bool) -> Pipe {
+    if w.arrays_mut(b, mut c, e) is .Some(p) { return p }
+    // What `as_mut` lends is the list itself, and writes through a copy of it are lost.
+    if unique && b.exprs[place_of(b, e)].kind is .Call { path, args, .. } && args.len() == 1 && (path.ends_with("::as_mut") || path.ends_with("::as_mut_slice")) {
+        let of = strip(b, args[0])
+        if is_place(b, of) && shape(b.exprs[of].ty.peel()) == "list" { return w.sliced(b, mut c, of, unique) }
+    }
+    let s = w.expr(b, mut c, e, false)
+    let xs = s.bare(ATOM)
+    let pre = s.pre.clone()
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    let stored = is_place(b, e) || b.exprs[place_of(b, e)].kind is .Const { .. }
+    if !stored {
+        xs = c.fresh("items")
+        pre.push("let $xs${if is_open(b, e) { ": ${w.let_ty(b, mut c, e, ty)}" } else { "" }} = ${s.s}\n")
+    }
+    let owned = ty.kind != .Ref && ty.kind != .RefMut && ty.peel().is_std("Vec")
+    let p = over_slice(mut c, pre, xs, unique, owned)
+    // Blood walks a list by copying each element, which it does not do to one that changes in place:
+    // the positions are walked instead.
+    let of: view bloodclaat.thir.Ty = ty.peel()
+    if !owned && !unique && of.args.len() == 1 && w.holds_interior(of.args[0], mut Set.new()) { p.over = "" }
+    p
+}
+
+/// The function or closure `f` applied to `items`: the lines it needs and its value.
+pub fn World.run_step(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: u64, items: Vec<Item>, keep: bool) -> (str, Out) {
+    let path = closure_at(b, f)
+    // A chain held as an object has no local to call: one kept in a local is written here.
+    if path.len() == 0 && c.object { path = closure_bound(b, f) }
+    if path.len() == 0 {
+        if items.len() == 2 && items[0].parts.len() == 0 && items[1].parts.len() == 0 && w.named_comparison(b, mut c, f, items[0].s, items[1].s) is .Some(call) { return ("", atom(call)) }
+        if items.len() != 1 || items[0].parts.len() > 0 { return ("", c.problem("a whole tuple from an iterator")) }
+        // `Result::ok` moves its argument, which an element the loop lends cannot be.
+        let of: view bloodclaat.thir.Ty = b.exprs[place_of(b, f)].ty
+        let lent = !items[0].value && of.kind == .FnDef && of.name.starts_with("core::result::") && of.name.ends_with("::ok")
+        return ("", atom(w.apply_step(b, mut c, f, if lent { "${items[0].s}.clone()" } else { items[0].s.clone() })))
+    }
+    let body = w.body(path)
+    let params = closure_params(body)
+    // It returns from itself alone, so it cannot be written into the loop.
+    if returns(body) {
+        let args: Vec<str> = []
+        for i in 0..std.num.min(params.len(), items.len()) { args.push(w.item_arg(params[i].ty, items[i])) }
+        return ("", atom(w.call_lifted(mut c, path, std.text.join(args, ", "))))
+    }
+    let text = ""
+    for i in 0..std.num.min(params.len(), items.len()) { text.push(w.bind_item(mut c, params[i].pat, items[i])) }
+    let last = body.exprs.len() - 1
+    let o = if keep { w.value(body, mut c, last, false) } else { w.expr(body, mut c, last, false) }
+    text.push(o.pre)
+    (text, o)
+}
+
+/// `item` as the argument for a parameter of type `t`, a tuple of items put together.
+pub fn World.item_arg(w: World, t: bloodclaat.thir.Ty, item: Item) -> str {
+    if item.parts.len() == 0 {
+        if item.value && t.kind != .RefMut && t.kind != .Ref && !w.rust_copy(t) { return "move ${item.s}" }
+        return w.handed(t, item.s)
+    }
+    let of: view bloodclaat.thir.Ty = t.peel()
+    let parts: Vec<str> = []
+    for i in 0..item.parts.len() {
+        let one = if i < of.args.len() { of.args[i].clone() } else { bloodclaat.thir.Ty { kind: .Other } }
+        parts.push(w.item_arg(one, item.parts[i]))
+    }
+    "(${std.text.join(parts, ", ")})"
+}
+
+/// Opens the loop, with every adapter written inside it.
+pub fn World.open_loop(w: World, b: bloodclaat.thir.Body, mut c: Cx, move p: Pipe) -> (str, Looping) {
+    let pre = p.pre.clone()
+    let l = Looping { head: "", body: "", closers: [], stop: "break", item: p.item.clone() }
+    if p.pull.len() > 0 {
+        l.head = "loop {\nlet .Some(${p.mark}) = ${p.pull} else { break }\n"
+    } else if p.over.len() > 0 {
+        l.head = "for ${p.mark} in ${if p.over.contains("..") { p.over.clone() } else { head(p.over.clone()) }} {\n"
+    } else {
+        l.head = "for ${p.mark} in 0..${head(p.len.clone())} {\n"
+        l.item = p.at.clone()
+    }
+    if p.widen.len() > 0 { l.head.push("let ${p.widen}: u32 = ${p.mark}\n") }
+    l.head.push(p.turn)
+    l.closers.push("}\n")
+    let nests = false
+    for s in p.stages { if s.kind is "flat_map" | "flatten" | "flatten_boxed" { nests = true } }
+    if nests && p.stages.len() > 0 {
+        let done = c.fresh("done")
+        pre.push("let $done = false\n")
+        l.stop = "$done = true\nbreak"
+    }
+    for s in p.stages {
+        if s.kind == "par_enumerate" {
+            l.item = Item { s: "", parts: [Item { s: p.mark.clone(), value: true }, l.item.clone()] }
+            continue
+        }
+        if s.inside.len() == 0 { w.stage(b, mut c, s, mut l, mut pre) } else { w.stage(w.body(s.inside), mut c, s, mut l, mut pre) }
+    }
+    (pre, l)
+}
+
+pub fn World.counter(w: World, mut c: Cx, mut pre: str, base: str) -> str {
+    let _ = w
+    let name = kept_name(mut c, base)
+    pre.push("let $name: u64 = 0\n")
+    name
+}
+
+/// A name for what a chain keeps between steps: a local of the loop, or in the `next` of an iterator
+/// object a field of it, so that nothing has to be renamed afterwards.
+priv fn kept_name(mut c: Cx, base: str) -> str {
+    let name = c.fresh(base)
+    if c.object { "it.$name" } else { name }
+}

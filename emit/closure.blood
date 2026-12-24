@@ -394,3 +394,187 @@ pub fn World.named_comparison(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: u
 priv fn ends_by_move(c: Cx, id: u64) -> bool {
     c.owned.any { o => o.0 == id && !(o.1.kind == .Adt && system_type(o.1.name) is "RingProd" | "RingCons") }
 }
+
+// Parameters bounded by `IntoIterator<Item = X>`, `Iterator<Item = X>` or `Into<X>` of a number, a `String` or an `Option`. Such a
+// parameter is a `Vec<X>`, a cursor or the `X` in the function, and each caller makes one of what
+// it has.
+
+/// What stands for a parameter `g` declares, when its bounds ask only to walk it.
+pub fn listed_type(g: bloodclaat.krate.Generic) -> Option<bloodclaat.thir.Ty> {
+    if g.is_const || g.closure || g.nested { return .None }
+    let found: Option<bloodclaat.thir.Ty> = .None
+    let list = false
+    let option: Option<bloodclaat.thir.Ty> = .None
+    for bound in g.bounds {
+        if bound.name == "std::Into" && bound.args.len() == 1 && (bound.args[0].is_std("Option") || bound.args[0].is_std("String") || bound.args[0].kind == .Prim) {
+            option = .Some(bound.args[0].clone())
+        } else if bound.name is "std::IntoIterator" | "std::Iterator" {
+            for a in bound.args {
+                if a.kind == .Other && a.name == "Item" && a.args.len() == 1 {
+                    list = bound.name == "std::IntoIterator"
+                    found = .Some(a.args[0].clone())
+                }
+            }
+        } else if !(bound.name is "std::Clone" | "std::Sized" | "std::Send" | "std::Sync" | "std::ExactSizeIterator" | "std::DoubleEndedIterator") {
+            return .None
+        }
+    }
+    if option is .Some(to) { return if found is .None { .Some(to.clone()) } else { .None } }
+    let .Some(item) = found else { return .None }
+    let args: Vec<bloodclaat.thir.Ty> = [item]
+    .Some(bloodclaat.thir.Ty { kind: .Adt, name: if list { "std::Vec" } else { "std::IntoIter" }, args })
+}
+
+/// Whether `g` is an `impl Trait` written within another's bounds, which no parameter has for its
+/// own type.
+pub fn within_another(f: bloodclaat.krate.FnDef, g: bloodclaat.krate.Generic) -> bool {
+    g.synthetic && (f.generics.any { other => other.synthetic && other.name != g.name && (other.bounds.any { b => names_impl(b, g.name) }) })
+}
+
+priv fn names_impl(t: bloodclaat.thir.Ty, name: str) -> bool {
+    (t.kind == .Param && t.name[..t.name.find("/#") ?? t.name.len()] == name) || (t.args.any { a => names_impl(a, name) })
+}
+
+/// Rewrites the types of `b`, a body of `f`, where they name a listed parameter or what it yields.
+pub fn list_params(f: bloodclaat.krate.FnDef, mut b: bloodclaat.thir.Body) {
+    // What is lent to be written, though the body takes it by value: see `lend_writers` in the items.
+    for i in 0..std.num.min(b.params.len(), f.params.len()) {
+        if f.params[i].kind == .RefMut && b.params[i].ty.kind == .Param { b.params[i].ty = bloodclaat.thir.Ty { kind: .RefMut, args: [b.params[i].ty.clone()] } }
+    }
+    let hidden: Vec<str> = []
+    for p in b.params { impl_params(p.ty, mut hidden) }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    let next: u64 = 0
+    for g in f.generics {
+        let name = g.name.clone()
+        let outer = ""
+        if within_another(f, g) { continue }
+        if g.synthetic {
+            if next >= hidden.len() { break }
+            outer = hidden[next].clone()
+            name = hidden[next][..hidden[next].find("/#") ?? hidden[next].len()].clone()
+            next += 1
+        }
+        let .Some(to) = listed_type(g) else { continue }
+        number_inner(mut to, outer)
+        if to.name is "std::Vec" | "std::IntoIter" {
+            let item = to.args[0].clone()
+            with.insert("$name::Item", item.clone())
+            let cursor = bloodclaat.thir.Ty { kind: .Adt, name: "std::IntoIter", args: [item.clone()] }
+            with.insert("$name::IntoIter", cursor)
+        }
+        with.insert(name, to.clone())
+    }
+    if with.len() == 0 { return }
+    let none: Vec<str> = []
+    retype(mut b, with, none)
+}
+
+/// The type parameter `i` of `f` turns into, when it is a listed one.
+pub fn listed_param(f: bloodclaat.krate.FnDef, i: u64) -> Option<bloodclaat.thir.Ty> {
+    if i >= f.params.len() { return .None }
+    let p: view bloodclaat.thir.Ty = f.params[i].peel()
+    if p.kind == .Param {
+        for g in f.generics { if !g.synthetic && g.name == p.name { return listed_type(g) } }
+        return .None
+    }
+    // An `impl Trait` parameter has no name in the signature: they are told apart by order.
+    if p.kind != .Other { return .None }
+    let before: u64 = 0
+    let unnamed: u64 = 0
+    for j in 0..f.params.len() {
+        if f.params[j].peel().kind != .Other { continue }
+        if j < i { before += 1 }
+        unnamed += 1
+    }
+    let written: u64 = 0
+    for g in f.generics { if g.synthetic && !g.closure && !within_another(f, g) { written += 1 } }
+    if written != unnamed { return .None }
+    for g in f.generics {
+        if !g.synthetic || g.closure || within_another(f, g) { continue }
+        if before == 0 { return listed_type(g) }
+        before -= 1
+    }
+    .None
+}
+
+/// The argument `e` for a parameter that became `to`.
+pub fn World.listed_arg(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, to: bloodclaat.thir.Ty, mut pre: str) -> str {
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if to.name == "std::IntoIter" && cursor_item(ty).is_some() { return w.arg(b, mut c, e) }
+    if to.name == "std::Vec" && ty.kind == .Adt && ty.name == "std::Vec" { return w.arg(b, mut c, e) }
+    if to.kind == .Prim || to.name == "std::String" {
+        // What `Into<T>` takes: converted here, so that the function has a `T`.
+        if to.kind == ty.kind && to.name == ty.name { return w.arg(b, mut c, e) }
+        if to.kind == .Prim && ty.kind == .Prim {
+            let value = w.expr(b, mut c, e, false)
+            return w.cast(mut c, value, ty, to).flat()
+        }
+        if to.kind == .Adt && ty.peel().kind == .Str { return w.value(b, mut c, e, true).flat() }
+        if w.from_impl(mut c, ty, to) is .Some(f) { return "$f(${w.arg(b, mut c, e)})" }
+        return c.problem("conversion from ${ty.name} to ${to.name}").s.clone()
+    }
+    if to.name == "std::Option" {
+        // What `Into<Option<T>>` takes: an `Option<T>` as it is, a `T` as `Some` of it.
+        if ty.is_std("Option") { return w.arg(b, mut c, e) }
+        if ty.kind != to.args[0].kind || !w.copies(to.args[0]) { return c.problem("conversion into an Option of another type").s.clone() }
+        return ".Some(${w.expr(b, mut c, e, true).flat()})"
+    }
+    let of: view bloodclaat.thir.Ty = to.args[0]
+    if ty.kind == .RefMut || w.shares(of, mut Set.new()) { return c.problem("an iterator passed on that the caller keeps").s.clone() }
+    if to.name == "std::IntoIter" {
+        let o = w.cursor_value(b, mut c, e, of)
+        pre.push(o.pre)
+        return o.s.clone()
+    }
+    let p = w.pipe(b, mut c, e)
+    if p.bad { return "UNSUPPORTED" }
+    for s in p.stages { if runs_code(s.kind) { return c.problem("an iterator that runs closures, passed as a list").s.clone() } }
+    let (lines, items) = w.gather(b, mut c, move p, of)
+    pre.push(lines)
+    "move $items"
+}
+
+/// The crate's own `from_iter` or `extend` for `t`, when there is just the one.
+pub fn World.own_collector(w: World, t: bloodclaat.thir.Ty, of_trait: str, name: str) -> Option<u64> {
+    let p = t.peel()
+    if p.kind != .Adt { return .None }
+    let i = w.type_def(p.name)
+    if i == bloodclaat.thir.NONE { return .None }
+    let found: Option<u64> = .None
+    for n in w.trait_fns.lookup(w.krate.types[i].path) ?? [] {
+        if !(w.krate.fns[n].of_trait == of_trait && w.krate.fns[n].name == name) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(n)
+    }
+    found
+}
+
+/// Whether a stage of a chain runs some of the program's code, so that making the chain's items
+/// early would run it early.
+pub fn runs_code(kind: str) -> bool { !(kind is "cloned" | "skip" | "take" | "step_by" | "enumerate" | "flatten" | "flatten_some") }
+
+/// The `impl Trait`s written within an `impl Trait` parameter's bounds, under the indices rustc
+/// gives them: they are numbered just before the parameter `outer` they are within.
+priv fn number_inner(mut t: bloodclaat.thir.Ty, outer: str) {
+    let inner = nested_impls(t)
+    let index = outer[(outer.find("/#") ?? return) + 2..].clone()
+    let at = std.text.parse_u64(index[..index.find("/") ?? index.len()].clone()) ?? return
+    if inner == 0 || inner > at { return }
+    let next = at - inner
+    number_from(mut t, mut next)
+}
+
+priv fn nested_impls(t: bloodclaat.thir.Ty) -> u64 {
+    let n = if t.kind == .Param && t.name.starts_with("impl ") && !t.name.contains("/#") { 1u64 } else { 0u64 }
+    for a in t.args { n += nested_impls(a) }
+    n
+}
+
+priv fn number_from(mut t: bloodclaat.thir.Ty, mut next: u64) {
+    if t.kind == .Param && t.name.starts_with("impl ") && !t.name.contains("/#") {
+        t.name = "${t.name}/#$next"
+        next += 1
+    }
+    for a in 0..t.args.len() { number_from(mut t.args[a], mut next) }
+}

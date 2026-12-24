@@ -1,6 +1,313 @@
-/// The crate's own `Iterator` and `IntoIterator` impls, and std iterators held as values: a
-/// `slice::Iter` or `vec::IntoIter` that is returned, stored or passed on is a runtime cursor.
 namespace bloodclaat.emit
+
+/// Whether a value of `t` could write through to what it was made from.
+priv fn lends_mutably(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind == .RefMut || t.name.ends_with("Mut") { return true }
+    for a in t.args { if lends_mutably(a) { return true } }
+    false
+}
+
+/// A stepped iterator as a list and a position. Its items are all made at the `let`, so only a chain
+/// that runs none of the program's code on the way can be one.
+pub fn World.stored_cursor(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, init: u64) -> Option<str> {
+    let step = stepped(b, id)
+    let ty: view bloodclaat.thir.Ty = b.exprs[init].ty
+    if lends_mutably(ty) { return .None }
+    let at = strip(b, init)
+    if b.exprs[at].kind is .Call { path, args, .. } && last_name(short(path)) is "peekable" | "fuse" { at = args[0] }
+    let p = w.pipe(b, mut c, at)
+    if p.bad { return .Some("") }
+    if w.object(b, mut c, id, name, at, p) is .Some(made) { return .Some(made) }
+    // One over a string alone keeps its place in the text.
+    if text_cursor(ty).len() > 0 && p.stages.len() == 0 && b.exprs[at].kind is .Call { .. } {
+        let value = w.expr(b, mut c, at, false)
+        let it = c.declare(id, name, ty)
+        return .Some("${value.pre}let $it = ${value.s}\n")
+    }
+    if step == bloodclaat.thir.NONE { return .None }
+    for s in p.stages { if runs_code(s.kind) { return .Some(w.lazy_cursor(b, mut c, id, name, ty, at, step, move p)) } }
+    let of: view bloodclaat.thir.Ty = b.exprs[step].ty.args[0]
+    if w.shares(of, mut Set.new()) { return .Some(c.problem("iterator over items that can change while shared, held as a value").s) }
+    let (pre, items) = w.gather(b, mut c, move p, of)
+    let it = c.declare(id, name, ty)
+    let cursor = mark(mut c)
+    c.chains.insert(id, Pipe { pre: "", mark: cursor.clone(), over: "", item: Item { s: cursor }, len: "", at: Item { s: "" }, pull: "$it.next()" })
+    .Some("${pre}let $it = ${c.rt(w, "cursor")}(move $items)\n")
+}
+
+/// A stepped iterator whose closures run as it is stepped: the source's items make a list and a
+/// position, and each `next` pulls from it through the stages. A stage that counts or remembers
+/// between items would start over at each `next`, so only those that do not are written.
+priv fn World.lazy_cursor(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, ty: view bloodclaat.thir.Ty, at: u64, step: u64, move p: Pipe) -> str {
+    let no = "a stepped iterator that runs closures"
+    // What stands before the first closure is part of the source.
+    let before: Vec<Stage> = []
+    let stages: Vec<Stage> = []
+    for s in p.stages {
+        if stages.len() == 0 && !runs_code(s.kind) { before.push(s.clone()) } else { stages.push(s.clone()) }
+    }
+    let from = strip(b, at)
+    while b.exprs[from].kind is .Call { args, .. } && args.len() > 0 && b.exprs[from].ty.peel().name is "std::Map" | "std::Filter" | "std::FilterMap" | "std::MapWhile" | "std::Inspect" | "std::Cloned" | "std::Copied" { from = strip(b, args[0]) }
+    let stateless = stages.all { s => s.kind is "map" | "filter" | "filter_map" | "map_while" | "inspect" | "cloned" }
+    if !stateless || b.exprs[step].kind is .Call { path, .. } && last_name(short(path)) != "next" { return c.problem(no).s }
+    if w.shares(b.exprs[from].ty, mut Set.new()) || w.shares(b.exprs[step].ty.args[0], mut Set.new()) { return c.problem("iterator over items that can change while shared, held as a value").s }
+    let source: view bloodclaat.thir.Ty = b.exprs[from].ty.peel()
+    let of: bloodclaat.thir.Ty = if source.name is "std::Split" | "std::SplitN" | "std::SplitTerminator" | "std::SplitInclusive" | "std::RSplit" | "std::RSplitN" | "std::SplitWhitespace" | "std::SplitAsciiWhitespace" | "std::Lines" | "std::Matches" {
+        bloodclaat.thir.Ty { kind: .Prim, name: "str" }
+    } else if source.name == "std::Chars" {
+        bloodclaat.thir.Ty { kind: .Prim, name: "char" }
+    } else {
+        let .Some(item) = cursor_item(source.to_owned()) else { return c.problem(no).s }
+        item
+    }
+    p.stages = before
+    let m = p.mark.clone()
+    let (pre, l) = w.open_loop(b, mut c, move p)
+    let items = c.fresh("items")
+    let filled = close_pipe(mut c, l, "$items.push(${w.kept(l.item, of.peel())})\n", m)
+    let it = c.declare(id, name, ty)
+    let cursor = mark(mut c)
+    c.chains.insert(id, Pipe { pre: "", mark: cursor.clone(), over: "", item: Item { s: cursor }, len: "", at: Item { s: "" }, pull: "$it.next()", stages: anchored_stages(stages, b.path) })
+    "${pre}let $items: Vec<${w.ty(mut c, of.peel())}> = []\n${filled}let $it = ${c.rt(w, "cursor")}(move $items)\n"
+}
+
+/// Takes the next number off a range held in `place`.
+priv fn range_next(place: str, name: str) -> str {
+    if name == "next" { return "if $place.start < $place.end { $place.start += 1\n.Some($place.start - 1) } else { .None }" }
+    "if $place.start < $place.end { $place.end -= 1\n.Some($place.end) } else { .None }"
+}
+
+/// `next`, `peek` and `len` of a stored cursor, and `next` of a chain nothing else holds.
+pub fn World.step(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>, ty: bloodclaat.thir.Ty) -> Option<Out> {
+    let at = strip(b, args[0])
+    let of = if b.exprs[at].kind is .Borrow { of, .. } { of } else { at }
+    if name == "next" && w.object_at(b, mut c, of) is .Some(it) { return .Some(atom("$it.next()")) }
+    // A boxed one in a field is stepped where it is.
+    if name == "next" && is_iter_dyn(b.exprs[of].ty) {
+        let held = w.expr(b, mut c, of, false)
+        w.iter_dyn_stepped(mut c, b.exprs[of].ty.peel().args[0].clone())
+        return .Some(Out { pre: held.pre.clone(), s: "${held.under(ATOM)}.next()", p: ATOM })
+    }
+    let stored = chain_of(b, c, of)
+    if stored != bloodclaat.thir.NONE {
+        if c.chains.lookup(stored) is .Some(p) && p.pull.len() > 0 {
+            if p.stages.len() > 0 {
+                if name != "next" { return .Some(c.problem("$name of an iterator that runs closures")) }
+                let one = p.clone()
+                let m = one.mark.clone()
+                let (pre, l) = w.open_loop(b, mut c, move one)
+                return .Some(w.pick(b, mut c, "next", args, ty, move l, pre, m))
+            }
+            let it = p.pull[..p.pull.len() - 7].clone()
+            return .Some(atom("$it.$name()"))
+        }
+    }
+    if b.exprs[of].ty.peel().is_std("Range") && name is "next" | "next_back" && is_place(b, of) {
+        let r = w.expr(b, mut c, of, false)
+        let taken = c.fresh("taken")
+        return .Some(Out { pre: "${r.pre}let $taken: ${w.ty(mut c, ty)} = ${range_next(r.under(ATOM), name)}\n", s: taken, p: ATOM })
+    }
+    if name == "size_hint" {
+        if w.own_next(b.exprs[of].ty) {
+            let hint = c.fresh("hint")
+            return .Some(Out { pre: "let $hint: (u64, Option<u64>) = (0, .None)\n", s: hint, p: ATOM })
+        }
+        if cursor_item(b.exprs[of].ty).is_none() || !is_place(b, of) { return .None }
+        let r = w.expr(b, mut c, of, false).under(ATOM)
+        let hint = c.fresh("hint")
+        return .Some(Out { pre: "let $hint: (u64, Option<u64>) = ($r.len(), Option.Some($r.len()))\n", s: hint, p: ATOM })
+    }
+    if (cursor_item(b.exprs[of].ty).is_some() || text_cursor(b.exprs[of].ty).len() > 0 && name is "next" | "peek") && is_place(b, of) {
+        // What the method answers holds views of the element, so the cursor lends it: the clone
+        // it would otherwise hand out ends with the method.
+        let how = if name == "next" && c.answer.contains("view ") && text_cursor(b.exprs[of].ty).len() == 0 && answers_mapped(b, args) { "next_lent" } else { name.clone() }
+        return .Some(atom("${w.expr(b, mut c, of, false).under(ATOM)}.$how()"))
+    }
+    if name is "next" | "next_back" && b.exprs[strip(b, of)].kind is .Call { path, args: of_range, .. } && short(path).starts_with("alloc::collections::btree::") && short(path).ends_with("::range") {
+        if w.range_end(b, mut c, name, of_range) is .Some(o) { return .Some(o) }
+    }
+    let temporary = b.exprs[strip(b, of)].kind is .Call { .. } | .Block { .. }
+    if name is "next" | "next_back" && temporary && !w.own_next(b.exprs[of].ty) { return .Some(w.consume(b, mut c, name, args, ty)) }
+    .None
+}
+
+/// Whether `b` is nothing but `cursor.next().map(f)`, `args` being what that `next` is given.
+priv fn answers_mapped(b: bloodclaat.thir.Body, args: Vec<u64>) -> bool {
+    if b.exprs.len() == 0 { return false }
+    let at = b.exprs.len() - 1
+    loop {
+        match b.exprs[at].kind {
+            .Wrap { of } | .Coerce { of, .. } => { at = of }
+            .Block { id } => {
+                if b.blocks[id].stmts.len() > 0 || b.blocks[id].tail == bloodclaat.thir.NONE { return false }
+                at = b.blocks[id].tail
+            }
+            _ => break,
+        }
+    }
+    let .Call { path, args: mapped, .. } = b.exprs[at].kind else { return false }
+    if short(path) != "core::option::map" || mapped.len() != 2 { return false }
+    let .Call { args: stepped, .. } = b.exprs[strip(b, mapped[0])].kind else { return false }
+    stepped.len() == 1 && args.len() == 1 && stepped[0] == args[0]
+}
+
+/// `chunks.remainder()`: the elements past the last whole piece.
+pub fn World.remainder(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Out {
+    let p = w.pipe(b, mut c, of)
+    if p.rest.len() == 0 { return c.problem("remainder of this iterator") }
+    // The stored chain's own lines are already written.
+    Out { pre: if chain_of(b, c, if b.exprs[strip(b, of)].kind is .Borrow { of: inner, .. } { inner } else { of }) == bloodclaat.thir.NONE { p.pre.clone() } else { "" }, s: p.rest.clone(), p: 16 }
+}
+
+/// `target.extend(chain)`.
+pub fn World.extend(w: World, b: bloodclaat.thir.Body, mut c: Cx, target: u64, chain: u64) -> Out {
+    let into: view bloodclaat.thir.Ty = b.exprs[target].ty.peel()
+    let r = w.expr(b, mut c, target, false)
+    let out = r.bare(ATOM)
+    let p = w.pipe(b, mut c, chain)
+    let m = p.mark.clone()
+    let (pre, l) = w.open_loop(b, mut c, move p)
+    let item = l.item.clone()
+    let body = w.put(mut c, out, into, item)
+    Out { pre: "${r.pre}$pre${close_pipe(mut c, l, body, m)}", s: "()", p: ATOM }
+}
+
+/// Whether `name` builds another iterator rather than consuming one.
+pub fn World.is_adapter(w: World, name: str) -> bool {
+    let _ = w
+    name is "map" | "filter" | "filter_map" | "inspect" | "take_while" | "skip_while" | "map_while" | "flat_map" | "flatten" | "enumerate" | "rev" | "take" | "skip" | "step_by" | "zip" | "chain" | "copied" | "cloned" | "by_ref" | "peekable" | "fuse" | "into_iter"
+}
+
+/// `retain` on a map, whose closure may change the values it keeps: those of a `HashMap` are changed
+/// where they lie and the rejected keys removed after, and each of a `BTreeMap`, which lends none of
+/// its values to be changed, is taken out in order and put back.
+pub fn World.retain_entries(w: World, b: bloodclaat.thir.Body, mut c: Cx, map: str, f: u64, tree: bool) -> Out {
+    let path = closure_at(b, f)
+    if path.len() == 0 { return c.problem("function passed as a value") }
+    let body = w.body(path)
+    let params = closure_params(body)
+    if params.len() != 2 { return c.problem("retain closure") }
+    let keys = c.fresh("keys")
+    let key = c.fresh("key")
+    let values = c.fresh("values")
+    let i = c.fresh("at")
+    let value = if tree { c.fresh("value") } else { "$values[$i]" }
+    let bound = if returns(body) {
+        atom(w.call_lifted(mut c, path, "${w.item_arg(params[0].ty, Item { s: key.clone() })}, ${w.item_arg(params[1].ty, Item { s: value.clone() })}"))
+    } else {
+        let text = w.bind_item(mut c, params[0].pat, Item { s: key.clone() })
+        match params[1].pat.kind {
+            .Bind { name, id, sub, .. } => {
+                if sub.len() > 0 { return c.problem("retain closure") }
+                c.alias(id, name, value.clone(), params[1].pat.ty)
+            }
+            .Wild => {}
+            // `&mut e` takes a copy: writing to it changes no value of the map.
+            .Deref { sub } if sub[0].kind is .Bind | .Leaf && !by_place(sub[0]) && w.rust_copy(sub[0].ty) => text.push(w.bind_item(mut c, sub[0], Item { s: value.clone(), value: true })),
+            _ => return c.problem("pattern over a mutable element"),
+        }
+        let o = w.value(body, mut c, body.exprs.len() - 1, false)
+        Out { pre: "$text${o.pre}", s: o.s.clone(), p: o.p }
+    }
+    if tree {
+        return atom("for $key in $map.keys_cloned() {\nlet $value = $map.remove($key) ?? ${c.rt(w, "panic")}<${w.ty(mut c, params[1].ty.peel().to_owned())}>(\"a key that is gone\")\n${bound.pre}if ${head(bound.flat())} {\n$map.insert($key, $value)\n}\n}")
+    }
+    let gone = c.fresh("gone")
+    atom("{\nlet $keys = $map.keys()\nlet $gone: Vec<${w.ty(mut c, params[0].ty.peel().to_owned())}> = []\n{\nlet $values: [${w.ty(mut c, params[1].ty.peel().to_owned())}] = $map.values_view_mut()\nfor $i in 0..$values.len() {\nlet $key = $keys[$i].clone()\n${bound.pre}if !(${bound.flat()}) {\n$gone.push($key.clone())\n}\n}\n}\nfor $key in $gone {\nlet _ = $map.remove($key)\n}\n}")
+}
+
+/// The chain a closure's body ends in, in braces or not.
+priv fn chain_root(body: bloodclaat.thir.Body) -> u64 {
+    let at = strip(body, body.exprs.len() - 1)
+    loop {
+        let .Block { id } = body.exprs[at].kind else { return at }
+        if body.blocks[id].stmts.len() > 0 || body.blocks[id].tail == bloodclaat.thir.NONE { return at }
+        at = strip(body, body.blocks[id].tail)
+    }
+}
+
+priv fn calls_closure(path: str) -> bool {
+    short(path) is "core::ops::function::Fn::call" | "core::ops::function::FnMut::call_mut" | "core::ops::function::FnOnce::call_once"
+}
+
+/// Whether local `id`, the closure at `path`, answers one chain and is only ever called, where it
+/// stands, so that each call can be written as that chain.
+pub fn World.answers_chain(w: World, b: bloodclaat.thir.Body, id: u64, path: str) -> bool {
+    let body = w.body(path)
+    if body.exprs.len() == 0 { return false }
+    let root = chain_root(body)
+    if !(body.exprs[root].kind is .Call { .. }) || !is_iterator(body.exprs[root].ty) { return false }
+    for p in closure_params(body) { if !(p.pat.kind is .Bind { sub, .. } && sub.len() == 0) { return false } }
+    let called: Set<u64> = Set.new()
+    for x in b.exprs {
+        if x.kind is .Call { path: callee, args, .. } && args.len() == 2 && calls_closure(callee) { let _ = called.insert(place_of(b, args[0])) }
+        // Another closure that calls it is another body.
+        if x.kind is .Closure { upvars, .. } {
+            for u in upvars { if b.exprs[place_of(b, u)].kind is .Var { id: v } && v == id { return false } }
+        }
+    }
+    for i in 0..b.exprs.len() { if b.exprs[i].kind is .Var { id: v } && v == id && !called.contains(i) { return false } }
+    true
+}
+
+/// A call of such a closure, as the chain it answers.
+pub fn World.closure_chain(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, args: Vec<u64>) -> Pipe {
+    let body = w.body(path)
+    let params = closure_params(body)
+    if params.len() != args.len() { return bad(mut c, "call through a closure value") }
+    let pre = ""
+    let values: Vec<str> = []
+    for a in args {
+        let v = w.value(b, mut c, a, true)
+        pre.push(v.pre)
+        values.push(v.s.clone())
+    }
+    for i in 0..params.len() {
+        let .Bind { name, id, .. } = params[i].pat.kind else { continue }
+        pre.push("let ${c.declare(id, name, params[i].ty)} = ${values[i]}\n")
+    }
+    let p = w.pipe(body, mut c, chain_root(body))
+    pre.push(p.pre)
+    p.pre = pre
+    anchored(move p, path)
+}
+
+/// A chain over whatever `next` answers until it answers `.None`, each item in the local `m`.
+pub fn pulled(move pre: str, move m: str, move next: str) -> Pipe { Pipe { pre, mark: m.clone(), over: "", item: Item { s: m, value: true }, len: "", at: Item { s: "" }, pull: next } }
+
+/// `p` as it is kept in a local of the body at `path`. A closure that uses it is another body,
+/// whose expressions the stages' arguments are not.
+priv fn anchored(move p: Pipe, path: str) -> Pipe {
+    p.stages = anchored_stages(p.stages, path)
+    p
+}
+
+priv fn anchored_stages(stages: Vec<Stage>, path: str) -> Vec<Stage> {
+    let out: Vec<Stage> = []
+    for s in stages {
+        let with: Vec<Pipe> = []
+        for other in s.with { with.push(anchored(other.clone(), path)) }
+        out.push(Stage { kind: s.kind.clone(), arg: s.arg, inside: if s.inside.len() > 0 { s.inside.clone() } else { path.clone() }, with })
+    }
+    out
+}
+
+/// Whether `t` or one of its arguments holds a shared handle: what an iterator of an unknown kind may give.
+pub fn World.yields_handle(w: World, t: bloodclaat.thir.Ty) -> bool {
+    w.holds_handle(t, mut Set.new()) || (t.args.any { a => w.yields_handle(a) })
+}
+
+/// What a list or iterator of type `t` yields, as far as its type says: a directory listing is the
+/// list of its entries.
+priv fn yielded(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    if t.args.len() == 0 { return bloodclaat.thir.Ty { kind: .Other } }
+    if t.name == "std::Flatten" { return yielded(yielded(t.args[0].peel().to_owned())) }
+    if t.name is "std::Vec" | "std::IntoIter" | "std::Iter" { return t.args[0].peel().to_owned() }
+    bloodclaat.thir.Ty { kind: .Other }
+}
+
+// The crate's own `Iterator` and `IntoIterator` impls, and std iterators held as values: a
+// `slice::Iter` or `vec::IntoIter` that is returned, stored or passed on is a runtime cursor.
 
 /// The method `name` of the crate's own implementation of `of_trait` for `t`. An impl for a
 /// reference and one for the value are told apart by how `self` is taken.

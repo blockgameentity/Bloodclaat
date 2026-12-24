@@ -1,7 +1,154 @@
-/// Statics whose reference is kept, as `tracing`'s callsites are. Their atomics are cells of their
-/// own, which every copy of the struct reaches, so such a static is a value made on first use that
-/// each holder of the reference has a copy of.
 namespace bloodclaat.emit
+
+/// The field of the struct `name` that the place `e` is, or is part of.
+priv fn field_under(b: bloodclaat.thir.Body, e: u64, name: str) -> Option<u64> {
+    let at = under(b, e)
+    match b.exprs[at].kind {
+        .Field { of, .. } => if b.exprs[under(b, of)].ty.peel().name == name { .Some(at) } else { field_under(b, of, name) },
+        .Index { of, .. } => field_under(b, of, name),
+        .Deref { of } => field_under(b, of, name),
+        .Borrow { of, .. } => field_under(b, of, name),
+        _ => .None,
+    }
+}
+
+/// The first place in `b` that writes a field of the struct `name`, borrows one to write it, or
+/// takes the address of one: what reads a copy of the struct cannot stand for.
+priv fn writes_field(b: bloodclaat.thir.Body, name: str) -> Option<(str, u64)> {
+    for e in 0..b.exprs.len() {
+        match b.exprs[e].kind {
+            // Any other write is under a lease, see `lease.blood`.
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => if atomic_of(b.exprs[lhs].ty).len() > 0 && field_under(b, lhs, name) is .Some(_) { return .Some(("an atomic field is assigned as a whole", e)) },
+            .RawBorrow { of } => if field_under(b, of, name) is .Some(_) { return .Some(("the address of a field is taken", e)) },
+            .Coerce { of, .. } | .Cast { of } => if b.exprs[e].ty.kind == .Ptr && b.exprs[under(b, of)].kind is .Borrow { of: place, .. } && field_under(b, place, name) is .Some(_) { return .Some(("the address of a field is taken", e)) },
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// `handle::new`, `get` and `free`, which `lower_resident` wrote.
+pub fn World.handle_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, of: bloodclaat.thir.Ty, arg: u64) -> Out {
+    let _ = c.rt(w, "Mem")
+    c.need("${w.krate.name}.rt.Mem")
+    c.need("std.Unsafe")
+    let tag = handle_tag(w.type_def(of.name))
+    if path == "handle::new" {
+        let v = w.value(b, mut c, arg, true)
+        let put = w.cell_op(mut c, of, "put")
+        return Out { pre: v.pre.clone(), s: "${c.rt(w, "handle_new")}($put(${v.s}).at, $tag)", p: ATOM }
+    }
+    if path == "handle::lease" {
+        let p = w.expr(b, mut c, arg, false)
+        let take = w.cell_op(mut c, of, "borrow_mut")
+        return Out { pre: p.pre.clone(), s: "$take(${c.rt(w, "Handle")} { at: ${c.rt(w, "handle_at")}(${p.s}, $tag) })", p: ATOM }
+    }
+    let p = w.expr(b, mut c, arg, false)
+    if path == "handle::get" {
+        let cell = c.fresh("cell")
+        let got = c.fresh("got")
+        let attempt = w.cell_op(mut c, of, "try_copy")
+        let slot = "${c.rt(w, "Handle")} { at: ${c.rt(w, "handle_at")}($cell, $tag) }"
+        let wait = c.rt(w, "pause")
+        return Out { pre: "${p.pre}let $cell = ${p.s}\nlet $got: ${w.ty(mut c, of)} = loop {\nif $attempt($slot) is .Some(found) { break found }\n$wait()\n}\n", s: got, p: ATOM }
+    }
+    let call = "${w.cell_op(mut c, of, "release")}(${c.rt(w, "Handle")} { at: ${c.rt(w, "handle_end")}(${p.s}, $tag) })"
+    Out { pre: p.pre.clone(), s: "{\nlet _ = $call\n}", p: ATOM }
+}
+
+priv fn pattern_by_value(p: bloodclaat.thir.Pat, name: str) -> bool {
+    if by_value(p.ty, name) { return true }
+    let subs: view Vec<bloodclaat.thir.Pat> = match p.kind {
+        .Bind { sub, .. } => sub,
+        .Variant { subs, .. } => subs,
+        .Leaf { subs, .. } => subs,
+        .Or { pats } => pats,
+        .Deref { sub } => sub,
+        _ => return false,
+    }
+    for i in 0..subs.len() { if pattern_by_value(subs[i], name) { return true } }
+    false
+}
+
+/// The place `e` as fields of what a pointer or reference leads to: that pointer, and the
+/// field expressions, the outermost first.
+pub fn written_through(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, Vec<u64>)> {
+    let fields: Vec<u64> = []
+    let at = under(b, e)
+    while b.exprs[at].kind is .Field { of, .. } {
+        fields.push(at)
+        at = under(b, of)
+        if b.exprs[at].kind is .Deref { of: pointer } {
+            return if b.exprs[pointer].ty.kind is .Ref | .RefMut | .Ptr { .Some((pointer, fields)) } else { .None }
+        }
+    }
+    .None
+}
+
+/// `(*p).field = v` and `+= v` of a handle struct, as `handle::write`.
+pub fn World.write_handles(w: World, mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        if !(b.exprs[e].kind is .Assign { .. } | .OpAssign { .. }) { continue }
+        let (op, lhs, rhs) = match b.exprs[e].kind.clone() {
+            .Assign { lhs, rhs } => ("", lhs, rhs),
+            .OpAssign { op, lhs, rhs } => (op.clone(), lhs, rhs),
+            _ => continue,
+        }
+        let .Some((pointer, fields)) = written_through(b, lhs) else { continue }
+        if !w.kept_at_address(b.exprs[pointer].ty) || !w.behind_handle(b.exprs[pointer].ty.args[0].name) { continue }
+        let held = b.exprs[pointer].ty.args[0].clone()
+        b.exprs[e].kind = .Call { path: "handle::write$op", targs: [held], fun: bloodclaat.thir.NONE, args: [pointer, lhs, rhs] }
+    }
+}
+
+/// `handle::write`: the value is taken out of its slot, the field changed and the value put
+/// back, so that no other write of it is lost and no reader sees it in between.
+pub fn World.handle_write(w: World, b: bloodclaat.thir.Body, mut c: Cx, op: str, of: bloodclaat.thir.Ty, args: Vec<u64>) -> Out {
+    let _ = c.rt(w, "Mem")
+    c.need("std.Unsafe")
+    let .Some((_, fields)) = written_through(b, args[1]) else { return c.problem("write through a handle") }
+    if w.none_only_place(b, args[1]) && !is_none(b, args[2]) { return c.problem("a reference put into a struct held behind a handle") }
+    let path = ""
+    for k in 0..fields.len() {
+        let .Field { of, index, .. } = b.exprs[fields[fields.len() - 1 - k]].kind else { return c.problem("write through a handle") }
+        let on: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
+        if on.kind == .Tuple {
+            path.push(".$index")
+            continue
+        }
+        let i = if on.kind == .Adt { w.type_def(on.name) } else { bloodclaat.thir.NONE }
+        if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || index >= w.krate.types[i].variants[0].fields.len() || w.numbered_field(i, index) || w.cut_field(i, index) || w.omitted(i, index) { return c.problem("write of a field of ${on.name} through a handle") }
+        path.push(".${field_name(w.krate.types[i].variants[0], index)}")
+    }
+    let plain: view str = if op.ends_with("Assign") { op[..op.len() - 6] } else { "" }
+    let (sign, known) = if op.len() == 0 { ("", 1u64) } else { op_text(plain) }
+    if known == 0 || op.len() > 0 && !(b.exprs[args[1]].ty.kind == .Prim && (b.exprs[args[1]].ty.is_int() || b.exprs[args[1]].ty.is_float())) { return c.problem("operator $op through a handle") }
+    if op.len() > 0 && b.exprs[args[1]].ty.is_int() && plain is "Add" | "Sub" | "Mul" | "Shl" | "Shr" { c.wraps = true }
+    // Worked out before the value is taken: it may read the value itself.
+    let v = if w.none_only_place(b, args[1]) { atom("Option.None") } else if plain is "Shl" | "Shr" { w.shift_count(b, mut c, b.exprs[args[1]].ty.clone(), args[2]) } else { w.value(b, mut c, args[2], true) }
+    let p = w.expr(b, mut c, args[0], false)
+    let given = c.fresh("given")
+    let slot = c.fresh("slot")
+    let held = c.fresh("held")
+    let tag = handle_tag(w.type_def(of.name))
+    let attempt = w.cell_op(mut c, of, "try_lock")
+    let back = w.cell_op(mut c, of, "back")
+    let shift = plain is "Shl" | "Shr"
+    // The `None` such a field takes is of the value the field holds, not of the view the value is typed with.
+    let spelled = w.ty(mut c, b.exprs[args[1]].ty)
+    let annotated = if shift { "" } else if w.none_only_place(b, args[1]) { ": Option<${spelled[12..]}" } else { ": $spelled" }
+    let wait = c.rt(w, "pause")
+    let lease = "${c.rt(w, "Lease")}<${w.ty(mut c, of)}>"
+    let pre = "${v.pre}let $given$annotated = ${v.s}\n${p.pre}let $slot = ${c.rt(w, "Handle")} { at: ${c.rt(w, "handle_at")}(${p.s}, $tag) }\nlet $held: $lease = loop {\nif $attempt($slot) is .Some(got) { break got }\n$wait()\n}\n$held.value$path $sign= $given\n$back(move $held)\n"
+    Out { pre, s: "()", p: ATOM }
+}
+
+/// Tells the cell of one struct from that of another, and from one whose value is gone.
+pub fn handle_tag(i: u64) -> u64 { 7521962890000000000u64 + i }
+
+// Statics whose reference is kept, as `tracing`'s callsites are. Their atomics are cells of their
+// own, which every copy of the struct reaches, so such a static is a value made on first use that
+// each holder of the reference has a copy of.
 
 /// The type a lasting reference in a field of type `t` leads to.
 priv fn kept(t: bloodclaat.thir.Ty) -> str {

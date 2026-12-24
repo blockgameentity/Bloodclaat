@@ -300,3 +300,169 @@ priv fn World.hoist_from(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: 
     lets.push(held_in(mut b, mut p, e))
     true
 }
+
+// `let x;` of a value with drop work, bound later inside a `match`, as `syn`'s `parenthesized!`
+// writes it. Blood has no local without a value, so before drops are placed the `match` moves up
+// to be the `let`: its one arm that goes on answers the value along with what it answered.
+
+pub fn World.bind_late(w: World, mut b: bloodclaat.thir.Body, mut p: Pass) {
+    for block in 0..b.blocks.len() {
+        let i = 0u64
+        while i < b.blocks[block].stmts.len() {
+            if !w.bind_one(mut b, mut p, block, i) { i += 1 }
+        }
+    }
+}
+
+/// Rewrites the `let` at `i` of `block`, if it is such a one.
+priv fn World.bind_one(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, block: u64, i: u64) -> bool {
+    let s = b.blocks[block].stmts[i]
+    let .Let { pat, init, .. } = b.stmts[s].kind.clone() else { return false }
+    if init != bloodclaat.thir.NONE || !w.needs_drop(pat.ty) { return false }
+    let .Bind { id, sub, by_ref, .. } = pat.kind.clone() else { return false }
+    if by_ref || sub.len() > 0 { return false }
+    let count = b.blocks[block].stmts.len()
+    for j in i + 1..count + 1 {
+        let at = if j < count {
+            match b.stmts[b.blocks[block].stmts[j]].kind {
+                .Eval { expr } => expr,
+                .Let { init: of, .. } => of,
+            }
+        } else {
+            b.blocks[block].tail
+        }
+        if at == bloodclaat.thir.NONE { continue }
+        // What is evaluated before the `match` in the same statement.
+        let earlier: Vec<u64> = []
+        if find_binding(b, at, id, mut earlier) is .Some(found) {
+            // One with drop work that lives on would then end before this and not after.
+            for k in i + 1..j {
+                if b.stmts[b.blocks[block].stmts[k]].kind is .Let { pat: between, .. } && w.takes_drop(between) { return false }
+            }
+            for e in earlier { if !is_place(b, e) && w.needs_drop(b.exprs[e].ty) { return false } }
+            let lets: Vec<u64> = []
+            for e in earlier {
+                if is_place(b, e) || settled(b, e) { continue }
+                let ty = b.exprs[e].ty.clone()
+                let copy = b.exprs[e].clone()
+                b.exprs.push(move copy)
+                let (let_at, held) = binding(mut b, mut p, "before", ty, b.exprs.len() - 1)
+                b.exprs[e].kind = .Var { id: held }
+                lets.push(let_at)
+            }
+            lets.push(move_up(mut b, mut p, found, pat))
+            let stmts: Vec<u64> = []
+            for k in 0..count {
+                if k == j { for l in lets { stmts.push(l) } }
+                if k != i { stmts.push(b.blocks[block].stmts[k]) }
+            }
+            if j == count { for l in lets { stmts.push(l) } }
+            b.blocks[block].stmts = stmts
+            return true
+        }
+        // A later statement can only be the one if this one does not name the local.
+    }
+    false
+}
+
+/// Whether `e` is a literal, which may be written after what follows it.
+priv fn settled(b: bloodclaat.thir.Body, e: u64) -> bool {
+    b.exprs[strip(b, e)].kind is .Int { .. } | .Bool { .. }
+}
+
+/// The `match` that `e` evaluates first of all but `earlier` and that binds the local `id`.
+priv fn find_binding(b: bloodclaat.thir.Body, e: u64, id: u64, mut earlier: Vec<u64>) -> Option<u64> {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Coerce { of, .. } | .Borrow { of, .. } => find_binding(b, of, id, mut earlier),
+        .Match { on, arms, .. } => {
+            if binding_arm(b, arms, id).is_some() { return .Some(at) }
+            find_binding(b, on, id, mut earlier)
+        }
+        .Adt { fields, base, .. } => {
+            if base != bloodclaat.thir.NONE { return .None }
+            for f in fields {
+                if find_binding(b, f.value, id, mut earlier) is .Some(found) { return .Some(found) }
+                earlier.push(f.value)
+            }
+            .None
+        }
+        .Tuple { items } | .Call { args: items, .. } => {
+            for item in items {
+                if find_binding(b, item, id, mut earlier) is .Some(found) { return .Some(found) }
+                earlier.push(item)
+            }
+            .None
+        }
+        .Block { id: inner } => {
+            if b.blocks[inner].stmts.len() > 0 || b.blocks[inner].tail == bloodclaat.thir.NONE { return .None }
+            find_binding(b, b.blocks[inner].tail, id, mut earlier)
+        }
+        _ => .None,
+    }
+}
+
+priv fn assigns(b: bloodclaat.thir.Body, s: u64, id: u64) -> bool {
+    let .Eval { expr } = b.stmts[s].kind else { return false }
+    let .Assign { lhs, .. } = b.exprs[strip(b, expr)].kind else { return false }
+    b.exprs[strip(b, lhs)].kind is .Var { id: v } && v == id
+}
+
+/// The one arm that goes on, if it binds `id` and every other one leaves.
+priv fn binding_arm(b: bloodclaat.thir.Body, arms: Vec<u64>, id: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for a in arms {
+        let body = b.arms[a].body
+        // The wrapper of a `return` has the type of the other arms.
+        if b.exprs[strip(b, body)].ty.kind == .Never { continue }
+        if found.is_some() { return .None }
+        let .Block { id: inner } = b.exprs[strip(b, body)].kind else { return .None }
+        if b.blocks[inner].tail == bloodclaat.thir.NONE || !(b.blocks[inner].stmts.any { s => assigns(b, s, id) }) { return .None }
+        found = .Some(a)
+    }
+    found
+}
+
+/// Makes `found` the value of a `let` of the local `pat` binds and of a new one for what it
+/// answered, which then stands where it was.
+priv fn move_up(mut b: bloodclaat.thir.Body, mut p: Pass, found: u64, pat: bloodclaat.thir.Pat) -> u64 {
+    let .Bind { id, .. } = pat.kind.clone() else { return 0 }
+    let .Match { arms, .. } = b.exprs[found].kind.clone() else { return 0 }
+    let arm = binding_arm(b, arms, id) ?? 0
+    let body = b.arms[arm].body
+    let .Block { id: inner } = b.exprs[strip(b, body)].kind.clone() else { return 0 }
+    let answered = b.exprs[found].ty.clone()
+    let both = bloodclaat.thir.Ty { kind: .Tuple, args: [pat.ty.clone(), answered.clone()] }
+    let value = bloodclaat.thir.NONE
+    let stmts: Vec<u64> = []
+    for s in b.blocks[inner].stmts {
+        if assigns(b, s, id) {
+            if b.stmts[s].kind is .Eval { expr } && b.exprs[strip(b, expr)].kind is .Assign { rhs, .. } { value = rhs }
+            continue
+        }
+        // `_ = content` after it only says it is used.
+        if b.stmts[s].kind is .Let { pat: idle, .. } && idle.kind is .Wild && value != bloodclaat.thir.NONE { continue }
+        if b.stmts[s].kind is .Eval { expr } && value != bloodclaat.thir.NONE && b.exprs[strip(b, expr)].kind is .Assign { lhs, .. } && b.exprs[strip(b, lhs)].kind is .Unknown { .. } { continue }
+        stmts.push(s)
+    }
+    let tail = push(mut b, .Tuple { items: [value, b.blocks[inner].tail] }, both.clone(), value)
+    b.blocks[inner].stmts = stmts
+    b.blocks[inner].tail = tail
+    // Every wrapper down to the block answers both now.
+    let e = body
+    loop {
+        b.exprs[e].ty = both.clone()
+        let .Wrap { of } = b.exprs[e].kind else { break }
+        e = of
+    }
+    let whole = b.exprs[found].clone()
+    whole.ty = both.clone()
+    b.exprs.push(move whole)
+    let init = b.exprs.len() - 1
+    let other = p.fresh()
+    let rest = bloodclaat.thir.Pat { kind: .Bind { name: p.unused("answered"), id: other, by_ref: false, mutable: false, sub: [] }, ty: answered.clone(), loc: bloodclaat.thir.no_loc() }
+    b.exprs[found].kind = .Var { id: other }
+    let taken = bloodclaat.thir.Pat { kind: .Leaf { subs: [pat.clone(), rest], fields: [0, 1] }, ty: both, loc: bloodclaat.thir.no_loc() }
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat: taken, init, otherwise: bloodclaat.thir.NONE }, loc: bloodclaat.thir.no_loc() })
+    b.stmts.len() - 1
+}

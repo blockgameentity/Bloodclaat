@@ -213,3 +213,299 @@ pub fn rename(move dump: str, renames: Map<str, str>) -> str {
     out.push_str(dump[from..])
     out.finish()
 }
+
+namespace bloodclaat.names
+
+// Which item a path names, across all the crates.
+//
+// An item's identity is where it is defined: its crate's key, then its modules, then its name.
+// rustc's DefIds and rustdoc's `paths` print that. Types in a dump are printed by a path the
+// item is reachable at instead, so those are followed through `use` items.
+
+pub struct Names {
+    /// Identities of types.
+    pub types: Set<str>
+    /// Every module, crate roots included.
+    pub modules: Set<str>
+    /// Identity of a type alias to what it stands for.
+    pub aliases: Map<str, bloodclaat.krate.Alias>
+    /// Identity of a struct or enum whose last parameters may be left out, to what then stands for them.
+    pub defaulted: Map<str, bloodclaat.krate.Alias>
+    /// `module::name` of a `use` to the path it imports.
+    pub uses: Map<str, str>
+    /// Module to the modules it imports everything from.
+    pub globs: Map<str, Vec<str>>
+    /// `key/name` to the key of the crate that `name` is, seen from crate `key`.
+    pub externs: Map<str, str>
+    /// `key/name` to the keys of the crates that `name` may be where several share it.
+    pub either: Map<str, Vec<str>>
+}
+
+pub fn Names.new() -> Names { Names { types: Set.new(), modules: Set.new(), aliases: Map.new(), defaulted: Map.new(), uses: Map.new(), globs: Map.new(), externs: Map.new(), either: Map.new() } }
+
+/// Names with nothing but what crate `key` calls the others.
+pub fn Names.seen_from(n: Names, key: str) -> Names {
+    let own = Names.new()
+    let lead = "$key/"
+    for slot in n.externs.keys_view() { if slot.starts_with(lead) { own.externs.insert(slot.clone(), n.externs.lookup(slot) ?? "") } }
+    for slot in n.either.keys_view() { if slot.starts_with(lead) { own.either.insert(slot.clone(), n.either.lookup(slot) ?? []) } }
+    own
+}
+
+/// Adds the names of crate `key`, whose aliases stand for types as that crate prints them.
+pub fn Names.join(mut n: Names, key: str, move more: Names) {
+    let Names { types, modules, aliases, defaulted, uses, globs, externs: _, either: _ } = move more
+    n.modules.append(move modules)
+    for e in std.Map.into_entries(move uses) { n.uses.insert(e.0.clone(), e.1.clone()) }
+    for e in std.Map.into_entries(move globs) { n.globs.insert(e.0.clone(), e.1.clone()) }
+    for e in std.Map.into_entries(move aliases) {
+        let ty = e.1.ty.clone()
+        n.fix(key, mut ty)
+        let defaults = e.1.defaults.clone()
+        for i in 0..defaults.len() { n.fix(key, mut defaults[i]) }
+        n.aliases.insert(e.0.clone(), bloodclaat.krate.Alias { params: e.1.params.clone(), ty, defaults })
+    }
+    for e in std.Map.into_entries(move defaulted) {
+        let defaults = e.1.defaults.clone()
+        for i in 0..defaults.len() { n.fix(key, mut defaults[i]) }
+        n.defaulted.insert(e.0.clone(), bloodclaat.krate.Alias { params: e.1.params.clone(), ty: e.1.ty.clone(), defaults })
+    }
+    n.types.append(move types)
+}
+
+/// Adds the modules and imports of a crate whose items are not read, so that what it re-exports
+/// of `std` is found.
+pub fn Names.add_uses(mut n: Names, move more: Names) {
+    let Names { types: _, modules, aliases: _, defaulted: _, uses, globs, externs: _, either: _ } = move more
+    n.modules.append(move modules)
+    for e in std.Map.into_entries(move uses) { n.uses.insert(e.0.clone(), e.1.clone()) }
+    for e in std.Map.into_entries(move globs) { n.globs.insert(e.0.clone(), e.1.clone()) }
+}
+
+/// `path` as printed inside crate `at`, with its first segment made a crate key.
+pub fn Names.rooted(n: Names, at: str, path: str) -> str {
+    let cut = path.find("::") ?? path.len()
+    if n.externs.lookup("$at/${path[..cut]}") is .Some(key) { return "$key${path[cut..]}" }
+    path.clone()
+}
+
+/// The identity of the type that crate `at` prints as `path`; `path` itself when nothing matches.
+pub fn Names.resolve(n: Names, at: str, path: str) -> str {
+    if path.starts_with("std::") { return path.clone() }
+    if n.find("$at::$path") is .Some(p) { return p }
+    if n.find(n.rooted(at, path)) is .Some(p) { return p }
+    // Of the crates that share the name, the one that has such an item.
+    let cut = path.find("::") ?? path.len()
+    let only: Option<str> = .None
+    for key in n.either.lookup("$at/${path[..cut]}") ?? [] {
+        let .Some(p) = n.find("$key${path[cut..]}") else { continue }
+        if only is .Some(other) && other != p { return path.clone() }
+        only = .Some(p)
+    }
+    only ?? path.clone()
+}
+
+/// `resolve` for a path as rustc wrote it: the crate's own items come before the standard
+/// library's, which are known by one spelling.
+pub fn Names.identity(n: Names, at: str, path: str) -> str {
+    if n.find("$at::$path") is .Some(p) { return p }
+    n.resolve(at, bloodclaat.thir.std_path(path))
+}
+
+/// The type or alias that `path` names.
+pub fn Names.find(n: Names, path: str) -> Option<str> { n.follow(path, false, mut Map.new()) }
+
+/// The module (or, without `module`, the type) at `path`, looked up one segment at a time from
+/// its crate, as Rust does. `tried` holds the answers so far; imports that lead in a circle find
+/// the empty one there.
+pub fn Names.follow(n: Names, path: str, module: bool, mut tried: Map<str, Option<str>>) -> Option<str> {
+    if n.holds(path, module) { return .Some(path.clone()) }
+    let end = path.find("::") ?? return .None
+    let at = path[..end].clone()
+    while end < path.len() {
+        let rest = path[end + 2..].clone()
+        let len = rest.find("::") ?? rest.len()
+        let last = len == rest.len()
+        at = n.member(at, rest[..len], module || !last, mut tried) ?? return .None
+        end += len + 2
+    }
+    .Some(at)
+}
+
+pub fn Names.holds(n: Names, path: str, module: bool) -> bool {
+    if module { n.modules.contains(path) } else { n.types.contains(path) || n.aliases.contains(path) }
+}
+
+/// What `name` means inside the module `at`: its own item, then what it imports by name, then by glob.
+pub fn Names.member(n: Names, at: str, name: str, module: bool, mut tried: Map<str, Option<str>>) -> Option<str> {
+    let slot = "$at::$name"
+    if n.holds(slot, module) { return .Some(slot) }
+    let asked = if module { "$slot::" } else { slot.clone() }
+    if tried.lookup(asked) is .Some(known) { return known }
+    tried.insert(asked.clone(), .None)
+    let found: Option<str> = .None
+    if n.uses.lookup(slot) is .Some(to) {
+        found = n.follow(to, module, mut tried)
+        // A re-export of the standard library's type, which has one spelling; some are numbers or `str`.
+        if found.is_none() && !module && (to.starts_with("std::") || to.starts_with("core::") || to.starts_with("alloc::") || to is "i32" | "u8" | "str") { found = .Some(bloodclaat.thir.std_path(to)) }
+    }
+    if found.is_none() && n.globs.get_view(at) is .Some(all) {
+        for i in 0..all.len() {
+            let from = n.follow(all[i], true, mut tried) ?? continue
+            found = n.member(from, name, module, mut tried)
+            if found.is_some() { break }
+        }
+    }
+    tried.insert(asked, found.clone())
+    found
+}
+
+/// Rewrites every type in `t`, written by crate `at`, to its identity.
+pub fn Names.fix(n: Names, at: str, mut t: bloodclaat.thir.Ty) {
+    for i in 0..t.args.len() { n.fix(at, mut t.args[i]) }
+    if t.kind == .Dyn && t.name.len() > 0 && !t.name.starts_with("dyn ") { t.name = n.resolve(at, t.name) }
+    if t.kind != .Adt { return }
+    let name = n.identity(at, if t.full.len() > 0 { t.full } else { t.name })
+    if n.aliases.get_view(name) is .Some(a) {
+        // `anyhow::Result<T>`: rustdoc leaves out what an alias of another crate fills in.
+        let args = t.args.clone()
+        for i in args.len()..a.defaults.len() {
+            if a.defaults[i].kind == .Other { break }
+            let made = bloodclaat.krate.substitute(a.defaults[i], a.params, args)
+            args.push(made)
+        }
+        t = bloodclaat.krate.substitute(a.ty, a.params, args)
+    } else {
+        // Parsing knew a standard type only by its own paths, so one found through a re-export is made now.
+        if (name != t.name || name.starts_with("smallvec::")) && (name.starts_with("std::") || name.starts_with("smallvec::") || name is "i32" | "u8" | "str") { t = bloodclaat.thir.std_type(name, name.clone(), t.args.clone()) } else { t.name = name.clone() }
+        // Rustdoc leaves out an argument that is the parameter's default.
+        if n.defaulted.get_view(name) is .Some(d) {
+            for i in t.args.len()..d.defaults.len() {
+                if d.defaults[i].kind == .Other { break }
+                let made = bloodclaat.krate.substitute(d.defaults[i], d.params, t.args)
+                t.args.push(made)
+            }
+        }
+    }
+    bloodclaat.thir.fold_consts(mut t)
+}
+
+test "a re-export of a standard type is that type" {
+    let n = Names.new()
+    for m in ["a", "a::fd", "a::inner"] { n.modules.insert(m.clone()) }
+    n.uses.insert("a::inner::OwnedFd", "std::os::fd::OwnedFd")
+    n.globs.insert("a::fd", ["a::inner"])
+    assert n.resolve("a", "a::fd::OwnedFd") == "std::OwnedFd"
+}
+
+test "an alias of another crate fills in what was left out" {
+    let n = Names.new()
+    let other = Names.new()
+    other.modules.insert("a")
+    let error = bloodclaat.thir.Ty { kind: .Adt, name: "a::Error" }
+    let both: Vec<bloodclaat.thir.Ty> = [bloodclaat.thir.Ty { kind: .Param, name: "T" }, bloodclaat.thir.Ty { kind: .Param, name: "E" }]
+    let ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::Result", args: both }
+    let defaults: Vec<bloodclaat.thir.Ty> = [bloodclaat.thir.Ty { kind: .Other }, error]
+    other.aliases.insert("a::Result", bloodclaat.krate.Alias { params: ["T", "E"], ty, defaults })
+    n.join("a", move other)
+    let t = bloodclaat.thir.Ty { kind: .Adt, name: "a::Result", args: [bloodclaat.thir.Ty.prim("u8")] }
+    n.fix("a", mut t)
+    assert t.name == "std::Result" && t.args.len() == 2 && t.args[1].name == "a::Error"
+}
+
+test "a type is found through re-exports and globs" {
+    let n = Names.new()
+    for m in ["b", "b::table", "b_2", "b_2::table"] { n.modules.insert(m.clone()) }
+    n.types.insert("b::table::Table")
+    n.externs.insert("a/b", "b_2")
+    n.types.insert("b_2::table::Table")
+    n.uses.insert("b_2::hash_table", "b_2::table")
+    n.globs.insert("b_2", ["b_2::hash_table"])
+    assert n.resolve("a", "b::Table") == "b_2::table::Table"
+    assert n.resolve("a", "b::hash_table::Table") == "b_2::table::Table"
+    assert n.resolve("a", "b::Missing") == "b::Missing"
+    assert n.resolve("b_2", "table::Table") == "b_2::table::Table"
+    n.types.insert("a::alloc::Global")
+    assert n.identity("a", "alloc::Global") == "a::alloc::Global"
+    assert n.identity("a", "alloc::vec::Vec") == "std::Vec"
+}
+
+test "a name that several crates share is the one's that has the item" {
+    let n = Names.new()
+    for m in ["b", "b_2"] { n.modules.insert(m.clone()) }
+    for t in ["b::Old", "b::Both", "b_2::New", "b_2::Both"] { n.types.insert(t.clone()) }
+    n.either.insert("a/b", ["b", "b_2"])
+    assert n.resolve("a", "b::New") == "b_2::New"
+    n.externs.insert("a/b", "b_2")
+    assert n.resolve("a", "b::Old") == "b::Old"
+    assert n.resolve("a", "b::Both") == "b_2::Both"
+}
+
+test "modules that import everything from each other end the search" {
+    let n = Names.new()
+    let all: Vec<str> = []
+    for i in 0u64..40 { all.push("c::m$i") }
+    n.modules.insert("c")
+    for m in all {
+        n.modules.insert(m.clone())
+        n.globs.insert(m.clone(), all.clone())
+    }
+    assert n.resolve("c", "m0::Missing") == "m0::Missing"
+    n.types.insert("c::m39::Found")
+    assert n.resolve("c", "m0::Found") == "c::m39::Found"
+}
+
+namespace bloodclaat
+
+/// Rustdoc writes `{ _ }` for a const argument that is an expression in a field's type: it is read
+/// from the declaration's source.
+priv fn restore_expressions(mut program: bloodclaat.emit.Program, crates: Vec<bloodclaat.crates.Crate>, modules: Vec<(u64, u64)>) needs { std.sys.Fs } fails { Refused } {
+    for i in 0..program.krate.types.len() {
+        let d: view bloodclaat.krate.TypeDef = program.krate.types[i]
+        if !(d.variants.any { v => v.fields.any { f => f.ty.args.any { a => a.kind == .Const && a.name == "{ _ }" } } }) { continue }
+        let root = ""
+        for c in 0..crates.len() {
+            for m in modules[c].0..modules[c].1 { if program.krate.modules[m].path == d.module { root = crates[c].root.clone() } }
+        }
+        let lines = read(std.path.join(root, d.at.file))?.split("\n")
+        let from = d.at.line
+        let to = std.num.min(d.at.end, lines.len())
+        for v in 0..program.krate.types[i].variants.len() {
+            for f in 0..program.krate.types[i].variants[v].fields.len() {
+                let name = program.krate.types[i].variants[v].fields[f].name.clone()
+                for n in from..to + 1 {
+                    let line = lines[n - 1].trim()
+                    let at = line.find("$name:") ?? line.len()
+                    let rest = line[at..]
+                    let open = rest.find("<{") ?? rest.len()
+                    let close = rest.find("}>") ?? rest.len()
+                    if open >= close || close == rest.len() { continue }
+                    for a in 0..program.krate.types[i].variants[v].fields[f].ty.args.len() {
+                        if program.krate.types[i].variants[v].fields[f].ty.args[a].name == "{ _ }" { program.krate.types[i].variants[v].fields[f].ty.args[a].name = "${rest[open + 1..close + 1]}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reads what one crate is translated from: its dump, and those of `files` it has.
+/// A crate's dump and sources, the dump's hash, and where the packed dump is kept. A dump that was
+/// kept is not read: `dump_hash` is the hash of its text.
+priv fn open(c: bloodclaat.crates.Crate, files: Vec<str>, types: Map<str, u64>, dumps: bloodclaat.dumpcache.Cache, dump_hash: str) -> (bloodclaat.emit.Open, str, str) needs { std.sys.Fs } fails { Refused } {
+    let sources: Map<str, Vec<str>> = Map.new()
+    for f in files { load(c.root, f, mut sources)? }
+    let file = dumps.file(c.key, dump_hash)
+    let hash: str = dump_hash.clone()
+    let dump = match dumps.get(file) {
+        .Some(kept) => kept,
+        .None => {
+            let text = read(c.dump)?
+            hash = bloodclaat.migrate.hash(text)
+            dumps.make(file, move text, types)
+        }
+    }
+    // What a macro of another crate wrote says what trait a hidden type's method is of.
+    for path in dump.order { if bloodclaat.thir.block_of(path).is_some() { load(c.root, dump.loc(path).file, mut sources)? } }
+    (bloodclaat.emit.Open { at: c.key.clone(), root: c.root.clone(), old: c.old, dump, sources }, hash, file)
+}

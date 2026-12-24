@@ -1,0 +1,486 @@
+namespace bloodclaat.emit
+
+pub fn World.walk_jump(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, label: u64, value: u64) {
+    w.walk(mut b, mut p, value, true)
+    let depth = p.scopes.len()
+    while depth > 0 && p.scopes[depth - 1].loop_of != label { depth -= 1 }
+    if depth == 0 { return p.give_up(e, "leaving a labelled block around a value with drop work") }
+    let drops = w.leave(mut b, mut p, depth - 1)
+    if b.exprs[e].kind is .Break { .. } {
+        let here = p.flow.fork()
+        p.scopes[depth - 1].exits.push(here)
+    }
+    w.before_exit(mut b, mut p, e, value, drops)
+    p.flow.dead = true
+}
+
+pub fn World.walk_return(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, value: u64) {
+    w.walk(mut b, mut p, value, true)
+    let drops = w.leave(mut b, mut p, 0)
+    w.before_exit(mut b, mut p, e, value, drops)
+    p.flow.dead = true
+}
+
+/// Makes the jump `e` compute its value, then run `drops`, then leave.
+priv fn World.before_exit(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, value: u64, drops: Vec<u64>) {
+    let _ = w
+    if drops.len() == 0 { return }
+    let stmts: Vec<u64> = []
+    let jump = b.exprs[e].clone()
+    if value != bloodclaat.thir.NONE {
+        let ty = b.exprs[value].ty.clone()
+        let (let_at, id) = binding(mut b, mut p, "result", ty, value)
+        stmts.push(let_at)
+        let read = push(mut b, .Var { id }, ty, e)
+        jump.kind = match jump.kind {
+            .Break { label, .. } => .Break { label, value: read },
+            _ => .Return { value: read },
+        }
+    }
+    b.exprs.push(move jump)
+    let left = b.exprs.len() - 1
+    for d in drops { stmts.push(d) }
+    stmts.push(statement(mut b, left))
+    into_block(mut b, e, move stmts, bloodclaat.thir.NONE)
+}
+
+pub fn World.walk_block(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, id: u64) {
+    let closed = !w.old || p.closed.contains(e)
+    w.name_temporaries(mut b, mut p, id, closed)
+    let blk = b.blocks[id].clone()
+    p.scopes.push(Scope { locals: [], loop_of: bloodclaat.thir.NONE, exits: [] })
+    let stmts: Vec<u64> = []
+    for s in blk.stmts {
+        stmts.push(s)
+        let stmt = b.stmts[s].clone()
+        match stmt.kind {
+            .Eval { expr } => {
+                let place = lasting(b, expr)
+                let ty = b.exprs[expr].ty.clone()
+                if b.exprs[strip(b, expr)].kind is .Var { .. } && w.needs_drop(ty) { p.give_up(expr, "a value with drop work as a statement") }
+                w.walk(mut b, mut p, expr, !place)
+                if !place && w.needs_drop(ty) && !p.flow.dead {
+                    let (let_at, held) = binding(mut b, mut p, "unused", ty, expr)
+                    let of = push(mut b, .Var { id: held }, ty, expr)
+                    let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), expr)
+                    stmts[stmts.len() - 1] = let_at
+                    stmts.push(statement(mut b, gone))
+                }
+            }
+            .Let { pat, init, otherwise } => {
+                let place = init != bloodclaat.thir.NONE && lasting(b, init)
+                if init == bloodclaat.thir.NONE {
+                    // Until it is written it holds nothing, as after a move: nothing is dropped by the write
+                    // or at the end of a path that has none.
+                    if w.needs_drop(pat.ty) && !(pat.kind is .Bind { .. }) { p.give_up(e, "a value with drop work bound after its `let`") }
+                } else if place && pat.kind is .Wild && w.needs_drop(b.exprs[init].ty) {
+                    // `let _ = x` leaves `x` where it is.
+                    stmts.truncate(stmts.len() - 1)
+                    continue
+                } else if !place && pat.kind is .Wild && w.needs_drop(b.exprs[init].ty) {
+                    let ty = b.exprs[init].ty.clone()
+                    w.walk(mut b, mut p, init, true)
+                    let (let_at, held) = binding(mut b, mut p, "unused", ty, init)
+                    let of = push(mut b, .Var { id: held }, ty, init)
+                    let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), init)
+                    stmts[stmts.len() - 1] = let_at
+                    stmts.push(statement(mut b, gone))
+                    continue
+                } else {
+                    let takes = w.takes_drop(pat)
+                    if takes && w.leaves(pat) && !(pat.kind is .Bind { .. }) { p.give_up(init, "a pattern moving part of a value with drop work") }
+                    if !takes && !place && w.leaves(pat) { p.give_up(init, "a temporary with drop work") }
+                    w.walk(mut b, mut p, init, takes || !place)
+                }
+                if otherwise != bloodclaat.thir.NONE {
+                    let before = p.flow.fork()
+                    let at = push(mut b, .Block { id: otherwise }, unit(), init)
+                    p.close(b, at)
+                    w.walk(mut b, mut p, at, true)
+                    p.flow = before
+                }
+                let own = pat.clone()
+                w.declare_pat(mut b, mut p, mut own, id, s, false)
+                if init == bloodclaat.thir.NONE && w.needs_drop(pat.ty) && own.kind is .Bind { id: held, .. } { p.flow.gone.insert(held, 1) }
+                b.stmts[s].kind = .Let { pat: own, init, otherwise }
+            }
+        }
+    }
+    let tail = blk.tail
+    w.walk(mut b, mut p, tail, true)
+    let drops = w.leave(mut b, mut p, p.scopes.len() - 1)
+    let _ = p.scopes.pop() ?? Scope { locals: [], loop_of: 0, exits: [] }
+    if drops.len() > 0 && tail != bloodclaat.thir.NONE {
+        let ty = b.exprs[tail].ty.clone()
+        if ty.is_unit() || ty.kind == .Never {
+            stmts.push(statement(mut b, tail))
+            tail = bloodclaat.thir.NONE
+        } else {
+            let (let_at, held) = binding(mut b, mut p, "result", ty, tail)
+            stmts.push(let_at)
+            tail = push(mut b, .Var { id: held }, ty, e)
+        }
+    }
+    for d in drops { stmts.push(d) }
+    b.blocks[id].stmts = stmts
+    b.blocks[id].tail = tail
+}
+
+/// Gives each flagged local its flag, and points its moves, drops and revivals at it.
+pub fn World.start_flags(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, root: u64) {
+    let params: Vec<u64> = []
+    let bool = bloodclaat.thir.Ty.prim("bool")
+    for n in 0..p.locals.len() {
+        if p.locals[n].back != bloodclaat.thir.NONE { continue }
+        // A pattern takes a copy where the local is dropped by another way.
+        if p.locals[n].flagged || p.locals[n].drops.len() > 0 {
+            if p.locals[n].guarded { return p.give_up(root, "a value with drop work that a guarded pattern takes on only some paths") }
+            for (asked, _) in p.locals[n].takings {
+                if b.exprs[asked].kind is .Moved { .. } { continue }
+                let copy = b.exprs[asked].clone()
+                b.exprs.push(move copy)
+                let of = b.exprs.len() - 1
+                b.exprs[asked].kind = .Moved { of, flag: bloodclaat.thir.NONE }
+            }
+        }
+        if !p.locals[n].flagged { continue }
+        let name = "${p.locals[n].name}_owned"
+        // One declared before it is written owns nothing yet.
+        let bare = !p.locals[n].in_arm && p.locals[n].block != bloodclaat.thir.NONE && b.stmts[p.locals[n].stmt].kind is .Let { init, .. } && init == bloodclaat.thir.NONE
+        let yes = push(mut b, .Bool { yes: !bare }, bool, root)
+        let (let_at, flag) = binding(mut b, mut p, name, bool, yes)
+        if p.locals[n].in_arm {
+            // The flag starts with the body the value is bound for.
+            let body = p.locals[n].stmt
+            let copy = b.exprs[body].clone()
+            b.exprs.push(move copy)
+            let inner = b.exprs.len() - 1
+            into_block(mut b, body, [let_at], inner)
+        } else if p.locals[n].block == bloodclaat.thir.NONE {
+            params.push(let_at)
+        } else {
+            let block = p.locals[n].block
+            let stmts: Vec<u64> = []
+            for s in b.blocks[block].stmts {
+                stmts.push(s)
+                if s == p.locals[n].stmt { stmts.push(let_at) }
+            }
+            b.blocks[block].stmts = stmts
+        }
+        let read = push(mut b, .Var { id: flag }, bool, root)
+        // A pattern takes a copy, and the flag goes down only where it took: the other ways keep it.
+        for (asked, body) in p.locals[n].takings {
+            let no = push(mut b, .Bool { yes: false }, bool, root)
+            let down = push(mut b, .Assign { lhs: read, rhs: no }, unit(), root)
+            let first = statement(mut b, down)
+            let held = b.exprs[body].clone()
+            b.exprs.push(move held)
+            let inner = b.exprs.len() - 1
+            into_block(mut b, body, [first], inner)
+        }
+        for e in p.locals[n].moves {
+            let copy = b.exprs[e].clone()
+            b.exprs.push(move copy)
+            let of = b.exprs.len() - 1
+            b.exprs[e].kind = .Moved { of, flag: read }
+        }
+        for e in p.locals[n].drops {
+            let .Dispose { of, .. } = b.exprs[e].kind.clone() else { continue }
+            b.exprs[e].kind = .Dispose { of, flag: read }
+        }
+        for e in p.locals[n].revivals {
+            let again = push(mut b, .Bool { yes: true }, bool, root)
+            b.exprs[e].kind = .Assign { lhs: read, rhs: again }
+        }
+    }
+    if params.len() == 0 { return }
+    let copy = b.exprs[root].clone()
+    b.exprs.push(move copy)
+    let inner = b.exprs.len() - 1
+    into_block(mut b, root, move params, inner)
+}
+
+/// The list of locks that `e` takes apart, where it collects `into_inner` of each into a `Vec`, which
+/// leaves none of them behind.
+priv fn unlocked_list(b: bloodclaat.thir.Body, e: u64, name: str, args: Vec<u64>) -> Option<u64> {
+    if name != "core::iter::traits::iterator::Iterator::collect" || !b.exprs[e].ty.is_std("Vec") || args.len() != 1 { return .None }
+    let .Call { path: mapped, args: each, .. } = b.exprs[strip(b, args[0])].kind else { return .None }
+    if short(mapped) != "core::iter::traits::iterator::Iterator::map" || each.len() != 2 { return .None }
+    let f: view bloodclaat.thir.Ty = b.exprs[each[1]].ty
+    if f.kind != .FnDef || !(short(f.name) is "lock_api::mutex::into_inner" | "lock_api::rwlock::into_inner") { return .None }
+    let .Call { path: iter, args: list, .. } = b.exprs[strip(b, each[0])].kind else { return .None }
+    if short(iter) != "core::iter::traits::collect::IntoIterator::into_iter" || list.len() != 1 || !b.exprs[list[0]].ty.is_std("Vec") { return .None }
+    .Some(list[0])
+}
+
+/// Whether what `e` or one of its arguments holds has drop work only because it owns a slot.
+pub fn World.over_a_lock(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let types: Vec<bloodclaat.thir.Ty> = [b.exprs[e].ty.clone()]
+    if b.exprs[e].kind is .Call { args, .. } { for a in args { types.push(b.exprs[a].ty.peel().to_owned()) } }
+    types.any { t => w.only_a_slot(t) }
+}
+
+priv fn World.only_a_slot(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let aside: Set<str> = Set.new()
+    aside.insert("")
+    w.needs_drop(t) && !w.droppy(t, mut aside)
+}
+
+// A `Drop` that only takes its own value apart, such as one that unnests a tree so as not to
+// overflow the stack, does nothing a program can see, so none of them is run.
+
+/// Forgets the `Drop` implementations of the crate `o` holds that need not run. The crates it
+/// depends on have been through this already.
+pub fn Program.silence(mut p: Program, o: Open) {
+    let quiet: Vec<str> = []
+    for i in 0..p.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+        if f.of_trait != "std::Drop" { continue }
+        let .Some(path) = p.fn_body.lookup(i) else { continue }
+        if !o.dump.has(path) { continue }
+        let w = p.world(o)
+        if w.owns_all(f.owner) && w.silent(path, mut Set.new()) { quiet.push(f.owner.clone()) }
+    }
+    for owner in quiet { let _ = p.droppers.remove(owner) }
+    // What is left to drop inside one must not be moved about by it.
+    let loud: Vec<str> = []
+    for owner in quiet {
+        let w = p.world(o)
+        let i = w.type_def(owner)
+        if w.krate.types[i].variants.len() == 0 { continue }
+        for v in w.krate.types[i].variants {
+            for f in v.fields { if w.needs_drop(f.ty) && !loud.contains(owner) { loud.push(owner.clone()) } }
+        }
+    }
+    for owner in loud { let _ = p.droppers.insert(owner.clone()) }
+}
+
+/// Whether nothing outside a value of the type at `path` can be reached through it.
+priv fn World.owns_all(w: World, path: str) -> bool {
+    let i = w.type_def(path)
+    if i == bloodclaat.thir.NONE || w.krate.types[i].generics.len() > 0 { return false }
+    for v in w.krate.types[i].variants { for f in v.fields { if w.lends(f.ty, mut Set.new()) { return false } } }
+    true
+}
+
+priv fn World.lends(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    // A parameter stands for an argument of the type, which is looked at where that is named.
+    if t.kind is .Ref | .RefMut | .Ptr | .Dyn { return true }
+    if t.kind == .Adt && (t.name.ends_with("Cell") || t.name.contains("Atomic") || t.name.ends_with("Mutex") || t.name.ends_with("RwLock") || t.name is "std::ManuallyDrop") { return true }
+    for a in t.args { if w.lends(a, mut seen) { return true } }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !seen.insert(w.krate.types[i].path.clone()) { return false }
+    for v in w.krate.types[i].variants { for f in v.fields { if w.lends(f.ty, mut seen) { return true } } }
+    false
+}
+
+/// Whether the body at `path` only moves about what it was handed.
+priv fn World.silent(w: World, path: str, mut seen: Set<str>) -> bool {
+    if !seen.insert(path.clone()) { return true }
+    if !w.dump.has(path) { return false }
+    let b = w.read_body(path)
+    for x in b.exprs {
+        match x.kind {
+            .Static { .. } | .Asm { .. } | .RawBorrow { .. } | .Closure { .. } | .OpAssign { .. } | .Unknown { .. } => return false,
+            .Deref { of } => if b.exprs[of].ty.kind == .Ptr { return false },
+            .Assign { lhs, .. } => if !(b.exprs[strip(b, lhs)].kind is .Var { .. }) { return false },
+            .Call { path: callee, args, .. } => if !w.silent_call(b, callee, args, mut seen) { return false },
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn World.silent_call(w: World, b: bloodclaat.thir.Body, path: str, args: Vec<u64>, mut seen: Set<str>) -> bool {
+    if w.fn_at.lookup(path) is .Some(n) {
+        let .Some(body) = w.fn_body.lookup(n) else { return false }
+        return w.silent(body, mut seen)
+    }
+    let name = short(path)
+    if args.len() > 0 {
+        let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+        let i = if on.kind == .Adt { w.type_def(on.name) } else { bloodclaat.thir.NONE }
+        // A trait's method on a type of the program is that type's own.
+        if i != bloodclaat.thir.NONE {
+            for n in w.trait_fns.lookup(w.krate.types[i].path) ?? [] {
+                if w.krate.fns[n].name != last_name(name) { continue }
+                let .Some(body) = w.fn_body.lookup(n) else { return false }
+                return w.silent(body, mut seen)
+            }
+        }
+    }
+    name is "alloc::vec::new" | "alloc::vec::push" | "alloc::vec::pop" | "alloc::vec::len" | "alloc::vec::is_empty" | "alloc::vec::append" | "alloc::boxed::new"
+        | "alloc::rcs::rc::get_mut" | "core::option::take" | "core::option::as_mut" | "core::mem::take" | "core::mem::replace" | "core::mem::swap"
+        | "core::mem::drop" | "core::iter::traits::collect::IntoIterator::into_iter" | "core::iter::traits::iterator::Iterator::next"
+        | "core::ops::deref::Deref::deref" | "core::ops::deref::DerefMut::deref_mut" | "core::ops::try_trait::Try::branch"
+        | "core::ops::try_trait::FromResidual::from_residual"
+}
+
+/// Finds the generic functions of modules `from..to` that hand on every value of a parameter's
+/// type they come to own, or never own one: the drops of their bodies are the same whatever the
+/// type. A function that calls another needs that one's answer, so those are looked at again when
+/// it comes.
+pub fn Program.find_keepers(mut p: Program, o: Open, from: u64, to: u64) needs { std.tasks.Tasks } {
+    let open: Vec<u64> = []
+    for m in from..to {
+        for n in p.fns_in.lookup(p.krate.modules[m].path) ?? [] { if p.krate.fns[n].generics.len() > 0 { open.push(n) } }
+    }
+    // Those that failed, with what they call that may yet turn out to keep.
+    let waiting: Vec<(u64, Vec<u64>)> = []
+    while open.len() > 0 {
+        let found = std.tasks.par_map_dynamic(open, 8) { n => p.keeper(o, n) }
+        let kept: Set<u64> = Set.new()
+        for i in 0..open.len() { if found[i].0 { let _ = kept.insert(open[i]) } }
+        for i in 0..open.len() { if !found[i].0 && found[i].1.len() > 0 { waiting.push((open[i], found[i].1.clone())) } }
+        let again: Vec<u64> = []
+        let later: Vec<(u64, Vec<u64>)> = []
+        for (n, on) in waiting { if (on.any { f => kept.contains(f) }) { again.push(n) } else { later.push((n, on.clone())) } }
+        waiting = later
+        for n in kept.items_view() { let _ = p.keeps.insert(n) }
+        open = again
+    }
+}
+
+/// Whether a value of `t` holds one of a type parameter, so what ends it depends on the argument.
+priv fn holds_param(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind == .Param { return true }
+    for a in t.args { if holds_param(a) { return true } }
+    false
+}
+
+/// Whether function `n` is such a one, and the functions that kept it from being one so far.
+priv fn Program.keeper(p: Program, o: Open, n: u64) -> (bool, Vec<u64>) {
+    let .Some(path) = p.fn_body.lookup(n) else { return (false, []) }
+    if !o.dump.has(path) { return (false, []) }
+    let w = p.world(o)
+    w.any_param = true
+    if w.ends_none(path) { return (true, []) }
+    let waits: Vec<u64> = []
+    for x in w.read_body(path).exprs {
+        if x.kind is .Call { path: callee, .. } && w.fn_at.lookup(callee) is .Some(f) && f != n && w.krate.fns[f].generics.len() > 0 && !w.keeps.contains(f) && !waits.contains(f) { waits.push(f) }
+    }
+    (false, waits)
+}
+
+pub fn World.ends_none(w: World, path: str) -> bool {
+    let b = w.body(path)
+    if b.exprs.len() == 0 || b.exprs[b.exprs.len() - 1].kind is .Unknown { return false }
+    for x in b.exprs {
+        match x.kind {
+            .Dispose { of, .. } => if holds_param(b.exprs[of].ty) { return false },
+            // A closure's body is not looked at, so it may not be handed a value to end.
+            .Closure { path: inner, .. } => {
+                if !w.dump.has(inner) { return false }
+                for q in w.read_body(inner).params { if q.ty.kind != .Ref && q.ty.kind != .RefMut && holds_param(q.ty) && w.needs_drop(q.ty) { return false } }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// A `Drop` of a generic type that ends a value of a parameter's type, as one that takes a lock's
+/// guard out of an `Option` does, is copied for the arguments the type is given: what ends such a
+/// value is known only there. One written once for every type would throw the value away.
+pub fn Program.copy_drops(mut p: Program, o: Open, from: u64, to: u64) {
+    let found: Vec<u64> = []
+    for m in from..to {
+        for n in p.fns_in.lookup(p.krate.modules[m].path) ?? [] {
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[n]
+            if f.of_trait != "std::Drop" || !(f.generics.any { g => !g.is_const }) || p.keeps.contains(n) { continue }
+            let .Some(path) = p.fn_body.lookup(n) else { continue }
+            if !o.dump.has(path) { continue }
+            let w = p.world(o)
+            w.any_param = true
+            if !w.ends_none(path) { found.push(n) }
+        }
+    }
+    for n in found {
+        let names: Vec<str> = []
+        for g in p.krate.fns[n].generics { if !g.is_const { names.push(g.name.clone()) } }
+        p.needs.insert(n, names)
+    }
+}
+
+// Methods of std that keep or end a value they are given, written as what they run, so that the
+// drop pass sees which.
+
+/// Writes call `e` of `name` as the `if` or `match` std runs, where one of its ways ends a value
+/// with drop work. False for any other call.
+pub fn World.consumed(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, name: str, args: Vec<u64>) -> bool {
+    if args.len() < 2 { return false }
+    let ty = b.exprs[e].ty.clone()
+    let on = b.exprs[args[0]].ty.clone()
+    let other = b.exprs[args[1]].ty.clone()
+    let loc = b.exprs[e].loc.clone()
+    if name == "core::bool::then_some" && w.needs_drop(other) {
+        let (asked, c) = binding(mut b, mut p, "asked", on, args[0])
+        let (given, v) = binding(mut b, mut p, "given", other, args[1])
+        let cond = push(mut b, .Var { id: c }, on, e)
+        let value = push(mut b, .Var { id: v }, other, e)
+        let some = push(mut b, .Adt { path: "std::Option", variant: 1, fields: [bloodclaat.thir.FieldInit { field: 0, value }], base: bloodclaat.thir.NONE }, ty, e)
+        let none = push(mut b, .Adt { path: "std::Option", variant: 0, fields: [], base: bloodclaat.thir.NONE }, ty, e)
+        let chosen = push(mut b, .If { cond, yes: some, no: none }, ty, e)
+        into_block(mut b, e, [asked, given], chosen)
+        return true
+    }
+    let option = on.is_std("Option")
+    if !option && !(on.is_std("Result") && on.args.len() == 2) { return false }
+    let either = name is "core::option::unwrap_or" | "core::result::unwrap_or" && (w.needs_drop(other) || !option && w.needs_drop(on.args[1]))
+    let mapped = name == "core::option::map_or" && args.len() == 3 && w.needs_drop(other)
+    if !either && !mapped { return false }
+    let (taken, o) = binding(mut b, mut p, "taken", on.clone(), args[0])
+    let (spare, d) = binding(mut b, mut p, "spare", other.clone(), args[1])
+    let path = if option { "std::Option" } else { "std::Result" }
+    let id = p.fresh()
+    let held = p.unused("_held")
+    let item = on.args[0].clone()
+    let bound = bloodclaat.thir.Pat { kind: .Bind { name: held, id, by_ref: false, mutable: false, sub: [] }, ty: item.clone(), loc: loc.clone() }
+    let full = bloodclaat.thir.Pat { kind: .Variant { path: path.clone(), index: if option { 1u64 } else { 0u64 }, subs: [bound], fields: [0u64] }, ty: on.clone(), loc: loc.clone() }
+    let rest: Vec<bloodclaat.thir.Pat> = []
+    let at: Vec<u64> = []
+    if !option {
+        rest.push(bloodclaat.thir.Pat { kind: .Wild, ty: on.args[1].clone(), loc: loc.clone() })
+        at.push(0u64)
+    }
+    let empty = bloodclaat.thir.Pat { kind: .Variant { path, index: if option { 0u64 } else { 1u64 }, subs: rest, fields: at }, ty: on.clone(), loc: loc.clone() }
+    let found = push(mut b, .Var { id }, item, e)
+    if mapped {
+        let tuple = push(mut b, .Tuple { items: [found] }, bloodclaat.thir.Ty { kind: .Tuple, args: [item.clone()] }, e)
+        found = push(mut b, .Call { path: "core::ops::function::FnOnce::call_once", targs: [], fun: bloodclaat.thir.NONE, args: [args[2], tuple] }, ty.clone(), e)
+    }
+    let fallback = push(mut b, .Var { id: d }, other, e)
+    b.arms.push(bloodclaat.thir.Arm { pat: full, guard: bloodclaat.thir.NONE, body: found, loc: loc.clone() })
+    b.arms.push(bloodclaat.thir.Arm { pat: empty, guard: bloodclaat.thir.NONE, body: fallback, loc })
+    let read = push(mut b, .Var { id: o }, on, e)
+    let chosen = push(mut b, .Match { on: read, arms: [b.arms.len() - 2, b.arms.len() - 1], for_loop: false }, ty, e)
+    into_block(mut b, e, [taken, spare], chosen)
+    true
+}
+
+/// What a parameter's pattern `pat` over a value with drop work owns: each part it binds, and one
+/// bound here for each part it leaves. `named` gets the latter, which Rust ends after the former.
+/// None where a part is only lent.
+pub fn World.parts_owned(w: World, mut p: Pass, pat: bloodclaat.thir.Pat, mut bound: Vec<(u64, str, bloodclaat.thir.Ty)>, mut named: Vec<(u64, str, bloodclaat.thir.Ty)>) -> Option<bloodclaat.thir.Pat> {
+    if !w.needs_drop(pat.ty) { return .Some(pat.clone()) }
+    let out = pat.clone()
+    match pat.kind.clone() {
+        .Bind { name, id, by_ref, sub, .. } => {
+            if by_ref || sub.len() > 0 { return .None }
+            bound.push((id, name.clone(), pat.ty.clone()))
+        }
+        .Wild => {
+            let id = p.fresh()
+            let name = p.unused("_gone")
+            named.push((id, name.clone(), pat.ty.clone()))
+            out.kind = .Bind { name, id, by_ref: false, mutable: false, sub: [] }
+        }
+        .Leaf { subs, fields } => {
+            let parts: Vec<bloodclaat.thir.Pat> = []
+            for s in subs { parts.push(w.parts_owned(mut p, s, mut bound, mut named) ?? return .None) }
+            out.kind = .Leaf { subs: parts, fields: fields.clone() }
+        }
+        _ => return .None,
+    }
+    .Some(out)
+}

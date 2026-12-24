@@ -1,0 +1,530 @@
+namespace bloodclaat.emit
+
+struct Head {
+    generics: str
+    own: str
+    head: str
+    in_trait: bool
+    std_how: str
+    /// What a `Default` of a generic type answers, with its arguments.
+    made: str
+}
+
+/// ` -> T`, or nothing for unit. A literal slice comes back as the array it is.
+pub fn World.return_ty(w: World, mut c: Cx, b: bloodclaat.thir.Body, e: u64, f: bloodclaat.krate.FnDef) -> str {
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    let real = if ty.kind == .Never { f.output.clone() } else { ty.to_owned() }
+    if real.is_unit() { return "" }
+    let at = place_of(b, e)
+    while b.exprs[at].kind is .Block { id } && b.blocks[id].tail != bloodclaat.thir.NONE { at = place_of(b, b.blocks[id].tail) }
+    if real.peel().kind == .Slice && real.kind == .Ref && b.exprs[at].kind is .Array { items } { return " -> [${w.ty(mut c, real.peel().args[0])}; ${items.len()}]" }
+    // Blood lends no constant array. Where one answer is one, each is a copy, which nothing tells
+    // from a loan while the elements are plain values.
+    if real.kind == .Ref && real.peel().kind == .Slice && f.of_trait.len() == 0 && w.rust_copy(real.peel().args[0]) {
+        let answers: Vec<u64> = []
+        answers_of(b, e, mut answers)
+        for x in b.exprs { if x.kind is .Return { value } && value != bloodclaat.thir.NONE { answers_of(b, value, mut answers) } }
+        if (answers.any { a => constant_list(b, a) }) {
+            for a in answers { c.copied.insert(a) }
+            return " -> Vec<${w.ty(mut c, real.peel().args[0])}>"
+        }
+    }
+    // Lists written out one per branch are lent by no one, and need not be equally long.
+    if real.kind == .Ref && real.peel().kind == .Slice && all_lists(b, at) { return " -> Vec<${w.ty(mut c, real.peel().args[0])}>" }
+    // A `dyn` read out of a counted slot is a copy, which the slot lends to no one.
+    if real.kind == .Ref && real.peel().kind == .Dyn && (b.exprs.any { x => x.kind is .Call { path, .. } && path == "bc::held" && x.ty.peel().kind == .Dyn }) { return " -> ${w.ty(mut c, real.peel())}" }
+    // A cell made on the way is lent by no one, and its handle is all there is to hand over.
+    if real.kind == .Ref && is_slot(real.peel()) && b.exprs[at].kind is .Call { .. } { return " -> ${w.ty(mut c, real.peel())}" }
+    // Such a static is made when first named: nothing lends it, and its handles, its own or those
+    // of a struct with cells of its own, are all there is.
+    if real.kind == .Ref && (w.locks_only(real.peel(), 0) || w.identity_value(real.peel())) && root_static(b, at) is .Some(to) && w.globals.contains(to) { return " -> ${w.ty(mut c, real.peel())}" }
+    // What a `dyn Any` holds is read by copy, so no view of it can be handed on.
+    let owned = without_refs(real)
+    if w.asks_any(b) && !w.shares(owned, mut Set.new()) { return " -> ${w.ty(mut c, owned)}" }
+    " -> ${w.ty(mut c, real)}"
+}
+
+/// Adds the expressions whose value `e` answers with to `out`.
+pub fn answers_of(b: bloodclaat.thir.Body, e: u64, mut out: Vec<u64>) {
+    let at = place_of(b, e)
+    match b.exprs[at].kind {
+        .Block { id } => if b.blocks[id].tail != bloodclaat.thir.NONE { answers_of(b, b.blocks[id].tail, mut out) },
+        .Match { arms, .. } => for n in arms { answers_of(b, b.arms[n].body, mut out) },
+        .If { yes, no, .. } => if no != bloodclaat.thir.NONE {
+            answers_of(b, yes, mut out)
+            answers_of(b, no, mut out)
+        },
+        .Return { .. } => {}
+        _ => if b.exprs[at].ty.kind != .Never { out.push(at) },
+    }
+}
+
+/// Whether `e` is, or lends, a constant or static array.
+priv fn constant_list(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Borrow { of, .. } | .Deref { of } | .Coerce { of, .. } | .Index { of, .. } => constant_list(b, of),
+        .Const { .. } | .Static { .. } => b.exprs[e].ty.peel().kind != .Str,
+        _ => false,
+    }
+}
+
+/// Whether a value of `t` can hold a lent slice.
+priv fn World.holds_slice_view(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> bool {
+    if t.kind == .Ref { return t.peel().kind == .Slice }
+    for a in t.args { if w.holds_slice_view(a, mut seen) { return true } }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !seen.insert(i) { return false }
+    for v in w.krate.types[i].variants { for f in v.fields { if !f.lasting && w.holds_slice_view(f.ty, mut seen) { return true } } }
+    false
+}
+
+/// Whether `b` answers with a struct made of a parameter it took whole that can hold a view, which
+/// Blood does not move on.
+pub fn World.moves_view_on(w: World, b: bloodclaat.thir.Body) -> bool {
+    if b.exprs.len() == 0 { return false }
+    let taken: Set<u64> = Set.new()
+    for p in b.params {
+        if p.ty.kind == .Adt && p.pat.kind is .Bind { id, .. } && w.holds_slice_view(p.ty, mut Set.new()) { let _ = taken.insert(id) }
+    }
+    if taken.len() == 0 { return false }
+    let answers: Vec<u64> = []
+    answers_of(b, b.exprs.len() - 1, mut answers)
+    answers.any { a =>
+        match b.exprs[a].kind {
+            .Adt { fields, .. } => (fields.any { f => b.exprs[strip(b, f.value)].kind is .Var { id } && taken.contains(id) }),
+            _ => false,
+        }
+    }
+}
+
+/// Whether `b`, or a closure in it, takes a reference out of a `dyn Any`.
+priv fn World.asks_any(w: World, b: bloodclaat.thir.Body) -> bool {
+    for x in b.exprs {
+        match x.kind {
+            .Closure { path } => if w.has_body(path) && w.asks_any(w.read_body(path)) { return true },
+            .Call { path, args, .. } => if path.starts_with("core::any::") && path.ends_with("::downcast_ref") && args.len() == 1 && is_any(b.exprs[args[0]].ty.peel()) { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether every answer of `e` is a list written out in place.
+priv fn all_lists(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = place_of(b, e)
+    match b.exprs[at].kind {
+        .Array { .. } => true,
+        .Block { id } => b.blocks[id].tail != bloodclaat.thir.NONE && all_lists(b, b.blocks[id].tail),
+        .Match { arms, .. } => arms.len() > 0 && arms.all { n => all_lists(b, b.arms[n].body) },
+        .If { yes, no, .. } => no != bloodclaat.thir.NONE && all_lists(b, yes) && all_lists(b, no),
+        _ => false,
+    }
+}
+
+/// A thread-local held in a slot: the function that finds this thread's.
+pub fn World.local_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) -> Piece {
+    let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+    let path = w.native_path(i)
+    let name = force_name(k.module, path)
+    let piece = Piece { line: k.at.line, id: k.at.id, name: name.clone(), public: k.public, text: "", lifted: "" }
+    out.total += 1
+    let .Some(l) = w.locals.lookup(path) else { return piece }
+    let c = Cx.new(k.module, name)
+    for top in w.tops { c.roots.insert(top.clone()) }
+    let text = w.local_text(mut c, path, l)
+    out.effects.insert("${k.module}::$name", c.effect.clone())
+    take_uses(c, mut uses)
+    for p in c.problems { out.problems.push(p.clone()) }
+    if c.problems.len() > 0 {
+        out.problems.push(Problem { what: "thread-local whose value cannot be made", file: k.at.file.clone(), line: k.at.line, item: k.name.clone() })
+        out.absent.insert("${k.module}::$name")
+        piece.text = "// Not translated: $name\n"
+        return piece
+    }
+    piece.text = "$HOLE$text"
+    out.done += 1
+    piece
+}
+
+/// A static the `Globals` service holds: the function that makes it, when it is lazy.
+pub fn World.global_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) -> Piece {
+    let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+    let path = w.native_path(i)
+    let name = force_name(k.module, path)
+    let piece = Piece { line: k.at.line, id: k.at.id, name: name.clone(), public: k.public, text: "", lifted: "" }
+    out.total += 1
+    let .Some(g) = w.globals.lookup(path) else { return piece }
+    if g.body.len() > 0 {
+        let c = Cx.new(k.module, name)
+        for top in w.tops { c.roots.insert(top.clone()) }
+        let text = w.force_text(mut c, path, g)
+        out.effects.insert("${k.module}::$name", c.effect.clone())
+        take_uses(c, mut uses)
+        for p in c.problems { out.problems.push(p.clone()) }
+        if text is .Some(t) && c.problems.len() == 0 {
+            piece.text = "$HOLE$t"
+        } else {
+            out.problems.push(Problem { what: "static whose value cannot be made", file: k.at.file.clone(), line: k.at.line, item: k.name.clone() })
+            out.absent.insert("${k.module}::$name")
+            piece.text = "// Not translated: $name\n"
+            return piece
+        }
+    }
+    out.done += 1
+    piece
+}
+
+/// `ty`, the type of a constant, with each `&[T]` inside `t` written as a `Vec`: a constant holds no
+/// view, and a `Vec` lends itself where a slice is asked for.
+priv fn World.kept_lists(w: World, mut c: Cx, t: bloodclaat.thir.Ty, ty: str) -> str {
+    let out = ty.clone()
+    for a in t.args { out = w.kept_lists(mut c, a, out) }
+    if t.kind == .Ref && t.args.len() == 1 && t.args[0].kind == .Slice {
+        let element: view bloodclaat.thir.Ty = t.args[0].args[0]
+        let lent = w.ty(mut c, t)
+        let lent = w.kept_lists(mut c, element.to_owned(), lent)
+        let held = w.ty(mut c, element.to_owned())
+        let held = w.kept_lists(mut c, element.to_owned(), held)
+        out = out.replace(lent, "Vec<$held>")
+    }
+    out
+}
+
+pub fn World.const_piece(w: World, k: bloodclaat.krate.ConstDef, path: str, mut out: Output, mut uses: Set<str>) -> Piece {
+    let name = w.const_name(k)
+    let c = Cx.new(k.module, name)
+    for top in w.tops { c.roots.insert(top.clone()) }
+    c.closed = true
+    let piece = Piece { line: k.at.line, id: k.at.id, name: name.clone(), public: k.public, text: "" , lifted: "" }
+    let b = w.body(path)
+    let e = b.exprs.len() - 1
+    let v = w.value(b, mut c, e, true)
+    // A constant of reference type is the value itself: there is nothing it could borrow from.
+    let declared: view bloodclaat.thir.Ty = b.exprs[e].ty
+    let shown = if declared.kind == .Ref && declared.peel().kind == .Adt { declared.peel().to_owned() } else { declared.to_owned() }
+    // Blood keeps no slice in a constant, so one is the array it was made from.
+    let ty = if shown.peel().kind != .Slice {
+        w.let_ty(b, mut c, e, shown)
+    } else if array_behind(b, e) is .Some(array) {
+        w.ty(mut c, array)
+    } else {
+        c.problem("constant slice of unknown length").s
+    }
+    if !(w.site_static(path) || w.made_static(path) || w.run_const(path)) {
+        for a in shown.peel().args { ty = w.kept_lists(mut c, a.clone(), ty) }
+    }
+    w.undeclared(mut c, "", false)
+    // Blood has no constant that takes type parameters, and rustc names one by `T/#0`.
+    if w.dump.has_param_zero(path) { let _ = c.problem("constant of a generic impl") }
+    out.total += 1
+    take_uses(c, mut uses)
+    for p in c.problems { out.problems.push(p.clone()) }
+    if c.machine.ops.len() > 0 { let _ = c.problem("constant that calls C") }
+    // Blood keeps a constant in read-only storage, so what changes cannot be one. A macro's `static` in
+    // a function is not told from a constant.
+    if declared.kind != .Ptr && !w.site_static(path) && w.changes(declared, 0) && !w.unchanging(declared, mut Set.new()) { let _ = c.problem("static of this type") }
+    if c.problems.len() > 0 || v.pre.len() > 0 {
+        out.absent.insert("${k.module}::$name")
+        piece.text = "// Not translated: $name\n"
+        return piece
+    }
+    out.done += 1
+    // A constant holds no atomic, so such a static is the function that makes what it starts as,
+    // which takes a slot for each lock. One made by calls needs what they do, as its readers do.
+    let made = w.site_static(path) || w.made_static(path) || w.run_const(path)
+    if made {
+        if w.site_static(path) && w.shared_parts(b.exprs[e].ty, mut Set.new()) is .Some((_, locks)) && locks { c.need("${w.krate.name}.$CELLS") }
+        out.effects.insert("${k.module}::$name", c.effect.clone())
+    }
+    piece.text = "${doc_lines(k.docs)}${HOLE}${if made { "fn $name() -> $ty${slot("${k.module}::$name")} {\n${v.s}\n}" } else { "const $name: $ty = ${v.s}" }}\n"
+    let refs: Vec<str> = []
+    for r in c.effect.calls.items_view() { refs.push(r.clone()) }
+    refs.sort()
+    piece.stubs.push(Stub { refs, in_trait: false, drops: true, was: piece.text.clone(), text: "// Not translated: \u{5}\n", lifted: "", effect: Effect.new(), key: "${k.module}::$name", name: name.clone(), file: k.at.file.clone(), line: k.at.line })
+    piece
+}
+
+/// The type of the array that the slice `e` borrows.
+priv fn array_behind(b: bloodclaat.thir.Body, e: u64) -> Option<bloodclaat.thir.Ty> {
+    let t: view bloodclaat.thir.Ty = b.exprs[e].ty.peel()
+    if t.kind == .Array { return .Some(t.to_owned()) }
+    match b.exprs[e].kind {
+        .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Deref { of } => array_behind(b, of),
+        .Block { id } => if b.blocks[id].tail == bloodclaat.thir.NONE { .None } else { array_behind(b, b.blocks[id].tail) },
+        _ => .None,
+    }
+}
+
+/// Whether `@derive(Show)` can be written for type `i`: it derives `Debug`, and Blood shows every
+/// field, which it does not a slice.
+/// Whether `t` is a struct of the program that derives nothing for the atomics in it.
+pub fn World.holds_atomics(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> bool {
+    let of = w.type_def(t.name)
+    if t.kind != .Adt || of == bloodclaat.thir.NONE || w.krate.types[of].is_enum || !seen.insert(of) { return false }
+    for v in w.krate.types[of].variants { for f in v.fields { if interior(f.ty) || f.ty.is_std("AtomicPtr") || f.ty.is_std("SharedAtomic") || f.ty.is_std("ArcAtomic") || w.holds_atomics(f.ty, mut seen) { return true } } }
+    false
+}
+
+/// Whether `t` is a struct of the program with an atomic of Blood's own for a field, which derives
+/// no `Default` and has none written.
+priv fn World.keeps_plain_atomics(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let of = w.type_def(t.name)
+    if t.kind != .Adt || of == bloodclaat.thir.NONE || w.krate.types[of].is_enum { return false }
+    for f in w.krate.types[of].variants[0].fields { if interior(f.ty) { return true } }
+    false
+}
+
+priv fn World.shows_fields(w: World, i: u64, mut seen: Set<u64>) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if !d.derives.contains("std::Debug") || w.headers.contains(d.path) { return false }
+    if !seen.insert(i) { return true }
+    if w.views_field(i) { return false }
+    for v in d.variants { for f in v.fields { if !w.shows(f.ty, mut seen) { return false } } }
+    true
+}
+
+/// Whether `given` is `&T`, of a type parameter `T` that the struct `made` is of keeps a view of.
+pub fn World.keeps_param(w: World, made: bloodclaat.thir.Ty, given: bloodclaat.thir.Ty) -> bool {
+    if given.kind != .Ref || given.args[0].kind != .Param || made.kind != .Adt { return false }
+    let name: str = given.args[0].name.clone()
+    let bare: str = name[..name.find("/") ?? name.len()].clone()
+    let n = w.type_def(made.name)
+    n != bloodclaat.thir.NONE && (made.args.any { a => a.kind == .Param && a.name == bare }) && w.views_field(n)
+}
+
+/// Whether struct or enum `i` keeps a view in a field, over which Blood derives nothing.
+pub fn World.views_field(w: World, i: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let c = Cx.new(d.module, d.name)
+    for v in d.variants { for f in v.fields { if f.ty.kind == .Ref && w.ty(mut c, f.ty).starts_with("view ") { return true } } }
+    false
+}
+
+/// Whether a field of type `t` is sure to have `Show`. Nothing translated needs it, so a type it is not
+/// known of, as what stands for an iterator, a trait object or a function, goes without.
+priv fn World.shows(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> bool {
+    if t.peel().kind is .Dyn | .FnDef | .FnPtr | .Closure | .Callable { return false }
+    // An associated type no parameter stands for is written as what shows nothing.
+    if t.peel().kind == .Param && projects(t.peel()) { return false }
+    if t.peel().kind == .Slice || t.peel().is_std("VecDeque") || t.peel().is_std("SharedAtomic") || t.peel().is_std("ArcAtomic") || atomic_of(t.peel()).len() > 0 || t.peel().name is "std::slice::Iter" | "std::slice::IterMut" { return false }
+    // An array shows as a field, not as what a generic type holds.
+    for a in t.peel().args { if t.peel().kind == .Adt && a.peel().kind == .Array || !w.shows(a, mut seen) { return false } }
+    let of = w.type_def(t.peel().name)
+    if t.peel().kind != .Adt { return true }
+    if of == bloodclaat.thir.NONE {
+        return t.peel().name is "std::Vec" | "std::String" | "std::Option" | "std::Result" | "std::Box" | "std::HashMap" | "std::HashSet" | "std::BTreeMap" | "std::BTreeSet" | "std::PhantomData" | "std::Cow" | "std::Global" | "std::RandomState"
+    }
+    // A type with interior mutability derives nothing.
+    for v in w.krate.types[of].variants { for f in v.fields { if interior(f.ty) { return false } } }
+    w.shows_fields(of, mut seen)
+}
+
+/// Whether a field of struct or enum `i` holds a generic type that writes `method` of `trait_name` itself.
+/// Whether the `default` of a `t` is one the program wrote, or one written out for it here.
+priv fn World.default_by_hand(w: World, t: bloodclaat.thir.Ty, depth: u64) -> bool {
+    if t.kind == .Tuple || t.kind == .Array { return (t.args.any { a => w.default_by_hand(a, depth + 1) }) }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || depth > 6 { return false }
+    for n in w.trait_fns.lookup(t.name) ?? [] { if w.krate.fns[n].of_trait == "std::Default" { return true } }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    !d.is_enum && d.derives.contains("std::Default") && (d.variants[0].fields.any { f => w.holds_handle(f.ty, mut Set.new()) || w.default_by_hand(f.ty, depth + 1) })
+}
+
+/// Whether `t` is a generic struct of the program with a derived `Default` that neither `@derive`
+/// nor this translator writes.
+priv fn World.lacks_default(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE { return false }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    !d.is_enum && d.generics.len() > 0 && d.derives.contains("std::Default") && (d.variants[0].fields.any { f => f.ty.kind == .Array }) && !w.plain_fields(i, d.variants[0])
+}
+
+priv fn World.field_by_hand(w: World, i: u64, trait_name: str, method: str) -> bool {
+    for v in w.krate.types[i].variants { for f in v.fields { if w.generic_by_hand(f.ty, trait_name, method) { return true } } }
+    false
+}
+
+priv fn World.generic_by_hand(w: World, t: bloodclaat.thir.Ty, trait_name: str, method: str) -> bool {
+    let of = w.type_def(t.name)
+    if t.kind == .Adt && t.args.len() > 0 && of != bloodclaat.thir.NONE && w.has_method(of, trait_name, method) { return true }
+    for a in t.args { if w.generic_by_hand(a, trait_name, method) { return true } }
+    false
+}
+
+pub fn World.type_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) -> Piece {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let c = Cx.new(d.module, d.name)
+    let piece = Piece { line: d.at.line, id: d.at.id, name: d.name.clone(), public: d.public || w.c_laid(i), text: "" , lifted: "" }
+    out.total += 1
+    let params: Vec<str> = []
+    for g in d.generics {
+        if g.is_const { let _ = c.problem("const generic trait") }
+        params.push(ident(g.name))
+    }
+    // A field of an associated type the type has no parameter for has no name to go by.
+    c.closed = true
+    for q in d.projected {
+        if q.param < d.generics.len() { params.push("${ident(d.generics[q.param].name)}_${q.name}") }
+    }
+    for p in params { c.only.insert(p.clone()) }
+    c.only.insert("Self")
+    let generics = if params.len() == 0 { "" } else { "<${std.text.join(params, ", ")}>" }
+    let derives: Vec<str> = []
+    if w.type_copies(i) { derives.push("Copy") }
+    let resident = w.owns_memory(d.path)
+    let shared = false
+    for v in d.variants { for f in v.fields { if interior(f.ty) { shared = true } } }
+    // Handles compare as their values do in Rust, which no derive here can say.
+    let counted = false
+    for v in d.variants { for f in v.fields { counted = counted || w.holds_handle(f.ty, mut Set.new()) } }
+    let compared = false
+    for v in d.variants { for f in v.fields { compared = compared || w.compares_handle(f.ty, mut Set.new()) } }
+    // `@derive` does not see a generic impl written by hand, so what needs one is written out.
+    let eq_by_hand = d.derives.contains("std::PartialEq") && w.field_by_hand(i, "std::PartialEq", "eq")
+    let hash_by_hand = d.derives.contains("std::Hash") && w.field_by_hand(i, "std::Hash", "hash")
+    let ord_by_hand = d.derives.contains("std::PartialOrd") && w.field_by_hand(i, "std::Ord", "cmp")
+    if (eq_by_hand || hash_by_hand) && (d.is_enum || d.generics.len() > 0) || ord_by_hand { let _ = c.problem("derive over a generic impl written by hand") }
+    let viewed = w.views_field(i)
+    if viewed && d.is_enum && d.derives.contains("std::PartialEq") { let _ = c.problem("derived PartialEq of an enum that keeps a view") }
+    let cut = !d.is_enum && w.has_cut(i)
+    if cut && (d.derives.contains("std::PartialEq") || d.derives.contains("std::Hash") || d.derives.contains("std::Default")) { let _ = c.problem("a derive over a circle of statics") }
+    for (rust, blood) in [("std::PartialEq", "Eq"), ("std::PartialOrd", "Ord"), ("std::Hash", "Hash")] { if !shared && !(if blood == "Eq" { compared } else { counted }) && d.derives.contains(rust) && !(blood == "Ord" && (ord_by_hand || w.has_method(i, "std::Ord", "cmp"))) && !(blood == "Eq" && (eq_by_hand || viewed)) && !(blood == "Hash" && hash_by_hand) { derives.push(blood.clone()) } }
+    let headed = w.headers.contains(d.path)
+    if !shared && !counted && !headed && w.shows_fields(i, mut Set.new()) { derives.push("Show") }
+    // Blood has no `Default` for an array or a 128-bit integer, so such an impl is written out.
+    let written = false
+    let made = ""
+    if !d.is_enum && !shared && d.derives.contains("std::Default") {
+        for f in d.variants[0].fields { if f.ty.kind == .Array || f.ty.peel().kind == .Slice || f.ty.kind == .Prim && f.ty.name is "u128" | "i128" { written = true } }
+        if w.field_by_hand(i, "std::Default", "default") { written = true }
+        // Making a lock takes effects, and so may a field's own `default`: only a written one can pass them on.
+        if counted || (d.variants[0].fields.any { f => is_owned_cell(f.ty) || w.default_by_hand(f.ty, 0) }) { written = true }
+        if !written {
+            let inner_atomics = false
+            for f in d.variants[0].fields { inner_atomics = inner_atomics || f.ty.is_std("SharedAtomic") || f.ty.is_std("ArcAtomic") || w.holds_atomics(f.ty, mut Set.new()) }
+            // A generic struct whose `Default` would have to be written out has none.
+            let without = d.variants[0].fields.any({ f => w.lacks_default(f.ty) })
+            if !counted && !inner_atomics && !without { derives.push("Default") }
+            // A default makes new atomics, which takes `rt.Mem`: a function of its own can ask for it.
+            // A field whose struct keeps plain atomics has no `default` to call.
+            let plain = d.variants[0].fields.any({ f => w.keeps_plain_atomics(f.ty) })
+            if !counted && inner_atomics && !plain && d.generics.len() == 0 {
+                let before = c.problems.len()
+                let values: Vec<str> = []
+                for n in 0..d.variants[0].fields.len() {
+                    if !w.omitted(i, n) { values.push("${field_name(d.variants[0], n)}: ${w.default_of(mut c, d.variants[0].fields[n].ty).s}") }
+                }
+                if c.problems.len() == before { made = "\npub fn ${d.name}.default() -> ${d.name} needs { ${w.krate.name}.rt.Mem } { ${d.name} { ${std.text.join(values, ", ")} } }\n" }
+                else { out.absent.insert("${d.module}::${d.name}.default") }
+            }
+        } else if d.generics.len() > 0 && !w.plain_fields(i, d.variants[0]) {
+            written = false
+            let _ = c.problem("derived Default of a generic struct that has to be written out")
+        }
+    }
+    let text = doc_lines(d.docs)
+    if w.c_laid(i) || d.laid { text.push("@repr(C)\n") }
+    // A type of the module by one of these names hides the trait.
+    if resident { derives = [] }
+    // A derived `Default` that nothing above writes is named as absent: what calls it is then a gap.
+    if !d.is_enum && d.derives.contains("std::Default") && !written && made.len() == 0 && !derives.contains("Default") { out.absent.insert("${d.module}::${d.name}.default") }
+    for n in 0..derives.len() { if w.krate.types.any({ t => t.module == d.module && t.name == derives[n] }) { derives[n] = "std.${derives[n]}" } }
+    if derives.len() > 0 { text.push("@derive(${std.text.join(derives, ", ")})\n") }
+    text.push("$HOLE${if d.is_enum { "enum" } else { "struct" }} ${d.name}$generics {\n")
+    if d.is_enum {
+        // Blood has no empty enum; nothing makes this variant.
+        if d.variants.len() == 0 { text.push("Uninhabited\n") }
+        for v in d.variants {
+            text.push(doc_lines(v.docs))
+            let parts: Vec<str> = []
+            for f in v.fields {
+                let held = if f.lasting && w.lasts_as_value(f.ty) { f.ty.args[0].clone() } else { w.held_dyn(f.ty) }
+                parts.push(if v.shape == .Tuple { w.ty(mut c, held) } else { "${ident(f.name)}: ${w.ty(mut c, held)}" })
+            }
+            let list = std.text.join(parts, ", ")
+            text.push(match v.shape {
+                .Unit => "${v.name}\n",
+                .Tuple => "${v.name}($list)\n",
+                .Named => "${v.name} { $list }\n",
+            })
+        }
+    } else if resident {
+        text.push("pub at: ${c.rt(w, "Ptr")}\n")
+    } else {
+        for n in 0..d.variants[0].fields.len() {
+            let f: view bloodclaat.krate.Field = d.variants[0].fields[n]
+            if w.omitted(i, n) { continue }
+            let held = f.ty.kind == .Ref && w.by_value.contains(d.path)
+            let spelled = if kept_dyn(f.ty) { c.rt(w, "Handle") } else if w.owned_field(i, n) { w.ty(mut c, f.ty.args[0]) } else if w.numbered_field(i, n) { "Option<u64>" } else if w.cut_field(i, n) { w.cut_type(mut c, f.ty) } else if held { w.owned_ty(mut c, f.ty.peel()) } else { w.ty(mut c, w.held_dyn(f.ty)) }
+            let spelled = if w.none_only(i, n) { "Option<${spelled[12..]}" } else { spelled }
+            text.push("${doc_lines(f.docs)}${if f.public || w.transparent(i) || w.one_word(i) { "pub" } else { "priv" }} ${field_name(d.variants[0], n)}: $spelled\n")
+        }
+    }
+    if headed { text.push("pub whole: Vec<${d.name}_Whole>\n") }
+    text.push("}\n")
+    text.push(made)
+    if headed { text.push(w.header_piece(mut c, i)) }
+    if written {
+        let before = c.problems.len()
+        let values: Vec<str> = []
+        for n in 0..d.variants[0].fields.len() {
+            let f: view bloodclaat.krate.Field = d.variants[0].fields[n]
+            if w.omitted(i, n) { continue }
+            values.push("${field_name(d.variants[0], n)}: ${w.default_of(mut c, f.ty).s}")
+        }
+        let key = "${d.module}::${d.name}.default"
+        // A field may have no default to write, and then neither has the type.
+        if c.problems.len() > before {
+            text.push("\n// Not translated: impl std.Default for ${d.name}\n")
+            out.absent.insert(key)
+        } else {
+        let by_hand = "\nimpl$generics std.Default for ${d.name}$generics {\nfn default() -> ${d.name}$generics${slot(key)} { ${d.name} { ${std.text.join(values, ", ")} } }\n}\n"
+        text.push(by_hand)
+        let refs: Vec<str> = []
+        for r in c.effect.calls.items_view() { refs.push(r.clone()) }
+        refs.sort()
+        piece.stubs.push(Stub { refs, in_trait: false, drops: true, was: by_hand, text: "// Not translated: \u{5}\n", lifted: "", effect: c.effect.clone(), key: key.clone(), name: "${d.name}.default", file: d.at.file.clone(), line: d.at.line })
+        out.effects.insert(key, c.effect.clone())
+        }
+    }
+    // Where a view is kept, `Eq` is written out, of a generic struct too.
+    let viewed_eq = viewed && !compared && d.derives.contains("std::PartialEq") && !eq_by_hand
+    if !d.is_enum && (d.generics.len() == 0 || viewed_eq) && !shared {
+        let equal: Vec<str> = []
+        let hashed = "    let h = 0u64\n"
+        for n in 0..d.variants[0].fields.len() {
+            if w.omitted(i, n) { continue }
+            let name = field_name(d.variants[0], n)
+            equal.push("this.$name == other.$name")
+            // A field with nothing in it, as padding is, has no `hash` to call.
+            if w.ty(mut c, d.variants[0].fields[n].ty) != "()" { hashed.push("    let h = std.Hash.hash((h, this.$name.hash()))\n") }
+        }
+        let bounded = if params.len() == 0 { "" } else { "<${std.text.join((params.map { p => "$p: std.Clone + std.Eq" }), ", ")}>" }
+        if eq_by_hand || viewed_eq { text.push("\nimpl$bounded std.Eq for ${d.name}$generics {\nfn eq(this: ${d.name}$generics, other: ${d.name}$generics) -> bool {\n    ${std.text.join(equal, " && ")}\n}\n}\n") }
+        if hash_by_hand { text.push("\nimpl std.Hash for ${d.name} {\nfn hash(this: ${d.name}) -> u64 {\n$hashed    h\n}\n}\n") }
+    }
+    if d.derives.contains("std::Debug") {
+        // It has effects of its own to work out, as a function has.
+        let outer = c.effect
+        c.effect = Effect.new()
+        let made = w.derived_debug(mut c, i)
+        let effect = c.effect
+        c.effect = outer
+        let written = "\n${made.in_trait}"
+        text.push(written.clone())
+        let key = "${d.module}::${d.name}.fmt_debug"
+        let refs: Vec<str> = []
+        for r in effect.calls.items_view() { refs.push(r.clone()) }
+        refs.sort()
+        out.effects.insert(key.clone(), effect)
+        let panics = Effect.new()
+        let _ = panics.calls.insert("rt::panic")
+        piece.stubs.push(Stub { refs, in_trait: true, drops: false, was: written, text: "\n${made.stub}", lifted: "", effect: panics, key, name: "${d.name}.fmt_debug", file: d.at.file.clone(), line: d.at.line, apart: if made.apart.len() > 0 { "\n${made.apart}${through_bound(made.stub)}" } else { "" } })
+    }
+    if w.defaults.lookup(d.path) is .Some(v) { text.push("\nimpl$generics std.Default for ${d.name}$generics {\nfn default() -> ${d.name}$generics { .${d.variants[v].name} }\n}\n") }
+    take_uses(c, mut uses)
+    for p in c.problems { out.problems.push(p.clone()) }
+    if c.problems.len() == 0 { out.done += 1 }
+    piece.text = text
+    piece
+}

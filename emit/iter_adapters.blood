@@ -1,0 +1,517 @@
+namespace bloodclaat.emit
+
+/// The adapter or source `name` calls, if the table has it.
+pub fn World.adapter(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Option<Pipe> {
+    let step = last_name(name)
+    if args.len() == 0 { return .None }
+    // `iter::repeat(x)` has the same item at every place and no end.
+    if name == "core::iter::sources::repeat::repeat" && args.len() == 1 {
+        let x = w.value(b, mut c, args[0], true)
+        let pre = x.pre.clone()
+        let held = c.fresh("repeated")
+        pre.push("let $held: ${w.ty(mut c, b.exprs[args[0]].ty)} = ${x.s}\n")
+        let m = mark(mut c)
+        let p = indexed(pre, m.clone(), "18446744073709551615u64", w.again(b.exprs[args[0]].ty, held))
+        p.endless = true
+        return .Some(p)
+    }
+    if name == "core::iter::sources::repeat_n::repeat_n" && args.len() == 2 {
+        let x = w.value(b, mut c, args[0], true)
+        let count = w.expr(b, mut c, args[1], true)
+        let pre = "${x.pre}${count.pre}"
+        let held = c.fresh("repeated")
+        pre.push("let $held: ${w.ty(mut c, b.exprs[args[0]].ty)} = ${x.s}\n")
+        let n = hoist(mut c, mut pre, "times", "u64", count.s.clone())
+        let m = mark(mut c)
+        return .Some(indexed(pre, m.clone(), n, w.again(b.exprs[args[0]].ty, held)))
+    }
+    if name == "core::iter::sources::from_fn::from_fn" && args.len() == 1 {
+        let f = w.apply(b, mut c, args[0], [], true)
+        let m = mark(mut c)
+        return .Some(pulled("", m, f.body.clone()))
+    }
+    if step is "difference" | "intersection" && args.len() == 2 && shape(b.exprs[args[0]].ty.peel()) is "set" | "treeset" {
+        let a = w.expr(b, mut c, args[0], false)
+        let z = w.expr(b, mut c, args[1], false).s.clone()
+        let pre = a.pre.clone()
+        let part = c.fresh("part")
+        let within = step == "intersection"
+        if shape(b.exprs[args[0]].ty.peel()) == "set" {
+            let of = w.ty(mut c, b.exprs[args[0]].ty.peel().args[0])
+            let k = c.fresh("member")
+            pre.push("let $part: Vec<$of> = []\nfor $k in ${a.s}.items_view() { if $z.contains($k.clone()) == $within { $part.push($k.clone()) } }\n")
+        } else {
+            pre.push("let $part = ${c.rt(w, "tree_part")}(${a.s}, $z, $within)\n")
+        }
+        return .Some(over_slice(mut c, pre, part, false, true))
+    }
+    if is_rayon(name) { return .Some(w.par_pipe(b, mut c, step, args)) }
+    if name is "std::sync::mpsc::iter" | "std::sync::mpsc::try_iter" | "crossbeam_channel::channel::iter" | "crossbeam_channel::channel::try_iter" { return .Some(w.received(b, mut c, args[0], if step == "iter" { "recv" } else { "try_recv" })) }
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    if name == "alloc::io::buf_read::BufRead::lines" && on.kind == .Adt && system_type(on.name) == "BufReader" {
+        let reader = w.value(b, mut c, args[0], true)
+        let pre = reader.pre.clone()
+        let place = reader.s.clone()
+        if place.contains("(") {
+            place = c.fresh("reader")
+            pre.push("let $place = ${reader.s}\n")
+        }
+        let m = mark(mut c)
+        return .Some(pulled(pre, m, "${c.rt(w, "bufreader_next_line")}(mut $place)"))
+    }
+    if name.starts_with("core::slice::") {
+        match step {
+            "iter" | "iter_mut" => return .Some(w.sliced(b, mut c, args[0], step == "iter_mut")),
+            "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "windows" => return .Some(w.pieces(b, mut c, step, args)),
+            _ => return .None,
+        }
+    }
+    if name.starts_with("core::str::") {
+        if w.text_pieces(b, mut c, step, args) is .Some((lines, list)) {
+            let pre = lines.clone()
+            let parts = c.fresh("parts")
+            pre.push("let $parts = $list\n")
+            return .Some(over_slice(mut c, pre, parts, false, true))
+        }
+    }
+    if name.starts_with("core::str::") && step == "encode_utf16" {
+        let r = w.expr(b, mut c, args[0], false)
+        let units = c.fresh("units")
+        return .Some(over_slice(mut c, "${r.pre}let $units = std.utf16.utf8_to_utf16(${r.bare(ATOM)})\n", units, false, true))
+    }
+    if name.starts_with("core::str::") && step is "chars" | "bytes" {
+        let r = w.expr(b, mut c, args[0], false)
+        let pre = r.pre.clone()
+        let text = hoist(mut c, mut pre, "text", "str", r.bare(ATOM))
+        let m = mark(mut c)
+        if step == "chars" {
+            let ch = c.fresh("ch")
+            return .Some(Pipe { pre, mark: m, over: "$text.chars()", item: Item { s: ch.clone() }, len: "", at: Item { s: "" }, widen: ch })
+        }
+        let p = indexed(pre, m.clone(), "$text.len()", Item { s: "$text.byte($m)", value: true })
+        return .Some(p)
+    }
+    if on.is_std("HashTable") && step is "iter" | "iter_mut" | "drain" { return .Some(w.table_values(b, mut c, args[0], step)) }
+    if step is "iter" | "into_iter" && on.is_std("Option") { return .Some(w.optional(b, mut c, args[0])) }
+    if step is "iter" | "iter_mut" | "keys" | "values" | "values_mut" | "into_keys" | "into_values" {
+        if shape(on) == "deque" && step is "iter" { return .Some(w.source(b, mut c, args[0])) }
+        if shape(on) is "map" | "tree" | "set" | "treeset" { return .Some(w.entries(b, mut c, step, args[0])) }
+        return .None
+    }
+    if step == "drain" && shape(on) == "map" {
+        let r = w.expr(b, mut c, args[0], false).under(ATOM)
+        let name = c.fresh("drained")
+        return .Some(over_slice(mut c, "let $name = ${c.rt(w, "map_drain")}(mut $r)\n", name, false, true))
+    }
+    if step == "drain" && shape(on) == "deque" {
+        if !(b.exprs[place_of(b, args[1])].kind is .Adt { path, .. } && path == "std::RangeFull") { return .Some(bad(mut c, "drain of this range")) }
+        let r = w.expr(b, mut c, args[0], false).under(ATOM)
+        let name = c.fresh("drained")
+        return .Some(over_slice(mut c, "let $name = $r.take()\n", name, false, true))
+    }
+    if step == "drain" && shape(on) == "list" {
+        let r = w.expr(b, mut c, args[0], false).under(ATOM)
+        let .Some((lo, hi)) = w.bounds(b, mut c, args[1], "$r.len()") else { return .Some(bad(mut c, "drain of this range")) }
+        let name = c.fresh("drained")
+        return .Some(over_slice(mut c, "let $name = ${c.rt(w, "drain")}(mut $r, $lo, $hi)\n", name, false, true))
+    }
+    if step == "range" && name.starts_with("alloc::collections::btree::") && shape(on) is "tree" | "treeset" { return .Some(w.window(b, mut c, args)) }
+    if name.starts_with("core::iter::sources::") && step == "once" && args.len() == 1 { return .Some(w.single(b, mut c, args[0])) }
+    if name.starts_with("core::iter::sources::") { return .None }
+    if !name.starts_with("core::iter::") && !(name.starts_with("alloc::") && step == "into_iter") { return .None }
+    match step {
+        "into_iter" | "by_ref" => return .Some(w.pipe(b, mut c, args[0])),
+        "copied" | "cloned" | "peekable" | "fuse" => {
+            if step is "peekable" | "fuse" { return .Some(bad(mut c, "iterator adapter $step")) }
+            let p = w.pipe(b, mut c, args[0])
+            // An item cloned is a second holder, which nothing counts: the chain may drop it anywhere.
+            let shares = match w.element_of(b, args[0]) {
+                .Some(of) => w.holds_handle(of, mut Set.new()),
+                .None => w.yields_handle(b.exprs[args[0]].ty),
+            }
+            if step == "cloned" && shares { return .Some(bad(mut c, "cloned on an iterator over shared handles")) }
+            if b.exprs[args[0]].ty.peel().kind != .Never { p.stages.push(Stage { kind: "cloned", arg: 0 }) }
+            return .Some(p)
+        }
+        "map" | "filter" | "filter_map" | "inspect" | "take_while" | "skip_while" | "map_while" | "flat_map" | "flatten" => {
+            let p = w.pipe(b, mut c, args[0])
+            // An array's or a list's iterator says in its type what it yields.
+            let from: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+            // After an adapter only the closures say what the items are.
+            let options = step == "flatten" && (from.args.len() > 0 && from.args[0].peel().is_std("Option") || w.yields_options(b, args[0], p.stages))
+            // A boxed iterator is stepped, where a list is walked.
+            if step == "flatten" && from.args.len() > 0 && is_iter_dyn(from.args[0]) {
+                p.stages.push(Stage { kind: "flatten_boxed", arg: args[0] })
+                return .Some(p)
+            }
+            // So is what is `Ok`, as a directory's entries are.
+            let results = step == "flatten" && (yielded(from).is_std("Result") || w.yields_results(b, args[0], p.stages))
+            let kind = if options { "flatten_some" } else if results { "flatten_ok" } else { step.clone() }
+            p.stages.push(Stage { kind, arg: if args.len() > 1 { args[1] } else { 0 } })
+            return .Some(p)
+        }
+        "enumerate" => {
+            let p = w.pipe(b, mut c, args[0])
+            if p.len.len() > 0 && p.stages.len() == 0 {
+                p.over = ""
+                p.at = Item { s: "", parts: [Item { s: p.mark.clone(), value: true }, p.at.clone()] }
+            } else {
+                p.stages.push(Stage { kind: "enumerate", arg: 0 })
+            }
+            return .Some(p)
+        }
+        "rev" => {
+            let p = w.pipe(b, mut c, args[0])
+            if p.over.ends_with(".chars()") {
+                let list = c.fresh("chars")
+                p.pre.push("let $list = ${c.rt(w, "chars_list")}(${p.over[..p.over.len() - 8]})\n")
+                let listed = over_slice(mut c, p.pre.clone(), list, false, false)
+                listed.stages = p.stages.clone()
+                p = move listed
+            }
+            for s in p.stages { if !(s.kind is "map" | "filter" | "filter_map" | "inspect" | "cloned") { return .Some(bad(mut c, "rev after ${s.kind}")) } }
+            if p.len.len() == 0 { return .Some(bad(mut c, "rev of this iterator")) }
+            p.len = hoist(mut c, mut p.pre, "count", "u64", p.len)
+            p.over = ""
+            p.at = moved_to(p.at, p.mark, "${p.len} - 1 - ${p.mark}")
+            return .Some(p)
+        }
+        "take" | "skip" | "step_by" => {
+            let p = w.pipe(b, mut c, args[0])
+            if p.bad { return .Some(p) }
+            if p.len.len() == 0 || p.stages.len() > 0 {
+                p.stages.push(Stage { kind: step.clone(), arg: args[1] })
+                return .Some(p)
+            }
+            let n = w.expr(b, mut c, args[1], true)
+            p.pre.push(n.pre)
+            let k = hoist(mut c, mut p.pre, step, "u64", n.s)
+            p.over = ""
+            if step == "take" {
+                p.len = "std.num.min(${p.len}, $k)"
+                p.endless = false
+            } else if step == "skip" {
+                p.len = hoist(mut c, mut p.pre, "count", "u64", p.len)
+                let from = hoist(mut c, mut p.pre, "from", "u64", "std.num.min(${p.len}, $k)")
+                p.len = "${p.len} - $from"
+                p.at = moved_to(p.at, p.mark, "${p.mark} + $from")
+            } else {
+                p.len = "(${p.len} + $k - 1) / $k"
+                p.at = moved_to(p.at, p.mark, "${p.mark} * $k")
+            }
+            return .Some(p)
+        }
+        "zip" => {
+            let p = placed(w.pipe(b, mut c, args[0]))
+            let q = placed(w.pipe(b, mut c, args[1]))
+            if p.bad || q.bad { return .Some(p) }
+            if !positioned(p) || !positioned(q) {
+                if !positioned(q) {
+                    // The other side is listed first, so closures of its own would run too early.
+                    for s in q.stages { if s.kind != "cloned" { return .Some(bad(mut c, "position-based adapter on this iterator")) } }
+                    if q.item.parts.len() > 0 { return .Some(bad(mut c, "position-based adapter on this iterator")) }
+                    let spelled = if q.widen.len() > 0 { ": Vec<u32>" } else { "" }
+                    q = w.listed(b, mut c, move q, args[1], spelled)
+                }
+                p.stages.push(Stage { kind: "zip", arg: 0, with: [q] })
+                return .Some(p)
+            }
+            p.pre.push(q.pre)
+            p.over = ""
+            p.len = "std.num.min(${p.len}, ${q.len})"
+            p.endless = p.endless && q.endless
+            p.at = Item { s: "", parts: [p.at.clone(), moved_to(q.at, q.mark, p.mark)] }
+            return .Some(p)
+        }
+        "chain" => {
+            let ahead = c.listing.clone()
+            c.listing = .None
+            let first = placed(w.pipe(b, mut c, args[0]))
+            let second = placed(w.pipe(b, mut c, args[1]))
+            if first.bad { return .Some(first) }
+            if second.bad { return .Some(second) }
+            // One that runs code and has no positions cannot be listed ahead: each side is stepped.
+            let lazy = !positioned(first) && !unending(first) && !w.pure_stages(b, first) || !positioned(second) && !unending(second) && !w.pure_stages(b, second)
+            // Listed one after the other, their closures run in Rust's order where only std takes
+            // the items.
+            let listable = ahead.is_some() && lazy
+            if lazy && !listable && w.chained(b, mut c, args, first, second) is .Some(both) { return .Some(both) }
+            // A side without positions is listed before the loop, where nothing can tell.
+            // Blood learns the type of a list from its first use, which comes too late here.
+            // Both sides yield one type, so either may say it for the other.
+            let mine = w.element_of(b, args[0])
+            let yours = w.element_of(b, args[1])
+            let both: Option<bloodclaat.thir.Ty> = if mine.is_some() { mine } else if yours.is_some() { yours } else { ahead }
+            // A side kept in a local says it by what its last closure answers.
+            if both.is_none() { both = w.item_made(b, first.stages, b.exprs[w.chain_source(b, args[0])].ty.peel().to_owned()) }
+            if both.is_none() { both = w.item_made(b, second.stages, b.exprs[w.chain_source(b, args[1])].ty.peel().to_owned()) }
+            if !positioned(first) && !unending(first) && (listable || w.pure_stages(b, first)) && both.clone() is .Some(t) {
+                let spelled = ": Vec<${w.ty(mut c, t)}>"
+                first = w.listed(b, mut c, move first, args[0], spelled)
+            }
+            if !positioned(second) && !unending(second) && (listable || w.pure_stages(b, second)) && both is .Some(t) {
+                let spelled = ": Vec<${w.ty(mut c, t)}>"
+                second = w.listed(b, mut c, move second, args[1], spelled)
+            }
+            let p = counted(mut c, move first)
+            let q = counted(mut c, move second)
+            if p.bad || q.bad { return .Some(p) }
+            if !same_shape(p.at, q.at) { return .Some(bad(mut c, "chain of tuples")) }
+            p.pre.push(q.pre)
+            let first = hoist(mut c, mut p.pre, "first", "u64", p.len)
+            let second = moved_to(q.at, q.mark, "${p.mark} - $first")
+            // What has no end is as long as its type goes, and more than that is no number.
+            p.len = if q.endless { "$first.saturating_add(${q.len})" } else { "$first + ${q.len}" }
+            p.endless = p.endless || q.endless
+            p.at = either("${p.mark} < $first", p.at, second)
+            return .Some(p)
+        }
+        _ => return .None,
+    }
+}
+
+/// Whether two items are tuples of as many parts, at every depth, or both no tuple.
+priv fn same_shape(a: Item, b: Item) -> bool {
+    if a.parts.len() != b.parts.len() { return false }
+    for i in 0..a.parts.len() { if !same_shape(a.parts[i], b.parts[i]) { return false } }
+    true
+}
+
+/// `a` where `cond` holds and `b` elsewhere, a tuple part by part.
+priv fn either(cond: str, a: Item, b: Item) -> Item {
+    if a.parts.len() > 0 {
+        let parts: Vec<Item> = []
+        for i in 0..a.parts.len() { parts.push(either(cond.clone(), a.parts[i].clone(), b.parts[i].clone())) }
+        return Item { s: "", parts }
+    }
+    let chosen = "if $cond { ${a.s} } else { ${b.s} }"
+    // An element of a list is copied where it is kept; what a closure made is already its own.
+    let made = a.value && b.value
+    Item { s: if made { chosen } else { "($chosen)" }, value: made }
+}
+
+/// A chain of `first` and `second` as whatever `next` of the one and then of the other answers, each an
+/// object, so that a closure of either runs when its item is asked for. Nothing where a side cannot
+/// be held as one.
+priv fn World.chained(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>, first: Pipe, second: Pipe) -> Option<Pipe> {
+    let pre = ""
+    let nexts: Vec<str> = []
+    let sides: Vec<Pipe> = [first.clone(), second.clone()]
+    // Both sides yield one type, so either may say it for the other.
+    let mine = w.element_of(b, args[0])
+    let both: Option<bloodclaat.thir.Ty> = if mine.is_some() { mine } else { w.element_of(b, args[1]) }
+    for i in 0..2u64 {
+        let p = sides[i].clone()
+        // A chain of chains is stepped already.
+        if p.pull.len() > 0 && p.stages.len() == 0 {
+            pre.push(p.pre)
+            nexts.push(p.pull.clone())
+            continue
+        }
+        // What runs nothing is listed, and walked.
+        if positioned(p) || !unending(p) && w.pure_stages(b, p) {
+            let of = both.clone() ?? return .None
+            let (lead, items) = w.gather(b, mut c, move p, of.clone())
+            let side = c.fresh("side")
+            pre.push("${lead}let $side = ${c.rt(w, "cursor")}(move $items)\n")
+            nexts.push("$side.next()")
+            continue
+        }
+        let item = w.item_made(b, p.stages, b.exprs[w.chain_source(b, args[i])].ty.peel().to_owned()) ?? return .None
+        if is_generic(item) { return .None }
+        let (lead, kind, init, left) = w.build_object(b, mut c, args[i], p, item) ?? return .None
+        if kind.len() == 0 || left is .Some(_) { return .None }
+        let dot = (try kind.rfind(".")).ok() ?? return .None
+        c.called(kind[..dot].clone(), "${kind[dot + 1..]}.next")
+        let side = c.fresh("side")
+        pre.push("${lead}let $side = $init\n")
+        nexts.push("$side.next()")
+    }
+    // The first is not asked again once it has ended: a `take_while` would go on where it stopped.
+    let ended = c.fresh("ended")
+    pre.push("let $ended = false\n")
+    let next = "{\nif $ended {\n${nexts[1]}\n} else {\nmatch ${nexts[0]} {\n.Some(x) => Option.Some(x),\n.None => {\n$ended = true\n${nexts[1]}\n}\n}\n}\n}"
+    .Some(pulled(pre, mark(mut c), next))
+}
+
+/// `chunks`, `windows` and their mutable forms.
+pub fn World.pieces(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: str, args: Vec<u64>) -> Pipe {
+    let r = w.expr(b, mut c, args[0], false)
+    let n = w.expr(b, mut c, args[1], true)
+    let pre = "${r.pre}${n.pre}"
+    let xs = r.bare(ATOM)
+    if !is_place(b, args[0]) { xs = hoist(mut c, mut pre, "items", w.ty(mut c, b.exprs[args[0]].ty.peel()), xs) }
+    let k = hoist(mut c, mut pre, "size", "u64", n.s)
+    if !is_open(b, args[1]) || !(b.exprs[place_of(b, args[1])].kind is .Int { .. }) { pre.push("assert $k > 0\n") }
+    let m = mark(mut c)
+    let (len, slice) = match step {
+        "chunks" | "chunks_mut" => ("($xs.len() + $k - 1) / $k", "$xs[$m * $k..std.num.min($m * $k + $k, $xs.len())]"),
+        "windows" => ("std.num.max($xs.len() + 1, $k) - $k", "$xs[$m..$m + $k]"),
+        _ => ("$xs.len() / $k", "$xs[$m * $k..$m * $k + $k]"),
+    }
+    let p = indexed(pre, m, len, Item { s: slice })
+    if step is "chunks_exact" | "chunks_exact_mut" { p.rest = "$xs[$xs.len() / $k * $k..]" }
+    p
+}
+
+/// The slice that `xs.as_chunks_mut::<N>()` at `e` cuts, and `N`.
+priv fn cut_into(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
+    let .Call { path, args, .. } = b.exprs[under(b, e)].kind else { return .None }
+    if short(path) != "core::slice::as_chunks_mut" || args.len() != 1 { return .None }
+    let ty: view bloodclaat.thir.Ty = b.exprs[under(b, e)].ty
+    if !(ty.kind == .Tuple && ty.args.len() == 2) { return .None }
+    let first: view bloodclaat.thir.Ty = ty.args[0]
+    if !(first.kind == .RefMut && first.args.len() == 1 && first.args[0].kind == .Slice && first.args[0].args.len() == 1 && first.args[0].args[0].kind == .Array) { return .None }
+    // 0 too: a copy made for it holds a branch that never runs, and dividing by it stops one that did.
+    let n = std.text.parse_u64(first.args[0].args[0].name) ?? return .None
+    .Some((args[0], n))
+}
+
+/// The length of a piece where one divides by it. A copy made for 0 holds a branch that never
+/// runs, and Blood refuses a division written by 0.
+pub fn World.piece_len(w: World, mut c: Cx, n: u64) -> str {
+    if n == 0 { "${c.rt(w, "panic")}<u64>(\"chunks of length 0\")" } else { "$n" }
+}
+
+/// `e` under any borrows and derefs.
+priv fn pointed(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = under(b, e)
+    while true {
+        match b.exprs[at].kind {
+            .Borrow { of: next, .. } => at = under(b, next),
+            .Deref { of: next } => at = under(b, next),
+            _ => break,
+        }
+    }
+    at
+}
+
+/// The first of what `as_chunks_mut` answers: the call's arguments to `cut_into`.
+priv fn first_pieces(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
+    let .Field { of, index, .. } = b.exprs[pointed(b, e)].kind else { return .None }
+    if index != 0 { return .None }
+    cut_into(b, of)
+}
+
+/// `let x = xs.as_chunks_mut::<N>().0` and `let (x, _) = xs.as_chunks_mut::<N>()`: nothing is made,
+/// and what `x` is used for is done to `xs`, which Rust lets nothing else reach meanwhile.
+pub fn World.hold_pieces(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, init: u64) -> Option<str> {
+    let held: Option<(u64, u64, u64)> = .None
+    if pat.kind is .Bind { id, sub, .. } && sub.len() == 0 && first_pieces(b, init) is .Some((of, n)) { held = .Some((id, of, n)) }
+    if pat.kind is .Leaf { subs, .. } && subs.len() == 2 && subs[0].kind is .Bind { id, .. } && subs[1].kind is .Wild && cut_into(b, init) is .Some((of, n)) { held = .Some((id, of, n)) }
+    let (id, of, n) = held?
+    if !w.stays_put(b, id) { return .None }
+    let pre = ""
+    let xs = w.frozen(b, mut c, place_of(b, of), mut pre)
+    c.pieces.insert(id, (xs, n))
+    .Some(pre)
+}
+
+/// The held pieces that `e` names.
+priv fn held_pieces(b: bloodclaat.thir.Body, c: Cx, e: u64) -> Option<(str, u64)> {
+    let .Var { id } = b.exprs[pointed(b, e)].kind else { return .None }
+    c.pieces.lookup(id)
+}
+
+/// `x[i] = piece` where `x` holds the pieces of a slice.
+pub fn World.write_piece(w: World, b: bloodclaat.thir.Body, mut c: Cx, lhs: u64, rhs: u64) -> Option<Out> {
+    let .Index { of, at } = b.exprs[under(b, lhs)].kind else { return .None }
+    let (xs, n) = held_pieces(b, c, of)?
+    let i = w.expr(b, mut c, at, true)
+    let v = w.value(b, mut c, rhs, true)
+    let piece = c.fresh("piece")
+    let to = c.fresh("to")
+    let each = c.fresh("each")
+    let spelled = w.ty(mut c, b.exprs[rhs].ty)
+    let inner = ""
+    let place = w.narrowed(mut c, "$xs[$to * $n + $each]", mut inner)
+    let pre = "${v.pre}let $piece: $spelled = ${v.s}\n${i.pre}let $to: u64 = ${i.s}\nif $to >= $xs.len() / ${w.piece_len(mut c, n)} { ${c.rt(w, "panic")}<()>(\"index out of bounds\") }\nfor $each in 0..$n {\n$inner$place = $piece[$each]\n}\n"
+    .Some(Out { pre, s: "()", p: ATOM })
+}
+
+/// `xs.as_chunks_mut::<N>().0` walked: the pieces of `N` that `chunks_exact_mut` gives. A piece is
+/// the slice it is in `xs`, so what is written to it is written there.
+pub fn World.arrays_mut(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Option<Pipe> {
+    let pre = ""
+    let (xs, n) = if held_pieces(b, c, e) is .Some(held) { held } else {
+        let (of, n) = first_pieces(b, e)?
+        (w.frozen(b, mut c, place_of(b, of), mut pre), n)
+    }
+    let m = mark(mut c)
+    let item = Item { s: "$xs[$m * $n..$m * $n + $n]" }
+    .Some(indexed(pre, m.clone(), "$xs.len() / ${w.piece_len(mut c, n)}", item))
+}
+
+/// The keys, values or entries of a map or set.
+pub fn World.entries(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: str, of: u64) -> Pipe {
+    let on: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
+    let kind = shape(on)
+    let owned = b.exprs[of].ty.kind != .Ref && b.exprs[of].ty.kind != .RefMut || step.starts_with("into_")
+    let unique = step is "iter_mut" | "values_mut" || b.exprs[of].ty.kind == .RefMut
+    let r = w.expr(b, mut c, of, false)
+    let xs = r.bare(ATOM)
+    let pre = r.pre.clone()
+    if kind == "set" { return over_slice(mut c, pre, "$xs.items_view()", false, owned) }
+    if kind == "treeset" {
+        let name = c.fresh("members")
+        pre.push("let $name = $xs.to_vec_cloned()\n")
+        return over_slice(mut c, pre, name, false, true)
+    }
+    let which = if step is "keys" | "into_keys" { "keys" } else if step is "values" | "values_mut" | "into_values" { "values" } else { "" }
+    if kind == "tree" {
+        if unique {
+            if !(step is "iter_mut" | "values_mut") && which.len() > 0 { return bad(mut c, "mutable iteration over a BTreeMap") }
+            // Blood lends none of its values: each is out of the map for its turn and put back
+            // however the turn ends. Nothing else reaches the map meanwhile.
+            let keys = c.fresh("keys")
+            let key = c.fresh("key")
+            let value = c.fresh("value")
+            pre.push("let $keys = $xs.keys_cloned()\n")
+            let m = mark(mut c)
+            let held: view bloodclaat.thir.Ty = on.args[1]
+            let turn = "let $key = $keys[$m].clone()\nlet $value = $xs.remove($key) ?? ${c.rt(w, "panic")}<${w.ty(mut c, held)}>(\"a key that is gone\")\ndefer { $xs.insert($key, $value) }\n"
+            let item = if which == "values" { Item { s: value } } else { Item { s: "", parts: [Item { s: key, owned: true }, Item { s: value }] } }
+            let p = indexed(pre, m.clone(), "$keys.len()", item)
+            p.turn = turn
+            return p
+        }
+        // An answer that shows them, and values that hold a `Cell` or an atomic, are read where they lie,
+        // each found again by its key: no answer can show a copy of the entries, and Blood copies no cell.
+        if !owned && which != "keys" && (c.answer.contains("view ") || w.holds_interior(on.args[1], mut Set.new())) {
+            let keys = c.fresh("keys")
+            let value = c.fresh("value")
+            pre.push("let $keys = $xs.keys_cloned()\n")
+            let m = mark(mut c)
+            let turn = "let $value = ${c.rt(w, "tree_index")}($xs, $keys[$m].clone())\n"
+            let item = if which == "values" { Item { s: value } } else { Item { s: "", parts: [Item { s: "$keys[$m]" }, Item { s: value }] } }
+            let p = indexed(pre, m.clone(), "$keys.len()", item)
+            p.turn = turn
+            return p
+        }
+        // Blood's ordered map copies its keys or its entries, not its values alone.
+        let copied: str = if which == "keys" { "keys" } else { "entries" }
+        let name = c.fresh(copied)
+        pre.push("let $name = $xs.${copied}_cloned()\n")
+        if which == "keys" { return over_slice(mut c, pre, name, false, true) }
+        let m = mark(mut c)
+        if which == "values" { return indexed(pre, m.clone(), "$name.len()", Item { s: "$name[$m].1", owned: true }) }
+        return indexed(pre, m.clone(), "$name.len()", Item { s: "", parts: [Item { s: "$name[$m].0", owned: true }, Item { s: "$name[$m].1", owned: true }] })
+    }
+    let keys = "$xs.keys_view()"
+    // A view of the keys beside one that changes the values borrows the map twice: they are copied first.
+    if unique && which != "values" {
+        keys = c.fresh("keys")
+        pre.push("let $keys = $xs.keys()\n")
+    }
+    let values = "$xs.values_view()"
+    if unique {
+        values = c.fresh("values")
+        pre.push("let $values: [${w.ty(mut c, on.args[1])}] = $xs.values_view_mut()\n")
+    }
+    if which == "keys" { return over_slice(mut c, pre, keys, false, owned) }
+    if which == "values" { return over_slice(mut c, pre, values, unique, owned) }
+    let m = mark(mut c)
+    // Nor is the map asked how long it is while its values are lent.
+    let length = if unique { "$keys.len()" } else { "$xs.len()" }
+    indexed(pre, m.clone(), length, Item { s: "", parts: [Item { s: "$keys[$m]", owned }, Item { s: "$values[$m]", owned }] })
+}

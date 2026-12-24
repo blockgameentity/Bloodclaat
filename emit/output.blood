@@ -1,0 +1,474 @@
+namespace bloodclaat.emit
+
+/// Translates the items of the crate that is open, in modules `from..to`.
+/// Some of one module's items, to translate by themselves.
+pub struct Job {
+    /// The module's place in `krate.modules`.
+    module: u64
+    items: Vec<Work>
+}
+
+enum Work {
+    Type { at: u64 }
+    Const { at: u64 }
+    Fn { at: u64 }
+    Trait { at: u64 }
+    Impl { at: u64 }
+    /// The drop function of a generic type with the arguments of `of`.
+    Glue { at: u64, of: bloodclaat.thir.Ty }
+}
+
+/// How many items a job has: enough to be worth handing to a thread, too few to hold the others up.
+const JOB: u64 = 16
+
+/// The work of translating the crate whose modules are `from..to`, in the order its results go out.
+pub fn World.jobs(w: World, from: u64, to: u64) -> Vec<Job> {
+    let traits: Map<str, Vec<u64>> = Map.new()
+    let impls: Map<str, Vec<u64>> = Map.new()
+    for i in 0..w.krate.traits.len() { add(mut traits, w.krate.traits[i].module, i) }
+    for i in 0..w.krate.trait_impls.len() { add(mut impls, w.krate.trait_impls[i].module, i) }
+    let jobs: Vec<Job> = []
+    for m in from..to {
+        let path: view str = w.krate.modules[m].path
+        let job = Job { module: m, items: [] }
+        let all: Vec<Work> = []
+        for i in w.types_in.lookup(path) ?? [] { all.push(.Type { at: i }) }
+        for i in w.consts_in.lookup(path) ?? [] { all.push(.Const { at: i }) }
+        for i in w.fns_in.lookup(path) ?? [] { if !w.skipped_fns.contains(i) && !marker_trait(w.krate.fns[i].of_trait) { all.push(.Fn { at: i }) } }
+        for i in traits.lookup(path) ?? [] { all.push(.Trait { at: i }) }
+        for i in impls.lookup(path) ?? [] { if !w.skipped_blocks.contains(i) && !marker_trait(w.krate.trait_impls[i].of_trait) { all.push(.Impl { at: i }) } }
+        for item in move all {
+            job.items.push(item)
+            if job.items.len() == JOB { jobs.push(std.mem.replace(mut job, Job { module: m, items: [] })) }
+        }
+        // A module without items still gets its file.
+        if job.items.len() > 0 || jobs.len() == 0 || jobs[jobs.len() - 1].module != m { jobs.push(job) }
+    }
+    jobs
+}
+
+/// Translates the items of `job`. Nothing it does depends on any other job.
+pub fn World.run(w: World, job: Job) -> Output {
+    let out = Output.empty()
+    let uses: Set<str> = Set.new()
+    let list: Vec<Piece> = []
+    for item in job.items { if w.item_piece(item, mut out, mut uses) is .Some(piece) { list.push(piece) } }
+    for u in uses.items_view() { out.uses.insert(u.clone()) }
+    out.pieces.push((job.module, list))
+    out
+}
+
+/// Whether the type at `path` is one the standard library's stands for, so nothing of it is written.
+priv fn stood_for(path: str) -> bool { path == "once_cell::sync::Lazy" }
+
+priv fn World.item_piece(w: World, item: Work, mut out: Output, mut uses: Set<str>) -> Option<Piece> {
+    match item {
+        .Type { at: i } => {
+            if stood_for(w.krate.types[i].path) { return .None }
+            if w.archive_type(i) { return .None }
+            // A type with const generics is only written as its copies.
+            if w.is_const_type(i) || w.lost_union(i) { return .None }
+            let piece = w.type_piece(i, mut out, mut uses)
+            if w.krate.types[i].generics.len() == 0 && w.needs_drop(bloodclaat.thir.Ty { kind: .Adt, name: w.krate.types[i].path.clone() }) { piece.text.push(w.glue(i, mut out, mut uses)) }
+            piece.text.push(w.retain_glue(i, mut out, mut uses))
+            if w.is_overlay(i) { piece.text.push(w.overlay_functions(i, mut uses)) }
+            if w.is_tagged(i) { piece.text.push(w.tagged_functions(i, mut uses)) }
+            .Some(piece)
+        }
+        .Glue { at: i, of } => {
+            let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+            let text = w.instance_glue(i, of, mut out, mut uses)
+            .Some(Piece { line: d.at.line, id: d.at.id, name: d.name.clone(), public: true, text, lifted: "" })
+        }
+        .Const { at: i } => {
+            let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+            if w.foreign_const(k) { return .None }
+            // What a derive writes into a marker trait's impl goes with the impl.
+            if k.block != 0 && (w.krate.trait_impls.any { b => b.at.id == k.block && b.module == k.module && marker_trait(b.of_trait) }) { return .None }
+            // A static without a body is one an `extern` block declares: only its uses say anything.
+            if k.is_static && !w.const_body.contains(i) { return .None }
+            if w.globals.contains(w.native_path(i)) { return .Some(w.global_piece(i, mut out, mut uses)) }
+            if w.locals.contains(w.native_path(i)) { return .Some(w.local_piece(i, mut out, mut uses)) }
+            if w.held_apart(i, mut out) { return .None }
+            if w.const_body.lookup(i) is .Some(body) {
+                // What only repeats a const parameter is written where it is read.
+                if w.param_consts.contains(body) {
+                    out.total += 1
+                    out.done += 1
+                    return .None
+                }
+                return .Some(w.const_piece(k, body, mut out, mut uses))
+            }
+            out.absent.insert("${k.module}::${w.const_name(k)}")
+            missing(mut out, k.name, k.at)
+            .None
+        }
+        .Fn { at: i } => {
+            let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+            if f.foreign || w.trait_at(f.of_trait).is_some() { return .None }
+            if stood_for(f.owner) || f.has_self && f.params.len() > 0 && f.params[0].peel().is_std("LazyLock") { return .None }
+            if !w.is_copied(i) && w.listing(i) is .Some((listed, path, b)) { return .Some(w.fn_piece(listed, path, b, mut out, mut uses)) }
+            if w.is_copied(i) || w.written_at_uses(i).is_some() {
+                // Nothing defines the name, so that whatever still uses it is stubbed.
+                out.absent.insert("${f.module}::${w.fn_name(f)}")
+                return .None
+            }
+            if w.fn_body.lookup(i) is .Some(body) { return .Some(w.fn_piece(f, body, w.body(body), mut out, mut uses)) }
+            out.absent.insert("${f.module}::${w.fn_name(f)}")
+            missing(mut out, f.name, f.at)
+            .None
+        }
+        .Trait { at: i } => .Some(w.trait_piece(i, mut out, mut uses)),
+        .Impl { at: i } => if w.is_const_block(i) || w.is_array_block(i) || w.is_type_block(i) { .None } else { .Some(w.impl_piece(i, mut out, mut uses)) },
+    }
+}
+
+/// Adds what the jobs of one crate made, in the order of the jobs. rustc prints the files of a
+/// workspace crate relative to its own directory `root`, which is empty for the crate asked for.
+pub fn Output.take(mut out: Output, move parts: Vec<Output>, root: str) {
+    let first = out.pieces.len()
+    for part in move parts {
+        let Output { files: _, helpers: _, problems, effects, done, total, uses, pieces, machine, absent, uncounted: _ } = move part
+        for x in move problems {
+            if root.len() > 0 && !x.file.starts_with("/") { x.file = std.path.join(root, x.file) }
+            out.problems.push(x)
+        }
+        let all = std.Map.into_entries(move effects)
+        for entry in move all {
+            let (key, effect) = move entry
+            out.effects.insert(key, effect)
+        }
+        out.done += done
+        out.total += total
+        out.uses.append(move uses)
+        out.absent.append(move absent)
+        out.machine.add(machine)
+        for entry in move pieces {
+            let (m, list) = move entry
+            let n = out.pieces.len()
+            if n > first && out.pieces[n - 1].0 == m {
+                for piece in move list { out.pieces[n - 1].1.push(piece) }
+            } else {
+                out.pieces.push((m, list))
+            }
+        }
+    }
+    for n in first..out.pieces.len() { std.slice.sort_by(mut out.pieces[n].1) { a, b => a.line.cmp(b.line).then(a.id.cmp(b.id)) } }
+}
+
+/// Adds what translating one copy of the item `of` made to its module, after the crates.
+pub fn Output.take_copy(mut out: Output, move part: Output, module: u64, of: str, root: str) {
+    let done = out.done
+    let total = out.total
+    if part.problems.len() > 0 { let _ = out.uncounted.insert(of.clone()) }
+    let first = out.pieces.len()
+    out.take([part], root)
+    out.done = done
+    out.total = total
+    while out.pieces.len() > first {
+        let entry = out.pieces.pop() ?? break
+        let (_, list) = move entry
+        let at = 0u64
+        while at < first && out.pieces[at].0 != module { at += 1 }
+        for piece in move list {
+            piece.origin = of.clone()
+            out.pieces[at].1.push(piece)
+        }
+        std.slice.sort_by(mut out.pieces[at].1) { a, b => a.line.cmp(b.line).then(a.id.cmp(b.id)) }
+    }
+}
+
+/// Writes the files, now that it is known what every crate uses of the others and what each
+/// function needs.
+pub fn World.finish(w: World, mut out: Output, runtime: str, moved: Set<str>, move pointers: Pointers, mut clock: bloodclaat.times.Times) {
+    let name: view str = w.krate.name
+    let dyns = w.dyn_decls(moved, mut out)
+    let boxes = w.boxed_decls(mut out)
+    let iters = w.iter_decls(mut out)
+    let locals_end = w.locals_end(mut out)
+    let spawner = w.spawner(mut out)
+    clock.lap("finish: declarations")
+    let needs = close(out.effects, moved)
+    clock.lap("finish: close again")
+    let callbacks = ""
+    let exported: Set<u64> = Set.new()
+    for i in out.machine.exports.clone() {
+        if !exported.insert(i) { continue }
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        let key = "${f.module}::${w.fn_name(f)}"
+        w.export(i, needs.set(key.clone()), mut out.uses, mut out.machine, mut callbacks)
+        out.uses.insert(key)
+    }
+    for f in w.krate.fns {
+        if w.trait_at(f.of_trait).is_some() && !is_generic_method(f) && !moved.contains("${f.of_trait}::${f.name}") && needs.any("${f.module}::${w.fn_name(f)}") {
+            out.problems.push(Problem { what: "effects in a trait method, which Blood keeps pure", file: f.at.file.clone(), line: f.at.line, item: w.fn_name(f) })
+        }
+    }
+    clock.lap("finish: exports and checks")
+    for id in pointers.closures() {
+        let at = id.rfind("::") ?? continue
+        let found = false
+        for n in 0..out.pieces.len() {
+            if w.krate.modules[out.pieces[n].0].path != id[..at] { continue }
+            for i in 0..out.pieces[n].1.len() {
+                let head = "fn ${id[at + 2..id.len()]}("
+                found = found || out.pieces[n].1[i].text.contains(head) || out.pieces[n].1[i].lifted.contains(head)
+            }
+        }
+        if !found { let _ = pointers.gone.insert(id.clone()) }
+    }
+    for n in 0..out.pieces.len() {
+        let m: view bloodclaat.krate.Module = w.krate.modules[out.pieces[n].0]
+        let text = "${doc_lines(m.docs)}namespace ${dotted(m.path)}\n"
+        for p in out.pieces[n].1 {
+            if p.text.len() == 0 { continue }
+            let vis = if p.public || out.uses.contains("${m.path}::${p.name}") { "pub " } else { "priv " }
+            text.push("\n${p.lifted}${set_apart(bloodclaat.layout.swap(p.text, HOLE, vis), moved)}")
+        }
+        text.push(dyns.lookup(m.path) ?? "")
+        if m.path == name { text.push(boxes) }
+        if m.path == name { text.push("${w.fmt_dyn_decls(out)}${w.write_dyn_decls(out)}${w.any_decls(out)}${w.error_decls(out)}$iters${w.anyhow_decls(out)}${w.lent_decls(out)}${w.tag_decls(out)}") }
+        if m.path == name { text.push(w.native_service(out.uses)) }
+        if m.path == name { text.push(spawner) }
+        if m.path == name { text.push(locals_end) }
+        if m.path == name {
+            let c = Cx.new(m.path, "Globals")
+            for top in w.tops { c.roots.insert(top.clone()) }
+            text.push(w.global_service(mut c, out.uses))
+            text.push(w.cell_service(out.uses))
+            text.push(w.site_service(out.uses, out.absent))
+        }
+        text.push(w.discriminant_functions(m.path, out.uses))
+        text.push(w.from_discriminant_functions(m.path, out.uses))
+        if m.path == name { text.push(w.entry(mut out)) }
+        if m.path == name { text.push(pointers.callers(name.to_owned())) }
+        // A module cannot have a `-` in its name, so none of the crate's own collides with these.
+        let rel = if m.path == name { "main" } else if m.path.starts_with("$name::") {
+            bloodclaat.layout.swap(m.path[name.len() + 2..], "::", "/")
+        } else {
+            "extern-crates/${bloodclaat.layout.swap(m.path, "::", "/")}"
+        }
+        out.files.push(File { path: "$rel.blood", text: bloodclaat.layout.indent(bloodclaat.layout.shorten(declare_needs(resolve(pointers.pointed(text, name.to_owned()), moved), needs))) })
+    }
+    clock.lap("finish: files")
+    out.helpers = bloodclaat.layout.indent(num_helpers(out.uses))
+    out.total += w.natives.len()
+    out.done += w.natives.len()
+    out.total += w.tables.len()
+    out.done += w.tables.len()
+    let c = w.native_c(out.uses)
+    if c.len() > 0 { out.files.push(File { path: STATICS_C, text: c }) }
+    for f in w.machine_files(out.machine, callbacks) { out.files.push(File { path: f.path.clone(), text: f.text.clone() }) }
+    out.files.push(File { path: "package.blood", text: w.manifest(out.files, out.machine.libs) })
+}
+
+/// `package.blood`, which builds the runtime's C and whatever C and assembly the files hold.
+priv fn World.manifest(w: World, files: Vec<File>, libs: Vec<str>) -> str {
+    let sources: Vec<str> = ["\"memory.c\"", "\"system.c\""]
+    for f in files { if f.path.ends_with(".c") || f.path.ends_with(".S") { sources.push("\"${f.path}\"") } }
+    let name: view str = w.krate.name
+    let link = "c_sources: [${std.text.join(sources, ", ")}]"
+    let named: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for l in libs { if seen.insert(l.clone()) { named.push("\"$l\"") } }
+    if named.len() > 0 { link.push(", libs: [${std.text.join(named, ", ")}]") }
+    "Package {\n    name: \"$name\"\n    version: \"0.1.0\"\n    entry: \"$name.main\"\n    toolchain: \"${bloodclaat.migrate.BLOOD_VERSION}\"\n    ffi: .Some { value: Ffi { symbols: [\"bc_*\", \"@indirect\"], common: Link { $link } } }\n}\n"
+}
+
+/// Whether constant `i` is a static or thread-local that is no `const`: held in C, or not translated.
+priv fn World.held_apart(w: World, i: u64, mut out: Output) -> bool {
+    let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+    let thread = k.ty.is_std("LocalKey")
+    if !thread && !k.is_static { return false }
+    if w.natives.contains(w.native_path(i)) || w.tables.contains(w.native_path(i)) { return true }
+    if !thread && (!k.mutable && (!w.changes(k.ty, 0) || w.unchanging(k.ty, mut Set.new())) || w.site_static(w.native_path(i))) { return false }
+    out.total += 1
+    out.problems.push(Problem { what: if thread { "thread_local of this type" } else { "static of this type" }, file: k.at.file.clone(), line: k.at.line, item: k.name.clone() })
+    true
+}
+
+/// Whether `k` belongs to a trait impl on a type of another crate, which has no name here.
+priv fn World.foreign_const(w: World, k: bloodclaat.krate.ConstDef) -> bool { k.owner.len() > 0 && w.type_def(k.owner) == bloodclaat.thir.NONE }
+
+fn missing(mut out: Output, name: str, at: bloodclaat.krate.Where) {
+    out.total += 1
+    out.problems.push(Problem { what: "no body in the dump", file: at.file.clone(), line: at.line, item: name.clone() })
+}
+
+/// Whether no field of `v` needs a value of a type parameter: each is `()`, a marker, an empty array
+/// or an array of primitives.
+pub fn World.plain_fields(w: World, i: u64, v: bloodclaat.krate.Variant) -> bool {
+    for n in 0..v.fields.len() {
+        let t: view bloodclaat.thir.Ty = v.fields[n].ty
+        if !(w.omitted(i, n) || t.is_unit() || t.is_std("PhantomData") || t.kind == .Array && (t.name == "0" || t.args[0].kind == .Prim)) { return false }
+    }
+    true
+}
+
+/// The impl beside a derived `Debug` that is a function for its effects: a bound that asks for
+/// `Debug`, as a trait under it does, finds it, and a call through one stops, since a trait's
+/// method has no effects. A call whose type is known goes to the function.
+fn through_bound(stub: str) -> str { "\n${bloodclaat.layout.swap(stub, "\u{5}", "called through a bound")}" }
+
+// Binary crates: the Blood `main` that runs the Rust one.
+
+/// Whether `f` is the crate's `fn main`.
+pub fn World.is_main(w: World, f: bloodclaat.krate.FnDef) -> bool { f.name == "main" && f.owner.len() == 0 && f.module == w.krate.name }
+
+/// The root module's `main`. It is the one place services are provided, and it leaves with the
+/// status Rust's would: 0, an `ExitCode`, or 1 after printing the error `main` returned.
+pub fn World.entry(w: World, mut out: Output) -> str {
+    for i in 0..w.krate.fns.len() {
+        if !w.is_main(w.krate.fns[i]) { continue }
+        let .Some(path) = w.fn_body.lookup(i) else { break }
+        let b = w.thir(path)
+        if b.exprs.len() == 0 {
+            let at = w.krate.fns[i].at.clone()
+            out.problems.push(Problem { what: "main whose body was not read", file: at.file.clone(), line: at.line, item: "main" })
+            break
+        }
+        let ty: view bloodclaat.thir.Ty = b.exprs[b.exprs.len() - 1].ty
+        let run: str = if ty.is_unit() || ty.kind == .Never {
+            "rust_main()\n0"
+        } else if ty.is_prim("u8") {
+            "rust_main()"
+        } else if ty.is_std("Result") && ty.args[0].is_unit() && is_anyhow(ty.args[1]) {
+            "match rust_main() {\n.Ok(_) => 0,\n.Err(e) => ${w.krate.name}.rt.main_failed(e.report()),\n}"
+        } else if ty.is_std("Result") && ty.args[0].is_unit() && ty.args[1].is_std("IoError") {
+            "match rust_main() {\n.Ok(_) => 0,\n.Err(e) => ${w.krate.name}.rt.main_failed(${w.krate.name}.rt.io_error_debug(e)),\n}"
+        } else {
+            let at = w.krate.fns[i].at.clone()
+            out.problems.push(Problem { what: "main returning this type", file: at.file.clone(), line: at.line, item: "main" })
+            "1"
+        }
+        // Rust ends `main`'s thread-local values as the process ends, after what `main` prints.
+        if w.has_ending() { run = "let ended: u8 = {\n$run\n}\nlocals_end()\nended" }
+        let statics = if w.native_service(out.uses).len() > 0 { ", ${w.krate.name}.Statics" } else { "" }
+        let spawner = if spawns(out.uses) { ", ${w.krate.name}.Spawner.Store" } else { "" }
+        if spawns(out.uses) {
+            run = "scope {\nlet starter = fork { ${w.krate.name}.Spawner.serve() }\nlet status: u8 = {\n$run\n}\nstd.sys.Process.exit(status)\nstd.tasks.Task.join_ok(move starter)\n}\n0"
+        }
+        let store = if w.uses_global(out.uses) { ", ${w.krate.name}.Globals.Store" } else { "" }
+        let native = if out.machine.ops.len() > 0 { ", ${w.service()}" } else { "" }
+        let cells = if w.uses_cells(out.uses) { ", ${w.krate.name}.Cells.Store" } else { "" }
+        let sites = if w.site_service(out.uses, out.absent).len() > 0 { ", ${w.krate.name}.Sites.Store" } else { "" }
+        return "\npub fn main() -> u8 {\nprovide { std.sys.Host, std.os.Libc, std.os.FdAtSys, std.Unsafe, std.tasks.PoolTasks, ${w.krate.name}.rt.Mem, ${w.krate.name}.rt.Libm, ${w.krate.name}.rt.Procs, ${w.krate.name}.rt.Threads.Store, ${w.krate.name}.rt.Chans.Store, ${w.krate.name}.rt.Rings.Store$statics$store$cells$sites$spawner$native } {\n$run\n}\n}\n"
+    }
+    "\npub fn main() {}\n"
+}
+
+// Which trait methods of the program may need effects, guessed before anything is translated.
+//
+// Blood's traits are pure, so a method that needs effects leaves its trait (`unlisted.blood`), and a
+// call on a type parameter reaches it only from a copy for the type. Copies are chosen before the
+// effects are known, so this reads every body first and errs to the safe side: a copy too many
+// translates the same, and a method it misses stays the gap it was.
+
+/// Beside the signatures of a method (`cellful`): std paths the emitter gives a `needs` for: cells and slabs, raw memory, the system, the C library.
+/// What it misses `translate` names at the end, so that it can be added here.
+const EFFECTS: [str; 20] = [
+    "::cell::", "::rc::", "::sync::", "::fs::", "::io::", "::env::", "::time::", "::thread::", "::process::", "::net::",
+    "::os::", "::ptr::", "::alloc::alloc", "::intrinsics::", "::f32::", "::f64::", "{extern#", "::arch::", "::core_arch::", "::panic::",
+]
+
+/// What one body says by itself.
+pub struct Fact {
+    pub path: str
+    pub loud: bool
+    pub calls: Vec<str>
+}
+
+/// The facts of every body of one crate.
+pub fn facts(d: bloodclaat.thir.Dump) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    for path in d.order {
+        let (calls, raw) = d.calls(path)
+        let fact = Fact { path: path.clone(), loud: raw || (calls.any { c => is_effect(c) }), calls }
+        out.push(fact)
+    }
+    out
+}
+
+priv fn is_effect(path: str) -> bool {
+    if path.contains("{extern#") { return true }
+    if !(path.starts_with("core::") || path.starts_with("alloc::") || path.starts_with("std::")) { return false }
+    EFFECTS.any { e => path.contains(e) }
+}
+
+/// The `Trait::method` of the program that may need effects: some implementation of it, or its
+/// default body, reaches one directly, through a call, or through such a method.
+pub fn World.loud_methods(w: World, move all: Vec<Fact>, fn_body: Map<u64, str>) -> Set<str> {
+    let at: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    let calls: Vec<Vec<str>> = []
+    let loud: Vec<bool> = []
+    for f in all { note(mut at, mut names, mut calls, mut loud, f.path, f.loud, f.calls) }
+    // What a closure does its function does.
+    for f in all {
+        let cut = f.path.rfind("::{closure") ?? continue
+        note(mut at, mut names, mut calls, mut loud, f.path[..cut].clone(), false, [f.path.clone()])
+    }
+    // A trait's method does what any of its implementations does.
+    let methods: Vec<str> = []
+    fn_body.for_each { n, path =>
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        if w.trait_at(f.of_trait).is_some() {
+            let method = "${f.of_trait}::${f.name}"
+            methods.push(method.clone())
+            note(mut at, mut names, mut calls, mut loud, method, w.cellful(f), [path.clone()])
+        }
+    }
+    // One that only the trait writes, its default body, is a method too.
+    for t in w.krate.traits { for name in t.defaults.items_view() { methods.push("${t.path}::$name") } }
+    let callers: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(names.len(), [])
+    for i in 0..names.len() {
+        for c in calls[i] {
+            // A call of a trait's method by whatever path reaches it.
+            let key: str = match w.trait_item(c) {
+                .Some((t, name)) => "${w.krate.traits[t].path}::$name",
+                .None => c.clone(),
+            }
+            if at.lookup(key) is .Some(j) { callers[j].push(i) }
+        }
+    }
+    let work: Vec<u64> = []
+    for i in 0..names.len() { if loud[i] { work.push(i) } }
+    while work.len() > 0 {
+        let i = work.pop() ?? break
+        for n in 0..callers[i].len() {
+            let j = callers[i][n]
+            if !loud[j] {
+                loud[j] = true
+                work.push(j)
+            }
+        }
+    }
+    let out: Set<str> = Set.new()
+    for m in methods { if at.lookup(m) is .Some(i) && loud[i] { let _ = out.insert(m.clone()) } }
+    out
+}
+
+/// Whether the signature of `f` names a type that the emitter needs services for, however little
+/// its body says: cloning or reading one counts on a handle.
+priv fn World.cellful(w: World, f: bloodclaat.krate.FnDef) -> bool {
+    let types = f.params.clone()
+    types.push(f.output.clone())
+    types.push(f.on.clone())
+    types.any { t =>
+        let on = t.peel().clone()
+        on.kind == .Ptr || w.holds_handle(on.clone(), mut Set.new()) || w.holds_interior(on, mut Set.new())
+    }
+}
+
+/// Adds what is known of the body or method `name`.
+priv fn note(mut at: Map<str, u64>, mut names: Vec<str>, mut calls: Vec<Vec<str>>, mut loud: Vec<bool>, name: str, is_loud: bool, more: Vec<str>) {
+    let i = at.lookup(name) ?? {
+        at.insert(name.clone(), names.len())
+        names.push(name.clone())
+        calls.push([])
+        loud.push(false)
+        names.len() - 1
+    }
+    if is_loud { loud[i] = true }
+    for c in more { calls[i].push(c.clone()) }
+}

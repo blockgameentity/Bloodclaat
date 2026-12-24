@@ -242,3 +242,195 @@ pub fn sink_chosen(mut b: bloodclaat.thir.Body, block: u64) {
         return
     }
 }
+
+// A function that answers a `&mut` of one of several fields of its argument, which one being
+// chosen as it runs. Its references become the fields' numbers, so it answers the number, and its
+// caller names the field.
+
+/// Whether `t` is the `&mut` of a number of type `of`.
+priv fn lends_number(t: bloodclaat.thir.Ty, of: bloodclaat.thir.Ty) -> bool {
+    t.kind == .RefMut && t.args.len() == 1 && t.args[0].kind == .Prim && t.args[0].name == of.name
+}
+
+/// Whether `t` has such a `&mut` in it.
+priv fn holds_number(t: bloodclaat.thir.Ty, of: bloodclaat.thir.Ty) -> bool {
+    lends_number(t, of) || (t.args.any { a => holds_number(a, of) })
+}
+
+/// The fields that lead from parameter `k` to the place `e`.
+priv fn field_path(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, Vec<GetterStep>)> {
+    let steps: Vec<GetterStep> = []
+    let at = e
+    loop {
+        match b.exprs[at].kind {
+            .Wrap { of } | .Deref { of } => at = of,
+            .Field { of, variant, index } => {
+                steps.push(GetterStep { field: .Some((variant, index)), index: bloodclaat.thir.NONE, ty: b.exprs[at].ty.clone() })
+                at = of
+            }
+            .Var { id } => {
+                let k = argument(b, id) ?? return .None
+                if steps.len() == 0 { return .None }
+                steps.reverse()
+                return .Some((k, steps))
+            }
+            _ => return .None,
+        }
+    }
+}
+
+priv fn same_path(a: Vec<GetterStep>, b: Vec<GetterStep>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].field != b[i].field { return false } }
+    true
+}
+
+/// The nodes of `b` that borrow a field of the answer's type from parameter `from`, each with the
+/// number of its field among `paths`, and the reborrows of such a `&mut`. Nothing where the body
+/// does more with them than move them around.
+priv fn chosen_from(b: bloodclaat.thir.Body, of: bloodclaat.thir.Ty, from: u64, mut paths: Vec<Vec<GetterStep>>, mut borrows: Vec<(u64, u64)>, mut again: Vec<(u64, u64)>) -> bool {
+    let skip: Set<u64> = Set.new()
+    for e in 0..b.exprs.len() {
+        match b.exprs[e].kind.clone() {
+            .Borrow { unique: true, of: place } => {
+                // Another borrow, as of the iterator the references go through, is no matter of this.
+                if !lends_number(b.exprs[e].ty, of) {
+                    if field_path(b, place) is .Some((k, _)) && k == from { return false }
+                    continue
+                }
+                let under = strip(b, place)
+                if b.exprs[under].kind is .Deref { of: x } && lends_number(b.exprs[x].ty, of) {
+                    again.push((e, x))
+                    skip.insert(under)
+                    continue
+                }
+                let (k, path) = field_path(b, place) ?? return false
+                if k != from { return false }
+                let n: u64 = 0
+                while n < paths.len() && !same_path(paths[n], path) { n += 1 }
+                if n == paths.len() { paths.push(path) }
+                borrows.push((e, n))
+            }
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => if field_path(b, lhs) is .Some(_) || b.exprs[strip(b, lhs)].kind is .Deref { .. } { return false },
+            // What answers such a `&mut` has to have been given one.
+            .Call { args, .. } => if holds_number(b.exprs[e].ty, of) && !(args.any { a => holds_number(b.exprs[a].ty, of) }) { return false },
+            _ => {}
+        }
+    }
+    for e in 0..b.exprs.len() {
+        if b.exprs[e].kind is .Deref { of: x } && lends_number(b.exprs[x].ty, of) && !skip.contains(e) { return false }
+    }
+    paths.len() > 1 && paths.len() <= 32
+}
+
+/// The getter of a body that chooses among fields of one `&mut` argument, a number each.
+pub fn choosing_fields(b: bloodclaat.thir.Body, params: Vec<bloodclaat.thir.Ty>, of: bloodclaat.thir.Ty) -> Option<Getter> {
+    if of.kind != .Prim { return .None }
+    let lent: Vec<u64> = []
+    for k in 0..params.len() { if params[k].kind == .RefMut { lent.push(k) } }
+    if lent.len() != 1 { return .None }
+    let paths: Vec<Vec<GetterStep>> = []
+    let borrows: Vec<(u64, u64)> = []
+    let again: Vec<(u64, u64)> = []
+    if !chosen_from(b, of, lent[0], mut paths, mut borrows, mut again) { return .None }
+    .Some(Getter { from: lent[0], parts: [], first: [], choices: paths })
+}
+
+priv fn number_ty(mut t: bloodclaat.thir.Ty, of: bloodclaat.thir.Ty) {
+    if lends_number(t, of) { t = bloodclaat.thir.Ty { kind: .Prim, name: "usize" }; return }
+    for i in 0..t.args.len() { number_ty(mut t.args[i], of) }
+}
+
+priv fn number_pat(mut p: bloodclaat.thir.Pat, of: bloodclaat.thir.Ty) {
+    number_ty(mut p.ty, of)
+    match p.kind.clone() {
+        .Bind { name, id, by_ref, mutable, sub } => p.kind = .Bind { name, id, by_ref, mutable, sub: numbered_pats(sub, of) },
+        .Variant { path, index, subs, fields } => p.kind = .Variant { path, index, subs: numbered_pats(subs, of), fields },
+        .Leaf { subs, fields } => p.kind = .Leaf { subs: numbered_pats(subs, of), fields },
+        .Or { pats } => p.kind = .Or { pats: numbered_pats(pats, of) },
+        .Deref { sub } => p.kind = .Deref { sub: numbered_pats(sub, of) },
+        .Slice { prefix, rest, suffix } => p.kind = .Slice { prefix: numbered_pats(prefix, of), rest: numbered_pats(rest, of), suffix: numbered_pats(suffix, of) },
+        _ => {}
+    }
+}
+
+priv fn numbered_pats(move pats: Vec<bloodclaat.thir.Pat>, of: bloodclaat.thir.Ty) -> Vec<bloodclaat.thir.Pat> {
+    for i in 0..pats.len() { number_pat(mut pats[i], of) }
+    pats
+}
+
+/// Makes the body of a getter that chooses among fields answer their numbers.
+pub fn number_choices(mut b: bloodclaat.thir.Body, g: Getter, of: bloodclaat.thir.Ty) {
+    let paths: Vec<Vec<GetterStep>> = []
+    let borrows: Vec<(u64, u64)> = []
+    let again: Vec<(u64, u64)> = []
+    if !chosen_from(b, of, g.from, mut paths, mut borrows, mut again) { return }
+    for (e, n) in borrows { b.exprs[e].kind = .Int { digits: "$n", neg: false } }
+    for (e, x) in again { b.exprs[e].kind = b.exprs[x].kind.clone() }
+    for i in 0..b.exprs.len() {
+        number_ty(mut b.exprs[i].ty, of)
+        if b.exprs[i].kind.clone() is .Call { path, targs, fun, args } {
+            let out: Vec<bloodclaat.thir.Ty> = []
+            for t in targs { let n = t.clone(); number_ty(mut n, of); out.push(n) }
+            b.exprs[i].kind = .Call { path, targs: out, fun, args }
+        }
+    }
+    for i in 0..b.arms.len() { number_pat(mut b.arms[i].pat, of) }
+    for i in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[i].kind.clone() else { continue }
+        number_pat(mut pat, of)
+        b.stmts[i].kind = .Let { pat, init, otherwise }
+    }
+}
+
+/// The `&mut` of the field of `of_value` whose number `number` holds, as a chain of `if`s.
+pub fn chosen_place(mut b: bloodclaat.thir.Body, e: u64, of_value: u64, number: u64, choices: Vec<Vec<GetterStep>>) -> u64 {
+    // One that is only read is the number itself, picked: Blood reads no `&mut` chosen by an `if`.
+    let read = answer_read(b, e)
+    let lent = if read { b.exprs[e].ty.args[0].clone() } else { b.exprs[e].ty.clone() }
+    let chain: u64 = bloodclaat.thir.NONE
+    let n = choices.len()
+    while n > 0 {
+        n -= 1
+        let place = of_value
+        for p in choices[n] {
+            if p.field is .Some((variant, index)) { place = push_node(mut b, e, .Field { of: place, variant, index }, p.ty.clone()) }
+        }
+        let borrow = if read { place } else { push_node(mut b, e, .Borrow { unique: true, of: place }, lent.clone()) }
+        if chain == bloodclaat.thir.NONE {
+            chain = borrow
+            continue
+        }
+        let at = push_node(mut b, e, .Int { digits: "$n", neg: false }, bloodclaat.thir.Ty { kind: .Prim, name: "usize" })
+        let same = push_node(mut b, e, .Binary { op: "Eq", lhs: number, rhs: at }, bloodclaat.thir.Ty { kind: .Prim, name: "bool" })
+        chain = push_node(mut b, e, .If { cond: same, yes: borrow, no: chain }, lent.clone())
+    }
+    if read {
+        let ty = b.exprs[e].ty.clone()
+        chain = push_node(mut b, e, .Borrow { unique: false, of: chain }, ty)
+    }
+    chain
+}
+
+/// Whether the `&mut` that `e` answers is only read through, as `let n = *counter(..)`.
+pub fn answer_read(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let through: Set<u64> = Set.new()
+    for x in 0..b.exprs.len() {
+        match b.exprs[x].kind.clone() {
+            .Deref { of } => if strip(b, of) == e { through.insert(x) },
+            .Borrow { of, .. } | .Field { of, .. } | .Coerce { of, .. } => if strip(b, of) == e { return false },
+            .Call { args, .. } => if (args.any { a => strip(b, a) == e }) { return false },
+            _ => {}
+        }
+    }
+    for s in b.stmts { if s.kind is .Let { init, .. } && init != bloodclaat.thir.NONE && strip(b, init) == e { return false } }
+    for x in b.exprs {
+        let written = match x.kind {
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => lhs,
+            .Borrow { unique: true, of } => of,
+            _ => continue,
+        }
+        if through.contains(strip(b, written)) { return false }
+    }
+    through.len() > 0
+}

@@ -1,0 +1,475 @@
+namespace bloodclaat.emit
+
+/// A `&mut` that a local holds, for an initialiser that says which place it points into. Nothing
+/// when it does not say, and whoever asked goes on to other ways.
+pub fn World.held_mut(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, init: u64, ty: bloodclaat.thir.Ty) -> Option<str> {
+    // Through an `unsafe` block and the reborrows around it.
+    let at = place_of(b, only(b, place_of(b, init)))
+    if tree_call(b, at) is .Some(t) { return w.held_value(b, mut c, id, name, t, ty) }
+    match b.exprs[at].kind {
+        .Call { path, args, .. } if short(path) == "core::slice::get_unchecked_mut" => w.held_element(b, mut c, id, name, args, ty, ""),
+        .Call { path, args, .. } if args.len() == 1 && short(path).starts_with("core::sync::atomic::") && last_name(short(path)) == "get_mut" => w.held_atomic(b, mut c, id, name, args[0], ty),
+        .Call { path, args, .. } if short(path) is "core::option::unwrap" | "core::option::expect" => {
+            let inner = strip(b, args[0])
+            let .Call { path: how, args: of, .. } = b.exprs[inner].kind else { return .None }
+            match short(how) {
+                // An element keeps its place, so the local is another name for it.
+                "core::slice::get_mut" => w.held_element(b, mut c, id, name, of, ty, "called `Option::unwrap()` on a `None` value"),
+                _ if how.ends_with("::Iterator::find") => {
+                    let panic = c.rt(w, "panic")
+                    w.found_element(b, mut c, id, name, inner, ty, "{ return $panic(\"called `Option::unwrap()` on a `None` value\") }")
+                }
+                "core::option::as_mut" => {
+                    let panic = c.rt(w, "panic")
+                    w.held_payload(b, mut c, id, name, of[0], ty, "{ return $panic(\"called `Option::unwrap()` on a `None` value\") }")
+                }
+                _ => .None,
+            }
+        }
+        .Call { path, args, .. } if hands_out(b, at) && short(path) != "core::option::get_or_insert_default" => {
+            let .Some((pre, _)) = w.filled(b, mut c, at) else { return .None }
+            let panic = c.rt(w, "panic")
+            let held = w.held_payload(b, mut c, id, name, args[0], ty, "{ return $panic(\"called `Option::unwrap()` on a `None` value\") }") ?? return .None
+            .Some("$pre$held")
+        }
+        .Match { on, .. } if is_try(b, on) && found_call(b, on).is_some() => {
+            for x in b.exprs { if x.kind is .Dispose { .. } { return .None } }
+            w.found_element(b, mut c, id, name, found_call(b, on) ?? return .None, ty, "{ return .None }")
+        }
+        // `x.as_mut()?`, where nothing has to be dropped on the way out.
+        .Match { on, .. } if is_try(b, on) => {
+            let .Call { args, .. } = b.exprs[strip(b, on)].kind else { return .None }
+            // `map.get_mut(&k)?` of an ordered map: the value is out until the block ends.
+            if b.exprs[strip(b, args[0])].kind is .Call { path: how, args: of, .. } && short(how) == "alloc::collections::btree::map::get_mut" && of.len() == 2 {
+                for x in b.exprs { if x.kind is .Dispose { .. } { return .None } }
+                return w.held_value(b, mut c, id, name, TreeCall { map: of[0], key: of[1], how: "get_mut_or_leave", given: bloodclaat.thir.NONE }, ty)
+            }
+            let of = opened(b, args[0]) ?? return .None
+            for x in b.exprs { if x.kind is .Dispose { .. } { return .None } }
+            // `v.get_mut(i)?.as_mut()?`: the element is a place once it has been checked.
+            let element = under(b, of)
+            while true {
+                match b.exprs[element].kind {
+                    .Borrow { of: next, .. } => element = under(b, next),
+                    .Deref { of: next } => element = under(b, next),
+                    _ => break,
+                }
+            }
+            if b.exprs[element].kind is .Match { on: opening, .. } && is_try(b, opening) && b.exprs[strip(b, opening)].kind is .Call { args: tried, .. } && w.names_element(b, tried[0]) {
+                let at = w.element(b, mut c, tried[0], "return .None")
+                let other = (1u64 << 44) + element
+                let inner = strip(b, of)
+                c.alias(other, "element", at.s.clone(), b.exprs[element].ty)
+                let named = b.clone()
+                named.exprs[inner].kind = .Var { id: other }
+                let held = w.held_payload(named, mut c, id, name, inner, ty, "{ return .None }") ?? return .None
+                return .Some("${at.pre}$held")
+            }
+            w.held_payload(b, mut c, id, name, of, ty, "{ return .None }")
+        }
+        // `match x { Some(ref mut v) => v, None => return }`, a `let else` written out.
+        .Match { on, arms, .. } if arms.len() == 2 => {
+            for n in 0..2u64 {
+                let taken: view bloodclaat.thir.Arm = b.arms[arms[n]]
+                let other: view bloodclaat.thir.Arm = b.arms[arms[1 - n]]
+                if taken.guard != bloodclaat.thir.NONE || other.guard != bloodclaat.thir.NONE || !never_back(b, other.body) { continue }
+                let .Some(bound) = some_ref_mut(taken.pat) else { continue }
+                if !(b.exprs[place_of(b, taken.body)].kind is .Var { id: read } && read == bound) { continue }
+                let diverges = w.braces(b, mut c, other.body, false)
+                return w.held_payload(b, mut c, id, name, on, ty, diverges)
+            }
+            w.held_choice(b, mut c, id, name, at, ty)
+        }
+        .If { .. } | .Match { .. } => w.held_choice(b, mut c, id, name, at, ty),
+        _ => .None,
+    }
+}
+
+/// A local that holds `a.get_mut()` of an atomic: its value, stored back as the block is left.
+/// Nobody else reaches the atomic while it is borrowed so.
+priv fn World.held_atomic(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, arg: u64, ty: bloodclaat.thir.Ty) -> Option<str> {
+    let on = place_of(b, arg)
+    let after: bloodclaat.thir.Loc = c.after.clone()
+    let inner = if b.exprs[on].ty.is_std("SharedAtomic") { b.exprs[on].ty.args[0].name.clone() } else { atomic_of(b.exprs[on].ty.peel()) }
+    if inner.len() == 0 || escapes(w, b, c, on, after) { return .None }
+    let pre = ""
+    let at = match b.exprs[on].kind.clone() {
+        .Field { of, variant, index } if b.exprs[on].ty.is_std("SharedAtomic") => {
+            let cell = w.field(b, mut c, of, variant, index)
+            pre.push(cell.pre)
+            Option.Some(cell.under(ATOM).clone())
+        }
+        _ => w.atomic_address(b, mut c, arg, mut pre),
+    }
+    let load = ""
+    let store = ""
+    let own = c.declare(id, name, ty)
+    let value: str = if own.starts_with("mut ") { own[4..].clone() } else { own.clone() }
+    if at is .Some(cell) {
+        let read = w.atomic_behind(b, mut c, "load", inner.clone(), cell.clone(), [arg])
+        load = "${read.pre}let $own = ${read.s}\n"
+        let wide = if inner == "bool" { "if $value { 1u64 } else { 0u64 }" } else { w.cast(mut c, atom(value), bloodclaat.thir.Ty.prim(inner.clone()), bloodclaat.thir.Ty.prim("u64")).flat() }
+        store = "let _ = ${c.rt(w, "Mem")}.atomic_update($cell.addr, ${atom_size(inner)}, 0, $wide)"
+    } else {
+        if w.slot_of(b, c, arg).is_some() { return .None }
+        let r = w.expr(b, mut c, arg, false).under(ATOM).clone()
+        load = "let $own = $r.load(.SeqCst)\n"
+        store = "$r.store($value, .SeqCst)"
+    }
+    let back = w.hand_back(b, mut c, on, store)
+    .Some("$pre$load$back")
+}
+
+/// A local that holds `v.get_mut(i)` of a list, `args` being `v` and `i`: another name for the
+/// element. `missing` is what Rust panics with when there is none, if it looks.
+priv fn World.held_element(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, args: Vec<u64>, ty: bloodclaat.thir.Ty, missing: str) -> Option<str> {
+    if !is_place(b, args[0]) || !b.exprs[args[1]].ty.is_prim("usize") { return .None }
+    let pre = ""
+    let list = w.frozen(b, mut c, place_of(b, args[0]), mut pre)
+    let i = w.expr(b, mut c, args[1], true)
+    let index = c.fresh("at")
+    pre.push("${i.pre}let $index: u64 = ${i.s}\n")
+    if missing.len() > 0 { pre.push("if $index >= $list.len() { ${c.rt(w, "panic")}<()>(\"$missing\") }\n") }
+    c.alias(id, name, "$list[$index]", ty)
+    .Some(pre)
+}
+
+/// A local that holds what `list.iter_mut().find(..)` found, `at` being that call: another name for
+/// the element. `otherwise` is run when there is none.
+priv fn World.found_element(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, at: u64, ty: bloodclaat.thir.Ty, otherwise: str) -> Option<str> {
+    if !is_found(b, at) { return .None }
+    let slot = w.slot(b, mut c, at) ?? return .None
+    c.alias(id, name, slot.place, ty)
+    .Some("${slot.pre}${unless(slot.cond, otherwise)}\n")
+}
+
+/// `let Some(v) = x.as_mut() else { .. }`, `otherwise` being the block that leaves.
+pub fn World.as_mut_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, init: u64, otherwise: u64) -> Option<str> {
+    let .Variant { index: 1, subs: found, .. } = pat.kind else { return .None }
+    if found.len() > 0 && found[0].kind is .Bind { name, id, sub, .. } && sub.len() == 0 && found[0].ty.kind == .RefMut && b.exprs[place_of(b, init)].kind is .Call { path, .. } && path.ends_with("::Iterator::find") {
+        let other = w.block(b, mut c, otherwise, false)
+        return w.found_element(b, mut c, id, name, place_of(b, init), found[0].ty, "{\n$other}")
+    }
+    let on = opened(b, init) ?? return .None
+    let .Variant { index: 1, subs, .. } = pat.kind else { return .None }
+    if subs.len() == 0 { return .None }
+    // A tuple behind the `&mut` is matched through a dereference.
+    let held = subs[0].clone()
+    if subs[0].kind is .Deref { sub } { held = sub[0].clone() }
+    if held.kind is .Leaf { fields, subs: parts } {
+        let other = w.block(b, mut c, otherwise, false)
+        return w.held_parts(b, mut c, on, held.ty.clone(), fields.clone(), parts.clone(), "{\n$other}")
+    }
+    let .Bind { name, id, sub, .. } = subs[0].kind else { return .None }
+    if sub.len() > 0 { return .None }
+    let other = w.block(b, mut c, otherwise, false)
+    w.held_payload(b, mut c, id, name.clone(), on, subs[0].ty, "{\n$other}")
+}
+
+/// `let (a, b) = x.get_or_insert_with(f)`: the `Option` is filled, and the names are the parts of
+/// what it then holds.
+pub fn World.filled_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, init: u64) -> Option<str> {
+    let held = pat.clone()
+    if pat.kind is .Deref { sub } { held = sub[0].clone() }
+    let .Leaf { fields, subs: parts } = held.kind else { return .None }
+    let at = strip(b, init)
+    let .Call { path, args, .. } = b.exprs[at].kind else { return .None }
+    if !(short(path) is "core::option::get_or_insert_with" | "core::option::get_or_insert" | "core::option::get_or_insert_default") { return .None }
+    let .Some((pre, _)) = w.filled(b, mut c, at) else { return .None }
+    let panic = c.rt(w, "panic")
+    let lines = w.held_parts(b, mut c, args[0], held.ty.clone(), fields.clone(), parts.clone(), "{ return $panic(\"unreachable\") }") ?? return .None
+    .Some("$pre$lines")
+}
+
+/// `let Some((a, b)) = x.as_mut() else { .. }`: as `held_payload`, the names being the parts of the
+/// one value held.
+priv fn World.held_parts(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, ty: bloodclaat.thir.Ty, fields: Vec<u64>, parts: Vec<bloodclaat.thir.Pat>, otherwise: str) -> Option<str> {
+    for p in parts { if !(p.kind is .Wild) && !(p.kind is .Bind { sub, .. } && sub.len() == 0) { return .None } }
+    let after: bloodclaat.thir.Loc = c.after.clone()
+    if !is_place(b, on) || escapes(w, b, c, on, after) { return .None }
+    let pre = ""
+    let place = w.frozen(b, mut c, place_of(b, on), mut pre)
+    if pre.len() > 0 { return .None }
+    let found = c.fresh("found")
+    let own = c.fresh("held")
+    for i in 0..parts.len() {
+        if parts[i].kind is .Bind { name, id, .. } { c.alias(id, name, "$own.${fields[i]}", parts[i].ty) }
+    }
+    let copy = if w.copies(ty.peel()) { found.clone() } else { "$found.clone()" }
+    let back = w.hand_back(b, mut c, on, "$place = .Some($own)")
+    .Some("let .Some($found) = $place else $otherwise\nlet $own = $copy\n$back")
+}
+
+/// A local that holds a value of a `BTreeMap`, put back as the block is left.
+priv fn World.held_value(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, t: TreeCall, ty: bloodclaat.thir.Ty) -> Option<str> {
+    let after: bloodclaat.thir.Loc = c.after.clone()
+    if escapes(w, b, c, t.map, after) { return .None }
+    let taken = w.take_from_tree(b, mut c, t) ?? return .None
+    let own = c.declare(id, name, ty)
+    let value = if own.starts_with("mut ") { own[4..].clone() } else { own.clone() }
+    let back = w.hand_back(b, mut c, t.map, "${taken.map}.insert(${taken.key}, $value)")
+    .Some("${taken.pre}let $own: ${w.ty(mut c, ty.peel())} = ${taken.value}\n$back")
+}
+
+/// The `find` call that the `?` on `on` opens.
+priv fn found_call(b: bloodclaat.thir.Body, on: u64) -> Option<u64> {
+    let .Call { args, .. } = b.exprs[strip(b, on)].kind else { return .None }
+    let at = place_of(b, args[0])
+    let .Call { path, .. } = b.exprs[at].kind else { return .None }
+    if path.ends_with("::Iterator::find") { .Some(at) } else { .None }
+}
+
+/// Whether the arm body `e` never comes back.
+priv fn never_back(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = strip(b, e)
+    b.exprs[at].ty.kind == .Never || b.exprs[at].kind is .Coerce { how, .. } && how.starts_with("NeverToAny")
+}
+
+/// The local `Some(ref mut v)` binds.
+priv fn some_ref_mut(p: bloodclaat.thir.Pat) -> Option<u64> {
+    if p.kind is .Deref { sub } { return some_ref_mut(sub[0]) }
+    let .Variant { path, index, subs, .. } = p.kind else { return .None }
+    if path != "std::Option" || index != 1 || subs.len() != 1 { return .None }
+    let .Bind { id, by_ref, mutable, sub, .. } = subs[0].kind else { return .None }
+    if by_ref && mutable && sub.len() == 0 { .Some(id) } else { .None }
+}
+
+/// A local that holds what the `Option` at `on` carries: a copy, stored back as the block is left.
+priv fn World.held_payload(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, on: u64, ty: bloodclaat.thir.Ty, otherwise: str) -> Option<str> {
+    let after: bloodclaat.thir.Loc = c.after.clone()
+    if !is_place(b, on) || escapes(w, b, c, on, after) { return .None }
+    let pre = ""
+    let place = w.frozen(b, mut c, place_of(b, on), mut pre)
+    if pre.len() > 0 { return .None }
+    let found = c.fresh("found")
+    let own = declare_beside(mut c, id, name, ty, place)
+    let copy = if w.copies(ty.peel()) { found.clone() } else { "$found.clone()" }
+    let back = w.hand_back(b, mut c, on, "$place = .Some($own)")
+    .Some("let .Some($found) = $place else $otherwise\nlet $own = $copy\n$back")
+}
+
+/// A local that holds the `&mut` an `if` or `match` chooses. Which branch it took is kept, the
+/// value there is copied into the local, and the copy is stored back as the block is left.
+priv fn World.held_choice(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, at: u64, ty: bloodclaat.thir.Ty) -> Option<str> {
+    let after: bloodclaat.thir.Loc = c.after.clone()
+    // The same choice, answering with the number of the branch.
+    let keyed = b.clone()
+    let leaves: Vec<u64> = []
+    branches(b, at, mut keyed, mut leaves)
+    if leaves.len() == 0 { return .None }
+    let ofs: Vec<u64> = []
+    for leaf in leaves {
+        let .Borrow { unique, of } = b.exprs[only(b, leaf)].kind else { return .None }
+        if !unique || !is_place(b, of) || !steady(b, c, of) || escapes(w, b, c, of, after) { return .None }
+        let place = place_of(b, of)
+        if w.slot_of(b, c, place) is .Some(_) || w.part_behind_pointer(b, place) || w.through_pointer(b, place) is .Some(_) { return .None }
+        ofs.push(place)
+    }
+    let chosen = w.value(keyed, mut c, at, true)
+    let which = c.fresh("which")
+    let pre = "${chosen.pre}let $which: u32 = ${chosen.s}\n"
+    let places: Vec<str> = []
+    for of in ofs { places.push(w.frozen(b, mut c, of, mut pre)) }
+    let reads = ""
+    let stores = ""
+    let own = c.declare(id, name, ty)
+    let value = if own.starts_with("mut ") { own[4..].clone() } else { own.clone() }
+    let clone = if w.copies(ty.peel()) { "" } else { ".clone()" }
+    let left = 0u64
+    for k in 0..places.len() {
+        let case = if k + 1 == places.len() { "_" } else { "${k}u32" }
+        reads.push("$case => ${places[k]}$clone,\n")
+        // What is behind a guard goes back before its release, where this branch took one.
+        if guard_behind(b, ofs[k]) is .Some(_) {
+            let _ = w.hand_back(b, mut c, ofs[k], "if $which == ${k}u32 { ${places[k]} = $value$clone }")
+            stores.push("$case => {}\n")
+        } else {
+            left += 1
+            stores.push("$case => { ${places[k]} = $value }\n")
+        }
+    }
+    let deferred = if left == 0 { "" } else { "defer { match $which {\n$stores} }\n" }
+    .Some("${pre}let $own = match $which {\n$reads}\n$deferred")
+}
+
+/// The values the choice `e` can answer with, each numbered in `keyed`, a copy of the body in
+/// which the choice answers with the number.
+priv fn branches(b: bloodclaat.thir.Body, e: u64, mut keyed: bloodclaat.thir.Body, mut leaves: Vec<u64>) {
+    if never_back(b, e) { return }
+    let at = only(b, e)
+    // `else if` reaches the inner choice, and a block its borrow, through a reborrow.
+    let under = only(b, place_of(b, at))
+    let does = if b.exprs[under].kind is .Block { id } { only_does(b, id) } else { false }
+    if under != at && (does || b.exprs[under].kind is .If { .. } | .Match { .. } | .Borrow { .. }) {
+        branches(b, under, mut keyed, mut leaves)
+        keyed.exprs[e] = keyed.exprs[under].clone()
+        return
+    }
+    let number = bloodclaat.thir.Ty.prim("u32")
+    keyed.exprs[e].ty = number.clone()
+    keyed.exprs[at].ty = number
+    match b.exprs[at].kind {
+        .If { yes, no, .. } if no != bloodclaat.thir.NONE => {
+            branches(b, yes, mut keyed, mut leaves)
+            branches(b, no, mut keyed, mut leaves)
+        }
+        .Match { arms, .. } => for a in arms { branches(b, b.arms[a].body, mut keyed, mut leaves) },
+        // A branch that does something first and then answers: what it does stays where it is. One
+        // that names something of its own has no place left to copy back into afterwards.
+        .Block { id } if only_does(b, id) => branches(b, b.blocks[id].tail, mut keyed, mut leaves),
+        _ => {
+            keyed.exprs[e].kind = .Int { digits: "${leaves.len()}", neg: false }
+            leaves.push(e)
+        }
+    }
+}
+
+/// Whether block `id` does something, naming nothing of its own, and then answers.
+priv fn only_does(b: bloodclaat.thir.Body, id: u64) -> bool {
+    let blk: view bloodclaat.thir.Block = b.blocks[id]
+    blk.tail != bloodclaat.thir.NONE && !blk.labelled && blk.stmts.all { s => b.stmts[s].kind is .Eval { .. } }
+}
+
+/// Whether naming the place `e` again cannot fail or reach another element: an index is a number
+/// or a local from outside the branch, which `frozen` saves.
+priv fn steady(b: bloodclaat.thir.Body, c: Cx, e: u64) -> bool {
+    let at = place_of(b, e)
+    match b.exprs[at].kind {
+        .Var { .. } => true,
+        .Field { of, .. } => steady(b, c, of),
+        .Index { of, at: index } => {
+            let known = match b.exprs[strip(b, index)].kind {
+                .Int { .. } => true,
+                .Var { id } => c.names.lookup(id).is_some(),
+                _ => false,
+            }
+            known && steady(b, c, of)
+        }
+        // What a guard leads to is where the guard is.
+        .Deref { of } => steady(b, c, of),
+        .Borrow { of, .. } => steady(b, c, of),
+        .Call { path, args, .. } => if args.len() == 1 && (path.ends_with("::DerefMut::deref_mut") || path == "bc::held") { steady(b, c, args[0]) } else { args.len() == 2 && b.exprs[strip(b, args[1])].kind is .Int { .. } && steady(b, c, args[0]) },
+        _ => false,
+    }
+}
+
+/// The guard local through which the place `e` is reached, when this body is what releases it.
+priv fn guard_behind(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    match b.exprs[place_of(b, e)].kind {
+        .Field { of, .. } | .Index { of, .. } => guard_behind(b, of),
+        .Call { path: "bc::held", args, .. } => {
+            let .Var { id } = b.exprs[place_of(b, args[0])].kind else { return .None }
+            for x in b.exprs { if x.kind is .Dispose { of, .. } && b.exprs[strip(b, of)].kind is .Var { id: gone } && gone == id { return .Some(id) } }
+            for s in 0..b.stmts.len() { if dropped_local(b, s) is .Some(gone) && gone == id { return .Some(id) } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// What makes `store`, which puts a value back into the place `of`, run as the block is left: a
+/// `defer`, or, where a guard leads to the place, lines before each release of the guard, which
+/// comes before any `defer` of the block.
+pub fn World.hand_back(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, store: str) -> str {
+    let .Some(guard) = guard_behind(b, of) else { return "defer { $store }\n" }
+    // By place: a statement that is written a second time replaces what the first one left, which
+    // names locals that are in no text.
+    let stores: Vec<(u64, str)> = []
+    for (at, line) in c.backs.lookup(guard) ?? [] { if at != of { stores.push((at, line.clone())) } }
+    stores.push((of, store.clone()))
+    c.backs.insert(guard, stores)
+    ""
+}
+
+/// The lines that go before `guard` is released.
+pub fn stored_back(c: Cx, guard: u64) -> str {
+    let out = ""
+    for (_, store) in c.backs.lookup(guard) ?? [] { out.push("$store\n") }
+    out
+}
+
+/// The assignments in `arm` of a whole new value to the place `on`, which Rust allows once nothing
+/// borrowed from it is used again: the copy taken from it must then not be stored back. Each comes
+/// with its mention of the place. None where the old value has drop work, which would see the copy.
+pub fn replacing(w: World, b: bloodclaat.thir.Body, on: u64, arm: bloodclaat.thir.Loc) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let matched: Vec<u64> = []
+    let .Some(root) = fields_to(b, on, mut matched) else { return out }
+    let .Var { id: of } = b.exprs[root].kind else { return out }
+    for i in 0..b.exprs.len() {
+        let .Assign { lhs, .. } = b.exprs[i].kind else { continue }
+        if !within(b.exprs[i].loc, arm) || w.needs_drop(b.exprs[lhs].ty) { continue }
+        let path: Vec<u64> = []
+        let .Some(var) = fields_to(b, lhs, mut path) else { continue }
+        if !(b.exprs[var].kind is .Var { id } && id == of) || path.len() != matched.len() { continue }
+        let same = true
+        for n in 0..path.len() { if path[n] != matched[n] { same = false } }
+        if same { out.push((i, var)) }
+    }
+    out
+}
+
+/// What goes back at the end of `blk`: a value taken out there from behind a guard of a block around
+/// it. The guard is released later, where the local that holds the value is no more. `before` is what
+/// the blocks around it had to store.
+pub fn World.back_in_block(w: World, b: bloodclaat.thir.Body, mut c: Cx, blk: bloodclaat.thir.Block, before: Map<u64, Vec<(u64, str)>>) -> str {
+    let _ = w
+    if c.backs.len() == 0 { return "" }
+    // The guards that live in the block: they are released in it, and nothing is stored after that.
+    let own: Set<u64> = Set.new()
+    for s in blk.stmts { if b.stmts[s].kind is .Let { pat, .. } { names_bound(pat, mut own) } }
+    for s in b.stmts { if s.kind is .Let { pat, .. } && within(pat.loc, blk.loc) { names_bound(pat, mut own) } }
+    for a in b.arms { if within(a.pat.loc, blk.loc) { names_bound(a.pat, mut own) } }
+    let lines = ""
+    for guard in c.backs.keys() {
+        if own.contains(guard) {
+            let _ = c.backs.remove(guard)
+            continue
+        }
+        let older: Vec<(u64, str)> = before.lookup(guard) ?? []
+        let kept: Vec<(u64, str)> = []
+        for (at, store) in c.backs.lookup(guard) ?? [] {
+            if (older.any { o => o.0 == at }) { kept.push((at, store.clone())) } else { lines.push("$store\n") }
+        }
+        c.backs.insert(guard, kept)
+    }
+    if lines.len() == 0 { return "" }
+    // A jump out of the block would pass the lines by, and a value would have to wait for them.
+    for x in b.exprs {
+        if x.kind is .Break { .. } | .Continue { .. } && within(x.loc, blk.loc) { return c.problem("a jump out of a block that holds what is behind a guard of another").s }
+    }
+    let last = if blk.tail != bloodclaat.thir.NONE { b.exprs[strip(b, blk.tail)].ty.clone() } else { bloodclaat.thir.Ty { kind: .Tuple } }
+    if last.kind == .Never { return "" }
+    if !last.is_unit() { return c.problem("the value of a block that holds what is behind a guard of another").s }
+    // After a statement that never returns nothing is left to do.
+    if blk.tail == bloodclaat.thir.NONE && blk.stmts.len() > 0 && b.stmts[blk.stmts[blk.stmts.len() - 1]].kind is .Eval { expr } && b.exprs[strip(b, expr)].ty.kind == .Never { return "" }
+    lines
+}
+
+pub fn names_bound(p: bloodclaat.thir.Pat, mut out: Set<u64>) {
+    match p.kind {
+        .Bind { id, sub, .. } => {
+            let _ = out.insert(id)
+            for x in sub { names_bound(x, mut out) }
+        }
+        .Variant { subs, .. } | .Leaf { subs, .. } => for x in subs { names_bound(x, mut out) },
+        .Or { pats } => for x in pats { names_bound(x, mut out) },
+        .Deref { sub } => for x in sub { names_bound(x, mut out) },
+        .Slice { prefix, rest, suffix } => {
+            for x in prefix { names_bound(x, mut out) }
+            for x in rest { names_bound(x, mut out) }
+            for x in suffix { names_bound(x, mut out) }
+        }
+        _ => {}
+    }
+}
+
+/// The payload of the `Option` at `of` where `at`, its `as_mut`, is opened and used at once.
+pub fn World.payload_here(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64, of: u64, ty: bloodclaat.thir.Ty) -> Option<Out> {
+    for x in b.exprs { if x.kind is .Dispose { .. } { return .None } }
+    let id = (1u64 << 43) + at
+    let found = c.fresh("payload")
+    let pre = w.held_payload(b, mut c, id, found, of, ty, "{ return .None }") ?? return .None
+    let name = c.names.lookup(id) ?? return .None
+    .Some(Out { pre, s: name.clone(), p: ATOM })
+}

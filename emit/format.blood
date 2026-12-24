@@ -399,7 +399,7 @@ pub fn World.entry_lines(w: World, mut c: Cx, start: str, d: str, ty: bloodclaat
 }
 
 /// The `Spec` literal for a placeholder.
-priv fn World.spec(w: World, mut c: Cx, p: bloodclaat.emit.Part, t: Template) -> str {
+pub fn World.spec(w: World, mut c: Cx, p: bloodclaat.emit.Part, t: Template) -> str {
     let fields: Vec<str> = []
     let fill = p.flags & 0x1f_ffff
     if fill != 32 { fields.push("fill: $fill") }
@@ -502,99 +502,4 @@ pub fn short(path: str) -> str {
 
 test "impl numbers drop out of paths" {
     assert short("core::num::{impl#8}::wrapping_add") == "core::num::wrapping_add"
-}
-
-/// Whether `t` is a generic struct of the program whose derived `Debug` cannot be called, because a
-/// type it is given here has no impl: an array, say.
-priv fn World.derived_by_parts(w: World, t: bloodclaat.thir.Ty) -> bool {
-    if t.kind != .Adt || has_trait(t) { return false }
-    let i = w.type_def(t.name)
-    if i == bloodclaat.thir.NONE { return false }
-    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
-    if d.is_enum || d.generics.len() != t.args.len() || !d.derives.contains("std::Debug") { return false }
-    // A type that holds itself would be written out without end.
-    for f in d.variants[0].fields { if f.ty.peel().name == d.path { return false } }
-    true
-}
-
-/// What that derived impl writes, spelled out for these type arguments.
-priv fn World.debug_parts(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str, f: str) -> str {
-    let i = w.type_def(t.name)
-    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
-    let names: Vec<str> = []
-    for g in d.generics { names.push(g.name.clone()) }
-    let v = d.variants[0].clone()
-    let values: Vec<str> = []
-    for n in 0..v.fields.len() {
-        v.fields[n].ty = bloodclaat.krate.substitute(v.fields[n].ty, names, t.args)
-        values.push(if w.omitted(i, n) { "()" } else { "$value.${field_name(d.variants[0], n)}" })
-    }
-    "{\n${w.derived_variant(mut c, d.name, v, values, f)}}"
-}
-
-/// Whether formatting a `t` may read a shared atomic's cell or a counted `Arc`'s slot.
-pub fn World.fmt_reaches(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> bool {
-    if t.is_std("SharedAtomic") || t.is_std("ArcAtomic") || is_counted(t) || is_slot(t) && t.told == "refcell " { return true }
-    for a in t.args { if w.fmt_reaches(a, mut seen) { return true } }
-    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
-    if i == bloodclaat.thir.NONE || !seen.insert(i) { return false }
-    for v in w.krate.types[i].variants { for f in v.fields { if w.fmt_reaches(f.ty, mut seen) { return true } } }
-    false
-}
-
-/// Writes a value that [`World.fmt_reaches`], where it takes more than the usual way.
-priv fn World.write_shared(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str, how: str, f: str) -> Option<str> {
-    if how == "debug" && is_slot(t) && t.told == "refcell " && t.args.len() == 1 { return .Some(w.debug_cell(mut c, t.args[0], value, f)) }
-    if t.is_std("SharedAtomic") || t.is_std("ArcAtomic") {
-        if how != "debug" { return .None }
-        let inner = t.args[0].clone()
-        c.need("${w.krate.name}.rt.Mem")
-        let loaded = "${c.rt(w, "Mem")}.atomic_load($value.addr, ${atom_size(inner.name)})"
-        let held = if inner.is_prim("bool") { "($loaded != 0)" } else { w.cast(mut c, atom(loaded), bloodclaat.thir.Ty.prim("u64"), inner).flat() }
-        let own = c.fresh("loaded")
-        return .Some("{\nlet $own: ${inner.name} = $held\n$own.fmt_debug(mut $f)\n}")
-    }
-    if is_counted(t) {
-        let held = t.args[0].clone()
-        let read = w.cell_op(mut c, held, "read")
-        let unread = w.cell_op(mut c, held, "unread")
-        let lease = c.fresh("held")
-        let done = c.fresh("done")
-        let written = w.write_value(mut c, held, "$lease.value", how, f)
-        return .Some("{\nlet $lease = $read($value)\nlet $done = $written\n$unread(move $lease)\n$done\n}")
-    }
-    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
-    if i == bloodclaat.thir.NONE || !w.formats(i, how) { return .None }
-    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
-    if how == "debug" && d.derives.contains("std::Debug") { c.called(d.module, "${d.name}.fmt_debug") }
-    for n in w.trait_fns.lookup(d.path) ?? [] {
-        let by_hand: view bloodclaat.krate.FnDef = w.krate.fns[n]
-        if w.fmt_how(by_hand) == how { c.called(by_hand.module, w.fn_name(by_hand)) }
-    }
-    .Some("$value.fmt_$how(mut $f)")
-}
-
-/// Blood takes no comment in an interpolation hole, where an argument may end up.
-priv fn without_comments(text: str) -> str {
-    if !text.contains("//") { return text.clone() }
-    let kept: Vec<str> = []
-    for line in std.text.split(text, "\n") { if !line.trim().starts_with("//") { kept.push(line.clone()) } }
-    std.text.join(kept, "\n")
-}
-
-/// What `Debug` of a `RefCell` writes, for one that a struct owns in a slot.
-priv fn World.debug_cell(w: World, mut c: Cx, held: bloodclaat.thir.Ty, value: str, f: str) -> str {
-    let copy = w.cell_op(mut c, held, "try_copy")
-    let cell = c.fresh("cell")
-    let done = c.fresh("done")
-    let now = c.fresh("now")
-    "{\nlet $cell = ${c.rt(w, "debug_struct")}(mut $f, \"RefCell\")\nif $cell.field(mut $f, \"value\") {\nlet $done = match $copy($value) {\n.Some($now) => ${w.write_value(mut c, held, now, "debug", f)},\n.None => $f.write_str(\"<borrowed>\"),\n}\n$cell.end(mut $f, $done)\n}\n$cell.finish(mut $f)\n}"
-}
-
-/// Whether `t` is an `Option` of a `&T` whose `Debug` writes a copy of what is held: `T` can be
-/// copied, and `value` holds it as a view: any `&T` of a generic type, and what `get_view` answers.
-fn World.shown_by_element(w: World, t: bloodclaat.thir.Ty, value: str) -> bool {
-    if !t.is_std("Option") || t.args[0].kind != .Ref { return false }
-    let held: view bloodclaat.thir.Ty = unwrapped(t.args[0])
-    held.kind == .Param || (value.contains("get_view(") && (held.kind == .Str || held.is_std("String") || held.kind == .Adt && w.type_def(held.name) != bloodclaat.thir.NONE))
 }

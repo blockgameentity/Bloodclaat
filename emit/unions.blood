@@ -1,6 +1,6 @@
 /// Unions. Those whose fields are integers, floats and thin pointers share their low bytes, so
 /// one is a struct of the widest of them as an unsigned integer, `bits`: a field is read out of the
-/// bits and written into them. One with C structs or arrays is its words (`overlays.blood`). Any
+/// bits and written into them. One with C structs or arrays is its words (`unions.blood`). Any
 /// other is an enum of its fields, unless the program reads a field it never writes.
 namespace bloodclaat.emit
 
@@ -29,7 +29,7 @@ pub fn Program.find_unions(mut p: Program) {
             widest = std.num.max(widest, n)
         }
         if !whole {
-            // One with structs or arrays in it is held as its words; see `overlays.blood`.
+            // One with structs or arrays in it is held as its words; see `unions.blood`.
             let view_of = p.world(Open.none(p.krate.name)).overlay_words(i)
             if view_of is .Some(words) {
                 p.krate.types[i].variants[0].fields[0].name = "words"
@@ -243,4 +243,333 @@ pub fn variant_of_member(name: str) -> str {
         first = false
     }
     if first { "Field" } else { out }
+}
+
+// Unions with a struct or an array among their members, as `XEvent`: the union is the words C lays
+// it out in, and each member is read out of them and written into them at the offsets of the C ABI.
+// A write that goes through a member, `u.key.x = 1`, would change a copy and is reported instead.
+
+/// Whether a value of type `t` is bytes at C's offsets: integers, floats, thin pointers, and structs
+/// with C's layout and arrays of them.
+priv fn World.overlaid(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> bool {
+    if t.kind == .Ptr { return t.args.len() == 1 && !w.unsized(t.args[0]) }
+    if t.kind == .FnPtr { return t.name.len() > 0 }
+    if t.kind == .Prim { return t.is_int() && t.bits() <= 64 || t.name is "f32" | "f64" }
+    if t.kind == .Array { return t.args.len() == 1 && (std.text.parse_u64(t.name) ?? 0) > 0 && w.overlaid(t.args[0], mut seen) }
+    if t.kind != .Adt { return false }
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE { return false }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || d.members.len() > 0 || d.generics.len() > 0 || d.repr.packed != 0 || d.repr.align != 0 || !(d.repr.kind is "c" | "transparent") { return false }
+    if !seen.insert(i) { return false }
+    let whole = true
+    for f in d.variants[0].fields { whole = whole && w.overlaid(f.ty, mut seen) }
+    let _ = seen.remove(i)
+    whole
+}
+
+/// The words union `i` takes, or nothing for one that is not held this way.
+pub fn World.overlay_words(w: World, i: u64) -> Option<u64> {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.generics.len() > 0 { return .None }
+    let size = 0u64
+    for m in d.members {
+        if !w.overlaid(m.ty, mut Set.new()) { return .None }
+        let (s, a) = w.layout(m.ty) ?? return .None
+        if a > 8 { return .None }
+        size = std.num.max(size, s)
+    }
+    .Some((size + 7) / 8)
+}
+
+pub fn World.is_overlay(w: World, i: u64) -> bool {
+    w.is_union(i) && !w.krate.types[i].is_enum && w.krate.types[i].variants[0].fields[0].ty.kind == .Array
+}
+
+/// The value of type `t` at byte `at` of `words`.
+priv fn World.decoded(w: World, mut c: Cx, t: bloodclaat.thir.Ty, words: str, at: u64) -> str {
+    if t.kind == .Array {
+        let (size, _) = w.layout(t.args[0]) ?? (0u64, 1u64)
+        let parts: Vec<str> = []
+        for k in 0..(std.text.parse_u64(t.name) ?? 0) { parts.push(w.decoded(mut c, t.args[0], words, at + k * size)) }
+        return "[${std.text.join(parts, ", ")}]"
+    }
+    if t.kind == .Adt {
+        let i = w.type_def(t.name)
+        let head = w.ty(mut c, t)
+        let v: view bloodclaat.krate.Variant = w.krate.types[i].variants[0]
+        let parts: Vec<str> = []
+        let offset = 0u64
+        for f in v.fields {
+            let (size, align) = w.layout(f.ty) ?? (0u64, 1u64)
+            offset = (offset + align - 1) / align * align
+            let one = w.decoded(mut c, f.ty, words, at + offset)
+            parts.push(if v.shape == .Named { "${ident(f.name)}: $one" } else { "f${f.name}: $one" })
+            offset += size
+        }
+        return "$head { ${std.text.join(parts, ", ")} }"
+    }
+    let (size, _) = w.layout(t) ?? (8u64, 8u64)
+    let word = "$words[${at / 8}]"
+    let bits = if at % 8 == 0 { word } else { "($word >> ${at % 8 * 8})" }
+    let u64t = bloodclaat.thir.Ty.prim("u64")
+    let low = bloodclaat.thir.Ty.prim("u${size * 8}")
+    let own = if size == 8 { atom(bits.clone()) } else { w.cast(mut c, atom("($bits & ${(1u64 << size * 8) - 1})"), u64t, low.clone()) }
+    if t.kind == .Ptr { return "${c.rt(w, "Ptr")} { addr: ${own.flat()} }" }
+    if t.kind == .FnPtr { return own.flat() }
+    if t.is_float() { return "std.${t.name}.from_bits(${own.flat()})" }
+    if t.is_signed() { return w.cast(mut c, own, low, t.clone()).flat() }
+    own.flat()
+}
+
+/// The statements that put `value`, of type `t`, at byte `at` of `words`. The other bytes stay.
+priv fn World.encoded(w: World, mut c: Cx, t: bloodclaat.thir.Ty, words: str, at: u64, value: str, mut out: str) {
+    if t.kind == .Array {
+        let (size, _) = w.layout(t.args[0]) ?? (0u64, 1u64)
+        for k in 0..(std.text.parse_u64(t.name) ?? 0) { w.encoded(mut c, t.args[0], words, at + k * size, "$value[$k]", mut out) }
+        return
+    }
+    if t.kind == .Adt {
+        let v: view bloodclaat.krate.Variant = w.krate.types[w.type_def(t.name)].variants[0]
+        let offset = 0u64
+        for f in v.fields {
+            let (size, align) = w.layout(f.ty) ?? (0u64, 1u64)
+            offset = (offset + align - 1) / align * align
+            w.encoded(mut c, f.ty, words, at + offset, if v.shape == .Named { "$value.${ident(f.name)}" } else { "$value.f${f.name}" }, mut out)
+            offset += size
+        }
+        return
+    }
+    let (size, _) = w.layout(t) ?? (8u64, 8u64)
+    let u64t = bloodclaat.thir.Ty.prim("u64")
+    let unsigned = bloodclaat.thir.Ty.prim("u${size * 8}")
+    let own = if t.kind == .Ptr { "$value.addr" } else if t.kind == .FnPtr { value.clone() } else if t.is_float() { "$value.to_bits()" } else if t.is_signed() { w.cast(mut c, atom(value.clone()), t.clone(), unsigned.clone()).flat() } else { value.clone() }
+    let word = "$words[${at / 8}]"
+    if size == 8 {
+        out.push("$word = $own\n")
+        return
+    }
+    let wide = w.cast(mut c, atom(own), unsigned, u64t).flat()
+    let shift = at % 8 * 8
+    let mask = ((1u64 << size * 8) - 1) << shift
+    out.push("$word = ($word - ($word & $mask)) | ${if shift == 0 { "($wide)" } else { "(($wide) << $shift)" }}\n")
+}
+
+/// The functions that read, write and make each member of union `i`, after its type.
+pub fn World.overlay_functions(w: World, i: u64, mut uses: Set<str>) -> str {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let c = Cx.new(d.module, d.name.clone())
+    let name: str = d.name.clone()
+    let words = w.overlay_words(i) ?? 0
+    let out = ""
+    for m in d.members {
+        let ty = w.ty(mut c, m.ty)
+        out.push("\npub fn $name.read_${m.name}(this: $name) -> $ty {\n${w.decoded(mut c, m.ty, "this.words", 0)}\n}\n")
+        let body = ""
+        w.encoded(mut c, m.ty, "this.words", 0, "value", mut body)
+        out.push("\npub fn $name.write_${m.name}(mut this: $name, value: $ty) {\n$body}\n")
+        out.push("\npub fn $name.of_${m.name}(value: $ty) -> $name {\nlet made = $name { words: [0u64; $words] }\n$name.write_${m.name}(mut made, value)\nmade\n}\n")
+    }
+    for u in c.uses.items_view() { uses.insert(u.clone()) }
+    out
+}
+
+/// Whether the place at `e` is reached through a member of a union held this way, which is a copy.
+pub fn World.through_member(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = strip(b, e)
+    let next = match b.exprs[at].kind {
+        .Field { of, .. } => {
+            if w.union_of(b.exprs[of].ty.peel()) is .Some(i) && w.is_overlay(i) { return true }
+            of
+        }
+        .Index { of, .. } => of,
+        .Deref { of } => of,
+        .Borrow { of, .. } => of,
+        _ => return false,
+    }
+    w.through_member(b, next)
+}
+
+// Structs at their C address held by value. Such a value is the address of memory it owns, written
+// `T { at }` in Blood, which moves it as Rust does: its end runs `Drop::drop` and frees the memory.
+// What reaches into it here is rewritten to reach the memory at `at`.
+
+priv fn World.is_owned(w: World, t: bloodclaat.thir.Ty) -> bool { t.kind == .Adt && w.owns_memory(t.name) }
+
+/// Whether `e` is the struct itself and not a place behind a reference or a pointer.
+priv fn owned_place(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = under(b, e)
+    if b.exprs[at].kind is .Deref { of } { return !(b.exprs[of].ty.kind is .Ref | .RefMut | .Ptr) }
+    true
+}
+
+/// `e` made a new expression of the body, so that another can stand where it did.
+priv fn added(mut b: bloodclaat.thir.Body, move kind: bloodclaat.thir.Kind, move ty: bloodclaat.thir.Ty, like: u64) -> u64 {
+    let scope = b.exprs[like].scope
+    let loc = b.exprs[like].loc.clone()
+    let e = bloodclaat.thir.Expr { kind: move kind, ty: move ty, scope, loc: move loc }
+    b.exprs.push(e)
+    b.exprs.len() - 1
+}
+
+priv fn address_of(move of: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Ptr, name: "mut", args: [move of] } }
+
+/// Rewrites what `b` does with a struct it holds by value, before its references are made pointers.
+pub fn World.lower_owned(w: World, mut b: bloodclaat.thir.Body) {
+    let boxed: Set<u64> = Set.new()
+    for e in 0..b.exprs.len() {
+        if made_raw(b, e) is .Some((_, literal)) { let _ = boxed.insert(literal) }
+    }
+    let n = b.exprs.len()
+    for e in 0..n {
+        if !(b.exprs[e].kind is .Adt { .. } | .Field { .. } | .Borrow { .. } | .Assign { .. } | .Call { .. }) { continue }
+        let ty = b.exprs[e].ty.clone()
+        match b.exprs[e].kind.clone() {
+            .Adt { .. } => if w.is_owned(ty) && !boxed.contains(e) {
+                let literal = added(mut b, b.exprs[e].kind.clone(), ty.clone(), e)
+                b.exprs[e].kind = .Call { path: "resident::make", targs: [ty], fun: bloodclaat.thir.NONE, args: [literal] }
+            },
+            .Field { of, variant, index } => if w.is_owned(b.exprs[of].ty) && owned_place(b, of) {
+                let held = b.exprs[of].ty.clone()
+                let at = added(mut b, .Field { of, variant: 0, index: bloodclaat.thir.NONE }, address_of(held.clone()), of)
+                let place = added(mut b, .Deref { of: at }, held, of)
+                b.exprs[e].kind = .Field { of: place, variant, index }
+            },
+            .Borrow { of, .. } => if w.is_owned(b.exprs[of].ty) && owned_place(b, of) {
+                b.exprs[e].kind = .Field { of, variant: 0, index: bloodclaat.thir.NONE }
+            },
+            // Rust puts the new bytes where the old ones lie, so that the address stays.
+            .Assign { lhs, rhs } => if w.is_owned(b.exprs[lhs].ty) && owned_place(b, lhs) {
+                let held = b.exprs[lhs].ty.clone()
+                let at = added(mut b, .Field { of: lhs, variant: 0, index: bloodclaat.thir.NONE }, address_of(held.clone()), lhs)
+                b.exprs[e].kind = .Call { path: "resident::assign", targs: [held], fun: bloodclaat.thir.NONE, args: [at, rhs] }
+            },
+            .Call { path, args, .. } => if args.len() == 1 && ty.kind == .Ptr && short(path) == "alloc::boxed::into_raw" && w.is_owned(ty.args[0]) && !(made_raw(b, e) is .Some(_)) {
+                b.exprs[e].kind = .Call { path: "resident::release", targs: [ty.args[0].clone()], fun: bloodclaat.thir.NONE, args: [args[0]] }
+            } else if args.len() == 1 && short(path) == "alloc::boxed::from_raw" && w.is_owned(ty) {
+                b.exprs[e].kind = .Call { path: "resident::adopt", targs: [ty.clone()], fun: bloodclaat.thir.NONE, args: [args[0]] }
+            },
+            _ => {}
+        }
+    }
+    // The body's value stays the last expression, and nothing names where it was.
+    if b.exprs.len() > n {
+        let value = b.exprs[n - 1].clone()
+        b.exprs[n - 1].kind = .Tuple { items: [] }
+        b.exprs[n - 1].ty = bloodclaat.thir.Ty { kind: .Tuple }
+        b.exprs.push(value)
+    }
+}
+
+/// Why a value of the struct `name` in `b` cannot be the address of memory it owns, and where.
+pub fn World.misowned(w: World, b: bloodclaat.thir.Body, name: str, allowed: Set<u64>) -> Option<(str, u64)> {
+    let _ = w
+    for param in b.params {
+        if holds_one(param.ty, name) || pattern_takes(param.pat, name) { return .Some(("it is taken apart or held in another value", bloodclaat.thir.NONE)) }
+    }
+    for s in b.stmts {
+        if s.kind is .Let { pat, .. } && pattern_takes(pat, name) { return .Some(("it is taken apart or bound by reference", bloodclaat.thir.NONE)) }
+    }
+    for arm in b.arms { if pattern_takes(arm.pat, name) { return .Some(("it is taken apart or bound by reference", bloodclaat.thir.NONE)) } }
+    for e in 0..b.exprs.len() {
+        if holds_one(b.exprs[e].ty, name) { return .Some(("it is held in another value", e)) }
+        if allowed.contains(e) || !(b.exprs[e].ty.kind == .Adt && b.exprs[e].ty.name == name) { continue }
+        if b.exprs[e].kind is .Deref { of } && b.exprs[of].ty.kind is .Ref | .RefMut | .Ptr { return .Some(("it is read or written whole through a pointer", e)) }
+        if b.exprs[e].kind is .Adt { base, .. } && base != bloodclaat.thir.NONE { return .Some(("it is made from another", e)) }
+    }
+    for e in 0..b.exprs.len() {
+        let .Assign { lhs, .. } = b.exprs[e].kind else { continue }
+        if b.exprs[lhs].ty.kind == .Adt && b.exprs[lhs].ty.name == name && !holds_still(b, lhs) { return .Some(("it is assigned over where it may hold nothing", e)) }
+    }
+    .None
+}
+
+/// Whether the place `e` of an assignment is a local that has its memory when it is assigned: a
+/// parameter or a local made where it is declared, that no closure takes and that is moved out of
+/// only further down, in a body without loops.
+priv fn holds_still(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = strip(b, e)
+    let .Var { id } = b.exprs[at].kind else { return false }
+    if (b.exprs.any { x => x.kind is .Closure { upvars, .. } && upvars.any({ u => b.exprs[place_of(b, u)].kind is .Var { id: v } && v == id }) }) { return false }
+    // Every other mention of the local, a place aside, hands its value on.
+    let places: Set<u64> = Set.new()
+    for x in b.exprs {
+        match x.kind {
+            .Borrow { of, .. } | .RawBorrow { of } | .Field { of, .. } => { let _ = places.insert(strip(b, of)) }
+            .Assign { lhs, .. } => { let _ = places.insert(strip(b, lhs)) }
+            _ => {}
+        }
+    }
+    let looped = b.exprs.any { x => x.kind is .Loop { .. } }
+    for n in 0..b.exprs.len() {
+        if !(b.exprs[n].kind is .Var { id: v } && v == id) || places.contains(n) { continue }
+        let later = b.exprs[n].loc.line > b.exprs[at].loc.line || b.exprs[n].loc.line == b.exprs[at].loc.line && b.exprs[n].loc.col > b.exprs[at].loc.col
+        if looped || !later { return false }
+    }
+    b.params.any({ p => p.pat.kind is .Bind { id: own, .. } && own == id }) || (b.stmts.any { s => s.kind is .Let { pat, init, .. } && pat.kind is .Bind { id: own, .. } && own == id && init != bloodclaat.thir.NONE })
+}
+
+/// Whether `t` has a `name` in it as part of something else: a list, an `Option`, a tuple.
+priv fn holds_one(t: bloodclaat.thir.Ty, name: str) -> bool {
+    for a in t.args {
+        if a.kind == .Adt && a.name == name && (t.kind is .Ref | .RefMut | .Ptr || t.is_std("Box")) { continue }
+        if a.kind == .Adt && a.name == name || holds_one(a, name) { return true }
+    }
+    false
+}
+
+/// Whether `p` takes a `name` apart, or binds a reference to one that is not behind one already.
+priv fn pattern_takes(p: bloodclaat.thir.Pat, name: str) -> bool {
+    let whole = p.ty.kind == .Adt && p.ty.name == name
+    if whole && !(p.kind is .Bind { .. } | .Wild) { return true }
+    let subs: view Vec<bloodclaat.thir.Pat> = match p.kind {
+        .Bind { sub, by_ref, .. } => {
+            if by_ref && p.ty.kind is .Ref | .RefMut && p.ty.args[0].kind == .Adt && p.ty.args[0].name == name { return true }
+            sub
+        },
+        .Variant { subs, .. } => subs,
+        .Leaf { subs, .. } => subs,
+        .Or { pats } => pats,
+        .Deref { sub } => sub,
+        _ => return false,
+    }
+    for i in 0..subs.len() { if pattern_takes(subs[i], name) { return true } }
+    false
+}
+
+/// `resident::make`, `release`, `adopt` and `assign`, which `lower_owned` wrote.
+pub fn World.owned_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, of: bloodclaat.thir.Ty, args: Vec<u64>) -> Out {
+    let spelled = w.ty(mut c, of)
+    let arg = args[0]
+    if path == "resident::assign" { return w.assign_owned(b, mut c, of, args[0], args[1]) }
+    if path == "resident::make" {
+        let made = w.resident_call(b, mut c, "resident::new", of, arg)
+        return Out { pre: made.pre.clone(), s: "$spelled { at: ${made.s} }", p: ATOM }
+    }
+    let v = w.value(b, mut c, arg, true)
+    if path == "resident::release" { return Out { pre: v.pre.clone(), s: "${v.under(ATOM)}.at", p: ATOM } }
+    Out { pre: v.pre.clone(), s: "$spelled { at: ${v.s} }", p: ATOM }
+}
+
+/// `a = b`: the new value is made, `Drop::drop` runs on the old one, and the new bytes are copied to
+/// its place, whose own memory is then no longer needed.
+priv fn World.assign_owned(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: bloodclaat.thir.Ty, at: u64, rhs: u64) -> Out {
+    let .Some((size, _)) = w.layout(of) else { return c.problem("an assignment of ${of.name}, whose layout Rust does not fix") }
+    let value = w.value(b, mut c, rhs, true)
+    let pre = value.pre.clone()
+    let new = c.fresh("new")
+    pre.push("let $new = ${value.s}\n")
+    let place = w.expr(b, mut c, at, false)
+    pre.push(place.pre)
+    let i = w.type_def(of.name)
+    if w.droppers.contains(of.name) && i != bloodclaat.thir.NONE {
+        let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+        c.called(d.module, "${d.name}.drop")
+        pre.push("${w.spell(mut c, d.module, "${d.name}.drop")}(${place.s})\n")
+    }
+    let _ = c.rt(w, "Mem")
+    c.need("${w.krate.name}.rt.Mem")
+    c.need("std.Unsafe")
+    pre.push("${c.rt(w, "copy_bytes")}($new.at, ${place.s}, $size)\n${w.krate.name}.rt.Mem.free($new.at.addr)\n")
+    Out { pre, s: "()", p: ATOM }
 }
