@@ -331,6 +331,15 @@ int32_t bc_setenv(const uint8_t *name, size_t name_len, const uint8_t *value, si
     return failed;
 }
 
+int32_t bc_chmod(const uint8_t *path, size_t path_len, uint32_t mode) {
+    char *p = terminated(path, path_len);
+    int32_t failed = !p || chmod(p, mode);
+    int why = errno;
+    free(p);
+    errno = why;
+    return failed;
+}
+
 int32_t bc_unsetenv(const uint8_t *name, size_t name_len) {
     char *n = terminated(name, name_len);
     int32_t failed = !n || unsetenv(n);
