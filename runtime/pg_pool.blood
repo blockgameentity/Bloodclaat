@@ -1,0 +1,420 @@
+/// `sqlx`'s pool over the connections of `pg.blood`, the fetches on it, and the file of passwords.
+namespace bloodclaat.rt
+
+/// A `Pool`: its number.
+@derive(Copy)
+pub struct PgPool { n: u64 }
+
+/// `PgPoolOptions`, with `sqlx`'s defaults.
+pub struct PgPoolOptions { most: u64, least: u64, acquire: Duration, idle: Duration, lifetime: Duration, ping: bool }
+
+pub fn pgpooloptions_new() -> PgPoolOptions {
+    PgPoolOptions { most: 10, least: 0, acquire: duration_new(30u64, 0u32), idle: duration_new(600u64, 0u32), lifetime: duration_new(1800u64, 0u32), ping: true }
+}
+pub fn pgpooloptions_max_connections(move o: PgPoolOptions, n: u32) -> PgPoolOptions {
+    o.most = n.to_u64()
+    o
+}
+pub fn pgpooloptions_min_connections(move o: PgPoolOptions, n: u32) -> PgPoolOptions {
+    o.least = n.to_u64()
+    o
+}
+pub fn pgpooloptions_acquire_timeout(move o: PgPoolOptions, d: Duration) -> PgPoolOptions {
+    o.acquire = d
+    o
+}
+pub fn pgpooloptions_idle_timeout(move o: PgPoolOptions, d: Duration) -> PgPoolOptions {
+    o.idle = d
+    o
+}
+pub fn pgpooloptions_max_lifetime(move o: PgPoolOptions, d: Duration) -> PgPoolOptions {
+    o.lifetime = d
+    o
+}
+pub fn pgpooloptions_test_before_acquire(move o: PgPoolOptions, ping: bool) -> PgPoolOptions {
+    o.ping = ping
+    o
+}
+
+/// What a pool is made of, which its users read without holding the pool.
+@derive(Copy)
+pub struct PgPoolInfo { acquire: Duration, idle: u64, lifetime: u64, statements: u64, ping: bool, closed: bool, most: u64, permits: u64, returns: u64 }
+
+struct PgPoolState { info: PgPoolInfo, settings: Vec<u8>, idle: Vec<PgConn> }
+
+/// Every pool the program makes, by number.
+pub shareable service Pools {
+    fn add(info: PgPoolInfo, move settings: Vec<u8>) -> u64
+    fn info(p: u64) -> PgPoolInfo
+    fn settings(p: u64) -> Vec<u8>
+    fn rested(p: u64) -> Option<PgConn>
+    fn keep(p: u64, move c: PgConn)
+    fn expired(now: u64) -> Vec<PgConn>
+    fn close(p: u64) -> bool
+    fn drain(p: u64) -> Vec<PgConn>
+}
+
+pub layer Pools.Store: Pools {
+    let pools: std.sync.Shared<std.sync.Mutex<Vec<PgPoolState>>> = std.sync.Shared.new_mutex<Vec<PgPoolState>>([]);
+    defer end_pools(move pools)
+
+    fn add(info: PgPoolInfo, move settings: Vec<u8>) -> u64 {
+        pools.with_mutex { mut all =>
+            all.push(PgPoolState { info, settings, idle: [] })
+            all.len() - 1
+        }
+    }
+    fn info(p: u64) -> PgPoolInfo { pools.with_mutex { mut all => all[p].info } }
+    fn settings(p: u64) -> Vec<u8> { pools.with_mutex { mut all => all[p].settings.clone() } }
+    fn rested(p: u64) -> Option<PgConn> { pools.with_mutex { mut all => pg_taken_out(mut all[p].idle, 0) } }
+    fn keep(p: u64, move c: PgConn) { pools.with_mutex { mut all => all[p].idle.push(c) } }
+    fn expired(now: u64) -> Vec<PgConn> {
+        pools.with_mutex { mut all =>
+            let out: Vec<PgConn> = []
+            for p in 0..all.len() {
+                let info = all[p].info
+                let i: u64 = 0
+                while i < all[p].idle.len() {
+                    if pg_expired(info, all[p].idle[i], now) { if pg_taken_out(mut all[p].idle, i) is .Some(c) { out.push(c.clone()) } } else { i += 1 }
+                }
+            }
+            out
+        }
+    }
+    fn close(p: u64) -> bool {
+        pools.with_mutex { mut all =>
+            let was = all[p].info.closed
+            all[p].info.closed = true
+            !was
+        }
+    }
+    fn drain(p: u64) -> Vec<PgConn> {
+        pools.with_mutex { mut all =>
+            let out: Vec<PgConn> = []
+            while all[p].idle.len() > 0 { if pg_taken_out(mut all[p].idle, 0) is .Some(c) { out.push(c.clone()) } }
+            out
+        }
+    }
+}
+
+fn pg_taken_out(mut from: Vec<PgConn>, i: u64) -> Option<PgConn> { try { .Some(from.remove(i)?) } catch { std.NotFound { .. } => .None } }
+
+fn pg_either(a: Option<str>, b: Option<str>) -> Option<str> { if a.is_some() { a.clone() } else { b.clone() } }
+
+fn end_pools(move pools: std.sync.Shared<std.sync.Mutex<Vec<PgPoolState>>>) {
+    std.sync.Shared.release_mutex_with(move pools) { move all => let _ = all }
+}
+
+fn pg_expired(info: PgPoolInfo, c: PgConn, now: u64) -> bool { now - c.born >= info.lifetime || now - c.rested >= info.idle }
+
+fn pg_nanos(d: Duration) -> u64 { if d.secs >= 9_000_000_000 { std.u64.MAX } else { d.secs * 1_000_000_000 + d.nanos.to_u64() } }
+
+/// Closes what is past its idle limit or lifetime in every pool: a dropped pool is used by no one else.
+fn pg_reap() needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, std.sys.Clock } {
+    for c in bloodclaat.rt.Pools.expired(std.sys.Clock.now()) { bloodclaat.rt.Pg.finish(c.h) }
+}
+
+/// `SELECT`ing nothing: whether the connection still answers, after what it has unread.
+fn pg_ping(mut c: PgConn, watch: Watch) -> bool needs { bloodclaat.rt.Pg, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    if c.unread && pg_finish_answers(mut c, watch).is_err() { return false }
+    let none: Vec<u32> = []
+    let empty = pg_ended("")
+    c.unread = true
+    if bloodclaat.rt.Pg.send_prepare(c.h, empty, empty, none) == 0i32 { return false }
+    pg_finish_answers(mut c, watch).is_ok() && bloodclaat.rt.Pg.broken(c.h) == 0i32 && bloodclaat.rt.Pg.transaction(c.h) == 0i32
+}
+
+fn pg_permit_back(info: PgPoolInfo) needs { bloodclaat.rt.Chans, std.sys.Clock } { let _ = channel_send(Sender { n: info.permits }, 0u64) }
+
+/// What gives up when either does.
+fn pg_both(a: Watch, outer: Watch) -> Watch { Watch { until: if a.until < outer.until { a.until } else { outer.until }, chain: outer.chain } }
+
+/// Takes a turn of the pool's, waiting until `watch` ends. A time is the receive's own limit; another
+/// arm of a composite cannot wake it, and is looked for in turns.
+fn pg_permit(info: PgPoolInfo, watch: Watch) -> bool needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    let turns = arms_to_ask(watch.chain)
+    loop {
+        let left = watch_left(watch)
+        let most = if turns && left > 5_000_000 { 5_000_000u64 } else { left }
+        let wait = duration_new(most / 1_000_000_000, (most % 1_000_000_000).to_u32())
+        if channel_recv_timeout(Receiver { n: info.returns }, wait).is_ok() { return true }
+        if pg_gave_up(watch) { return false }
+    }
+}
+
+/// A connection of the pool: a rested one that still answers, else a new one. The caller gives it back
+/// with `pg_release`, which also lets the next one in.
+fn pg_acquire(pool: PgPool, outer: Watch) -> Result<PgConn, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    pg_reap()
+    let info = bloodclaat.rt.Pools.info(pool.n)
+    if info.closed { return .Err(.PoolClosed) }
+    let watch = pg_both(watch_for(info.acquire), outer)
+    if !pg_permit(info, watch) { return .Err(.PoolTimedOut) }
+    if bloodclaat.rt.Pools.info(pool.n).closed {
+        pg_permit_back(info)
+        return .Err(.PoolClosed)
+    }
+    loop {
+        let .Some(c) = bloodclaat.rt.Pools.rested(pool.n) else { break }
+        let conn = move c
+        if !pg_expired(info, conn, std.sys.Clock.now()) && (!info.ping || pg_ping(mut conn, watch)) { return .Ok(move conn) }
+        bloodclaat.rt.Pg.finish(conn.h)
+    }
+    match pg_open(bloodclaat.rt.Pools.settings(pool.n), info.statements, watch) {
+        .Ok(c) => .Ok(move c),
+        .Err(e) => {
+            pg_permit_back(info)
+            .Err(move e)
+        }
+    }
+}
+
+fn pg_open(settings: Vec<u8>, cache: u64, watch: Watch) -> Result<PgConn, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    let h = match pg_connect(settings, watch) { .Ok(h) => h, .Err(e) => return .Err(move e) }
+    let now = std.sys.Clock.now()
+    .Ok(PgConn { h, statements: [], cache, made: 0, unread: false, born: now, rested: now })
+}
+
+/// Puts a connection back, or closes it where it is not fit for the next user.
+pub fn pg_release(pool: PgPool, move c: PgConn) needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Chans, std.sys.Clock } {
+    let info = bloodclaat.rt.Pools.info(pool.n)
+    let now = std.sys.Clock.now()
+    let fit = bloodclaat.rt.Pg.broken(c.h) == 0i32 && (c.unread || bloodclaat.rt.Pg.transaction(c.h) == 0i32)
+    if fit && !info.closed && now - c.born < info.lifetime {
+        c.rested = now
+        bloodclaat.rt.Pools.keep(pool.n, move c)
+    } else {
+        bloodclaat.rt.Pg.finish(c.h)
+    }
+    pg_permit_back(info)
+}
+
+/// `connect_with`: the pool, with as many connections as it keeps at least, one in any case, so that
+/// a server that cannot be reached is told now. Nothing where `outer` ended it first.
+fn pg_open_pool(move o: PgPoolOptions, move options: PgConnectOptions, outer: Watch) -> Option<Result<PgPool, PgError>> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    pg_reap()
+    let settings = match pg_settings(options) { .Ok(s) => s, .Err(e) => return .Some(.Err(move e)) }
+    let (permits, returns) = channel_bounded(if o.most == 0 { 1 } else { o.most })
+    for _i in 0..o.most { let _ = channel_send(permits, 0u64) }
+    let info = PgPoolInfo { acquire: o.acquire, idle: pg_nanos(o.idle), lifetime: pg_nanos(o.lifetime), statements: options.statements, ping: o.ping, closed: false, most: o.most, permits: permits.n, returns: returns.n }
+    let pool = PgPool { n: bloodclaat.rt.Pools.add(info, move settings) }
+    let first: Vec<PgConn> = []
+    let wanted = if o.least > 1 { o.least } else { 1 }
+    for _i in 0..(if wanted < o.most { wanted } else { o.most }) {
+        match pg_acquire(pool, outer) {
+            .Ok(c) => first.push(move c),
+            .Err(e) => {
+                for c in move first { pg_release(pool, move c) }
+                return if pg_gave_up(outer) { .None } else { .Some(.Err(move e)) }
+            }
+        }
+    }
+    for c in move first { pg_release(pool, move c) }
+    .Some(.Ok(pool))
+}
+fn pg_open_url(move o: PgPoolOptions, url: str, outer: Watch) -> Option<Result<PgPool, PgError>> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    match pgconnectoptions_from_str(url) {
+        .Ok(options) => pg_open_pool(move o, move options, outer),
+        .Err(e) => .Some(.Err(move e)),
+    }
+}
+pub fn pgpooloptions_connect_with(move o: PgPoolOptions, move options: PgConnectOptions) -> Result<PgPool, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    pg_sure(pg_open_pool(move o, move options, watch_none()))
+}
+pub fn pgpooloptions_connect_with_within(move o: PgPoolOptions, move options: PgConnectOptions, watch: Watch) -> Result<PgPool, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } fails { Cancelled } {
+    pg_asked(pg_open_pool(move o, move options, watch))?
+}
+pub fn pgpooloptions_connect(move o: PgPoolOptions, url: str) -> Result<PgPool, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    pg_sure(pg_open_url(move o, url, watch_none()))
+}
+pub fn pgpooloptions_connect_within(move o: PgPoolOptions, url: str, watch: Watch) -> Result<PgPool, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Cancelled } {
+    pg_asked(pg_open_url(move o, url, watch))?
+}
+pub fn pgpool_connect(url: str) -> Result<PgPool, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    pgpooloptions_connect(pgpooloptions_new(), url)
+}
+pub fn pgpool_connect_within(url: str, watch: Watch) -> Result<PgPool, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Cancelled } {
+    pgpooloptions_connect_within(pgpooloptions_new(), url, watch)?
+}
+
+/// Waits for every connection to come back, then closes them all.
+pub fn pgpool_close(pool: PgPool) needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Chans, std.sys.Clock } {
+    if !bloodclaat.rt.Pools.close(pool.n) { return }
+    let info = bloodclaat.rt.Pools.info(pool.n)
+    let out: u64 = 0
+    for _i in 0..info.most { if channel_recv(Receiver { n: info.returns }).is_some() { out += 1 } }
+    for c in bloodclaat.rt.Pools.drain(pool.n) { bloodclaat.rt.Pg.finish(c.h) }
+    for _i in 0..out { pg_permit_back(info) }
+}
+pub fn pgpool_is_closed(pool: PgPool) -> bool needs { bloodclaat.rt.Pools } { bloodclaat.rt.Pools.info(pool.n).closed }
+
+/// Whether the composite `watch` stands for gave up.
+fn pg_gave_up(watch: Watch) -> bool needs { bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    if watch_left(watch) == 0 { return true }
+    if watch.chain == 0 { return false }
+    try {
+        watch_check()?
+        false
+    } catch { Cancelled => true }
+}
+
+/// Runs `q` on a connection of the pool; nothing where `watch` ended it first. A connection with an
+/// answer unread then is closed: no one else may read it.
+fn pg_run(pool: PgPool, move q: PgQuery, watch: Watch) -> Option<Result<(Vec<PgRow>, u64), PgError>> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    let c = match pg_acquire(pool, watch) {
+        .Ok(c) => c,
+        .Err(e) => return if pg_gave_up(watch) { .None } else { .Some(.Err(move e)) },
+    }
+    let out = pg_run_on(mut c, q, watch)
+    if out.is_err() && c.unread && pg_gave_up(watch) {
+        bloodclaat.rt.Pg.finish(c.h)
+        pg_permit_back(bloodclaat.rt.Pools.info(pool.n))
+        return .None
+    }
+    pg_release(pool, move c)
+    .Some(move out)
+}
+
+fn pg_as_done(move r: Result<(Vec<PgRow>, u64), PgError>) -> Result<PgQueryResult, PgError> {
+    match move r { .Ok(got) => .Ok(PgQueryResult { affected: got.1 }), .Err(e) => .Err(move e) }
+}
+fn pg_as_rows(move r: Result<(Vec<PgRow>, u64), PgError>) -> Result<Vec<PgRow>, PgError> {
+    match move r { .Ok(got) => .Ok(got.0.clone()), .Err(e) => .Err(move e) }
+}
+fn pg_as_optional(move r: Result<(Vec<PgRow>, u64), PgError>) -> Result<Option<PgRow>, PgError> {
+    match move r { .Ok(got) => .Ok(got.0.get_cloned(0)), .Err(e) => .Err(move e) }
+}
+fn pg_as_one(move r: Result<(Vec<PgRow>, u64), PgError>) -> Result<PgRow, PgError> {
+    match pg_as_optional(move r) {
+        .Ok(found) => match move found { .Some(row) => .Ok(move row), .None => .Err(.RowNotFound) },
+        .Err(e) => .Err(move e),
+    }
+}
+/// `query_scalar`'s fetches: the first column of the row.
+fn pg_as_scalar<T: PgValue>(move r: Result<(Vec<PgRow>, u64), PgError>) -> Result<T, PgError> {
+    match pg_as_one(move r) { .Ok(row) => pg_try_get_at<T>(row, 0u64), .Err(e) => .Err(move e) }
+}
+fn pg_as_maybe_scalar<T: PgValue>(move r: Result<(Vec<PgRow>, u64), PgError>) -> Result<Option<T>, PgError> {
+    match pg_as_optional(move r) {
+        .Ok(found) => match move found {
+            .Some(row) => match pg_try_get_at<T>(row, 0u64) { .Ok(v) => .Ok(.Some(move v)), .Err(e) => .Err(move e) },
+            .None => .Ok(.None),
+        },
+        .Err(e) => .Err(move e),
+    }
+}
+fn pg_as_scalars<T: PgValue>(move r: Result<(Vec<PgRow>, u64), PgError>) -> Result<Vec<T>, PgError> {
+    match move r {
+        .Ok(got) => {
+            let out: Vec<T> = []
+            for i in 0..got.0.len() {
+                match pg_try_get_at<T>(got.0[i], 0u64) { .Ok(v) => out.push(move v), .Err(e) => return .Err(move e) }
+            }
+            .Ok(move out)
+        }
+        .Err(e) => .Err(move e),
+    }
+}
+
+/// The answer of a run that nothing outside can end.
+fn pg_sure<T>(move run: Option<T>) -> T {
+    let .Some(got) = move run else { return panic<T>("a wait with no watch was ended") }
+    got
+}
+
+/// The answer of a run under a composite, which goes on to it where it gave up.
+fn pg_asked<T>(move run: Option<T>) -> T fails { Cancelled } {
+    let .Some(got) = move run else { fail Cancelled {} }
+    got
+}
+pub fn pg_execute(move q: PgQuery, pool: PgPool) -> Result<PgQueryResult, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    pg_as_done(pg_sure(pg_run(pool, move q, watch_none())))
+}
+pub fn pg_execute_within(move q: PgQuery, pool: PgPool, watch: Watch) -> Result<PgQueryResult, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } fails { Cancelled } {
+    pg_as_done(pg_asked(pg_run(pool, move q, watch))?)
+}
+pub fn pg_fetch_all(move q: PgQuery, pool: PgPool) -> Result<Vec<PgRow>, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    pg_as_rows(pg_sure(pg_run(pool, move q, watch_none())))
+}
+pub fn pg_fetch_all_within(move q: PgQuery, pool: PgPool, watch: Watch) -> Result<Vec<PgRow>, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } fails { Cancelled } {
+    pg_as_rows(pg_asked(pg_run(pool, move q, watch))?)
+}
+pub fn pg_fetch_optional(move q: PgQuery, pool: PgPool) -> Result<Option<PgRow>, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    pg_as_optional(pg_sure(pg_run(pool, move q, watch_none())))
+}
+pub fn pg_fetch_optional_within(move q: PgQuery, pool: PgPool, watch: Watch) -> Result<Option<PgRow>, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } fails { Cancelled } {
+    pg_as_optional(pg_asked(pg_run(pool, move q, watch))?)
+}
+pub fn pg_fetch_one(move q: PgQuery, pool: PgPool) -> Result<PgRow, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    pg_as_one(pg_sure(pg_run(pool, move q, watch_none())))
+}
+pub fn pg_fetch_one_within(move q: PgQuery, pool: PgPool, watch: Watch) -> Result<PgRow, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } fails { Cancelled } {
+    pg_as_one(pg_asked(pg_run(pool, move q, watch))?)
+}
+pub fn pg_scalar_one<T: PgValue>(move q: PgQuery, pool: PgPool) -> Result<T, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    pg_as_scalar<T>(pg_sure(pg_run(pool, move q, watch_none())))
+}
+pub fn pg_scalar_one_within<T: PgValue>(move q: PgQuery, pool: PgPool, watch: Watch) -> Result<T, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } fails { Cancelled } {
+    pg_as_scalar<T>(pg_asked(pg_run(pool, move q, watch))?)
+}
+pub fn pg_scalar_optional<T: PgValue>(move q: PgQuery, pool: PgPool) -> Result<Option<T>, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    pg_as_maybe_scalar<T>(pg_sure(pg_run(pool, move q, watch_none())))
+}
+pub fn pg_scalar_optional_within<T: PgValue>(move q: PgQuery, pool: PgPool, watch: Watch) -> Result<Option<T>, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } fails { Cancelled } {
+    pg_as_maybe_scalar<T>(pg_asked(pg_run(pool, move q, watch))?)
+}
+pub fn pg_scalar_all<T: PgValue>(move q: PgQuery, pool: PgPool) -> Result<Vec<T>, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    pg_as_scalars<T>(pg_sure(pg_run(pool, move q, watch_none())))
+}
+pub fn pg_scalar_all_within<T: PgValue>(move q: PgQuery, pool: PgPool, watch: Watch) -> Result<Vec<T>, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } fails { Cancelled } {
+    pg_as_scalars<T>(pg_asked(pg_run(pool, move q, watch))?)
+}
+
+/// The password `~/.pgpass`, or the file `PGPASSFILE` names, has for this connection.
+fn pg_passfile_password(o: PgConnectOptions) -> Option<str> needs { bloodclaat.rt.Pg, std.sys.Env, std.sys.Fs } {
+    if env_var_os("PGPASSFILE") is .Some(_) {
+        let found = pg_password_in(env_var_os("PGPASSFILE") ?? "", o)
+        if found is .Some(_) { return found }
+    }
+    let .Some(home) = env_var_os("HOME") else { return .None }
+    pg_password_in("$home/.pgpass", o)
+}
+
+/// A file others may read is passed over.
+fn pg_password_in(path: str, o: PgConnectOptions) -> Option<str> needs { bloodclaat.rt.Pg, std.sys.Fs } {
+    if bloodclaat.rt.Pg.private(pg_ended(path)) != 1i32 { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    let database = match o.database { .Some(d) => d.clone(), .None => "" }
+    for line in text.lines() {
+        if line.starts_with("#") || line.trim().is_empty() || line.trim().starts_with("#") { continue }
+        let at: u64 = 0
+        let matched = pg_field(line, mut at, o.host) && pg_field(line, mut at, "${o.port}") && pg_field(line, mut at, database) && pg_field(line, mut at, o.username)
+        if matched { return .Some(pg_part(line, at, line.len())) }
+    }
+    .None
+}
+
+/// Whether the field from `at` is `value` or `*`; `at` moves past its `:`.
+fn pg_field(line: str, mut at: u64, value: str) -> bool {
+    let field: Vec<u8> = []
+    let escaping = false
+    let i = at
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 58u8 && !escaping {
+            at = i + 1
+            let text = try { std.text.from_utf8(field)? } catch { std.Malformed { .. } => return false }
+            return text == "*" || text == value
+        }
+        if b == 92u8 {
+            if escaping { field.push(92u8) }
+            escaping = !escaping
+        } else {
+            field.push(b)
+            escaping = false
+        }
+        i += 1
+    }
+    false
+}
+

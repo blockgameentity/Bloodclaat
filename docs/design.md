@@ -14,6 +14,9 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
    `mapped_crate` (`emit/mapped.blood`). None of their items are read, translated or counted, so what reaches
    them ends there. Their `use`s alone are read: rustc may print a type of `std` by the path a mapped crate
    re-exports it at, as `ringbuf::Arc`, and that name stands for the type.
+   A mapped crate may name what the real one calls in a crate it depends on, as `sqlx` turns a column into a
+   `Uuid`: those names stand in that table beside `mapped_crate` and nowhere else, such a constructor is reached
+   as a root is, and where it is missing the call that needs it is a gap.
 4. **Readable output.** Names, docs, comments and module structure survive. Prefer a Blood idiom or `std` call;
    put a helper in `runtime/` only when Blood has none.
 5. **Every feature has a case** in `tests/cases` that prints values which would differ if the translation were wrong.
@@ -923,6 +926,22 @@ out. A scoped thread that changes a local it borrows, a scope passed on to anoth
 - What the thread reaches is a `shareable` service.
 - `park`, `unpark` and `park_timeout` look and sleep in turns. `catch_unwind` answers `Ok` of what its closure returns, or the program ends.
 - Gaps: a closure over a value that changes in place without a shared handle, and a thread whose result has drop work.
+
+## PostgreSQL
+
+`sqlx` is a mapped crate over the system's libpq, 17 or later (`runtime/pg*.blood` and `sqlx`'s part of
+`runtime/clients.c`), which go only into a package that calls it; the C declares what it uses of libpq, so building needs the library and no
+header. A statement is prepared once a connection, by its SQL, 100 kept, and its values and columns cross in the binary form under
+the types `sqlx` uses, so a column read as another type is `sqlx`'s error. What is waited for is the connection's socket. A pool is a
+number, never freed: any use of any pool, and making one, closes what is past its idle limit or lifetime in all of them. Mapped so far:
+`PgPool::connect`, `PgPoolOptions` (`max_connections`, `min_connections`, `acquire_timeout`, `idle_timeout`, `max_lifetime`,
+`test_before_acquire`, `connect`, `connect_with`), `PgConnectOptions` read from a URL, the `PG*` variables and `.pgpass` as `sqlx`
+reads them, `query`, `query_scalar`, `bind` of `bool`, the integers, floats, text, bytes and `Option`s of these, `execute` and the
+three fetches on a pool, also under `timeout`, `Row::get` and `try_get` by name or number, `rows_affected`, `close`, `is_closed`, `Error` and a database
+error's `code`, `constraint` and message. Differences: a pool's connections are closed when a pool is next used, not by a task in
+the background; `PGSERVICE`, which `sqlx` ignores, is still read by libpq; `verify-ca` and `verify-full` are refused; the `Debug`
+of an `Error` whose cause is another crate's stops the program; TLS is the system library's, not rustls; a query a `timeout`
+ends has its connection closed, where `sqlx` gives it back and reads the answer away.
 
 ## Async
 
