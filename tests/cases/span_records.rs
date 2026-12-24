@@ -1,4 +1,5 @@
 //! Records that borrow their bytes from the input, moved where Blood takes no view.
+#[derive(Debug, PartialEq, Eq)]
 struct Record<'a> {
     name: Option<&'a str>,
     id: u8,
