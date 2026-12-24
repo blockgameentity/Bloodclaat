@@ -425,12 +425,18 @@ this is a gap.
 (`emit/temporary.blood`). What an `if let` or `let ... else` does not take is dropped before its `else`, so
 the `else` starts by dropping it (before 2024 an `if let` keeps it to the end). A `for` over items with
 drop work that names none of them (`for _ in`) binds each, so it ends with its turn of the loop.
+Each operand of `&&` and `||` ends its own temporaries before the next runs, as Rust does; a `let` in a
+chain does not.
 
 **Calls that hand a value on.** A call of std's that is given a value with drop work by value is a gap
 unless every such value is known to stay owned. `map`, `and_then`, `map_err` and the like take one with a
 closure or one of the program's functions, whose body ends it; not with std's own function handed on as
 a value (`.map(drop)`), which nothing would see end it. A list's `extend` from another list or array and
 a `VecDeque`'s pushes and pops only move items; a `VecDeque` is ended from the front.
+A call also passes where it only lends through a `&mut` (`Write`, a map's `get_mut`) or where what it
+could throw away has no drop work (`or_default` with such a key, `is_some_and` with a closure). The
+translation of `Result::ok`, `err` and `Option::filter` ends what it throws away. A map is ended by
+removing each key, a `BTreeMap` in the order of its keys; its `Keys`, `Values` and `Range` only borrow.
 A `for` over a list or array by value binds each item, which ends with its turn; leaving it early (`break`,
 `return`, `?`, a jump to an outer loop) would have to end the items not reached, and is a gap.
 
