@@ -1,4 +1,4 @@
-//@ gap: an `Option<&mut>` parameter written through or handed on
+//@ gap: an `Option<&mut>` parameter or answer written through or handed on
 struct C { n: u32 }
 
 fn name(why: Option<&mut String>) {
