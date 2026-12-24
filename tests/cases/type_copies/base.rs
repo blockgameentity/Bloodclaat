@@ -59,6 +59,12 @@ pub fn drain<P: Source, S: Sink>(from: &P, into: &mut S) -> Option<P::Item> {
     from.pull(into)
 }
 
+/// Takes a generic function as a value, with its own parameter.
+pub fn chosen<S: Sink>(sink: &mut S, a: u8) {
+    let run: fn(&mut S, u8) = if a > 9 { twice::<S> } else { both::<S> };
+    run(sink, a);
+}
+
 pub struct Feeder<S> {
     pub sink: S,
 }

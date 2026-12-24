@@ -15,6 +15,8 @@ pub fn run() -> String {
     let mut count = Count { seen: 0 };
     twice(&mut log, 200);
     twice(&mut count, 3);
+    chosen(&mut log, 1);
+    chosen(&mut count, 30);
     let got = drain(&Seven, &mut log);
     let mut feeder = Feeder { sink: Count { seen: 100 } };
     feeder.feed(9u8);
