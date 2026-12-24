@@ -240,7 +240,8 @@ making that may fail while the owner outlives the body are gaps.
 
 A `&mut dyn fmt::Write` field is kept the same way, in an enum of its own (`DynWrite`, `emit/kept_write.blood`), whose only
 variant so far is the `String`; any other writer behind it is a gap. A `write!` through it keeps what was written before it
-failed, but a `Display` that fails inside one panics.
+failed. Known difference: a `Display` that fails inside one panics ("a formatting trait implementation returned
+an error when the underlying stream did not"), where Rust's `write!` answers `Err`.
 
 A struct made anywhere else, moved, or held while its owner is used is a gap, as is pointing
 the field at something else. A `&mut [T]` field is a view and hands nothing back. A field whose pointee is text has
