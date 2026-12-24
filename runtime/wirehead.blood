@@ -1,5 +1,5 @@
 /// What an HTTP/1.1 server reads: a request's head and its body, by the rules of `httparse` 1.10
-/// and `hyper` 1.11 as `axum::serve` uses them. Where those are not certain, the request is refused:
+/// and `hyper` 1.13 as `axum::serve` uses them. Where those are not certain, the request is refused:
 /// this is what a stranger writes to. Refused though Rust takes it, each with 400 and the connection
 /// closed: a line that ends in `\n` alone; a head with both `Content-Length` and `Transfer-Encoding`;
 /// a target that is no path, `*` or `http` URI (`CONNECT` with it).
@@ -153,6 +153,8 @@ fn wire_target(t: [u8]) -> Option<str> {
     if t.len() == 1 && t[0] == '*' { return .Some("*") }
     let end: u64 = 0
     while end < t.len() && t[end] != '#' { end += 1 }
+    // `Uri` is text: what is cut off has to be text too.
+    try { let _ = std.text.from_utf8_slice(t)? } catch { _ => return .None }
     let path: u64 = 0
     if end == 0 { return .None }
     if t[0] != '/' {
@@ -171,8 +173,17 @@ fn wire_target(t: [u8]) -> Option<str> {
         if path == skip { return .None }
     }
     if !wire_path_ok(t[path..end]) { return .None }
+    let out: Vec<u8> = []
+    // As `Uri` prints an absolute one: the scheme in lower case, and a path where none was sent.
+    let scheme = path > 0
+    for i in 0..end {
+        if t[i] == ':' { scheme = false }
+        if i == path && path > 0 && t[i] != '/' { out.push('/') }
+        out.push(if scheme { wire_lower(t[i]) } else { t[i] })
+    }
+    if path == end && path > 0 { out.push('/') }
     try {
-        .Some(std.text.from_utf8_slice(t[0..end])?)
+        .Some(std.text.from_utf8_slice(out[0..out.len()])?)
     } catch {
         _ => .None
     }
@@ -254,6 +265,8 @@ fn wire_framing(move r: WireRequest) -> WireRead {
     let sized = false
     let length: Option<u64> = .None
     let keep = r.minor == 1
+    // Once a line asks to close, no later `keep-alive` undoes it.
+    let closing = false
     let expects = false
     for i in 0..r.names.len() {
         let name: view str = r.names[i]
@@ -281,7 +294,12 @@ fn wire_framing(move r: WireRequest) -> WireRead {
             if n > 18446744073709551613u64 { return .Refused(431u16) }
             length = .Some(n)
         } else if name == "connection" {
-            keep = if keep { !wire_lists(value[0..value.len()], "close") } else { wire_lists(value[0..value.len()], "keep-alive") }
+            if closing || wire_lists(value[0..value.len()], "close") {
+                closing = true
+                keep = false
+            } else if !keep {
+                keep = wire_lists(value[0..value.len()], "keep-alive")
+            }
         } else if name == "expect" {
             expects = wire_is_word(value[0..value.len()], "100-continue") && value.len() == 12
         }
@@ -442,6 +460,13 @@ test "a head, its framing and what is refused" {
     assert wire_refused("GET /\rx HTTP/1.1\r\n\r\n") == 400
     assert wire_refused("GET /a?{x}=|y HTTP/1.1\r\n\r\n") == 0
     assert wire_refused("GET / HTTP/1.1\r\nHos") == 1
+    let cut: Vec<u8> = std.bytes.of_str("GET /a# HTTP/1.1\r\n\r\n")
+    cut[7] = 200u8
+    assert wire_head(cut[0..cut.len()]) is .Refused(400)
+    if wire_read("GET / HTTP/1.1\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n") is .Head(r) { assert !r.keep_alive } else { assert false }
+    for (sent, held) in [("HTTPS://H:1", "https://H:1/"), ("http://h?q#f", "http://h/?q"), ("http://h/P", "http://h/P")] {
+        if wire_read("GET $sent HTTP/1.1\r\n\r\n") is .Head(r) { assert r.target == held } else { assert false }
+    }
 }
 
 test "a chunked body in pieces" {
