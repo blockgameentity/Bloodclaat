@@ -1,0 +1,376 @@
+/// `match map.entry(k) { Vacant(v) => .., Occupied(o) => .. }`, `if let` of the same and
+/// `entry(k).or_insert(..)` of a `BTreeMap`, rewritten before anything else reads the body. An
+/// entry holds a `&mut` of its map, which Blood has not: the key is named first, the map is asked
+/// whether it has it, `o` is the `&mut` of the element as `get_mut` answers it, and `v.insert(x)`
+/// inserts and then looks the element up.
+namespace bloodclaat.emit
+
+/// What a rewritten entry is made of: the map as it is lent, the name of its key, and its types.
+struct EntryOf {
+    map: u64
+    key: u64
+    ty: bloodclaat.thir.Ty
+    tree: bool
+}
+
+pub fn World.lower_entries(w: World, mut b: bloodclaat.thir.Body) {
+    let _ = w
+    let whole = b.exprs.len()
+    for e in 0..whole {
+        match b.exprs[e].kind.clone() {
+            .Match { on, arms, for_loop } => if !for_loop && arms.len() == 2 { lower_entry_match(mut b, e, on, arms) },
+            .If { cond, yes, no } => {
+                let asked_if = b.exprs[strip(b, cond)].kind.clone()
+                if asked_if is .Is { value, pat } { lower_entry_if(mut b, e, value, pat, yes, no) }
+            }
+            .Call { path, args, .. } => {
+                let name = last_name(short(path))
+                if name is "or_insert" | "or_insert_with" | "or_default" { lower_or_insert(mut b, e, args, name) }
+            }
+            _ => {}
+        }
+    }
+    // The body's value stays the last expression.
+    if b.exprs.len() > whole {
+        let value = b.exprs[whole - 1].clone()
+        b.exprs.push(value)
+    }
+}
+
+/// The map and key of `at`, where it is `entry` of a map that can be named again.
+priv fn entry_call(b: bloodclaat.thir.Body, at: u64) -> Option<(u64, u64, bool)> {
+    let .Call { path, args, .. } = b.exprs[strip(b, at)].kind else { return .None }
+    let tree = short(path) == "alloc::collections::btree::map::entry"
+    if !(tree || short(path) == "std::collections::hash::map::entry") || args.len() != 2 { return .None }
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    if on.args.len() < 2 || !inert(b, args[0]) { return .None }
+    .Some((args[0], args[1], tree))
+}
+
+/// `let key = k`, and what the entry is made of. `like` numbers the name apart from any other.
+priv fn named_entry(mut b: bloodclaat.thir.Body, like: u64, map: u64, key: u64, tree: bool) -> (u64, EntryOf) {
+    let id = (5u64 << 44) + like
+    let ty = b.exprs[key].ty.clone()
+    let held = push_let(mut b, key, "entry_key", id, ty.clone())
+    let var = push_node(mut b, like, .Var { id }, ty)
+    (held, EntryOf { map, key: var, ty: b.exprs[map].ty.peel().to_owned(), tree })
+}
+
+/// The call of the map's method `name` on `args`, answering `ty`.
+priv fn asked(mut b: bloodclaat.thir.Body, like: u64, of: EntryOf, name: str, args: Vec<u64>, ty: bloodclaat.thir.Ty) -> u64 {
+    let path = if of.tree { "alloc::collections::btree::map::$name" } else { "std::collections::hash::map::$name" }
+    push_node(mut b, like, .Call { path, targs: [], fun: bloodclaat.thir.NONE, args: args.clone() }, ty)
+}
+
+priv fn lent_of(mut b: bloodclaat.thir.Body, like: u64, of: u64, unique: bool) -> u64 {
+    let x = b.exprs[of].ty.clone()
+    let ty = bloodclaat.thir.Ty { kind: if unique { .RefMut } else { .Ref }, name: "", args: [x] }
+    push_node(mut b, like, .Borrow { unique, of }, ty)
+}
+
+priv fn entry_value_type(of: EntryOf) -> bloodclaat.thir.Ty { of.ty.args[1].clone() }
+
+priv fn key_lent(mut b: bloodclaat.thir.Body, like: u64, of: EntryOf) -> u64 { lent_of(mut b, like, of.key, false) }
+
+priv fn key_copy(mut b: bloodclaat.thir.Body, like: u64, of: EntryOf) -> u64 {
+    let given = key_lent(mut b, like, of)
+    let ty = b.exprs[of.key].ty.clone()
+    push_node(mut b, like, .Call { path: "core::clone::Clone::clone", targs: [ty.clone()], fun: bloodclaat.thir.NONE, args: [given] }, ty)
+}
+
+/// `map.get_mut(&key)`.
+priv fn looked_up(mut b: bloodclaat.thir.Body, like: u64, of: EntryOf) -> u64 {
+    let inner = bloodclaat.thir.Ty { kind: .RefMut, name: "", args: [entry_value_type(of)] }
+    let ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::Option", args: [inner] }
+    let key = key_lent(mut b, like, of)
+    asked(mut b, like, of, "get_mut", [of.map, key], ty)
+}
+
+/// `map.get_mut(&key).unwrap()`.
+priv fn element(mut b: bloodclaat.thir.Body, like: u64, of: EntryOf) -> u64 {
+    let found = looked_up(mut b, like, of)
+    let ty = bloodclaat.thir.Ty { kind: .RefMut, name: "", args: [entry_value_type(of)] }
+    push_node(mut b, like, .Call { path: "core::option::unwrap", targs: [], fun: bloodclaat.thir.NONE, args: [found] }, ty)
+}
+
+priv fn has_key(mut b: bloodclaat.thir.Body, like: u64, of: EntryOf) -> u64 {
+    let map = lent_of(mut b, like, of.map, false)
+    let key = key_lent(mut b, like, of)
+    asked(mut b, like, of, "contains_key", [map, key], bloodclaat.thir.Ty { kind: .Prim, name: "bool" })
+}
+
+priv fn inserted(mut b: bloodclaat.thir.Body, like: u64, of: EntryOf, value: u64) -> u64 {
+    let key = key_copy(mut b, like, of)
+    let ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::Option", args: [entry_value_type(of)] }
+    asked(mut b, like, of, "insert", [of.map, key, value], ty)
+}
+
+priv fn entry_stmt(mut b: bloodclaat.thir.Body, expr: u64) -> u64 {
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr }, loc: b.exprs[expr].loc.clone() })
+    b.stmts.len() - 1
+}
+
+/// A block of `stmts` that answers `tail`, as expression `e`.
+priv fn make_block(mut b: bloodclaat.thir.Body, e: u64, stmts: Vec<u64>, tail: u64) {
+    b.blocks.push(bloodclaat.thir.Block { stmts: stmts.clone(), tail, scope: bloodclaat.thir.NONE, labelled: false, loc: b.exprs[e].loc.clone() })
+    b.exprs[e].kind = .Block { id: b.blocks.len() - 1 }
+}
+
+/// The variant an entry pattern is, as the type of what it holds says, and the name it binds.
+priv fn entry_pattern(p: bloodclaat.thir.Pat) -> Option<(bool, Option<u64>)> {
+    let .Variant { path, subs, .. } = p.kind else { return .None }
+    if path != "std::Entry" || subs.len() != 1 { return .None }
+    let held: view bloodclaat.thir.Ty = subs[0].ty
+    if !(held.is_std("VacantEntry") || held.is_std("OccupiedEntry")) { return .None }
+    let name: Option<u64> = match subs[0].kind {
+        .Bind { id, sub, .. } => { if sub.len() > 0 { return .None }
+            .Some(id) }
+        .Wild => .None,
+        _ => return .None,
+    }
+    .Some((held.is_std("VacantEntry"), name))
+}
+
+/// The local that method call `x` is made on.
+priv fn made_on(b: bloodclaat.thir.Body, x: u64) -> Option<u64> {
+    let at = x
+    loop {
+        match b.exprs[at].kind {
+            .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => { at = of }
+            .Var { id } => return .Some(id),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// Whether what `x` answers is dropped where it is made.
+priv fn dropped(b: bloodclaat.thir.Body, x: u64) -> bool {
+    b.stmts.any { s =>
+        let at = if s.kind is .Eval { expr } { expr } else { bloodclaat.thir.NONE }
+        while at != bloodclaat.thir.NONE && at != x {
+            at = match b.exprs[at].kind {
+                .Wrap { of } | .Coerce { of, .. } => of,
+                .Block { id } => if b.blocks[id].stmts.len() == 0 { b.blocks[id].tail } else { bloodclaat.thir.NONE },
+                _ => bloodclaat.thir.NONE,
+            }
+        }
+        at == x
+    }
+}
+
+/// Makes `e` the expression `value`, with `stmts` run before the statement that holds `e`, so that
+/// a `let` of it stays a `let` of an element. Where no statement does, `e` is a block of them.
+priv fn before(mut b: bloodclaat.thir.Body, e: u64, stmts: Vec<u64>, value: u64) {
+    let rights: Vec<u64> = []
+    if first_statement(b, e, false, mut rights) is .Some((n, at)) {
+        b.exprs[e].kind = b.exprs[value].kind.clone()
+        b.exprs[e].ty = b.exprs[value].ty.clone()
+        insert_statements(mut b, n, at, stmts.clone())
+    } else {
+        make_block(mut b, e, stmts, value)
+    }
+}
+
+/// Writes each method of the vacant entry `v` of `of` as what it does to the map.
+priv fn vacant_uses(mut b: bloodclaat.thir.Body, v: u64, of: EntryOf) {
+    let whole = b.exprs.len()
+    for x in 0..whole {
+        let .Call { path, args, .. } = b.exprs[x].kind.clone() else { continue }
+        if !path.contains("::map::") || args.len() == 0 || made_on(b, args[0]) != .Some(v) { continue }
+        match last_name(short(path)) {
+            "insert" => {
+                if args.len() != 2 { continue }
+                let put = inserted(mut b, x, of, args[1])
+                let run = entry_stmt(mut b, put)
+                if dropped(b, x) {
+                    let unit = bloodclaat.thir.Ty { kind: .Tuple, name: "" }
+                    let empty = push_node(mut b, x, .Tuple { items: [] }, unit.clone())
+                    b.exprs[x].ty = unit
+                    make_block(mut b, x, [run], empty)
+                } else {
+                    let found = element(mut b, x, of)
+                    before(mut b, x, [run], found)
+                }
+            }
+            "key" => { b.exprs[x].kind = .Borrow { unique: false, of: of.key } }
+            "into_key" => { b.exprs[x].kind = .Wrap { of: of.key } }
+            _ => {}
+        }
+    }
+}
+
+/// Whether the occupied entry `o` is asked for its element, and not only for its key.
+priv fn takes_element(b: bloodclaat.thir.Body, o: u64) -> bool {
+    b.exprs.any { x => x.kind is .Call { path, args, .. } && path.contains("::map::") && args.len() > 0 && made_on(b, args[0]) == .Some(o) && !(last_name(short(path)) is "key" | "remove") }
+}
+
+/// Writes each method of the occupied entry `o` as what it does to the element, which `o` now is.
+priv fn occupied_uses(mut b: bloodclaat.thir.Body, o: u64, of: EntryOf, asks: bool) {
+    let held = bloodclaat.thir.Ty { kind: .RefMut, name: "", args: [entry_value_type(of)] }
+    let whole = b.exprs.len()
+    for x in 0..whole {
+        if b.exprs[x].kind is .Var { id } && id == o { b.exprs[x].ty = held.clone() }
+    }
+    for x in 0..whole {
+        let .Call { path, args, .. } = b.exprs[x].kind.clone() else { continue }
+        if !path.contains("::map::") || args.len() == 0 || made_on(b, args[0]) != .Some(o) { continue }
+        let name = last_name(short(path))
+        if name == "key" {
+            b.exprs[x].kind = .Borrow { unique: false, of: of.key }
+            continue
+        }
+        // Taken out of the map, where the element is not open.
+        if name == "remove" && !asks {
+            let key = key_lent(mut b, x, of)
+            let found = bloodclaat.thir.Ty { kind: .Adt, name: "std::Option", args: [entry_value_type(of)] }
+            let gone = asked(mut b, x, of, "remove", [of.map, key], found)
+            b.exprs[x].kind = .Call { path: "core::option::unwrap", targs: [], fun: bloodclaat.thir.NONE, args: [gone] }
+            continue
+        }
+        if !(name is "get" | "get_mut" | "into_mut" | "insert") { continue }
+        let var = push_node(mut b, x, .Var { id: o }, held.clone())
+        let place = push_node(mut b, x, .Deref { of: var }, entry_value_type(of))
+        match name {
+            "get" => { b.exprs[x].kind = .Borrow { unique: false, of: place } }
+            "insert" => {
+                if args.len() != 2 { continue }
+                let lent_place = lent_of(mut b, x, place, true)
+                b.exprs[x].kind = .Call { path: "core::mem::replace", targs: [entry_value_type(of)], fun: bloodclaat.thir.NONE, args: [lent_place, args[1]] }
+            }
+            _ => { b.exprs[x].kind = .Borrow { unique: true, of: place } }
+        }
+    }
+}
+
+/// `Some(o)` of the element, which `o` names.
+priv fn some_pattern(like: bloodclaat.thir.Pat, o: u64, of: EntryOf) -> bloodclaat.thir.Pat {
+    let held = bloodclaat.thir.Ty { kind: .RefMut, name: "", args: [entry_value_type(of)] }
+    let name = bloodclaat.thir.Pat { kind: .Bind { name: "found", id: o, by_ref: false, mutable: false, sub: [] }, ty: held.clone(), loc: like.loc.clone() }
+    bloodclaat.thir.Pat { kind: .Variant { path: "std::Option", index: 1, subs: [name], fields: [0] }, ty: bloodclaat.thir.Ty { kind: .Adt, name: "std::Option", args: [held] }, loc: like.loc.clone() }
+}
+
+priv fn lower_entry_match(mut b: bloodclaat.thir.Body, e: u64, on: u64, arms: Vec<u64>) {
+    let .Some((map, key, tree)) = entry_call(b, on) else { return }
+    if b.arms[arms[0]].guard != bloodclaat.thir.NONE || b.arms[arms[1]].guard != bloodclaat.thir.NONE { return }
+    let first = entry_pattern(b.arms[arms[0]].pat)
+    let second = entry_pattern(b.arms[arms[1]].pat)
+    // Which arm is which, where one may be `_`.
+    let (vacant, occupied) = match first {
+        .Some((true, _)) => (0u64, 1u64),
+        .Some((false, _)) => (1u64, 0u64),
+        .None => {
+            let .Some((is_vacant, _)) = second else { return }
+            if !(b.arms[arms[0]].pat.kind is .Wild) { return }
+            if is_vacant { (1u64, 0u64) } else { (0u64, 1u64) }
+        }
+    }
+    let pats = [first, second]
+    if pats[vacant] is .Some((false, _)) || pats[occupied] is .Some((true, _)) { return }
+    if pats[0].is_none() && !(b.arms[arms[0]].pat.kind is .Wild) || pats[1].is_none() && !(b.arms[arms[1]].pat.kind is .Wild) { return }
+    let (held, of) = named_entry(mut b, e, map, key, tree)
+    if pats[vacant] is .Some((_, name)) && name is .Some(v) { vacant_uses(mut b, v, of) }
+    let o: Option<u64> = match pats[occupied] { .Some((_, name)) => name, .None => .None }
+    let yes = b.arms[arms[occupied]].body
+    let no = b.arms[arms[vacant]].body
+    let ty = b.exprs[e].ty.clone()
+    let asks = o is .Some(n) && takes_element(b, n)
+    if o is .Some(n) { occupied_uses(mut b, n, of, asks) }
+    let chosen = if asks {
+        let n = o ?? 0
+        let pat = some_pattern(b.arms[arms[occupied]].pat, n, of)
+        let none = bloodclaat.thir.Pat { kind: .Wild, ty: pat.ty.clone(), loc: pat.loc.clone() }
+        b.arms[arms[occupied]].pat = pat
+        b.arms[arms[vacant]].pat = none
+        let found = looked_up(mut b, e, of)
+        push_node(mut b, e, .Match { on: found, arms: [arms[occupied], arms[vacant]], for_loop: false }, ty)
+    } else {
+        let cond = has_key(mut b, e, of)
+        push_node(mut b, e, .If { cond, yes, no }, ty)
+    }
+    make_block(mut b, e, [held], chosen)
+}
+
+priv fn lower_entry_if(mut b: bloodclaat.thir.Body, e: u64, value: u64, pat: bloodclaat.thir.Pat, yes: u64, no: u64) {
+    let .Some((map, key, tree)) = entry_call(b, value) else { return }
+    let .Some((vacant, name)) = entry_pattern(pat) else { return }
+    let (held, of) = named_entry(mut b, e, map, key, tree)
+    let ty = b.exprs[e].ty.clone()
+    let other = if vacant { no } else { bloodclaat.thir.NONE }
+    let _ = other
+    let asks = !vacant && name is .Some(n) && takes_element(b, n)
+    if name is .Some(n) { if vacant { vacant_uses(mut b, n, of) } else { occupied_uses(mut b, n, of, asks) } }
+    let cond = if asks {
+        let found = looked_up(mut b, e, of)
+        push_node(mut b, e, .Is { value: found, pat: some_pattern(pat, name ?? 0, of) }, bloodclaat.thir.Ty { kind: .Prim, name: "bool" })
+    } else {
+        let has = has_key(mut b, e, of)
+        if vacant { push_node(mut b, e, .Unary { not: true, arg: has }, bloodclaat.thir.Ty { kind: .Prim, name: "bool" }) } else { has }
+    }
+    let chosen = push_node(mut b, e, .If { cond, yes, no }, ty)
+    make_block(mut b, e, [held], chosen)
+}
+
+/// `map.entry(k).or_insert(v)` and its kin of a `BTreeMap`, which has no place to answer, and of
+/// either map with `and_modify` before. A `HashMap`'s without it is written where it is met.
+priv fn lower_or_insert(mut b: bloodclaat.thir.Body, e: u64, args: Vec<u64>, name: str) {
+    if args.len() == 0 { return }
+    let entry = args[0]
+    let change: u64 = bloodclaat.thir.NONE
+    let at = strip(b, entry)
+    if b.exprs[at].kind is .Call { path, args: inner, .. } && last_name(short(path)) == "and_modify" && inner.len() == 2 {
+        entry = inner[0]
+        change = inner[1]
+    }
+    let .Some((map, key, tree)) = entry_call(b, entry) else { return }
+    if !tree && change == bloodclaat.thir.NONE { return }
+    // Rust works out the value of `or_insert` whether it is put in or not, after the change.
+    if change != bloodclaat.thir.NONE && name == "or_insert" && !inert(b, args[1]) { return }
+    let (held, of) = named_entry(mut b, e, map, key, tree)
+    let value = match name {
+        "or_insert" => args[1],
+        "or_default" => push_node(mut b, e, .Call { path: "core::default::Default::default", targs: [entry_value_type(of)], fun: bloodclaat.thir.NONE, args: [] }, entry_value_type(of)),
+        _ => {
+            let none = push_node(mut b, e, .Tuple { items: [] }, bloodclaat.thir.Ty { kind: .Tuple, name: "" })
+            push_node(mut b, e, .Call { path: "core::ops::function::FnOnce::call_once", targs: [], fun: bloodclaat.thir.NONE, args: [args[1], none] }, entry_value_type(of))
+        }
+    }
+    let unit = bloodclaat.thir.Ty { kind: .Tuple, name: "" }
+    let put = inserted(mut b, e, of, value)
+    let put_in = unit_block(mut b, e, put)
+    let (cond, yes, no) = if change == bloodclaat.thir.NONE {
+        let has = has_key(mut b, e, of)
+        (push_node(mut b, e, .Unary { not: true, arg: has }, bloodclaat.thir.Ty { kind: .Prim, name: "bool" }), put_in, bloodclaat.thir.NONE)
+    } else {
+        // The element is opened by `if let`, which ends with the change.
+        let id = (6u64 << 44) + e
+        let held_ty = bloodclaat.thir.Ty { kind: .RefMut, name: "", args: [entry_value_type(of)] }
+        let var = push_node(mut b, e, .Var { id }, held_ty)
+        let place = push_node(mut b, e, .Deref { of: var }, entry_value_type(of))
+        let again = lent_of(mut b, e, place, true)
+        let given = push_node(mut b, e, .Tuple { items: [again] }, bloodclaat.thir.Ty { kind: .Tuple, name: "" })
+        let run = push_node(mut b, e, .Call { path: "core::ops::function::FnOnce::call_once", targs: [], fun: bloodclaat.thir.NONE, args: [change, given] }, unit.clone())
+        let pat = some_pattern(bloodclaat.thir.Pat { kind: .Wild, ty: unit.clone(), loc: b.exprs[e].loc.clone() }, id, of)
+        let found = looked_up(mut b, e, of)
+        let opened = push_node(mut b, e, .Is { value: found, pat }, bloodclaat.thir.Ty { kind: .Prim, name: "bool" })
+        // The block stands where the closure does, as what it names is all that is used with the element open.
+        (opened, unit_block(mut b, change, run), put_in)
+    }
+    let when = push_node(mut b, e, .If { cond, yes, no }, unit.clone())
+    let first = entry_stmt(mut b, when)
+    if dropped(b, e) {
+        let empty = push_node(mut b, e, .Tuple { items: [] }, unit.clone())
+        b.exprs[e].ty = unit
+        return make_block(mut b, e, [held, first], empty)
+    }
+    let found = element(mut b, e, of)
+    before(mut b, e, [held, first], found)
+}
+
+/// A block that runs `expr` and answers nothing.
+priv fn unit_block(mut b: bloodclaat.thir.Body, like: u64, expr: u64) -> u64 {
+    let unit = bloodclaat.thir.Ty { kind: .Tuple, name: "" }
+    let empty = push_node(mut b, like, .Tuple { items: [] }, unit.clone())
+    b.blocks.push(bloodclaat.thir.Block { stmts: [entry_stmt(mut b, expr)], tail: empty, scope: bloodclaat.thir.NONE, labelled: false, loc: b.exprs[like].loc.clone() })
+    push_node(mut b, like, .Block { id: b.blocks.len() - 1 }, unit)
+}

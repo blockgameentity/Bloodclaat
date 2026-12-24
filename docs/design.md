@@ -24,6 +24,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 |---|---|
 | workspace with its dependencies | one package, one top-level namespace per crate; a second version of a crate gets a suffix |
 | module, struct, enum, `impl` method | namespace, struct, enum, `Type.method` |
+| `match map.entry(k)` and `if let` of it, `Entry::or_insert*`/`and_modify` (`emit/entries.blood`) | the key is named first and the map asked for it: `Occupied(o)` is the element as `get_mut` opens it, `Vacant(v)`'s `insert` inserts and looks the element up again; a `BTreeMap` element is taken out and put back, so this costs up to three lookups where Rust has one. Gaps: an entry kept in a local or passed on, `remove_entry`, `remove` of one whose element is also used, `or_insert(v)` after `and_modify` where `v` runs something |
 | a struct or enum named `Vec`, `Option`, `Result`, `Box`, `Map` or `Set` | named with `_own`, as it would hide Blood's type of that name; `Debug` shows Rust's name |
 | two methods of one name on a type | one keeps `Type.name`: a trait of the program's goes by `Type.Trait_name`, others are numbered, `name_2`; a copy for const generics is named as its original |
 | `usize`, `isize`, `char` | `u64`, `i64`, `u32`. Generic code that formats a parameter is copied where it is given a `char`; an impl that cannot be copied (formatting, `Drop` or a trait of the program on a generic type) given one is a gap |
