@@ -568,7 +568,7 @@ calls that method is found by its body.
 
 `PartialEq` of a type with itself, `Ord` and `Hash` are Blood's `std.Eq`, `std.Ord` and `std.Hash`, so
 operators, maps, sorts and derives run them. A `hash` folds what it feeds its hasher into the number
-Blood asks for. `PartialOrd` without `Ord`, `PartialEq` with another type, `TryFrom`, `AsRef`, `Borrow`, `FromStr`, `Index`, `Hasher`, `Sum`, `Product` and the
+Blood asks for. `PartialOrd` without `Ord`, `PartialEq` with another type, `TryFrom`, `AsRef`, `Borrow`, `RangeBounds`, `FromStr`, `Index`, `Hasher`, `Sum`, `Product` and the
 optional methods of `Iterator` are functions that the calls name, `parse` among them.
 A `clone` that only rebuilds `self` from clones of its parts is Blood's own, which cannot be overridden;
 any other is reported.
