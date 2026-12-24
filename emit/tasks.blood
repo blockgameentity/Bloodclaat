@@ -86,7 +86,14 @@ pub fn World.lower_awaits(w: World, mut b: bloodclaat.thir.Body) {
     // What a `timeout` runs that is a call leaves through it as through any other wait.
     for e in 0..size {
         let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
-        if path == "bc::timed" && b.exprs[args[1]].kind is .Call { path: of, .. } && of != "bc::block" { timed.push(args[1]) }
+        let ran: u64 = if path == "bc::timed" {
+            args[1]
+        } else if path.starts_with("bc::select_over ") && (path.split(" ").any { x => x == "x" }) {
+            args[args.len() - 1]
+        } else {
+            continue
+        }
+        if b.exprs[ran].kind is .Call { path: of, .. } && of != "bc::block" { timed.push(ran) }
     }
     mark_exits(mut b, exits, "bc::exits")
     mark_exits(mut b, timed, "bc::exits here")
@@ -114,7 +121,7 @@ priv fn World.lower_run(w: World, mut b: bloodclaat.thir.Body, mut run: Set<u64>
             b.exprs[e].kind = .Call { path: "bc::block", targs: [], fun: made, args: [made] }
         }
         .Call { path, args, .. } => match short(path) {
-            "core::future::poll_fn::poll_fn" if w.is_select(b, e) => w.lower_select(mut b, e, made),
+            "core::future::poll_fn::poll_fn" if w.is_select(b, e) => w.lower_select(mut b, mut run, e, made),
             _ if path.starts_with("tokio::sync::notify::") && path.ends_with("::notified") => b.exprs[e].kind = plain_call("bc::notified_wait", args),
             _ if path.starts_with("tokio::sync::watch::") => b.exprs[e].kind = plain_call(path, args),
             _ if path.starts_with("tokio::sync::broadcast::") => b.exprs[e].kind = plain_call(path, args),
@@ -272,16 +279,26 @@ priv fn needs_value(p: bloodclaat.thir.Pat, received: u64) -> Option<bool> {
     }
 }
 
+/// Whether the pattern takes every value.
+priv fn every_value(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind.clone() {
+        .Wild => true,
+        .Bind { sub, .. } => sub.len() == 0,
+        .Leaf { subs, .. } => (subs.all { x => every_value(x) }),
+        _ => false,
+    }
+}
+
 /// Makes `e`, the `.await` of the `poll_fn` that `select!` expands to, what waits for one of its
 /// arms, and the `match` of the winner a match of its number and values.
-pub fn World.lower_select(w: World, mut b: bloodclaat.thir.Body, e: u64, poll: u64) {
-    if w.selected(mut b, e, poll) { return }
+pub fn World.lower_select(w: World, mut b: bloodclaat.thir.Body, mut run: Set<u64>, e: u64, poll: u64) {
+    if w.selected(mut b, mut run, e, poll) { return }
     b.exprs[e].kind = .Unknown { name: "`select!` of other than receives and sleeps, or with patterns that ask more than a message" }
     // Nothing of the futures is left to be read.
     for k in 0..b.blocks.len() { if let_named(b, k, "futures_init") is .Some(_) { b.blocks[k].stmts = [] } }
 }
 
-priv fn World.selected(w: World, mut b: bloodclaat.thir.Body, e: u64, poll: u64) -> bool {
+priv fn World.selected(w: World, mut b: bloodclaat.thir.Body, mut run: Set<u64>, e: u64, poll: u64) -> bool {
     // `{ let futures_init = (..); let mut futures = ..; poll_fn(..).await }`, the `output` of the
     // block that declares `disabled` and ends in the match.
     let inner = bloodclaat.thir.NONE
@@ -323,9 +340,22 @@ priv fn World.selected(w: World, mut b: bloodclaat.thir.Body, e: u64, poll: u64)
 
     // Each arm's source, and a letter for what it is.
     let sources: Vec<u64> = []
+    // The one arm that waits itself, and what it runs.
+    let over: Option<(u64, u64, bool)> = .None
     let kinds = if biased { "b" } else { "r" }
     for i in 0..count {
-        let .Some((letter, of)) = w.askable(b, strip(b, items[i])) else { return false }
+        let item = strip(b, items[i])
+        let .Some((letter, of)) = w.askable(b, item) else {
+            if over is .Some(_) || !every_value(patterns[i]) { return false }
+            let can_fail = match w.awaited(b, item, Set.new()) {
+                .Calls(to) => w.cancels.contains(to),
+                .Block(at) => w.cancels.contains(at),
+                _ => return false,
+            }
+            over = .Some((i, item, can_fail))
+            kinds = "$kinds ${if can_fail { "x" } else { "y" }}"
+            continue
+        }
         // What a pattern may ask of the arm: a message, or nothing.
         let needs = needs_value(patterns[i], if letter == "r" { 1u64 } else { 0u64 })
         let asked: str = if letter is "r" | "o" {
@@ -378,7 +408,7 @@ priv fn World.selected(w: World, mut b: bloodclaat.thir.Body, e: u64, poll: u64)
     let (scope, loc) = (b.exprs[e].scope, b.exprs[e].loc.clone())
     b.exprs.push(bloodclaat.thir.Expr { kind: .Var { id: mask }, ty: bloodclaat.thir.Ty.prim("u8"), scope, loc: loc.clone() })
     let given: Vec<u64> = [b.exprs.len() - 1]
-    for i in 0..count {
+    for i in 0..sources.len() {
         let at = sources[i]
         let ty: view bloodclaat.thir.Ty = b.exprs[at].ty
         // A oneshot receiver given by value is only looked into, and ends with its scope.
@@ -390,8 +420,21 @@ priv fn World.selected(w: World, mut b: bloodclaat.thir.Body, e: u64, poll: u64)
             given.push(at)
         }
     }
+    let how: str = if over is .Some((i, ran, _)) {
+        if b.exprs[ran].kind is .Closure { .. } {
+            b.exprs.push(bloodclaat.thir.Expr { kind: .Call { path: "bc::block", targs: [], fun: ran, args: [ran] }, ty: values[i].clone(), scope, loc: loc.clone() })
+            given.push(b.exprs.len() - 1)
+        } else {
+            b.exprs[ran].ty = values[i].clone()
+            given.push(ran)
+        }
+        let _ = run.insert(ran)
+        "bc::select_over $kinds"
+    } else {
+        "bc::select $kinds"
+    }
     b.exprs.push(body)
-    b.exprs[e].kind = .Call { path: "bc::select $kinds", targs: [], fun: bloodclaat.thir.NONE, args: given }
+    b.exprs[e].kind = .Call { path: how, targs: [], fun: bloodclaat.thir.NONE, args: given }
     true
 }
 

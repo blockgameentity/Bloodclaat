@@ -116,6 +116,26 @@ pub fn World.awaited(w: World, b: bloodclaat.thir.Body, made: u64, known: view S
 
 /// The futures `b` awaits, and those a `timeout` in it is given that are no single wait.
 priv fn World.awaits(w: World, b: bloodclaat.thir.Body, known: view Set<str>, mut runs: Vec<Awaited>, mut roots: Vec<Awaited>) {
+    // What a `select!` runs of its arms that wait themselves.
+    for k in 0..b.stmts.len() {
+        let .Let { pat, init, .. } = b.stmts[k].kind.clone() else { continue }
+        let .Bind { name, .. } = pat.kind else { continue }
+        if name != "futures_init" || init == bloodclaat.thir.NONE { continue }
+        let .Tuple { items } = b.exprs[strip(b, init)].kind.clone() else { continue }
+        for item in items {
+            match w.awaited(b, strip(b, item), known) {
+                .Calls(to) => {
+                    runs.push(.Calls(to.clone()))
+                    roots.push(.Calls(to))
+                }
+                .Block(at) => {
+                    runs.push(.Block(at.clone()))
+                    roots.push(.Block(at))
+                }
+                _ => {}
+            }
+        }
+    }
     for e in 0..b.exprs.len() {
         let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
         if short(path) == "bc::await" {
@@ -139,7 +159,7 @@ priv struct Homes {
 }
 
 /// What runs under a composite and waits: the paths of the `async fn`s, of their bodies and of the
-/// async blocks. Empty, and nothing of the bodies read, where no `timeout` is round such code.
+/// async blocks. Empty, and nothing of the bodies read, where no `timeout` or `select!` is round such code.
 pub fn Program.cancelled(p: Program, opens: view Vec<Open>, found: view Vec<Claims>) -> Set<str> {
     let homes = Homes { fns: Map.new(), blocks: Map.new() }
     let known: Set<str> = Set.new()
@@ -154,7 +174,7 @@ pub fn Program.cancelled(p: Program, opens: view Vec<Open>, found: view Vec<Clai
     for n in 0..opens.len() {
         let w = p.world(opens[n])
         for path in opens[n].dump.order {
-            if !opens[n].dump.calls_like(path, "::timeout::timeout") { continue }
+            if !opens[n].dump.calls_like(path, "::timeout::timeout") && !opens[n].dump.calls_like(path, "::poll_fn::poll_fn") { continue }
             let runs: Vec<Awaited> = []
             let asked: Vec<Awaited> = []
             w.awaits(w.named_body(path), known, mut runs, mut asked)
@@ -292,6 +312,65 @@ pub fn World.call_timed(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, ar
     let onward = if outer { "fail $cancelled {}" } else { "${c.rt(w, "panic")}<()>(\"bloodclaat: a `timeout` was ended by none of its own; this is a fault of the translator\")" }
     let text = "{\nlet $watch = $begin([$after(${time.s})])\nlet $got: $of = try { .Ok($call) } catch { $cancelled => .Err(()) }\nlet $ended = $end($watch, $got is .Err(_))\nif $got is .Err(_) && $ended is .None {\n$onward\n}\n$got\n}"
     Out { pre: time.pre.clone(), s: text, p: ATOM }
+}
+
+/// `select!` with one arm that waits itself, `x` in `spec`, or `y` where it cannot fail; `spec` is
+/// otherwise `call_select`'s. `args` are the mask, the other arms' sources and, last, what that arm
+/// runs. The other arms are the watch while it runs, and the one that ends a wait in it has won.
+pub fn World.call_select_over(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, spec: str, args: Vec<u64>) -> Out {
+    let letters: Vec<str> = []
+    for part in spec.split(" ") { letters.push(part.clone()) }
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    let outer = w.asks(mut c, e)
+    let count = args.len() - 1
+    let k = 0u64
+    for i in 0..count { if letters[i + 1] is "x" | "y" { k = i } }
+    let may_fail = letters[k + 1] == "x"
+    let biased = letters[0] == "b"
+    let mask = w.value(b, mut c, args[0], true)
+    let pre = mask.pre.clone()
+    let sources: Vec<str> = []
+    let of: Map<u64, str> = Map.new()
+    let next = 1u64
+    for i in 0..count {
+        if i == k { continue }
+        let (source, named) = w.arm_source(b, mut c, letters[i + 1], [args[next]], mut pre)
+        sources.push(source)
+        of.insert(i, named)
+        next += 1
+    }
+    let list = std.text.join(sources, ", ")
+    let (at, slot, value) = (c.fresh("arm"), c.fresh("slot"), c.fresh("ran"))
+    let (bits, rest, arm, s) = (c.fresh("mask"), c.fresh("rest"), c.fresh("other"), c.fresh("taken"))
+    let (watch, got, ended, v) = (c.fresh("watch"), c.fresh("got"), c.fresh("ended"), c.fresh("value"))
+    let out = w.ty(mut c, ty.args[k + 1])
+    let inner = w.ty(mut c, ty.args[k + 1].args[0])
+    let lifted = b.exprs[strip(b, args[count])].kind.clone() is .Call { path: "bc::block", fun, .. } && returns(w.body(closure_at(b, fun)))
+    let made = w.expr(b, mut c, args[count], true)
+    let call = if lifted && may_fail { "{\n${made.pre}${made.s}?\n}" } else { "{\n${made.pre}${made.s}\n}" }
+    let cancelled = if may_fail || outer { c.rt(w, "Cancelled") } else { "" }
+    let run = if may_fail { "try { .Ok($call) } catch { $cancelled => .Err(()) }" } else { ".Ok($call)" }
+    let answered = "(u64, Option<u64>, $out)"
+    let onward = if outer { "fail $cancelled {}" } else { "${c.rt(w, "panic")}<$answered>(\"bloodclaat: a `select!` was ended by none of its own arms; this is a fault of the translator\")" }
+    let ready = c.rt(w, if outer { "watched" } else { "select_ready" })
+    let asked = if outer { "?" } else { "" }
+    let (over, end) = (c.rt(w, "select_over"), c.rt(w, "watch_end"))
+    let shift = "if $arm < ${k}u64 { $arm } else { $arm + 1u64 }"
+    let upto = if biased { k } else { count - 1 }
+    let lets = ""
+    let parts: Vec<str> = [at.clone()]
+    for i in 0..count {
+        if i == k {
+            parts.push(value.clone())
+            continue
+        }
+        let part = c.fresh("part")
+        let answer = w.arm_answer(mut c, letters[i + 1], of.lookup(i) ?? "", ty.args[i + 1].args[0], slot)
+        lets = "${lets}let $part: ${w.ty(mut c, ty.args[i + 1])} = if $at == ${i}u64 { .Some($answer) } else { .None }\n"
+        parts.push(part)
+    }
+    let text = "{\nlet $bits = (${mask.s}).to_u64()\nlet $rest = ($bits & ${(1u64 << k) - 1u64}u64) | (($bits >> ${k + 1}u64) << ${k}u64)\nlet ($at, $slot, $value): $answered = if ($bits >> ${k}u64) & 1u64 != 0u64 {\nlet ($arm, $s) = $ready([$list], $rest, $biased)$asked\n($shift, $s, .None)\n} else {\nmatch $over([$list], $rest, ${upto}u64, $biased) {\n.Err(($arm, $s)) => ($shift, $s, .None),\n.Ok($watch) => {\nlet $got: Result<$inner, ()> = $run\nlet $ended = $end($watch, $got is .Err(_))\nmatch $got {\n.Ok($v) => (${k}u64, .None, .Some($v)),\n.Err(_) => match $ended {\n.Some(($arm, $s)) => ($shift, $s, .None),\n.None => { $onward },\n},\n}\n}\n}\n}\n$lets(${std.text.join(parts, ",\n")})\n}"
+    Out { pre, s: text, p: ATOM }
 }
 
 /// The wait the future `made` is, where it can be looked at without waiting: a letter for what it

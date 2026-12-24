@@ -890,6 +890,11 @@ runtime looks at each source without waiting and sleeps until a send, a channel'
 does not match disables its arm, a task's end wakes whoever waits on its handle, and the arms are asked in source order under `biased`, else from one that changes. Any other future in an
 arm, and a pattern that asks more of the message than to be one, is reported.
 
+One arm may wait itself, a call of an `async fn` or an async block, with a pattern that takes every value. It runs where it
+stands with the other arms as its watch (below): one that is ready first ends it, and wins; when it is done first it wins. Arms
+that are ready before it starts are looked at first, under `biased` those written before it. A second such arm, a future held
+across rounds (`&mut fut`) and a pattern on such an arm that can fail are reported.
+
 `tokio::time::timeout` round one such wait (a receive, `sleep`, `notified`, `changed`, a tick, an `acquire`, a task's handle) is
 that `select!` of the wait and the time, the wait asked first as `tokio` polls it first. Round a call of an `async fn` or an async
 block that waits, it is a **composite**: the time is a watch while the call runs, and `.Err` is what the call was ended by.
