@@ -35,4 +35,26 @@ fn main() {
     let mut out = vec![7u8; 19];
     split(&[1, 0x0203_0405, 6, 7], &mut out);
     println!("{:?}", out);
+    lengths();
+}
+
+// A copy for a length of 0 holds the branch that never runs.
+fn either<const N: usize>(dst: &mut [u8]) {
+    if N == 0 {
+        dst[0] = 1;
+    } else {
+        let pieces = dst.as_chunks_mut::<N>().0;
+        for piece in pieces.iter_mut() {
+            *piece = [2; N];
+        }
+        let fixed = dst.as_chunks::<N>().0;
+        println!("{}", fixed.len());
+    }
+}
+
+fn lengths() {
+    let mut dst = [0u8; 5];
+    either::<0>(&mut dst);
+    either::<2>(&mut dst);
+    println!("{:?}", dst);
 }
