@@ -279,7 +279,7 @@ pub fn World.site_type(w: World, i: u64) -> bool {
 /// An array that is a static with atomics, walked: the loop counts, and what walks it names the
 /// element at that place, as a `let` that borrows one does, so that each call on it is written where
 /// the static is lent.
-struct StaticWalk {
+pub struct StaticWalk {
     path: str
     /// The array where it is lent.
     whole: str
@@ -287,10 +287,12 @@ struct StaticWalk {
     index: str
     /// The expression of the array or of its `iter`, with `enumerate` or not.
     numbered: bool
+    /// It is in C storage, so an element is its index rather than a place.
+    stored: bool = false
 }
 
 /// The walk of `on`, if it is such an array, or `iter` of one, with `enumerate` or not.
-priv fn World.walked(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64) -> Option<StaticWalk> {
+pub fn World.walked(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64) -> Option<StaticWalk> {
     let at = strip(b, on)
     let numbered = false
     loop {
@@ -310,6 +312,7 @@ priv fn World.walked(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64) -> O
     let array: view bloodclaat.thir.Ty = b.exprs[place].ty.peel()
     if array.kind != .Array { return .None }
     let count = std.num.parse_u64(array.name) ?? return .None
+    if w.stored_array(b, place) is .Some(path) { return .Some(StaticWalk { path, whole: "", count, index: c.fresh("at"), numbered, stored: true }) }
     let path = w.site_root(b, c, place) ?? return .None
     if c.sites.contains(path) { return .None }
     let pre = ""
@@ -330,7 +333,32 @@ priv fn World.name_walked_item(w: World, mut c: Cx, walk: StaticWalk, item: bloo
         c.alias(id, name, walk.index, subs[0].ty)
         bound = subs[1].clone()
     }
-    w.name_element(mut c, bound, "${walk.whole}[${walk.index}]", walk.path)
+    w.name_at(mut c, bound, walk.whole.clone(), walk.path.clone(), walk.index.clone(), walk.stored)
+}
+
+/// The array of atomics in C storage that `place` is, if it is the whole of one.
+priv fn World.stored_array(w: World, b: bloodclaat.thir.Body, place: u64) -> Option<str> {
+    let .Deref { of } = b.exprs[place].kind else { return .None }
+    let .Static { path } = b.exprs[strip(b, of)].kind else { return .None }
+    let native = w.natives.lookup(path) ?? return .None
+    if native.atomic && native.count > 0 && native.row == 0 { .Some(path.clone()) } else { .None }
+}
+
+/// Binds the names of `p` to the element at `index` of a walk: of its parts where it is lent, or in
+/// C storage to the index itself, which only a call on the element can use.
+pub fn World.name_at(w: World, mut c: Cx, p: bloodclaat.thir.Pat, whole: str, path: str, index: str, stored: bool) -> bool {
+    if !stored { return w.name_element(mut c, p, "$whole[$index]", path) }
+    match p.kind {
+        .Wild => true,
+        .Deref { sub } => w.name_at(mut c, sub[0], whole, path, index, stored),
+        .Bind { id, sub, .. } => {
+            if sub.len() > 0 { return false }
+            c.statics.insert(id, path.clone())
+            c.element_at.insert(id, index.clone())
+            true
+        }
+        _ => false,
+    }
 }
 
 /// `for x in` such a walk. `None` for any other loop.
@@ -342,9 +370,9 @@ pub fn World.walk_static(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, 
     .Some(w.close_loop(mut c, Out { pre: "", s: "for ${walk.index} in 0..${walk.count} {\n$text\n}", p: 0 }))
 }
 
-/// `any`, `all`, `for_each` and `sum` over such a walk, after at most one `map`. `None` otherwise.
+/// `any`, `all`, `for_each`, `sum` and `collect` into a `Vec` over such a walk, after at most one `map`. `None` otherwise.
 pub fn World.walk_adapter(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: str, args: Vec<u64>, ty: bloodclaat.thir.Ty) -> Option<Out> {
-    if !(step is "any" | "all" | "for_each" | "sum") { return .None }
+    if !(step is "any" | "all" | "for_each" | "sum" | "collect") { return .None }
     let source = args[0]
     let mapped = bloodclaat.thir.NONE
     let at = strip(b, source)
@@ -352,9 +380,11 @@ pub fn World.walk_adapter(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: st
         source = of[0]
         mapped = of[1]
     }
-    // Only `sum` is told apart by what the closure of a `map` answers.
-    if (step == "sum") != (mapped != bloodclaat.thir.NONE) || step != "sum" && args.len() != 2 { return .None }
-    let f = if step == "sum" { mapped } else { args[1] }
+    // Only `sum` and `collect` are told apart by what the closure of a `map` answers.
+    let answers = step is "sum" | "collect"
+    if answers != (mapped != bloodclaat.thir.NONE) || !answers && args.len() != 2 { return .None }
+    if step == "collect" && !ty.is_std("Vec") { return .None }
+    let f = if answers { mapped } else { args[1] }
     let closure = closure_at(b, f)
     if closure.len() == 0 { return .None }
     let body = w.body(closure)
@@ -371,6 +401,7 @@ pub fn World.walk_adapter(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: st
         c.wraps = true
         return .Some(atom("{\nlet $answer: ${w.ty(mut c, ty)} = 0\n$head$answer += {\n$text\n}\n}\n$answer\n}"))
     }
+    if step == "collect" { return .Some(atom("{\nlet $answer: ${w.ty(mut c, ty)} = []\n$head$answer.push({\n$text\n})\n}\n$answer\n}")) }
     let found = if step == "any" { "true" } else { "false" }
     let start = if step == "any" { "false" } else { "true" }
     let negated = if step == "any" { "" } else { "!" }
@@ -378,7 +409,7 @@ pub fn World.walk_adapter(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: st
 }
 
 /// Binds the names of `p` to the parts of the element at `place` of the static at `path`.
-priv fn World.name_element(w: World, mut c: Cx, p: bloodclaat.thir.Pat, place: str, path: str) -> bool {
+pub fn World.name_element(w: World, mut c: Cx, p: bloodclaat.thir.Pat, place: str, path: str) -> bool {
     match p.kind {
         .Wild => true,
         .Deref { sub } => w.name_element(mut c, sub[0], place, path),
