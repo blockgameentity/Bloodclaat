@@ -85,6 +85,9 @@ provenance() {
 # report goes to WORK/report and the translator's messages to WORK/errors. A unit that
 # crashes the translator is tried again without its bodies, and named in WORK/crashed;
 # what it said is in WORK/errors.1, .2 and so on.
+# The library AS_DEPENDENCY names counts as a dependency, of which only what is reached is translated.
+as_dependency() { if [ "$2" = "${AS_DEPENDENCY:-}" ] && grep -qx -- lib "$DUMPS/$1.args"; then echo dependency; fi; }
+
 # Answers the translator's exit code. TRANSLATE_TIME bounds each try, in seconds (300).
 translate() {
   local work=$1 u name root edition rc tries=0 last threads=${BLOOD_THREADS:-}; shift
@@ -95,7 +98,7 @@ translate() {
     IFS=$'\t' read -r name root < "$OUT/json/$u/unit"
     zstd -dcqf "$DUMPS/$u.thir.zst" > "$work/dumps/$u.thir"
     edition=$(sed -n "s/^--edition=//p" "$DUMPS/$u.args")
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$u" "$name" "$work/dumps/$u.thir" "$OUT/json/$u/$name.json" "$root" "$(externs "$u" | tr "\n" " ")" "${edition:-2015}" "" "$(package_version "$u" "$root")" >> "$work/list"
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$u" "$name" "$work/dumps/$u.thir" "$OUT/json/$u/$name.json" "$root" "$(externs "$u" | tr "\n" " ")" "${edition:-2015}" "$(as_dependency "$u" "$name")" "$(package_version "$u" "$root")" >> "$work/list"
   done
   while :; do
     # What an earlier run left is written over, not remade: with nothing changed the translator does nothing.
