@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# The translator's work grows with its input and does not jump. Instructions are counted, not
+# seconds, so that the load of the machine does not matter.
+#
+#     tests/work                     # BLOODCLAAT, if set, is the translator to test
+#
+# A crate of N modules, whose root imports from each and calls into each, is translated at two
+# sizes. Four times the modules may take at most seven times the work, over what a crate of none
+# takes: a pass that walks everything once for each item takes sixteen times. And the larger one
+# may take at most twice the instructions recorded here.
+set -euo pipefail
+RECORDED=4081          # million instructions for the larger size; 0 records nothing
+here=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+
+perf=(perf)
+command -v perf >/dev/null || perf=(nix shell nixpkgs#perf -c perf)
+if ! "${perf[@]}" stat -x, -e instructions:u -o "$tmp/probe" true 2>/dev/null || ! grep -q '^[0-9].*instructions' "$tmp/probe"; then
+  echo "work: skipped, no perf that counts instructions here"; exit 0
+fi
+. "$here/tools/dumps.sh"; translator "$tmp/bloodclaat"
+
+# program N: the source of a crate of N modules.
+program() {
+  local n=$1 i
+  for ((i = 0; i < n; i++)); do
+    cat <<EOF
+pub mod m$i {
+    use std::collections::{BTreeMap, HashMap, VecDeque};
+    pub struct S$i { pub names: Vec<String>, pub at: HashMap<String, u64>, pub by: BTreeMap<u64, Option<String>>, pub next: VecDeque<u32> }
+    pub fn make$i() -> S$i { S$i { names: Vec::new(), at: HashMap::new(), by: BTreeMap::new(), next: VecDeque::new() } }
+    pub fn add$i(s: &mut S$i, name: &str) -> Option<u64> {
+        let n = s.names.len() as u64;
+        s.names.push(name.to_string());
+        s.at.insert(name.to_owned(), n);
+        s.by.insert(n, Some(String::from(name)));
+        s.next.push_back(n as u32);
+        s.at.get(name).copied()
+    }
+}
+use m$i::{add$i, make$i, S$i};
+pub fn run$i(name: &str) -> (S$i, u64) {
+    let mut s = make$i();
+    let found = add$i(&mut s, name).unwrap_or(0);
+    (s, found + Vec::<u64>::new().len() as u64)
+}
+EOF
+  done
+  echo 'pub fn nothing() {}'
+}
+
+# count N: million instructions of a translation of the crate of N modules, on one thread.
+count() {
+  local d=$tmp/$1 rc=0
+  mkdir -p "$d"; program "$1" > "$d/work.rs"
+  local flags=(--edition 2024 --crate-name work --crate-type rlib --cap-lints allow)
+  rustc "${flags[@]}" -C debug-assertions=off -Zunpretty=thir-flat "$d/work.rs" -o "$d/dump.thir" 2>"$d/log" || { cat "$d/log" >&2; exit 1; }
+  rustdoc "${flags[@]}" -Zunstable-options --output-format json --document-private-items --document-hidden-items -o "$d" "$d/work.rs" 2>"$d/log" || { cat "$d/log" >&2; exit 1; }
+  printf 'work\twork\t%s\t%s\t%s\t\t2024\n' "$d/dump.thir" "$d/work.json" "$d" > "$d/list"
+  BLOOD_THREADS=1 "${perf[@]}" stat -x, -e instructions:u -o "$d/count" "$tmp/bloodclaat" "$d/list" "$here/runtime/rt.blood" "$d/out" >"$d/report" 2>"$d/err" || rc=$?
+  [ $rc = 0 ] || [ $rc = 3 ] || { cat "$d/err" >&2; echo "FAIL work: the translator failed ($rc)" >&2; exit 1; }
+  awk -F, '/instructions/ { printf "%d\n", $1 / 1000000 }' "$d/count"
+}
+
+none=$(count 0); small=$(count 40); large=$(count 160)
+ratio=$(( (large - none) * 10 / (small - none) ))
+echo "work: $none, $small and $large million instructions for 0, 40 and 160 modules: $((ratio / 10)).$((ratio % 10)) times for 4 times the modules"
+[ $ratio -le 70 ] || { echo "FAIL work: a pass does more than its share of the larger crate"; exit 1; }
+[ $RECORDED = 0 ] || [ $large -le $((RECORDED * 2)) ] || { echo "FAIL work: $large million instructions, more than twice the $RECORDED recorded here"; exit 1; }
