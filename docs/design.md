@@ -111,6 +111,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | a `static mut` of a struct or enum of the program without a `repr` or a raw pointer in it | held by `Globals`: a read is a copy, which no one can tell, since Rust forbids writing it while a reference to it lives, and `STATIC = value` replaces it, ending the old value. Writing only a part of it is a gap |
 | `&*Arc::into_raw(a)`, `Rc` alike, where the `Arc` is not counted | the value itself, which is never dropped |
 | the same where the `Arc` is counted and what it holds does not change | a copy of what its slot holds; the count is never given back, so the slot stays |
+| `as_ref` of an `Arc` or `Rc` | as `deref`; a `&dyn` answered from a counted slot is a copy, which no one can tell since what is counted does not change |
 | a static C reads by address (pointers, integers, arrays, `repr(C)` structs) that is mutable or points in a cycle | C data in `statics.c`; Rust code gets its address and nothing else |
 | a number or a thin raw pointer behind a `&mut` handed straight to C (a `&mut` parameter, a local, a struct field) | Blood hands C a copy of a scalar, so C is given a list of one, read back into the place once it returns; a gap where the pointer's type, or a length beside bytes or `void`, shows C is given more than the one value |
 | `X.as_ptr()` of a constant, a literal or a `static` that is not `static mut`, of numbers | the address of a copy in C memory that lives for ever, one for each static and content |
