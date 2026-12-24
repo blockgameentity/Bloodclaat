@@ -52,10 +52,28 @@ fn apply(out: &mut Out, op: &Op) -> u32 {
 }
 
 fn main() {
+    println!("{}", viewed(Views::Some(vec![1, 2, 3])) + viewed(Views::None));
     let mut out = Out { last: std::ptr::null() };
     let mut to = [0u8; 4];
     through_ptr(&mut out, &[1, 2], to.as_mut_ptr());
     through_method(&mut out, &[3, 4], unsafe { to.as_mut_ptr().add(2) }.cast());
     let n = apply(&mut out, &Op::Many(vec![5, 6])) + apply(&mut out, &Op::None);
     println!("{to:?} {} {n} {}", captured(2), out.last.is_null());
+}
+
+// A list a match binds, given to a function that only adds up what lies there.
+unsafe fn total(n: u32, at: *const u32) -> u32 {
+    unsafe { std::slice::from_raw_parts(at, n as usize).iter().sum() }
+}
+
+enum Views {
+    Some(Vec<u32>),
+    None,
+}
+
+fn viewed(views: Views) -> u32 {
+    match views {
+        Views::Some(v) => unsafe { total(v.len() as u32, v.as_ptr()) },
+        Views::None => 0,
+    }
 }
