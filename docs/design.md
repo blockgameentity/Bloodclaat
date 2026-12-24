@@ -227,6 +227,10 @@ released before the block's `defer`s run, so what is reached through one is put 
 each release instead.
 A `&mut` local that is only ever read through is a shared borrow by another name, and is translated as one. Pointing a `&mut` local again at the place it already names does nothing.
 
+A function whose body only looks an element up in a list or map of its `&mut` first argument and hands
+on its parameters, as `fn get_mut(&mut self, k) -> Option<&mut V> { self.map.get_mut(k) }`, is not
+called either: the caller makes that lookup on the field, and opens the element as any other.
+
 A function that only answers a `&mut` of a field or element of an argument, or of what an `Option` there
 holds (`self.obj.as_mut().unwrap()`), is not called: its call is
 replaced by the place, so whatever is done with the `&mut` is done to the owner. So are `index_mut` and `as_mut` that a type of

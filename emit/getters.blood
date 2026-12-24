@@ -22,11 +22,17 @@ pub struct Getter {
     pub parts: Vec<GetterStep>
     /// Where the body chooses among fields of the argument: the fields, by their numbers.
     pub choices: Vec<Vec<GetterStep>>
+    /// Where the body looks an element up in a list or map of the argument, as `self.map.get_mut(key)`:
+    /// that call, which the caller makes itself.
+    pub lookup: Option<u64> = .None
 }
 
 /// What `n`'s body answers, when all it does is borrow a part of an argument.
 pub fn World.getter(w: World, n: u64, path: str) -> Option<Getter> {
     let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.output.peel().is_std("Option") && f.output.peel().args.len() == 1 && f.output.peel().args[0].kind == .RefMut {
+        return if f.params.len() > 0 && f.params[0].kind == .RefMut && w.has_body(path) { forwarded_lookup(w.body(path)) } else { .None }
+    }
     if f.output.kind != .RefMut || !w.has_body(path) { return .None }
     let b = w.body(path)
     if b.exprs.len() == 0 { return .None }
@@ -89,6 +95,49 @@ pub fn World.getter(w: World, n: u64, path: str) -> Option<Getter> {
     if parts.len() == 0 { return .None }
     parts.reverse()
     .Some(Getter { from, parts, first, choices: [] })
+}
+
+/// A body that does nothing but look an element up in a part of its first argument.
+priv fn forwarded_lookup(b: bloodclaat.thir.Body) -> Option<Getter> {
+    if b.exprs.len() == 0 { return .None }
+    let at = b.exprs.len() - 1
+    loop {
+        match b.exprs[at].kind {
+            .Wrap { of } | .Coerce { of, .. } => { at = of }
+            .Block { id } => {
+                if b.blocks[id].stmts.len() > 0 || b.blocks[id].tail == bloodclaat.thir.NONE { return .None }
+                at = b.blocks[id].tail
+            }
+            _ => break,
+        }
+    }
+    let .Call { path, args, .. } = b.exprs[at].kind else { return .None }
+    if !(short(path) is "core::slice::get_mut" | "core::slice::first_mut" | "core::slice::last_mut" | "alloc::collections::btree::map::get_mut" | "std::collections::hash::map::get_mut") || args.len() == 0 { return .None }
+    // Each parameter handed on as it is, so that the call of the caller runs each argument once.
+    if args.len() != b.params.len() { return .None }
+    for k in 1..args.len() { if param_passed(b, args[k]) != .Some(k) { return .None } }
+    if !part_of_first(b, args[0]) { return .None }
+    .Some(Getter { from: 0, parts: [], first: [], choices: [], lookup: .Some(at) })
+}
+
+/// The parameter `e` is, lent or coerced as it may be.
+priv fn param_passed(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } | .Deref { of } | .Borrow { unique: false, of } | .Coerce { of, .. } => param_passed(b, of),
+        .Var { id } => argument(b, id),
+        _ => .None,
+    }
+}
+
+/// Whether `e` is a field, at any depth, of the first argument.
+priv fn part_of_first(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => part_of_first(b, of),
+        .Call { path, args, .. } => is_deref(short(path)) && args.len() == 1 && part_of_first(b, args[0]),
+        .Field { of, .. } => part_of_first(b, of),
+        .Var { id } => argument(b, id) == .Some(0u64),
+        _ => false,
+    }
 }
 
 pub fn argument(b: bloodclaat.thir.Body, id: u64) -> Option<u64> {
@@ -172,7 +221,7 @@ priv fn World.is_receiver(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
         .Var { id } => argument(b, id) == .Some(0u64),
         .If { yes, no, .. } => w.is_receiver(b, yes) && w.is_receiver(b, no),
         .Match { arms, .. } => arms.len() > 0 && !(arms.any { a => !w.is_receiver(b, b.arms[a].body) }),
-        .Call { path, args, .. } => args.len() > 0 && w.called_getter(b, path, args) is .Some(n) && w.getters.lookup(n) is .Some(g) && g.parts.len() == 0 && g.choices.len() == 0 && w.is_receiver(b, args[0]),
+        .Call { path, args, .. } => args.len() > 0 && w.called_getter(b, path, args) is .Some(n) && w.getters.lookup(n) is .Some(g) && g.parts.len() == 0 && g.choices.len() == 0 && g.lookup is .None && w.is_receiver(b, args[0]),
         _ => false,
     }
 }
@@ -233,6 +282,14 @@ pub fn World.lower_getter(w: World, mut b: bloodclaat.thir.Body, e: u64, path: s
     let found = w.called_getter(b, path, args)
     let .Some(n) = if found is .Some(_) { found } else { w.implemented_getter(b, path, args) } else { return }
     let .Some(g) = w.getters.lookup(n) else { return }
+    if g.lookup is .Some(call) {
+        let .Some(src) = w.fn_body.lookup(n) else { return }
+        if !w.has_body(src) { return }
+        let from: view bloodclaat.thir.Body = w.body(src)
+        let made = copied(mut b, e, from, call, args)
+        b.exprs[e].kind = b.exprs[made].kind.clone()
+        return
+    }
     if g.parts.len() == 0 && g.choices.len() == 0 { return w.lower_chain(mut b, e, args) }
     if (numbered(g) || g.choices.len() > 0) && g.from < args.len() && b.exprs[args[g.from]].ty.args.len() > 0 { return w.lower_numbered(mut b, e, g, args) }
     if g.from >= args.len() || b.exprs[args[g.from]].ty.args.len() == 0 { return }
