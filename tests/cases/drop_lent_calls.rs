@@ -29,6 +29,10 @@ fn slot() {
     s.get_or_insert_with(|| made(20)).0 += 1;
     s.get_or_insert_with(|| made(30)).0 += 1;
     println!("has {}", s.is_some_and(|n| n.0 > 21));
+    let mut lists: Option<Vec<Noisy>> = None;
+    lists.get_or_insert_with(Vec::new).push(Noisy(25));
+    lists.get_or_insert_with(Vec::new).push(Noisy(26));
+    println!("listed {}", lists.map(|l| l.len()).unwrap_or(0));
 }
 
 fn tree() {
