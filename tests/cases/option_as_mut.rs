@@ -1,40 +1,45 @@
-//! `as_mut()` opened by `if let`, `match`, `let else` or `?` changes what the `Option` holds.
-struct Ux {
-    active: Option<Vec<u32>>,
-    hits: Option<u32>,
+use std::collections::HashMap;
+
+struct Slot {
+    class: u32,
+    hits: u32,
 }
 
-impl Ux {
-    fn note(&mut self, n: u32) {
-        if let Some(v) = self.active.as_mut() {
-            v.push(n);
-        }
-        match self.hits.as_mut() {
-            Some(h) => *h += n,
-            None => self.hits = Some(n),
-        }
-    }
-
-    fn twice(&mut self) {
-        let Some(v) = self.active.as_mut() else { return };
-        let more = v.clone();
-        v.extend(more);
+fn count(cur: &mut Option<(u32, u32)>, n: u32) {
+    for i in 0..n {
+        let Some((class, anon)) = cur.as_mut() else { continue };
+        *class += i;
+        *anon += 1;
     }
 }
 
-fn first(slot: &mut Option<Vec<u32>>) -> Option<usize> {
-    let table = slot.as_mut()?;
-    table.push(0);
-    Some(table.len())
+fn bump(table: &mut Vec<Option<Slot>>, index: usize) -> Option<u32> {
+    let slot = table.get_mut(index)?.as_mut()?;
+    slot.hits += 1;
+    Some(slot.class + slot.hits)
 }
 
-pub fn run() -> String {
-    let mut ux = Ux { active: Some(Vec::new()), hits: None };
-    ux.note(2);
-    ux.note(3);
-    ux.twice();
+fn drop_key(guard: &mut Option<HashMap<u32, u32>>, key: u32) -> Option<u32> {
+    guard.as_mut()?.remove(&key)
+}
+
+fn raise(guard: &mut Option<HashMap<u32, u32>>, key: u32) -> Option<()> {
+    let target = guard.as_mut()?.get_mut(&key)?;
+    *target += 100;
+    Some(())
+}
+
+fn main() {
+    let mut cur = Some((1, 2));
+    count(&mut cur, 4);
+    count(&mut None, 2);
+    println!("{cur:?}");
+    let mut table = vec![Some(Slot { class: 10, hits: 0 }), None];
+    println!("{:?} {:?} {:?}", bump(&mut table, 0), bump(&mut table, 1), bump(&mut table, 2));
+    println!("{:?}", bump(&mut table, 0));
+    let mut guard = Some(HashMap::from([(1, 1), (2, 2)]));
+    println!("{:?} {:?}", raise(&mut guard, 1), raise(&mut guard, 7));
+    println!("{:?} {:?}", drop_key(&mut guard, 1), drop_key(&mut guard, 1));
     let mut none = None;
-    let a = first(&mut none);
-    let b = first(&mut ux.active);
-    format!("{:?} {:?} {a:?} {b:?}", ux.active, ux.hits)
+    println!("{:?} {:?}", raise(&mut none, 1), guard.map(|g| g.len()));
 }
