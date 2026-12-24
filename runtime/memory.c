@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <string.h>
 #include <time.h>
 
@@ -311,6 +312,8 @@ uint64_t bc_parallelism(void) {
 void bc_yield(void) { sched_yield(); }
 /* Without Blood's crash report, which Rust does not write. */
 void bc_abort(void) { signal(SIGABRT, SIG_DFL); abort(); }
+
+int32_t bc_flock(int32_t fd, int32_t operation) { return flock(fd, operation) ? errno : 0; }
 
 int32_t bc_set_len(int32_t fd, uint64_t len) { return ftruncate(fd, (off_t)len) ? errno : 0; }
 
