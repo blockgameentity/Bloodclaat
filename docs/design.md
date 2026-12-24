@@ -246,6 +246,7 @@ and stopping early runs no more of them. Nothing proves a closure pure to list a
   the drop pass calls it. A chain that owns such items and has an adapter that can pass one over is a gap.
 - A string's `chars`, `char_indices` and `bytes` are the text and how far into it the next item starts, so `as_str` reads what is left.
   Its `split`s and `lines` are the list of their pieces.
+- An adapter that runs no code (`chain`, `copied`, `flatten`, `rev`, `skip`, `take`, `drain`) held in a field is the list of what it yields.
 - A `Chars`, `CharIndices` or `Bytes` held in a field or handed on is `rt.Chars` and its like: the text and the position.
 - A `chain` with a side that has no positions and runs code is stepped: each such side an object, the first to its end and then the second.
 - A local closure that answers one chain, and is only called where it stands, is not lifted: each call writes the chain there.
