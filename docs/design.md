@@ -594,10 +594,10 @@ fit, nothing changes, and the gap at `into_raw` names the first such use.
 
 Uses that fit now:
 
-- the struct is `repr(C)`, not `pub`, without parameters, derives or trait impls (`Send` and `Sync`
-  aside), with fields that are numbers, thin pointers and atomics;
+- the struct is `repr(C)`, not `pub`, without parameters, derives or trait impls (`Send`, `Sync` and
+  `Drop` aside), with fields that are numbers, thin pointers and atomics;
 - it is made only as `Box::into_raw(Box::new(T { .. }))`, each atomic field by its `new`, and ended
-  only as `drop(Box::from_raw(p))`, which frees the memory;
+  only as `drop(Box::from_raw(p))`, which runs `Drop::drop` on the memory and then frees it;
 - its fields are read, written and borrowed through a reference or pointer; a pointer to it is
   stored, passed, returned, cast and asked whether it is null;
 - it appears nowhere by value: not as a local, parameter, pattern, field, constant or generic
@@ -608,7 +608,9 @@ number at its offset, read and changed atomically by `rt.Mem` on the address, so
 the same memory.
 
 Not yet: fields that C cannot hold (`Vec`, `Arc`, locks), which are to be slab numbers released
-once when the box is dropped; `Drop`; structs nested by value; generic functions given the struct.
+once when the box is dropped; structs nested by value; generic functions given the struct.
+The last two need `Box<T>` told apart from `T`, which the typed bodies no longer do once names are
+resolved.
 
 ## Incremental runs
 
