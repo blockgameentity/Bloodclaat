@@ -30,6 +30,7 @@ fn key(start: u32, error: &mut dyn Sink) {
     let mut error = |at: u32| error.report(at + start);
     decode(1, &mut error);
     decode(5, &mut error);
+    error.report(9);
 }
 
 fn main() {
