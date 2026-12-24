@@ -95,16 +95,18 @@ provenance() {
 as_dependency() { if [ "$2" = "${AS_DEPENDENCY:-}" ] && grep -qx -- lib "$DUMPS/$1.args"; then echo dependency; fi; }
 
 # Answers the translator's exit code. TRANSLATE_TIME bounds each try, in seconds (300).
+# DUMPS/unpacked may hold the dumps as UNIT.thir, unpacked once (`tools/unpack DUMPS`), for many runs to read; it is never written to here.
 translate() {
-  local work=$1 u name root edition rc tries=0 last threads=${BLOOD_THREADS:-}; shift
+  local work=$1 u name root edition dump rc tries=0 last threads=${BLOOD_THREADS:-}; shift
   mkdir -p "$work/dumps"; : > "$work/list"; : > "$work/crashed"
   provenance
   for u in "$@"; do
     [ -f "$OUT/json/$u/unit" ] || continue
     IFS=$'\t' read -r name root < "$OUT/json/$u/unit"
-    zstd -dcqf "$DUMPS/$u.thir.zst" > "$work/dumps/$u.thir"
+    dump=$DUMPS/unpacked/$u.thir
+    [ "$dump" -nt "$DUMPS/$u.thir.zst" ] || { dump=$work/dumps/$u.thir; zstd -dcqf "$DUMPS/$u.thir.zst" > "$dump"; }
     edition=$(sed -n "s/^--edition=//p" "$DUMPS/$u.args")
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$u" "$name" "$work/dumps/$u.thir" "$OUT/json/$u/$name.json" "$root" "$(externs "$u" | tr "\n" " ")" "${edition:-2015}" "$(as_dependency "$u" "$name")" "$(package_version "$u" "$root")" "$(native_libs "$u")" >> "$work/list"
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$u" "$name" "$dump" "$OUT/json/$u/$name.json" "$root" "$(externs "$u" | tr "\n" " ")" "${edition:-2015}" "$(as_dependency "$u" "$name")" "$(package_version "$u" "$root")" "$(native_libs "$u")" >> "$work/list"
   done
   while :; do
     # What an earlier run left is written over, not remade: with nothing changed the translator does nothing.
@@ -116,6 +118,7 @@ translate() {
     last=$(sed -n 's/^bloodclaat: translating //p' "$work/errors" | tail -1)
     [ -n "$last" ] && [ $((tries += 1)) -le 5 ] && ! grep -qxF "$last" "$work/crashed" || break
     cp "$work/errors" "$work/errors.$tries"; echo "$last" >> "$work/crashed"; : > "$work/dumps/$last.thir"; threads=${BLOOD_THREADS:-}
+    awk -F'\t' -v OFS='\t' -v u="$last" -v empty="$work/dumps/$last.thir" '$1 == u { $3 = empty } 1' "$work/list" > "$work/list.new" && mv "$work/list.new" "$work/list"
   done
   rm -rf "$work/dumps"
   return $rc
