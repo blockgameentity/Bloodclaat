@@ -227,7 +227,7 @@ and stopping early runs no more of them. Nothing proves a closure pure to list a
 - Passed by `&mut`, it is the struct as `mut`. A function taking `impl Iterator` or `I: Iterator` is copied for each such struct, by
   the copier of free functions (`emit/type_copies.blood`).
 - So far (`emit/iter_object.blood`): a chain held in a local, stepped with `next` there or in a closure, or walked by `for` over
-  `by_ref`, or given to an `impl Iterator` or `I: Iterator` parameter of a function, which is then copied for that struct. Stepped chains that only a list and a position are needed for stay as above.
+  `by_ref`, or given to an `impl Iterator` or `I: Iterator` parameter of a function, which is then copied for that struct, also where a local kept the chain until the call. Stepped chains that only a list and a position are needed for stay as above.
 
 ## Spans: a list lent into a struct that moves
 

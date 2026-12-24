@@ -44,6 +44,9 @@ pub fn run() -> String {
     out += &format!("{:?}\n", taking::all(shaders.iter().map(|s| s.hash()).filter(|h| *h > 10)));
     out += &format!("{}\n", taking::two((5u32..9).map(|x| note("r", x)).enumerate()));
     out += &format!("{:?}\n", taking::all(vec![9u32, 8].into_iter()));
+    let kept = shaders.iter().map(move |s| s.hash() + base);
+    note("between", 0);
+    out += &format!("{:?}\n", taking::first_over(kept, 110));
     out += &LOG.lock().unwrap();
     out
 }
