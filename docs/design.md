@@ -243,7 +243,8 @@ and stopping early runs no more of them. Nothing proves a closure pure to list a
 - A function that is stubbed asks for no copy that names one of its structs, and one stubbed after its copies were made keeps the
   struct, with a `next` that stops.
 - An object ends without running its closures: `end_object` drops what its source still holds, where it owns items with drop work, and
-  the drop pass calls it. A chain that owns such items and has an adapter that can pass one over is a gap.
+  the drop pass calls it. A chain that owns such items is an object whatever it runs, also a `map` or an `enumerate` alone, as only
+  that keeps what was not taken. One with an adapter that can pass an item over is a gap, as is a `for` over such a chain.
 - A string's `chars`, `char_indices` and `bytes` are the text and how far into it the next item starts, so `as_str` reads what is left.
   Its `split`s and `lines` are the list of their pieces.
 - An adapter that runs no code (`chain`, `copied`, `flatten`, `rev`, `skip`, `take`, `drain`) held in a field is the list of what it yields.
