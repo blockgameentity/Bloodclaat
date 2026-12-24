@@ -111,6 +111,15 @@ async fn main() {
         Err(e) => println!("{e} {e:?}"),
     }
     println!("{:?}", gate.try_acquire().err());
+    let small = Arc::new(tokio::sync::Semaphore::new(1));
+    let taken = small.acquire().await.unwrap();
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(20), small.clone().acquire_owned()).await;
+    println!("{}", waited.is_err());
+    drop(taken);
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(20), small.acquire()).await;
+    println!("{} {}", waited.is_ok(), small.available_permits());
+    drop(waited);
+    println!("{}", small.available_permits());
     let most = tokio::sync::Semaphore::new(3.min(tokio::sync::Semaphore::MAX_PERMITS));
     println!("{}", most.available_permits());
 }
