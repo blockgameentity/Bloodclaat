@@ -44,6 +44,8 @@ priv fn owner_of(path: str) -> str {
 pub struct Unreached {
     pub fns: Set<u64>
     pub blocks: Set<u64>
+    /// What `--why` asked: how each item matching it was reached.
+    pub why: Vec<str>
 }
 
 /// A walk over the graph from its roots.
@@ -62,6 +64,53 @@ struct Walk {
     /// Blocks and functions reached and not yet followed.
     new_blocks: Vec<u64>
     new_fns: Vec<u64>
+    /// Whether how each item was reached is kept, for `--why`.
+    asked: bool
+    /// The item being read, by its label.
+    at: str
+    /// Each item's label with what reached it first: how, and the item that said so.
+    cause: Map<str, (str, str)>
+    /// The items in the order they were reached.
+    reached: Vec<str>
+    fn_labels: Vec<str>
+    block_labels: Vec<str>
+}
+
+priv fn Walk.note(mut k: Walk, label: str, how: str) {
+    if k.cause.contains(label) { return }
+    k.cause.insert(label.clone(), (how.clone(), k.at.clone()))
+    k.reached.push(label.clone())
+}
+
+priv fn Walk.note_fn(mut k: Walk, i: u64, how: str) { if k.asked { k.note(k.fn_labels[i].clone(), how) } }
+
+priv fn Walk.note_block(mut k: Walk, j: u64, how: str) { if k.asked { k.note(k.block_labels[j].clone(), how) } }
+
+/// The chains from the first few items whose label holds `asked` back to a root.
+priv fn Walk.chains(k: Walk, asked: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in asked.split(",") { for line in k.chains_of("$one") { out.push(line.clone()) } }
+    out
+}
+
+priv fn Walk.chains_of(k: Walk, asked: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let found = 0u64
+    for label in k.reached {
+        if !label.contains(asked) { continue }
+        found += 1
+        if found > 5 { continue }
+        out.push("why: $label")
+        let at: str = label.clone()
+        let seen: Set<str> = Set.new()
+        while seen.insert(at.clone()) {
+            let .Some((how, from)) = k.cause.lookup(at) else { break }
+            out.push(if from.len() > 0 { "  $how, in $from" } else { "  $how" })
+            at = from
+        }
+    }
+    out.push(if found == 0 { "why: nothing reached is named like $asked" } else { "why: $found reached items are named like $asked" })
+    out
 }
 
 /// Whether the crate saying now could name what `crate` defines. It could where that is no crate of
@@ -83,7 +132,10 @@ priv fn Walk.say(mut k: Walk, word: str) {
         }
         let left = k.missing.lookup(j) ?? continue
         k.missing.insert(j, left - 1)
-        if left == 1 && k.blocks.insert(j) { k.new_blocks.push(j) }
+        if left == 1 && k.blocks.insert(j) {
+            k.new_blocks.push(j)
+            k.note_block(j, "its last missing word `$word` was said")
+        }
     }
     k.waiting.insert(word.clone(), still)
 }
@@ -101,10 +153,15 @@ priv fn Walk.say_generics(mut k: Walk, generics: Vec<bloodclaat.krate.Generic>) 
     for g in generics { for b in g.bounds { k.say_ty(b) } }
 }
 
-priv fn Walk.reach_fn(mut k: Walk, i: u64) { if k.fns.insert(i) { k.new_fns.push(i) } }
+priv fn Walk.reach_fn(mut k: Walk, i: u64, how: str) {
+    if k.fns.insert(i) {
+        k.new_fns.push(i)
+        k.note_fn(i, how)
+    }
+}
 
 /// What nothing reaches from the crates `ranges` marks as the program's own.
-pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: Map<str, Set<str>>, graphs: Vec<Graph>) -> Unreached {
+pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: Map<str, Set<str>>, graphs: Vec<Graph>, why: str) -> Unreached {
     let fn_at: Map<str, u64> = Map.new()
     for g in graphs { for path in g.fn_at.keys_view() { if g.fn_at.lookup(path) is .Some(i) { fn_at.insert(path.clone(), i) } } }
     let block_at: Map<str, u64> = Map.new()
@@ -128,7 +185,11 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: M
     }
     let own_modules: Set<str> = Set.new()
     for (from, to, own) in ranges { if own { for m in from..to { own_modules.insert(p.krate.modules[m].path.clone()) } } }
-    let k = Walk { heard: Set.new(), by: "", sees, fns: Set.new(), blocks: Set.new(), waiting: Map.new(), missing: Map.new(), new_blocks: [], new_fns: [] }
+    let k = Walk { heard: Set.new(), by: "", sees, fns: Set.new(), blocks: Set.new(), waiting: Map.new(), missing: Map.new(), new_blocks: [], new_fns: [], asked: why.len() > 0, at: "", cause: Map.new(), reached: [], fn_labels: [], block_labels: [] }
+    if k.asked {
+        for f in p.krate.fns { k.fn_labels.push(if f.owner.len() > 0 { "${f.module}::${last_word(f.owner)}::${f.name}" } else { "${f.module}::${f.name}" }) }
+        for b in p.krate.trait_impls { k.block_labels.push("impl ${b.of_trait} for ${b.self_ty.name} in ${b.module}#${b.at.id}") }
+    }
     // What each block waits for.
     for j in 0..p.krate.trait_impls.len() {
         let b: view bloodclaat.krate.Impl = p.krate.trait_impls[j]
@@ -143,7 +204,10 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: M
         if b.of_trait.starts_with("lock_api::") && !own_modules.contains(b.module) { continue }
         if marker_trait(b.of_trait) { continue }
         if needs.len() == 0 || own_modules.contains(b.module) {
-            if k.blocks.insert(j) { k.new_blocks.push(j) }
+            if k.blocks.insert(j) {
+                k.new_blocks.push(j)
+                k.note_block(j, "an impl of the program's own, or one that waits for no word")
+            }
             continue
         }
         k.missing.insert(j, needs.len())
@@ -168,7 +232,7 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: M
     for i in 0..p.krate.fns.len() {
         let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
         let exported = f.symbol.len() > 0 || f.abi.len() > 0 && f.public && !f.foreign
-        if !block_of.contains(i) && (own_modules.contains(f.module) || exported) { k.reach_fn(i) }
+        if !block_of.contains(i) && (own_modules.contains(f.module) || exported) { k.reach_fn(i, "a root: the program's own, or exported") }
     }
     // Which functions go by a name that no body claimed.
     let unclaimed: Map<str, Vec<u64>> = Map.new()
@@ -177,7 +241,8 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: M
         if !block_of.contains(i) && !body_of.contains(i) { unclaimed.push_entry(f.name.clone(), i) }
     }
     // What a path in an inherent block may mean that no body was claimed for, as where a macro
-    // wrote several of one name.
+    // wrote several of one name. The block is in the crate the path names, as every inherent block
+    // is in the crate of its type.
     let inherent: Map<str, Vec<u64>> = Map.new()
     for i in 0..p.krate.fns.len() {
         let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
@@ -190,46 +255,58 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: M
             let at = queue.pop() ?? (0, 0)
             let e: view Edges = graphs[at.0].bodies[at.1]
             k.by = head_of(e.owner)
+            if k.asked { k.at = e.owner.clone() }
             for word in e.words {
                 if !k.heard.contains("${k.by}|$word") {
                     k.say(word.clone())
-                    for i in unclaimed.lookup(word) ?? [] { if k.may_name(head_of(p.krate.fns[i].module)) { k.reach_fn(i) } }
+                    for i in unclaimed.lookup(word) ?? [] { if k.may_name(head_of(p.krate.fns[i].module)) { k.reach_fn(i, "no body was found for it and the word `$word` was said") } }
                 }
             }
             for path in e.paths {
                 if fn_at.lookup(path) is .Some(i) {
-                    if block_of.lookup(i) is .None { k.reach_fn(i) }
+                    if block_of.lookup(i) is .None { k.reach_fn(i, "named by path") }
                 } else if path.contains("::{impl#") && !(path.starts_with("core::") || path.starts_with("alloc::") || path.starts_with("std::")) {
-                    for i in inherent.lookup(last_word(path.clone())) ?? [] { k.reach_fn(i) }
+                    let of: str = head_of(path)
+                    for i in inherent.lookup(last_word(path.clone())) ?? [] {
+                        if head_of(p.krate.fns[i].module) == of { k.reach_fn(i, "a path `$path` in an inherent block ends in its name") }
+                    }
                 }
             }
         } else if k.new_fns.len() > 0 {
             let i = k.new_fns.pop() ?? 0
             let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
             k.by = head_of(f.module)
+            if k.asked { k.at = k.fn_labels[i].clone() }
             k.say_generics(f.generics)
             for t in f.params { k.say_ty(t) }
             k.say_ty(f.output)
-            for at in body_of.lookup(i) ?? [] { queue.push(at) }
+            for at in body_of.lookup(i) ?? [] {
+                if k.asked { k.note(graphs[at.0].bodies[at.1].owner.clone(), "the body of a reached function") }
+                queue.push(at)
+            }
         } else if k.new_blocks.len() > 0 {
             let j = k.new_blocks.pop() ?? 0
             let b: view bloodclaat.krate.Impl = p.krate.trait_impls[j]
             k.by = head_of(b.module)
+            if k.asked { k.at = k.block_labels[j].clone() }
             k.say_generics(b.generics)
             for t in b.trait_args { k.say_ty(t) }
             for name in b.types.keys_view() { if b.types.lookup(name) is .Some(t) { k.say_ty(t) } }
-            for i in methods.lookup(j) ?? [] { k.reach_fn(i) }
+            for i in methods.lookup(j) ?? [] { k.reach_fn(i, "a method of a reached impl") }
             if traits.lookup(b.of_trait) is .Some(n) {
                 for t in p.krate.traits[n].supers { k.say_ty(t) }
                 if followed.insert(b.of_trait.clone()) {
-                    for at in defaults.lookup(b.of_trait) ?? [] { queue.push(at) }
+                    for at in defaults.lookup(b.of_trait) ?? [] {
+                        if k.asked { k.note(graphs[at.0].bodies[at.1].owner.clone(), "a default of a trait with a reached impl") }
+                        queue.push(at)
+                    }
                 }
             }
         } else {
             break
         }
     }
-    let out = Unreached { fns: Set.new(), blocks: Set.new() }
+    let out = Unreached { fns: Set.new(), blocks: Set.new(), why: if k.asked { k.chains(why) } else { [] } }
     for i in 0..p.krate.fns.len() {
         let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
         if f.foreign || k.fns.contains(i) { continue }

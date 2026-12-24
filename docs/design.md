@@ -707,7 +707,10 @@ The edges are read from the dumps before anything is translated, so that a gap c
 path a body names and every word of the types in it. A function of its own is reached where a reached
 body names it. An `impl` of a trait is reached as a whole, where its trait is named (a trait of another
 crate, std's included, always counts) and its type is (every `Drop` is reached). A path into an
-inherent block that no body was claimed for reaches every function of that name. Where this is not
+inherent block that no body was claimed for reaches every inherent function of that name in the crate the
+path names, which is the crate of the block's type: a call into a crate that is replaced, as `lock_api`,
+wakes nothing elsewhere. `--why PATH` (also of `tools/whole`) prints the chain that reached each item
+whose name holds `PATH`. Where this is not
 sure the item is reached, and what it left out wrongly `blood check` reports as an unbound name: there
 is never a stub for it. Types, traits, constants and statics are all written.
 
