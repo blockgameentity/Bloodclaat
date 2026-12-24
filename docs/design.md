@@ -238,8 +238,12 @@ use, the statements from its `let` to there become a block: the `defer` then run
 every `return` and `?`. A value with drop work or a view, a `&mut dyn` passed on into the field, and a
 making that may fail while the owner outlives the body are gaps.
 
+A `&mut dyn fmt::Write` field is kept the same way, in an enum of its own (`DynWrite`, `emit/kept_write.blood`), whose only
+variant so far is the `String`; any other writer behind it is a gap. A `write!` through it keeps what was written before it
+failed, but a `Display` that fails inside one panics.
+
 A struct made anywhere else, moved, or held while its owner is used is a gap, as is pointing
-the field at something else. A `&mut [T]` field is a view and hands nothing back. A field whose pointee is text or a trait object has
+the field at something else. A `&mut [T]` field is a view and hands nothing back. A field whose pointee is text has
 no value to hold, a struct C reads holds addresses, and one whose pointee is a type parameter is mostly an
 adapter passed by value, which nothing could hand back: writing through those remains a gap.
 
