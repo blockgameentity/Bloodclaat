@@ -17,7 +17,8 @@ Measured at ded91872 (2026-12-24):
 | 160 external crates | 119,605 of 123,217 (97.1%) | 3,612 |
 | All | 149,525 of 154,648 (96.7%) | 5,123 |
 
-Not in the count: 40,545 items of external crates that the program does not reach (`--all` translates them too), generic
+Not in the count: 40,545 items of external crates that the program does not reach (`--all` translates them too, except
+generic ones that nothing then uses with a type: those are only counted as never used), generic
 items that nothing uses, and the mapped crates below. So the figures are not to be compared with those of before 2026-12-24,
 which counted those too: 222,798 of 247,218 (90.1%) at 2241558.
 Counted since ded91872: the impls that derive macros other than std's write (`serde`, `clap`, `thiserror`). They were left out before, and not reported.
@@ -49,7 +50,8 @@ Needs Blood, clang and lld (`nix develop` gives the last two), and a nightly Rus
     tools/unpack DUMPS                        # unpack the dumps once for all later runs, instead of each for itself
 
 Of a dependency only what the program reaches is translated; `--all`, given last to `tools/translate` or
-`tools/whole`, translates the whole of every crate.
+`tools/whole`, translates the whole of every crate, except generic items that nothing uses with a type, which are only
+counted.
 `--force`: see Blood versions below.
 
 The dumps rely on unstable compiler output (`-Zunpretty=thir-flat`, rustdoc JSON), so a different nightly may

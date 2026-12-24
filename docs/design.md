@@ -673,6 +673,12 @@ caller of a marked method is copied for its types; where no implementation is ma
 too many translates the same. A method the estimate missed stays a gap, never a wrong answer, and
 `translate` names those, so that the table of paths can be mended.
 
+The methods of an `impl` for a tuple, an array or a slice are functions of their own (no type of Blood has their
+name), and one that calls a trait method needing effects on an element type is copied per type like any other
+function. The call is
+routed to the copy for the Rust types it names (`World.copied_run_method`), so two impls whose types Blood reads as
+one, as of `u64` and `NonZeroU64`, stay two functions; a request for a copy carries the NonZero mark for the same.
+
 `Default` is a trait of Blood's too, and needs no second trait: one that needs effects, written by hand or derived for a struct
 that holds a lock, is the plain function `Type.default`, which a call spells the same way (`tests/cases/default_effects.rs`). A
 derive that reaches such a field is written out, so that it passes the effects on. `T::default()` on a type parameter does not
@@ -743,7 +749,8 @@ rustdoc does not list what it holds. A path that matches nothing stays as writte
 
 ### What of a dependency is translated
 
-Only what the program reaches (`emit/reach.blood`); `--all` translates the whole of every crate. A
+Only what the program reaches (`emit/reach.blood`); `--all` translates the whole of every crate, except generic items that nothing uses with a
+type: a function that only copies are written of is counted as never used where none asks for one. A
 crate that no crate of the program depends on, directly or through others, as what only a build script
 uses, is not read at all and is reported as left out. A
 crate is a dependency where its root is in Cargo's registry or a repository; the crate asked for never
