@@ -151,6 +151,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | `x.as_mut().and_then(|m| m.get_mut(k))` of a hash map, opened by `if let`, `match` or `let else` | the value at `k`, in the map moved out of `x` and moved back as the borrow ends |
 | `part[i] = v`, `part` being `&mut list[lo..hi]` or a chunk of it | `list[lo + i] = v`, after the check Rust makes against the part |
 | `o.as_mut().unwrap()`, `match o { Some(ref mut x) => x, None => return }` | `let .Some(x) = o else ..` and `defer { o = .Some(x) }` |
+| such a local of a value behind a lock guard | stored back before each release of the guard, `drop(guard)` included; a guard dropped on only some paths is a gap |
 | `o.get_or_insert_with(f).insert(..)`, `*o.get_or_insert(v) += 1`, `o.as_mut().unwrap().push(..)` | the empty `Option` is filled, its value moved out for that one expression and put back |
 | `entry(k).or_default()`, `or_insert*` and `get_mut(k)` of a `BTreeMap`, used at once, held in a local, or opened by `if let`, `match` or `let else` | Blood lends no value of its ordered map to change: it is removed, changed, and inserted again as the borrow ends, where nothing else in that stretch can see the map |
 | `retain` of a map | a `HashMap`'s values are changed where they lie and the rejected keys removed after; a `BTreeMap`'s are taken out in order and put back |
