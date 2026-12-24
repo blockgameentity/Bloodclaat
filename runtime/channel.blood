@@ -31,6 +31,13 @@ struct Ends { senders: u64, receivers: u64, sent: u64, taken: u64, waiting: u64,
 /// One that waits for something to happen at `source`, a channel's number: its flag is set then.
 struct Waiter { source: u64, id: u64, flag: std.sync.Shared<std.sync.WaitFlag> }
 
+/// A `tokio` semaphore: the permits free, and the turns of those that wait, served in the order
+/// they came.
+struct Permits { free: u64, next: u64, serving: u64, closed: bool }
+
+/// Where the waiters of the semaphore `n` are woken: a number no channel has.
+fn sem_source(n: u64) -> u64 { 0xFFFF_FFFF_FFFF_FFFFu64 - n }
+
 /// Every channel the program makes, by number.
 pub shareable service Chans {
     fn create(bound: Option<u64>) -> u64
@@ -52,6 +59,14 @@ pub shareable service Chans {
     fn join(source: u64, move flag: std.sync.Shared<std.sync.WaitFlag>) -> u64
     fn leave(id: u64)
     fn wake(source: u64)
+    fn sem_new(free: u64) -> u64
+    fn sem_turn(n: u64) -> u64
+    fn sem_take(n: u64, turn: u64, count: u64) -> u64
+    fn sem_try(n: u64, count: u64) -> u64
+    fn sem_give(n: u64, count: u64)
+    fn sem_free(n: u64) -> u64
+    fn sem_close(n: u64)
+    fn sem_closed(n: u64) -> bool
 }
 
 pub layer Chans.Store: Chans {
@@ -61,6 +76,53 @@ pub layer Chans.Store: Chans {
     let waiters: std.sync.Shared<std.sync.Mutex<Vec<Waiter>>> = std.sync.Shared.new_mutex<Vec<Waiter>>([]);
     defer end_waiters(move waiters)
     let joined: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64);
+    let permits: std.sync.Shared<std.sync.Mutex<Vec<Permits>>> = std.sync.Shared.new_mutex<Vec<Permits>>([]);
+
+    fn sem_new(free: u64) -> u64 {
+        permits.with_mutex { mut all =>
+            all.push(Permits { free, next: 0, serving: 0, closed: false })
+            all.len() - 1
+        }
+    }
+    fn sem_turn(n: u64) -> u64 {
+        permits.with_mutex { mut all =>
+            let turn = all[n].next
+            all[n].next += 1
+            turn
+        }
+    }
+    // 0 taken, 1 not yet, 2 closed.
+    fn sem_take(n: u64, turn: u64, count: u64) -> u64 {
+        let got: u64 = permits.with_mutex { mut all =>
+            if all[n].closed { 2 } else if all[n].serving != turn || all[n].free < count { 1 } else {
+                all[n].free -= count
+                all[n].serving += 1
+                0
+            }
+        }
+        // The next in turn may find enough left.
+        if got == 0 { wake_at(waiters, sem_source(n)) }
+        got
+    }
+    // 0 taken, 1 none free or others wait, 2 closed.
+    fn sem_try(n: u64, count: u64) -> u64 {
+        permits.with_mutex { mut all =>
+            if all[n].closed { 2 } else if all[n].serving != all[n].next || all[n].free < count { 1 } else {
+                all[n].free -= count
+                0
+            }
+        }
+    }
+    fn sem_give(n: u64, count: u64) {
+        permits.with_mutex { mut all => all[n].free += count }
+        wake_at(waiters, sem_source(n))
+    }
+    fn sem_free(n: u64) -> u64 { permits.with_mutex { mut all => all[n].free } }
+    fn sem_close(n: u64) {
+        permits.with_mutex { mut all => all[n].closed = true }
+        wake_at(waiters, sem_source(n))
+    }
+    fn sem_closed(n: u64) -> bool { permits.with_mutex { mut all => all[n].closed } }
 
     fn join(source: u64, move flag: std.sync.Shared<std.sync.WaitFlag>) -> u64 {
         let id = joined.fetch_add(1u64, std.sync.Ordering.SeqCst)
@@ -504,5 +566,85 @@ impl Debug for BeamRecvTimeoutError {
 impl Display for BeamRecvTimeoutError {
     fn fmt_display(this: BeamRecvTimeoutError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
         f.write_str(if this == .Timeout { "timed out waiting on receive operation" } else { "channel is empty and disconnected" })
+    }
+}
+
+/// `tokio::sync::Semaphore`, by number: a copy is the same semaphore.
+@derive(Copy)
+pub struct Semaphore { pub n: u64 }
+
+/// Permits taken from a semaphore, given back where this ends.
+pub struct Permit { n: u64, count: u64 }
+
+@derive(Copy)
+pub struct AcquireError {}
+@derive(Copy, Eq)
+pub enum TryAcquireError { Closed, NoPermits }
+
+pub fn semaphore_new(free: u64) -> Semaphore needs { bloodclaat.rt.Chans } {
+    if free > 0x1FFF_FFFF_FFFF_FFFFu64 { let _ = panic<u8>("a semaphore may not have more than MAX_PERMITS permits") }
+    Semaphore { n: bloodclaat.rt.Chans.sem_new(free) }
+}
+
+pub fn semaphore_acquire(s: Semaphore) -> Result<Permit, AcquireError> needs { bloodclaat.rt.Chans } { semaphore_acquire_many(s, 1u32) }
+
+/// Waits its turn and then for enough free.
+pub fn semaphore_acquire_many(s: Semaphore, count: u32) -> Result<Permit, AcquireError> needs { bloodclaat.rt.Chans } {
+    let n = s.n
+    let turn = bloodclaat.rt.Chans.sem_turn(n)
+    let got: u64 = 1
+    while got == 1 {
+        // Joined before the look: what comes after the look finds the flag and sets it.
+        let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let id = bloodclaat.rt.Chans.join(sem_source(n), std.sync.Shared.share(flag))
+        got = bloodclaat.rt.Chans.sem_take(n, turn, count.to_u64())
+        if got == 1 { let _ = flag.with { f => f.wait_timeout(1_000_000_000u64) } }
+        bloodclaat.rt.Chans.leave(id)
+        end_flag(move flag)
+    }
+    if got == 0 { .Ok(Permit { n, count: count.to_u64() }) } else { .Err(AcquireError {}) }
+}
+
+pub fn semaphore_try_acquire(s: Semaphore) -> Result<Permit, TryAcquireError> needs { bloodclaat.rt.Chans } { semaphore_try_acquire_many(s, 1u32) }
+
+pub fn semaphore_try_acquire_many(s: Semaphore, count: u32) -> Result<Permit, TryAcquireError> needs { bloodclaat.rt.Chans } {
+    let got = bloodclaat.rt.Chans.sem_try(s.n, count.to_u64())
+    if got == 0 { .Ok(Permit { n: s.n, count: count.to_u64() }) } else if got == 1 { .Err(.NoPermits) } else { .Err(.Closed) }
+}
+
+pub fn semaphore_add_permits(s: Semaphore, count: u64) needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.sem_give(s.n, count) }
+pub fn semaphore_available_permits(s: Semaphore) -> u64 needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.sem_free(s.n) }
+pub fn semaphore_close(s: Semaphore) needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.sem_close(s.n) }
+pub fn semaphore_is_closed(s: Semaphore) -> bool needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.sem_closed(s.n) }
+
+pub fn permit_close(move p: Permit) needs { bloodclaat.rt.Chans } {
+    let Permit { n, count } = move p
+    bloodclaat.rt.Chans.sem_give(n, count)
+}
+
+/// The permits are not given back.
+pub fn permit_forget(move p: Permit) { let Permit { n, count } = move p }
+
+impl Debug for AcquireError {
+    fn fmt_debug(this: AcquireError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str("AcquireError(())")
+    }
+}
+
+impl Display for AcquireError {
+    fn fmt_display(this: AcquireError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str("semaphore closed")
+    }
+}
+
+impl Debug for TryAcquireError {
+    fn fmt_debug(this: TryAcquireError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str(if this == .Closed { "Closed" } else { "NoPermits" })
+    }
+}
+
+impl Display for TryAcquireError {
+    fn fmt_display(this: TryAcquireError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str(if this == .Closed { "semaphore closed" } else { "no permits available" })
     }
 }

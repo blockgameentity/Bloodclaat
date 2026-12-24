@@ -64,4 +64,57 @@ async fn main() {
     }
     let (first, second) = (kept.read().await, kept.read().await);
     println!("{} {}", first.len(), second.iter().sum::<u32>());
+
+    // A semaphore lets two in at a time; a permit goes back where it is dropped.
+    let gate = Arc::new(tokio::sync::Semaphore::new(2));
+    let inside = Arc::new(tokio::sync::Mutex::new((0u32, 0u32)));
+    let mut all = Vec::new();
+    for _ in 0..6 {
+        let gate = gate.clone();
+        let inside = inside.clone();
+        all.push(tokio::spawn(async move {
+            let _permit = gate.acquire().await.unwrap();
+            {
+                let mut now = inside.lock().await;
+                now.0 += 1;
+                now.1 = now.1.max(now.0);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            inside.lock().await.0 -= 1;
+        }));
+    }
+    for t in all {
+        t.await.unwrap();
+    }
+    println!("{} {}", inside.lock().await.1, gate.available_permits());
+    let owned = gate.clone().acquire_owned().await.unwrap();
+    let held = gate.try_acquire().unwrap();
+    match gate.try_acquire() {
+        Ok(_) => println!("free"),
+        Err(e) => println!("{e} {e:?}"),
+    }
+    drop(owned);
+    println!("{}", gate.available_permits());
+    held.forget();
+    gate.add_permits(3);
+    println!("{}", gate.available_permits());
+    let many = gate.try_acquire_many(3).unwrap();
+    println!("{}", gate.available_permits());
+    drop(many);
+    let first = keep(&gate).await;
+    println!("{} {}", first.is_some(), gate.available_permits());
+    drop(first);
+    gate.close();
+    println!("{}", gate.is_closed());
+    match gate.acquire().await {
+        Ok(_) => println!("in"),
+        Err(e) => println!("{e} {e:?}"),
+    }
+    println!("{:?}", gate.try_acquire().err());
+    let most = tokio::sync::Semaphore::new(3.min(tokio::sync::Semaphore::MAX_PERMITS));
+    println!("{}", most.available_permits());
+}
+
+async fn keep(gate: &Arc<tokio::sync::Semaphore>) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    gate.clone().acquire_owned().await.ok()
 }

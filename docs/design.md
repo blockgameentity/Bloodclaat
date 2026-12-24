@@ -874,6 +874,8 @@ A method that answers `Pin<Box<dyn Future<Output = T>>>`, as `async_trait` write
 `tokio` is a mapped crate. `#[tokio::main]` makes no runtime: the block it would run runs in `main`, and `tools/crate-tests` runs a
 `#[tokio::test]` as the `tokio::main` that makes the same runtime. `tokio::spawn` of an async block
 written there, or of a call of an `async fn` with what the task may own, starts a thread (below), `.await` on its handle joins it, and `tokio::time::sleep` sleeps the thread. `tokio::sync`'s
+A `Semaphore` is the runtime's own, serving its waiters in the order they came, and a permit is
+given back where Rust drops it; `interval` ticks as `tokio`'s default does, missed ticks at once.
 `mpsc`, `oneshot`, `Mutex` and `RwLock` are `std`'s channels and locks, whose calls wait by blocking the thread (a `RwLock` that need not prefer a waiting writer, as `tokio`'s does). Known differences:
 a panic in a task ends the program, so there is no `JoinError`; a program's threads are limited by Blood's pool, where `tokio` holds any
 number of tasks; what still runs when `main` returns is ended with the process, not dropped; a `thread_local` is one for each task.
