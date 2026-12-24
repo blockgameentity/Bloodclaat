@@ -760,6 +760,8 @@ A blanket `impl<M: Bound> Trait for M` of the program with a method of its own i
 struct without parameters that satisfies the bounds, as an `impl` of its own (`emit/trait_calls.blood`,
 tracing-subscriber's `FormatFields`). A generic method of it is reached through a bound, not by a direct
 call. One bounded by its own trait is for a `Box<M>` or an `Arc<M>` and is not written.
+A second parameter that a bound fixes by an associated type (`P: Typed<Value = T>`, clap's
+`AnyValueParser`) is filled in per struct, one with arguments included.
 
 A map asked by what its keys borrow as. `impl<Q: Eq, K: Borrow<Q>> Tr<K> for Q` whose one method
 compares `self` with `key.borrow()` (indexmap's `Equivalent`) is written as concrete impls, Blood taking
