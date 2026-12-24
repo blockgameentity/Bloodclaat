@@ -408,5 +408,11 @@ uint64_t bc_fat(uint64_t at, uint64_t len) {
     return (uint64_t)(uintptr_t)&slot;
 }
 
+/* Where the bytes of a `[u8]` are. */
+uint64_t bc_address(const uint8_t *xs, size_t len) {
+    (void)len;
+    return (uint64_t)(uintptr_t)xs;
+}
+
 /* Where the compiler must have its memory accesses in order. */
 void bc_volatile_point(void) { __asm__ __volatile__("" ::: "memory"); }
