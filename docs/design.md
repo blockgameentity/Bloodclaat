@@ -243,7 +243,10 @@ every `return` and `?`. A value with drop work or a view, a `&mut dyn` passed on
 making that may fail while the owner outlives the body are gaps.
 
 A `&mut dyn fmt::Write` field is kept the same way, in an enum of its own (`DynWrite`, `emit/kept_write.blood`), whose only
-variant so far is the `String`; any other writer behind it is a gap. A `write!` through it keeps what was written before it
+variant so far is the `String`; any other writer behind it is a gap. A struct of the program whose `fmt::Write` only hands
+on to such a field stands for its cell: a `&mut` of it kept in another is a copy of the handle, calls of `fmt::Write` on
+it go to the cell, and its `impl` is not written (a bound on `fmt::Write` does not take it). A struct that keeps only
+such handles may be given to a call whose answer can hold nothing. A `write!` through it keeps what was written before it
 failed. Known difference: a `Display` that fails inside one panics ("a formatting trait implementation returned
 an error when the underlying stream did not"), where Rust's `write!` answers `Err`.
 

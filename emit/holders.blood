@@ -46,7 +46,7 @@ pub fn World.holder_params(w: World, n: u64, path: str) -> Vec<(u64, u64)> {
     let i = w.type_def(made)
     // A struct in an `Option` or `Result` is reached by opening it, which only a kept `dyn` allows for:
     // its handle is not the value.
-    if i == bloodclaat.thir.NONE || !(w.holds_mut(i) || w.keeps_dyn(i)) || made_by(b) != answer_of(b) && w.holds_mut(i) { return none }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || !(w.holds_mut(i) || w.keeps_dyn(i)) || made_by(b) != answer_of(b) && w.holds_mut(i) { return none }
     if base != bloodclaat.thir.NONE { return none }
     let found: Vec<(u64, u64)> = []
     for x in fields {
@@ -124,9 +124,10 @@ pub fn World.allow_holder(w: World, b: bloodclaat.thir.Body, mut c: Cx, n: u64) 
 /// Whether `e` makes a holder, a struct with a `&mut` field, where nothing would hand the value back.
 pub fn World.strays(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> bool {
     let holds = match b.exprs[e].kind {
-        .Adt { path, .. } => {
+        .Adt { path, variant, fields } => {
             let i = w.type_def(path)
-            i != bloodclaat.thir.NONE && (w.holds_mut(i) || w.keeps_dyn(i))
+            // One whose writer is another's cell, taken from a field, has nothing to hand back.
+            i != bloodclaat.thir.NONE && (w.holds_mut(i) || w.keeps_dyn(i) && !(fields.all { f => !kept_dyn(w.krate.types[i].variants[variant].fields[f.field].ty) || b.exprs[strip(b, f.value)].kind is .Call { path: "bc::same_cell", .. } }))
         }
         .Call { path, .. } => w.fn_at.lookup(path) is .Some(n) && w.holders.contains(n),
         _ => false,
@@ -143,7 +144,7 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
     match b.exprs[at].kind {
         .Adt { path, fields, base, .. } => {
             let i = w.type_def(path)
-            if i == bloodclaat.thir.NONE || !(w.holds_mut(i) || w.keeps_dyn(i)) || base != bloodclaat.thir.NONE { return .None }
+            if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || !(w.holds_mut(i) || w.keeps_dyn(i)) || base != bloodclaat.thir.NONE { return .None }
             for x in fields { if w.owned_field(i, x.field) || kept_dyn(w.krate.types[i].variants[0].fields[x.field].ty) { lent.push((field_name(w.krate.types[i].variants[0], x.field), x.value)) } }
         }
         .Call { path, args, .. } => {
@@ -155,7 +156,10 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
         }
         _ => return .None,
     }
-    if !stays_home(b, id) { return .Some(c.problem("a struct that holds a `&mut` and is passed on").s) }
+    // One that keeps only cells of writers may be given to a call that cannot keep it: the handle is
+    // noted first, and the value taken back through that.
+    let moved = !stays_home(b, id)
+    if moved && !(given_away(b, id) && (lent.all { one => w.keeps_writer(b.exprs[strip(b, one.1)]) })) { return .Some(c.problem("a struct that holds a `&mut` and is passed on").s) }
     let own = c.declare(id, name, pat.ty)
     let back = ""
     for (field, value) in lent {
@@ -183,11 +187,13 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
         if escapes(w, b, c, of, arm) { return .Some(c.problem("a `&mut` held in a struct while its owner is used").s) }
         let place = w.expr(b, mut c, of, true)
         if place.pre.len() > 0 || place.s.contains("(") || place.s.contains("[") { return .Some(c.problem("a `&mut` of an element held in a struct").s) }
-        let line = "${place.s} = move $own.$field"
+        let held = if moved { c.fresh("cell") } else { "$own.$field" }
+        if moved { back.push("let $held = $own.$field\n") }
+        let line = "${place.s} = move $held"
         if kept {
             let target: bloodclaat.thir.Ty = b.exprs[strip(b, value)].ty.clone()
             let slot = bloodclaat.thir.Ty { kind: .RefMut, args: [target.args[0].clone()] }
-            line = w.unkeep_dyn(b, mut c, of, slot, "$own.$field", place.s.clone()) ?? return .Some(c.problem("a `&mut dyn` of a value that no cell can hold and give back").s)
+            line = w.unkeep_dyn(b, mut c, of, slot, held.clone(), place.s.clone()) ?? return .Some(c.problem("a `&mut dyn` of a value that no cell can hold and give back").s)
         }
         if point is .Some((key, _)) {
             let before: str = c.restores.lookup(key) ?? ""
@@ -226,6 +232,18 @@ pub fn World.changing_place(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
         .Field { of, .. } => w.changing_place(b, of),
         _ => true,
     }
+}
+
+/// Whether every call that is given local `id` itself answers with nothing that could hold it.
+priv fn given_away(b: bloodclaat.thir.Body, id: u64) -> bool {
+    !(b.exprs.any { x => x.kind is .Call { args, .. } && !holds_nothing(x.ty) && (args.any { a => b.exprs[strip(b, a)].kind is .Var { id: read } && read == id }) })
+        && !(b.exprs.any { x => x.kind is .Adt { fields, .. } && (fields.any { f => b.exprs[strip(b, f.value)].kind is .Var { id: read } && read == id }) })
+}
+
+priv fn holds_nothing(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind == .Prim { return true }
+    if !(t.kind == .Tuple || t.is_std("Result") || t.is_std("Option") || t.is_std("FmtError")) { return false }
+    t.args.all { a => holds_nothing(a) }
 }
 
 /// Whether local `id` is only read, written and lent: every mention is of a field of it, or a

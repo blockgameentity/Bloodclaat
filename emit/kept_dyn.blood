@@ -25,6 +25,35 @@ priv fn kept_node(mut b: bloodclaat.thir.Body, like: u64, kind: bloodclaat.thir.
     b.exprs.len() - 1
 }
 
+/// Makes `e`, which derefs such a field, the value in its cell.
+priv fn lend_cell(mut b: bloodclaat.thir.Body, e: u64, field: u64) {
+    let dyn_ty: bloodclaat.thir.Ty = b.exprs[field].ty.args[0].clone()
+    b.exprs[field].ty = kept_handle(dyn_ty)
+    let at = kept_node(mut b, e, .Borrow { unique: false, of: field }, bloodclaat.thir.Ty { kind: .Ref, args: [kept_handle(dyn_ty)] })
+    let guard = bloodclaat.thir.Ty { kind: .Adt, name: "std::GuardMut", args: [dyn_ty.clone()] }
+    let lock = kept_node(mut b, e, .Call { path: "bc::borrow_mut", targs: [], fun: bloodclaat.thir.NONE, args: [at] }, guard.clone())
+    let lent = kept_node(mut b, e, .Borrow { unique: true, of: lock }, bloodclaat.thir.Ty { kind: .RefMut, args: [guard.clone()] })
+    // The place itself, not a dereference of the guard's `&mut`: a `dyn` behind one is copied.
+    b.exprs[e].kind = .Call { path: "bc::held", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }
+}
+
+/// A `fmt::Write` call on a writer of the program that only forwards goes to the writer in its cell:
+/// its own `impl`, which would need effects, is not written.
+priv fn World.write_through(w: World, mut b: bloodclaat.thir.Body, receiver: u64) {
+    let at = strip(b, receiver)
+    let .Borrow { of } = b.exprs[at].kind.clone() else { return }
+    let on: bloodclaat.thir.Ty = b.exprs[of].ty.clone()
+    if on.kind != .Adt { return }
+    let i = w.type_def(on.name)
+    let .Some(n) = w.forwarding_field(i) else { return }
+    let dyn_ty: bloodclaat.thir.Ty = w.krate.types[i].variants[0].fields[n].ty.args[0].clone()
+    let field = kept_node(mut b, at, .Field { of, variant: 0, index: n }, bloodclaat.thir.Ty { kind: .RefMut, args: [dyn_ty.clone()] })
+    let value = kept_node(mut b, at, .Deref { of: field }, dyn_ty.clone())
+    lend_cell(mut b, value, field)
+    b.exprs[at].kind = .Borrow { unique: true, of: value }
+    b.exprs[at].ty = bloodclaat.thir.Ty { kind: .RefMut, args: [dyn_ty] }
+}
+
 /// Rewrites what `b` does with such fields: `*s.field` is the value in the cell, borrowed as a
 /// `RefCell` is, and `&mut place` given to the field puts the place's value in a cell.
 pub fn World.lower_kept_dyn(w: World, mut b: bloodclaat.thir.Body) {
@@ -36,23 +65,24 @@ pub fn World.lower_kept_dyn(w: World, mut b: bloodclaat.thir.Body) {
             .Deref { of } => {
                 let field = strip(b, of)
                 if !(b.exprs[field].kind is .Field { .. }) || !kept_dyn(b.exprs[field].ty) { continue }
-                let dyn_ty: bloodclaat.thir.Ty = b.exprs[field].ty.args[0].clone()
-                b.exprs[field].ty = kept_handle(dyn_ty)
-                let at = kept_node(mut b, e, .Borrow { unique: false, of: field }, bloodclaat.thir.Ty { kind: .Ref, args: [kept_handle(dyn_ty)] })
-                let guard = bloodclaat.thir.Ty { kind: .Adt, name: "std::GuardMut", args: [dyn_ty.clone()] }
-                let lock = kept_node(mut b, e, .Call { path: "bc::borrow_mut", targs: [], fun: bloodclaat.thir.NONE, args: [at] }, guard.clone())
-                let lent = kept_node(mut b, e, .Borrow { unique: true, of: lock }, bloodclaat.thir.Ty { kind: .RefMut, args: [guard.clone()] })
-                // The place itself, not a dereference of the guard's `&mut`: a `dyn` behind one is copied.
-                b.exprs[e].kind = .Call { path: "bc::held", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }
+                lend_cell(mut b, e, field)
             }
             .Call { path, targs, fun, args } => {
+                if path is "core::fmt::Write::write_str" | "core::fmt::Write::write_char" | "core::fmt::Write::write_fmt" && args.len() > 0 { w.write_through(mut b, args[0]) }
                 let n = w.fn_at.lookup(path) ?? continue
                 let params = w.holders.lookup(n) ?? continue
                 let given = args.clone()
                 let changed = false
-                for (_, k) in params {
+                for (field, k) in params {
                     if k >= given.len() { continue }
                     let at = strip(b, given[k])
+                    // `&mut String` given to a `&mut impl fmt::Write` has no coercion at the call.
+                    if w.write_field(n, field) is .Some(dyn_ty) && b.exprs[at].kind is .Borrow { .. } {
+                        let x = kept_node(mut b, at, .Call { path: "bc::keep_dyn", targs: [], fun: bloodclaat.thir.NONE, args: [at] }, kept_handle(dyn_ty))
+                        given[k] = x
+                        changed = true
+                        continue
+                    }
                     let .Coerce { of } = b.exprs[at].kind.clone() else { continue }
                     let to: bloodclaat.thir.Ty = b.exprs[at].ty.clone()
                     if !kept_dyn(to) || !(b.exprs[strip(b, of)].kind is .Borrow { .. }) { continue }
@@ -65,7 +95,7 @@ pub fn World.lower_kept_dyn(w: World, mut b: bloodclaat.thir.Body) {
             }
             .Adt { path, fields, .. } => {
                 let i = w.type_def(path)
-                if i == bloodclaat.thir.NONE || !w.keeps_dyn(i) { continue }
+                if i == bloodclaat.thir.NONE || !w.keeps_dyn(i) || w.krate.types[i].is_enum { continue }
                 for f in fields {
                     if !kept_dyn(w.krate.types[i].variants[0].fields[f.field].ty) { continue }
                     let given = strip(b, f.value)
@@ -93,6 +123,23 @@ pub fn World.lower_kept_dyn(w: World, mut b: bloodclaat.thir.Body) {
     }
 }
 
+/// The `dyn fmt::Write` of field `field` of the struct that function `n` answers with.
+priv fn World.write_field(w: World, n: u64, field: u64) -> Option<bloodclaat.thir.Ty> {
+    let i = w.type_def(w.krate.fns[n].output.name)
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum { return .None }
+    let t: view bloodclaat.thir.Ty = w.krate.types[i].variants[0].fields[field].ty
+    if kept_dyn(t) && is_write_dyn(t.args[0]) { .Some(t.args[0].clone()) } else { .None }
+}
+
+/// Gives `given` another handle to the cell that field `n` of the writer `var` keeps.
+priv fn lend_on(mut b: bloodclaat.thir.Body, var: u64, given: u64, n: u64, field_ty: bloodclaat.thir.Ty) {
+    let of = kept_node(mut b, var, .Deref { of: var }, b.exprs[var].ty.args[0].clone())
+    // Typed as a number: copying a handle moves nothing and counts nothing.
+    let cell = kept_node(mut b, var, .Field { of, variant: 0, index: n }, bloodclaat.thir.Ty.prim("u64"))
+    b.exprs[given].kind = .Call { path: "bc::same_cell", targs: [], fun: bloodclaat.thir.NONE, args: [cell] }
+    b.exprs[given].ty = kept_handle(field_ty)
+}
+
 /// A parameter that only goes into such a field of the struct the function answers with is the
 /// handle: the caller fills the cell and takes the value back.
 priv fn World.take_handles(w: World, mut b: bloodclaat.thir.Body) {
@@ -100,20 +147,25 @@ priv fn World.take_handles(w: World, mut b: bloodclaat.thir.Body) {
     if w.krate.fns[n].of_trait.len() > 0 { return }
     let .Adt { path, fields, base, .. } = b.exprs[made_by(b)].kind.clone() else { return }
     let i = w.type_def(path)
-    if i == bloodclaat.thir.NONE || !w.keeps_dyn(i) || base != bloodclaat.thir.NONE { return }
+    if i == bloodclaat.thir.NONE || !w.keeps_dyn(i) || w.krate.types[i].is_enum || base != bloodclaat.thir.NONE { return }
     for f in fields {
         if !kept_dyn(w.krate.types[i].variants[0].fields[f.field].ty) { continue }
         let given = strip(b, f.value)
-        let at = match b.exprs[given].kind { .Coerce { of } => strip(b, of), _ => given }
-        let under = match b.exprs[at].kind { .Borrow { of } => strip(b, of), _ => at }
-        let var = match b.exprs[under].kind { .Deref { of } => strip(b, of), _ => under }
+        let var = place_of(b, given)
         let .Var { id } = b.exprs[var].kind.clone() else { continue }
+        if is_write_dyn(w.krate.types[i].variants[0].fields[f.field].ty.args[0]) && b.exprs[var].ty.kind == .RefMut && w.reborrowed_field(b.exprs[var].ty) is .Some(n) && (b.params.any { p => p.pat.kind is .Bind { id: bound } && bound == id }) {
+            lend_on(mut b, var, given, n, w.krate.types[i].variants[0].fields[f.field].ty.args[0].clone())
+            continue
+        }
         let uses: u64 = 0
         for x in 0..b.exprs.len() { if b.exprs[x].kind is .Var { id: v } && v == id { uses += 1 } }
         if uses != 1 { continue }
         for k in 0..b.params.len() {
-            if !(b.params[k].pat.kind is .Bind { id: bound, .. } && bound == id && kept_dyn(b.params[k].ty)) { continue }
-            let handle = kept_handle(b.params[k].ty.args[0].clone())
+            if !(b.params[k].pat.kind is .Bind { id: bound, .. } && bound == id) { continue }
+            let field_ty: bloodclaat.thir.Ty = w.krate.types[i].variants[0].fields[f.field].ty.args[0].clone()
+            // `&mut impl fmt::Write`, or what a copy of the function has for it.
+            if !(kept_dyn(b.params[k].ty) || b.params[k].ty.kind == .RefMut && is_write_dyn(field_ty)) { continue }
+            let handle = kept_handle(field_ty)
             b.params[k].ty = handle.clone()
             b.exprs[var].ty = handle.clone()
             b.exprs[given].kind = .Var { id }
