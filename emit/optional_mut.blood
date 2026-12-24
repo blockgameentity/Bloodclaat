@@ -1,0 +1,84 @@
+/// Parameters of type `Option<&mut T>`.
+///
+/// Such a parameter is taken by value, so what is written through it would not reach the caller.
+/// Until it has a form that does, a function that writes through one, or hands it on, is a gap.
+namespace bloodclaat.emit
+
+/// Whether `t`, behind any references, is an `Option` of a `&mut` to a value that is not itself shared.
+priv fn World.optional_mut(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let o: view bloodclaat.thir.Ty = t.peel()
+    o.is_std("Option") && o.args.len() == 1 && o.args[0].kind == .RefMut && !w.shares(o.args[0].peel(), mut Set.new())
+}
+
+/// Whether the body writes through one of its parameters of such a type, or hands it on.
+pub fn World.loses_writes(w: World, b: bloodclaat.thir.Body) -> bool {
+    for x in b.exprs { if x.kind is .Closure { path, .. } { if w.has_body(path) && w.loses_writes(w.body(path)) { return true } } }
+    let held: Set<u64> = Set.new()
+    for p in b.params {
+        if w.optional_mut(p.ty) { if p.pat.kind is .Bind { id, .. } { held.insert(id) } }
+    }
+    if held.len() == 0 { return false }
+    // What a pattern takes out of one is one more way to it.
+    let more = true
+    while more {
+        let before = held.len()
+        for x in b.exprs {
+            match x.kind {
+                .Is { value, pat } => if reaches(b, value, held) { w.binds_writable(pat, mut held) },
+                .Match { on, arms, .. } => if reaches(b, on, held) { for a in arms { w.binds_writable(b.arms[a].pat, mut held) } },
+                _ => {}
+            }
+        }
+        for s in b.stmts { if s.kind is .Let { pat, init, .. } { if init != bloodclaat.thir.NONE && reaches(b, init, held) { w.binds_writable(pat, mut held) } } }
+        more = held.len() != before
+    }
+    let given: Vec<u64> = []
+    for x in b.exprs {
+        match x.kind {
+            .Borrow { unique, of } => if unique && reaches(b, of, held) { return true },
+            .Assign { lhs, rhs } => {
+                if reaches(b, lhs, held) { return true }
+                given.push(rhs)
+            }
+            .OpAssign { lhs, .. } => if reaches(b, lhs, held) { return true },
+            .Call { args, .. } => for a in args { given.push(a) },
+            .Adt { fields, .. } => for f in fields { given.push(f.value) },
+            .Tuple { items } | .Array { items } => for i in items { given.push(i) },
+            .Closure { upvars, .. } => for u in upvars { given.push(u) },
+            .Return { value } | .Break { value, .. } => given.push(value),
+            _ => {}
+        }
+    }
+    for blk in b.blocks { given.push(blk.tail) }
+    // The `&mut` itself, or the `Option` of it, going somewhere.
+    for e in given {
+        if e >= b.exprs.len() { continue }
+        let at = strip(b, e)
+        if b.exprs[at].kind is .Var { id } && held.contains(id) && (b.exprs[at].ty.kind == .RefMut || w.optional_mut(b.exprs[at].ty)) { return true }
+    }
+    false
+}
+
+/// Whether `e` is a place in, or a borrow of, one of the locals of `held`.
+priv fn reaches(b: bloodclaat.thir.Body, e: u64, held: Set<u64>) -> bool {
+    match b.exprs[strip(b, e)].kind {
+        .Var { id } => held.contains(id),
+        .Deref { of } | .Borrow { of, .. } | .Field { of, .. } | .Index { of, .. } => reaches(b, of, held),
+        .Call { path, args, .. } => args.len() > 0 && last_name(short(path)) is "as_mut" | "as_deref_mut" | "as_ref" | "unwrap" | "expect" | "deref_mut" | "index_mut" | "branch" && reaches(b, args[0], held),
+        _ => false,
+    }
+}
+
+/// The bindings of `p` that can be written through.
+priv fn World.binds_writable(w: World, p: bloodclaat.thir.Pat, mut into: Set<u64>) {
+    match p.kind {
+        .Bind { id, sub, .. } => {
+            if p.ty.kind == .RefMut || w.optional_mut(p.ty) { into.insert(id) }
+            for s in sub { w.binds_writable(s, mut into) }
+        }
+        .Variant { subs, .. } | .Leaf { subs, .. } => for s in subs { w.binds_writable(s, mut into) },
+        .Or { pats } => for s in pats { w.binds_writable(s, mut into) },
+        .Deref { sub } => for s in sub { w.binds_writable(s, mut into) },
+        _ => {}
+    }
+}
