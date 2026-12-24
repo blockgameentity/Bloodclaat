@@ -32,12 +32,12 @@ pub fn ty_of(v: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
     }
     if v.get_view("qualified_path") is .Some(q) {
         let on = ty_under(q, "self_type", x)
-        if on.kind == .Param { return bloodclaat.thir.Ty { kind: .Param, name: "${on.name}::${text(q, "name")}" } }
         if text(q, "name") == "IntoIter" && std_into_iter(on) is .Some(iter) { return iter }
         let program = on.kind == .Adt && !on.name.starts_with("std::") || on.kind == .Ref && (on.args.any { a => a.kind == .Adt && !a.name.starts_with("std::") })
         if program && q.get_view("trait") is .Some(tr) {
             return bloodclaat.thir.Ty { kind: .Other, name: "as ${text(q, "name")}", args: [on, named(tr, x)] }
         }
+        if on.kind == .Param { return bloodclaat.thir.Ty { kind: .Param, name: "${on.name}::${text(q, "name")}", args: type_args(q, x) } }
     }
     if v.get_view("function_pointer") is .Some(f) { return fn_pointer(f, x) }
     if v.get_view("dyn_trait") is .Some(d) {
@@ -174,11 +174,6 @@ priv fn put_self(mut f: FnDef, on: bloodclaat.thir.Ty) {
 pub fn replace_self(mut t: bloodclaat.thir.Ty, on: bloodclaat.thir.Ty) {
     if t.kind == .Param && t.name == "Self" { t = on.clone() }
     else { for i in 0..t.args.len() { replace_self(mut t.args[i], on) } }
-}
-
-/// Whether `t` is the type parameter `name`, or is made with it.
-priv fn names_param(t: bloodclaat.thir.Ty, name: str) -> bool {
-    t.kind == .Param && t.name == name || t.args.any { a => names_param(a, name) }
 }
 
 // Type parameters, their bounds, and generic type aliases, as rustdoc writes them.
@@ -324,9 +319,9 @@ priv fn read_closures(mut generics: Vec<Generic>, from: u64, mut params: Vec<blo
     for i in from..generics.len() {
         if closure_bound(generics[i].bounds) is .Some(sig) {
             let name = generics[i].name.clone()
-            if nested(output, name, true) { continue }
+            if bloodclaat.thir.param_stands_in(output, name, true) { continue }
             let stored = false
-            for p in params { if nested(p.peel(), name, false) { stored = true } }
+            for p in params { if bloodclaat.thir.param_stands_in(p.peel(), name, false) { stored = true } }
             if stored { continue }
             for n in 0..params.len() {
                 let p: view bloodclaat.thir.Ty = params[n].peel()
@@ -341,7 +336,7 @@ priv fn read_closures(mut generics: Vec<Generic>, from: u64, mut params: Vec<blo
 /// every one is lent.
 priv fn lend_writers(generics: Vec<Generic>, mut params: Vec<bloodclaat.thir.Ty>, output: bloodclaat.thir.Ty) {
     for g in generics {
-        if !(g.bounds.any { b => b.name == "std::FmtWrite" }) || nested(output, g.name, true) { continue }
+        if !(g.bounds.any { b => b.name == "std::FmtWrite" }) || bloodclaat.thir.param_stands_in(output, g.name, true) { continue }
         for n in 0..params.len() {
             if params[n].kind == .Param && params[n].name == g.name { params[n] = bloodclaat.thir.Ty { kind: .RefMut, args: [params[n].clone()] } }
         }
@@ -355,23 +350,6 @@ pub fn impl_writer(t: std.json.Value, x: Index) -> bool {
         if list.at_view(i) is .Some(one) && one.get_view("trait_bound") is .Some(b) && b.get_view("trait") is .Some(of) && named(of, x).name == "std::FmtWrite" { return true }
     }
     false
-}
-
-/// Whether the parameter `name` stands in `t`; `whole` counts `t` itself.
-priv fn nested(t: bloodclaat.thir.Ty, name: str, whole: bool) -> bool {
-    if t.kind == .Param && t.name == name { return whole }
-    for a in t.args { if nested(a, name, true) { return true } }
-    false
-}
-
-/// `t` with each parameter in `params` replaced by the type at the same place in `args`.
-pub fn substitute(t: bloodclaat.thir.Ty, params: Vec<str>, args: Vec<bloodclaat.thir.Ty>) -> bloodclaat.thir.Ty {
-    if t.kind == .Param {
-        for i in 0..params.len() { if params[i] == t.name && i < args.len() { return args[i].clone() } }
-    }
-    let inner: Vec<bloodclaat.thir.Ty> = []
-    for a in t.args { inner.push(substitute(a, params, args)) }
-    bloodclaat.thir.Ty { kind: t.kind, name: t.name.clone(), args: inner }
 }
 
 // Traits and their implementations, as rustdoc writes them.
@@ -407,6 +385,8 @@ pub struct Impl {
     pub generics: Vec<Generic>
     /// What the block binds each associated type to.
     pub types: Map<str, bloodclaat.thir.Ty>
+    /// The parameters of each generic associated type it binds, as the `T` of `type Of<T> = [T; 1]`.
+    pub gats: Map<str, Vec<str>> = Map.new()
     pub at: Where
 }
 
@@ -475,7 +455,15 @@ priv fn read_trait_impl(list: Items, items: Map<str, u64>, imp: std.json.Value, 
             let .Some(n) = items.lookup(num_at(kids, i)) else { continue }
             let m = entry(list, n)
             let .Some(inner) = m.get_view("inner") else { continue }
-            if inner.get_view("assoc_type") is .Some(a) { block.types.insert(text(m, "name"), ty_under(a, "type", x)) }
+            if inner.get_view("assoc_type") is .Some(a) {
+                block.types.insert(text(m, "name"), ty_under(a, "type", x))
+                let own = read_generics(a, x)
+                if own.len() > 0 {
+                    let names: Vec<str> = []
+                    for g in own { names.push(g.name.clone()) }
+                    block.gats.insert(text(m, "name"), names)
+                }
+            }
         }
     }
     k.trait_impls.push(move block)
@@ -594,4 +582,16 @@ test "a document is cut at its members" {
     let found = members(text, 0)
     assert found.len() == 3 && found[0].0 == "a" && found[2].0 == "d"
     assert text[found[0].1..found[0].2] == "{\"b\":\"}\\\"\"}" && text[found[1].1..found[1].2] == "[1,{}]" && text[found[2].1..found[2].2] == "7"
+}
+
+/// The types between the angle brackets of `v`'s `args`.
+fn type_args(v: std.json.Value, x: Index) -> Vec<bloodclaat.thir.Ty> {
+    let out: Vec<bloodclaat.thir.Ty> = []
+    if v.get_view("args") is .Some(a) && a.get_view("angle_bracketed") is .Some(b) && b.get_view("args") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(one) = list.at_view(i) else { continue }
+            if one.get_view("type") is .Some(t) { out.push(ty_of(t, x)) }
+        }
+    }
+    out
 }
