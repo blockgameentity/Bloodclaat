@@ -631,9 +631,21 @@ priv fn World.pieces(w: World, b: bloodclaat.thir.Body, mut c: Cx, step: str, ar
     p
 }
 
-/// `xs.as_chunks_mut::<N>().0` walked: the pieces of `N` that `chunks_exact_mut` gives. A piece is
-/// the slice it is in `xs`, so what is written to it is written there.
-priv fn World.arrays_mut(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Option<Pipe> {
+/// The slice that `xs.as_chunks_mut::<N>()` at `e` cuts, and `N`.
+priv fn cut_into(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
+    let .Call { path, args, .. } = b.exprs[under(b, e)].kind else { return .None }
+    if short(path) != "core::slice::as_chunks_mut" || args.len() != 1 { return .None }
+    let ty: view bloodclaat.thir.Ty = b.exprs[under(b, e)].ty
+    if !(ty.kind == .Tuple && ty.args.len() == 2) { return .None }
+    let first: view bloodclaat.thir.Ty = ty.args[0]
+    if !(first.kind == .RefMut && first.args.len() == 1 && first.args[0].kind == .Slice && first.args[0].args.len() == 1 && first.args[0].args[0].kind == .Array) { return .None }
+    let n: u64 = std.text.parse_u64(first.args[0].args[0].name) ?? 0
+    if n == 0 { return .None }
+    .Some((args[0], n))
+}
+
+/// `e` under any borrows and derefs.
+priv fn pointed(b: bloodclaat.thir.Body, e: u64) -> u64 {
     let at = under(b, e)
     while true {
         match b.exprs[at].kind {
@@ -642,15 +654,60 @@ priv fn World.arrays_mut(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -
             _ => break,
         }
     }
-    let .Field { of, index, .. } = b.exprs[at].kind else { return .None }
-    let .Call { path, args, .. } = b.exprs[under(b, of)].kind else { return .None }
-    if short(path) != "core::slice::as_chunks_mut" || args.len() != 1 || index != 0 { return .None }
-    let ty: view bloodclaat.thir.Ty = b.exprs[at].ty
-    if !(ty.kind == .RefMut && ty.args.len() == 1 && ty.args[0].kind == .Slice && ty.args[0].args.len() == 1 && ty.args[0].args[0].kind == .Array) { return .None }
-    let n: u64 = std.text.parse_u64(ty.args[0].args[0].name) ?? 0
-    if n == 0 { return .None }
+    at
+}
+
+/// The first of what `as_chunks_mut` answers: the call's arguments to `cut_into`.
+priv fn first_pieces(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
+    let .Field { of, index, .. } = b.exprs[pointed(b, e)].kind else { return .None }
+    if index != 0 { return .None }
+    cut_into(b, of)
+}
+
+/// `let x = xs.as_chunks_mut::<N>().0` and `let (x, _) = xs.as_chunks_mut::<N>()`: nothing is made,
+/// and what `x` is used for is done to `xs`, which Rust lets nothing else reach meanwhile.
+pub fn World.hold_pieces(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, init: u64) -> Option<str> {
+    let held: Option<(u64, u64, u64)> = .None
+    if pat.kind is .Bind { id, sub, .. } && sub.len() == 0 && first_pieces(b, init) is .Some((of, n)) { held = .Some((id, of, n)) }
+    if pat.kind is .Leaf { subs, .. } && subs.len() == 2 && subs[0].kind is .Bind { id, .. } && subs[1].kind is .Wild && cut_into(b, init) is .Some((of, n)) { held = .Some((id, of, n)) }
+    let (id, of, n) = held?
+    if !w.stays_put(b, id) { return .None }
     let pre = ""
-    let xs = w.frozen(b, mut c, place_of(b, args[0]), mut pre)
+    let xs = w.frozen(b, mut c, place_of(b, of), mut pre)
+    c.pieces.insert(id, (xs, n))
+    .Some(pre)
+}
+
+/// The held pieces that `e` names.
+priv fn held_pieces(b: bloodclaat.thir.Body, c: Cx, e: u64) -> Option<(str, u64)> {
+    let .Var { id } = b.exprs[pointed(b, e)].kind else { return .None }
+    c.pieces.lookup(id)
+}
+
+/// `x[i] = piece` where `x` holds the pieces of a slice.
+pub fn World.write_piece(w: World, b: bloodclaat.thir.Body, mut c: Cx, lhs: u64, rhs: u64) -> Option<Out> {
+    let .Index { of, at } = b.exprs[under(b, lhs)].kind else { return .None }
+    let (xs, n) = held_pieces(b, c, of)?
+    let i = w.expr(b, mut c, at, true)
+    let v = w.value(b, mut c, rhs, true)
+    let piece = c.fresh("piece")
+    let to = c.fresh("to")
+    let each = c.fresh("each")
+    let spelled = w.ty(mut c, b.exprs[rhs].ty)
+    let inner = ""
+    let place = w.narrowed(mut c, "$xs[$to * $n + $each]", mut inner)
+    let pre = "${v.pre}let $piece: $spelled = ${v.s}\n${i.pre}let $to: u64 = ${i.s}\nif $to >= $xs.len() / $n { ${c.rt(w, "panic")}<()>(\"index out of bounds\") }\nfor $each in 0..$n {\n$inner$place = $piece[$each]\n}\n"
+    .Some(Out { pre, s: "()", p: ATOM })
+}
+
+/// `xs.as_chunks_mut::<N>().0` walked: the pieces of `N` that `chunks_exact_mut` gives. A piece is
+/// the slice it is in `xs`, so what is written to it is written there.
+priv fn World.arrays_mut(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Option<Pipe> {
+    let pre = ""
+    let (xs, n) = if held_pieces(b, c, e) is .Some(held) { held } else {
+        let (of, n) = first_pieces(b, e)?
+        (w.frozen(b, mut c, place_of(b, of), mut pre), n)
+    }
     let m = mark(mut c)
     let item = Item { s: "$xs[$m * $n..$m * $n + $n]" }
     .Some(indexed(pre, m.clone(), "$xs.len() / $n", item))
