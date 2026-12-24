@@ -24,21 +24,30 @@ pub fn Program.find_needs(mut p: Program, o: Open, from: u64, to: u64) needs { s
             open.push(n)
         }
     }
-    let found = std.tasks.par_map_dynamic(open, 8) { n => p.needs_of(o, n) }
     let defaults = p.generic_defaults(o, from, to)
+    // A default is made a function only once it is known what it needs, but the calls of it spread that
+    // like any others: until then each stands after the functions, where a lookup finds it.
+    let base = p.krate.fns.len()
+    for k in 0..defaults.len() { p.default_at.insert(defaults[k].key.clone(), base + k) }
+    let found = std.tasks.par_map_dynamic(open, 8) { n => p.needs_of(o, n) }
+    let numbers: Vec<u64> = []
+    for n in 0..defaults.len() { numbers.push(n) }
+    let theirs = std.tasks.par_map_dynamic(numbers, 8) { n => p.needs_of_default(o, defaults[n]) }
+    let by_key: Map<str, u64> = Map.new()
+    for n in 0..defaults.len() { by_key.insert(defaults[n].key.clone(), n) }
+    let wants: Vec<Vec<str>> = []
+    for k in 0..defaults.len() {
+        let wanted: Vec<str> = theirs[k].0.clone()
+        for name in defaults[k].given { if !wanted.contains(name) { wanted.push(name.clone()) } }
+        wants.push(wanted)
+    }
     loop {
         let grew = false
         for k in 0..open.len() {
             let f: view bloodclaat.krate.FnDef = p.krate.fns[open[k]]
             let had: Vec<str> = p.needs.lookup(open[k]) ?? []
             let wanted: Vec<str> = found[k].0.clone()
-            for (callee, targs) in found[k].1 {
-                let g: view bloodclaat.krate.FnDef = p.krate.fns[callee]
-                if targs.len() != g.generics.len() { continue }
-                for name in p.needs.lookup(callee) ?? [] {
-                    for n in 0..g.generics.len() { if g.generics[n].name == name { params_in(targs[n], f, mut wanted) } }
-                }
-            }
+            p.spread(found[k].1, f, defaults, wants, mut wanted)
             // In the order of the declaration.
             let all: Vec<str> = []
             for g in f.generics { if !g.is_const && (had.contains(g.name) || wanted.contains(g.name)) { all.push(g.name.clone()) } }
@@ -47,9 +56,46 @@ pub fn Program.find_needs(mut p: Program, o: Open, from: u64, to: u64) needs { s
                 grew = true
             }
         }
+        for k in 0..defaults.len() {
+            let more = wants[k].clone()
+            p.spread(theirs[k].1, defaults[k].f, defaults, wants, mut more)
+            // A default that calls another of its block on `self` needs what that one does.
+            for (name, targs) in theirs[k].2 {
+                let .Some(to) = by_key.lookup("${defaults[k].block} $name") else { continue }
+                for n in 0..defaults[to].f.generics.len() {
+                    if !wants[to].contains(defaults[to].f.generics[n].name) { continue }
+                    if n < defaults[to].f.outer {
+                        let own: str = defaults[to].f.generics[n].name.clone()
+                        if !more.contains(own) { more.push(own) }
+                    } else {
+                        // The method's own parameters stand last among the call's types.
+                        let back = defaults[to].f.generics.len() - n
+                        if back <= targs.len() { params_in(targs[targs.len() - back], defaults[k].f, mut more) }
+                    }
+                }
+            }
+            if more.len() > wants[k].len() {
+                wants[k] = more
+                grew = true
+            }
+        }
         if !grew { break }
     }
-    p.add_defaults(o, move defaults)
+    for k in 0..defaults.len() { let _ = p.default_at.remove(defaults[k].key) }
+    p.add_defaults(move defaults, wants)
+}
+
+/// Adds to `wanted`, the parameters function `f` needs, those that `calls` hand to what needs them.
+priv fn Program.spread(p: Program, calls: Vec<(u64, Vec<bloodclaat.thir.Ty>)>, f: bloodclaat.krate.FnDef, defaults: Vec<Defaulted>, wants: Vec<Vec<str>>, mut wanted: Vec<str>) {
+    for (callee, targs) in calls {
+        let base = p.krate.fns.len()
+        let g: view bloodclaat.krate.FnDef = if callee < base { p.krate.fns[callee] } else { defaults[callee - base].f }
+        if targs.len() != g.generics.len() { continue }
+        let needed: Vec<str> = if callee < base { p.needs.lookup(callee) ?? [] } else { wants[callee - base].clone() }
+        for name in needed {
+            for n in 0..g.generics.len() { if g.generics[n].name == name { params_in(targs[n], f, mut wanted) } }
+        }
+    }
 }
 
 /// A trait's generic default method as one implementation has it: a function of its type that the
@@ -116,55 +162,8 @@ priv fn Program.generic_defaults(p: Program, o: Open, from: u64, to: u64) -> Vec
     all
 }
 
-/// Makes each of `defaults` that needs types a function that only copies are written of.
-priv fn Program.add_defaults(mut p: Program, o: Open, move defaults: Vec<Defaulted>) needs { std.tasks.Tasks } {
-    let numbers: Vec<u64> = []
-    for n in 0..defaults.len() { numbers.push(n) }
-    let found = std.tasks.par_map_dynamic(numbers, 8) { n => p.needs_of_default(o, defaults[n]) }
-    let by_key: Map<str, u64> = Map.new()
-    for n in 0..defaults.len() { by_key.insert(defaults[n].key.clone(), n) }
-    let wants: Vec<Vec<str>> = []
-    for k in 0..defaults.len() {
-        let wanted: Vec<str> = found[k].0.clone()
-        for name in defaults[k].given { if !wanted.contains(name) { wanted.push(name.clone()) } }
-        for (callee, targs) in found[k].1 {
-            let g: view bloodclaat.krate.FnDef = p.krate.fns[callee]
-            if targs.len() != g.generics.len() { continue }
-            for name in p.needs.lookup(callee) ?? [] {
-                for n in 0..g.generics.len() { if g.generics[n].name == name { params_in(targs[n], defaults[k].f, mut wanted) } }
-            }
-        }
-        wants.push(wanted)
-    }
-    // A default that calls another of its block on `self` needs what that one does.
-    loop {
-        let grew = false
-        for k in 0..defaults.len() {
-            for (name, targs) in found[k].2 {
-                let .Some(to) = by_key.lookup("${defaults[k].block} $name") else { continue }
-                let theirs = wants[to].clone()
-                let had = wants[k].len()
-                let more = wants[k].clone()
-                for n in 0..defaults[to].f.generics.len() {
-                    if !theirs.contains(defaults[to].f.generics[n].name) { continue }
-                    let outer = defaults[to].f.outer
-                    if n < outer {
-                        let own: str = defaults[to].f.generics[n].name.clone()
-                        if !more.contains(own) { more.push(own) }
-                    } else {
-                        // The method's own parameters stand last among the call's types.
-                        let back = defaults[to].f.generics.len() - n
-                        if back <= targs.len() { params_in(targs[targs.len() - back], defaults[k].f, mut more) }
-                    }
-                }
-                if more.len() > had {
-                    wants[k] = more
-                    grew = true
-                }
-            }
-        }
-        if !grew { break }
-    }
+/// Makes each of `defaults` that needs types, those in `wants`, a function that only copies are written of.
+priv fn Program.add_defaults(mut p: Program, move defaults: Vec<Defaulted>, wants: Vec<Vec<str>>) {
     let k = 0u64
     for d in move defaults {
         let wanted: Vec<str> = wants[k].clone()
