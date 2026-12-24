@@ -725,6 +725,10 @@ since its derived impls need theirs. Where this is not
 sure the item is reached, and what it left out wrongly `blood check` reports as an unbound name: there
 is never a stub for it. Types, traits, constants and statics are all written.
 
+A default method of a dependency's trait is left out until a reached body names it, which a call on a
+type, through a bound or through `dyn` all do: the trait does not declare it and no `impl` is given a
+copy, and neither are its overrides. One that an `impl` of the program overrides stays.
+
 What is left out is neither done nor a gap. Each crate has its own line, `NAME: N items the program
 does not reach`, beside the one for items never used with concrete types.
 

@@ -49,8 +49,9 @@ priv fn first_type(head: str) -> str {
     let end = 0u64
     while end < rest.len() && !(rest.byte(end) == '<' || rest.byte(end) == ',' || rest.byte(end) == ')') { end += 1 }
     let path: str = rest[..end].clone()
-    // A parameter, as `T/#0`, a tuple, a slice or a primitive names no type of a crate.
-    if path.contains("/#") || path.starts_with("(") || path.starts_with("[") || path.starts_with("*") { return "" }
+    // A parameter, as `T/#0`, a tuple, a slice or a primitive names no type of a crate, and nothing
+    // derives for a `dyn`.
+    if path.contains("/#") || path.starts_with("dyn ") || path.starts_with("(") || path.starts_with("[") || path.starts_with("*") { return "" }
     last_word(path)
 }
 
@@ -64,6 +65,8 @@ priv fn owner_of(path: str) -> str {
 pub struct Unreached {
     pub fns: Set<u64>
     pub blocks: Set<u64>
+    /// The default methods nothing calls, each as `trait::method`.
+    pub defaults: Set<str>
     /// What `--why` asked: how each item matching it was reached.
     pub why: Vec<str>
 }
@@ -254,6 +257,20 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: M
         k.missing.insert(j, needs.len())
         for (word, defined) in needs { k.waiting.push_entry(word.clone(), (j, defined.clone())) }
     }
+    // A default method of a dependency's trait is left out, its overrides with it, until a body
+    // names it: a call, through a bound or `dyn` too, names the trait's method. One that a block of
+    // the program overrides stays.
+    let uncalled: Set<str> = Set.new()
+    for t in p.krate.traits {
+        if own_crates.contains(head_of(t.path)) { continue }
+        for m in t.methods { if t.defaults.contains(m.name) { let _ = uncalled.insert("${t.path}::${m.name}") } }
+    }
+    for i in 0..p.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+        if block_of.contains(i) && own_modules.contains(f.module) { let _ = uncalled.remove("${f.of_trait}::${f.name}") }
+    }
+    let awaited: Map<str, Vec<(u64, u64)>> = Map.new()
+    let overrides: Map<str, Vec<u64>> = Map.new()
     // The body of each function, and of each trait's defaults.
     let body_of: Map<u64, Vec<(u64, u64)>> = Map.new()
     let defaults: Map<str, Vec<(u64, u64)>> = Map.new()
@@ -268,7 +285,7 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: M
             }
             let parent: str = owner[..owner.rfind("::") ?? 0].clone()
             if traits.contains(parent) {
-                defaults.push_entry(parent, (g, n))
+                if uncalled.contains(owner.to_owned()) { awaited.push_entry(owner.to_owned(), (g, n)) } else { defaults.push_entry(parent, (g, n)) }
                 continue
             }
             // A dependency's is read once its type is named. Any other is a root.
@@ -324,6 +341,13 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: M
                 }
             }
             for path in e.paths {
+                if uncalled.remove(path) {
+                    for at in awaited.lookup(path) ?? [] {
+                        if k.asked { k.note(graphs[at.0].bodies[at.1].owner.clone(), "a default that is named") }
+                        queue.push(at)
+                    }
+                    for i in overrides.lookup(path) ?? [] { k.reach_fn(i, "it overrides a default that is named") }
+                }
                 if fn_at.lookup(path) is .Some(i) {
                     if block_of.lookup(i) is .None { k.reach_fn(i, "named by path") }
                 } else if path.contains("::{impl#") && !(path.starts_with("core::") || path.starts_with("alloc::") || path.starts_with("std::")) {
@@ -353,7 +377,10 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: M
             k.say_generics(b.generics)
             for t in b.trait_args { k.say_ty(t) }
             for name in b.types.keys_view() { if b.types.lookup(name) is .Some(t) { k.say_ty(t) } }
-            for i in methods.lookup(j) ?? [] { k.reach_fn(i, "a method of a reached impl") }
+            for i in methods.lookup(j) ?? [] {
+                let method = "${b.of_trait}::${p.krate.fns[i].name}"
+                if uncalled.contains(method) { overrides.push_entry(method, i) } else { k.reach_fn(i, "a method of a reached impl") }
+            }
             if traits.lookup(b.of_trait) is .Some(n) {
                 for t in p.krate.traits[n].supers { k.say_ty(t) }
                 if followed.insert(b.of_trait.clone()) {
@@ -367,13 +394,13 @@ pub fn Program.unreached(p: Program, ranges: Vec<(u64, u64, bool)>, move sees: M
             break
         }
     }
-    let out = Unreached { fns: Set.new(), blocks: Set.new(), why: if k.asked { k.chains(why) } else { [] } }
+    let out = Unreached { fns: Set.new(), blocks: Set.new(), defaults: uncalled, why: if k.asked { k.chains(why) } else { [] } }
     for i in 0..p.krate.fns.len() {
         let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
         if f.foreign || k.fns.contains(i) { continue }
         // A method of a trait of another crate is written by itself, and goes with its block.
         let left = if block_of.lookup(i) is .Some(j) { !k.blocks.contains(j) && !traits.contains(f.of_trait) } else { f.of_trait.len() == 0 }
-        if left { let _ = out.fns.insert(i) }
+        if left || out.defaults.contains("${f.of_trait}::${f.name}") { let _ = out.fns.insert(i) }
     }
     for j in 0..p.krate.trait_impls.len() { if !k.blocks.contains(j) { let _ = out.blocks.insert(j) } }
     out
@@ -388,6 +415,24 @@ priv fn head_of(path: str) -> str { path[..path.find("::") ?? path.len()].clone(
 priv fn last_word(path: str) -> str {
     let at = path.rfind("::") ?? return path.clone()
     path[at + 2..].clone()
+}
+
+/// Takes the default methods nothing calls out of their traits, so that no trait declares one and
+/// no `impl` is given a copy.
+pub fn Program.leave_out_defaults(mut p: Program, gone: Set<str>) {
+    for n in 0..p.krate.traits.len() {
+        let t: view bloodclaat.krate.Trait = p.krate.traits[n]
+        if !(t.methods.any { m => gone.contains("${t.path}::${m.name}") }) { continue }
+        let methods: Vec<bloodclaat.krate.FnDef> = []
+        let defaults: Set<str> = Set.new()
+        for m in t.methods {
+            if gone.contains("${t.path}::${m.name}") { continue }
+            if t.defaults.contains(m.name) { let _ = defaults.insert(m.name.clone()) }
+            methods.push(m.clone())
+        }
+        p.krate.traits[n].methods = methods
+        p.krate.traits[n].defaults = defaults
+    }
 }
 
 /// How many items of the modules `from..to` were left out as unreached.
