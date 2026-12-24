@@ -1,26 +1,27 @@
-// The address of a range of a list, read by the call it is given to and no further.
+// The address of a range of a list, read by the call it is given to and no further, in a function
+// that keeps a pointer elsewhere.
 unsafe extern "C" {
-    fn memcpy(to: *mut u8, from: *const u8, count: usize) -> *mut u8;
+    fn memcmp(a: *const u8, b: *const u8, count: usize) -> i32;
 }
 
 struct Stream {
     buffered: Vec<u8>,
+    last: *const u8,
 }
 
-fn drain(stream: &Stream, bytes: &[u8], to: &mut [u8]) {
+fn drain(stream: &mut Stream, bytes: &[u8]) -> u32 {
+    stream.last = std::ptr::null();
+    let mut same = 0;
     let mut done = 0;
     while done < bytes.len() {
-        unsafe { memcpy(to.as_mut_ptr().add(done), bytes[done..].as_ptr(), 2.min(bytes.len() - done)) };
-        done += 2;
+        same += (unsafe { memcmp(bytes[done..].as_ptr(), bytes.as_ptr(), 1) } == 0) as u32;
+        done += 1;
     }
-    unsafe { memcpy(to.as_mut_ptr().add(4), stream.buffered[1..].as_ptr(), 2) };
+    same + (unsafe { memcmp(stream.buffered[1..].as_ptr(), bytes[2..].as_ptr(), 2) } == 0) as u32
 }
 
 fn main() {
-    let stream = Stream { buffered: vec![9, 8, 7] };
-    let mut to = vec![0u8; 6];
-    drain(&stream, &[1, 2, 3, 4], &mut to);
-    let own = vec![5u8, 6, 7];
-    unsafe { memcpy(to.as_mut_ptr(), own[1..].as_ptr(), 1) };
-    println!("{to:?}");
+    let mut stream = Stream { buffered: vec![9, 3, 4], last: std::ptr::null() };
+    let same = drain(&mut stream, &[1, 2, 3, 4]);
+    println!("{same} {}", stream.last.is_null());
 }
