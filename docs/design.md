@@ -249,6 +249,9 @@ a `&mut` field may be made in two places only:
 - as the last expression of a function whose `&mut` parameters are what it holds; a call of that
   function is then itself one of these two.
 
+One made in a call's first argument, `put(&mut Writer { log, .. }, v)`, is named first, in a block around the
+call, and is then such a local; only where the call's answer cannot borrow from it.
+
 The value goes back through `defer` as the block ends. Where the block uses the owner again, after
 its last use of the struct and with no `return` or `break` between, it goes back before that statement
 instead (a `println!` or `write!` that names the owner is found by what its arguments are made of). A field `&mut dyn Trait` cannot hold the value: the trait's enum would hold itself. It holds an `rt.Handle`
