@@ -205,3 +205,70 @@ pub fn World.atomic_behind(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: s
     let seen = if inner == "bool" { "($call != 0)" } else { w.cast(mut c, atom(call), wide, ty).flat() }
     atom(seen)
 }
+
+/// `from_raw_parts_mut(p, n)` of numbers or pointers, handed to a function of the program. Blood
+/// writes through no view made from an address, so the function is given a copy of what is there,
+/// which is written back once it returns: Rust lets nothing else reach the memory meanwhile. Not for
+/// a function that never returns, that answers a borrow, or that may keep the address.
+pub fn World.lend_raw_slice(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: bloodclaat.krate.FnDef, arg: u64, mut pre: str, mut after: str) -> Option<str> {
+    if f.output.kind == .Never || !w.borrows_nothing(f.output, 0) { return .None }
+    let call = bloodclaat.emit.raw_slice(b, arg) ?? return .None
+    // The address of the slice is not to be kept: what it leads to here is the copy.
+    let kept = true
+    for i in 0..w.krate.fns.len() {
+        let g: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if g.module != f.module || g.owner != f.owner || g.of_trait != f.of_trait || g.name != f.name { continue }
+        let .Some(body) = w.fn_body.get_cloned(i) else { continue }
+        let looked: Set<str> = Set.new()
+        kept = w.makes_pointer(body, mut looked)
+    }
+    if kept { return .None }
+    let .Call { args, .. } = b.exprs[call].kind.clone() else { return .None }
+    let at = c.fresh("at")
+    let len = c.fresh("len")
+    let list = c.fresh("lent")
+    let (element, size) = w.raw_element(mut c, b.exprs[call].ty) ?? return .None
+    let p = w.expr(b, mut c, args[0], false)
+    let n = w.expr(b, mut c, args[1], true)
+    pre.push("${p.pre}${n.pre}let $at = ${p.s}\nlet $len = ${n.s}\nlet $list: Vec<$element> = ${c.rt(w, "read_list")}<$element>($at, $len, $size)\n")
+    after.push("${c.rt(w, "write_list")}<$element>($at, $list.view_of(), $size)\n")
+    .Some("mut $list.items.slice_mut(0, $len)")
+}
+
+/// `from_raw_parts_mut(p, n).copy_from_slice(src)`: the bytes are put there.
+pub fn World.copy_into_raw(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Option<Out> {
+    let call = bloodclaat.emit.raw_slice(b, args[0]) ?? return .None
+    let .Call { args: parts, .. } = b.exprs[call].kind.clone() else { return .None }
+    let (element, size) = w.raw_element(mut c, b.exprs[call].ty) ?? return .None
+    let p = w.expr(b, mut c, parts[0], false)
+    let n = w.expr(b, mut c, parts[1], true)
+    let from = w.seen(b, mut c, args, 1)
+    .Some(Out { pre: "${p.pre}${n.pre}", s: "${c.rt(w, "copy_into_list")}<$element>(${p.s}, ${n.s}, $from, $size)", p: ATOM })
+}
+
+/// The element of a `&mut [T]` in memory, where `T` is a number or a pointer, with its size.
+priv fn World.raw_element(w: World, mut c: Cx, slice: bloodclaat.thir.Ty) -> Option<(str, u64)> {
+    let of: view bloodclaat.thir.Ty = slice.args[0].args[0]
+    if !(of.kind == .Ptr || of.kind == .Prim && !(of.name is "u128" | "i128" | "f16" | "f128")) { return .None }
+    let .Some((size, _)) = w.layout(of) else { return .None }
+    .Some((w.ty(mut c, of), size))
+}
+
+/// Whether the function at `path`, or one of the program that it lends to, makes a raw pointer. A
+/// reference it is given cannot be kept otherwise.
+priv fn World.makes_pointer(w: World, path: str, mut looked: Set<str>) -> bool {
+    if looked.contains(path) { return false }
+    if looked.len() > 24 || !w.has_body(path) { return true }
+    looked.insert(path.clone())
+    let b = w.body(path)
+    if b.exprs.len() == 0 { return true }
+    for x in b.exprs {
+        if x.ty.kind == .Ptr { return true }
+        let .Call { path: called, args, .. } = x.kind else { continue }
+        if !(args.any { a => b.exprs[a].ty.kind is .Ref | .RefMut }) { continue }
+        let .Some(i) = w.fn_at.lookup(called) else { continue }
+        let .Some(next) = w.fn_body.get_cloned(i) else { return true }
+        if w.makes_pointer(next, mut looked) { return true }
+    }
+    false
+}
