@@ -17,6 +17,16 @@ impl<'a> Walk<'a> {
         a.x * 100 + first * 10 + self.cur.x
     }
 
+    fn hop(&mut self) {
+        self.cur = self.next;
+    }
+
+    fn hopped(&mut self) -> u64 {
+        let a = self.cur;
+        self.hop();
+        a.x * 10 + self.cur.x
+    }
+
     fn matched(&mut self) -> u64 {
         match self.cur.list {
             [ref head, ..] => {
@@ -34,6 +44,8 @@ fn main() {
     println!("{} {}", w.step(), w.cur.x);
     let mut w = Walk { cur: &one, next: &two };
     println!("{} {}", w.matched(), w.cur.x);
+    let mut w = Walk { cur: &one, next: &two };
+    println!("{}", w.hopped());
 
     let lists = [[1u64, 2], [3, 4]];
     let mut list: &[u64; 2] = &lists[0];
