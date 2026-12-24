@@ -1,0 +1,327 @@
+/// `&mut [T]` made from a raw address: `rt.Slice`, an address and a length, read and written in
+/// place. Only a local all of whose uses are operations below holds one; another use leaves the gap
+/// at `slice::from_raw_parts_mut`.
+namespace bloodclaat.emit
+
+/// Finds the locals of `b` that hold such a slice, and the expressions that work on them.
+pub fn World.raw_slices_in(w: World, b: bloodclaat.thir.Body, mut c: Cx) {
+    if !(b.exprs.any { x => x.kind is .Call { path, .. } && short(path) == "core::slice::raw::from_raw_parts_mut" }) { return }
+    let held: Set<u64> = Set.new()
+    // Every local that would hold one, then those whose uses fit, until none is taken away.
+    loop {
+        let before = held.len()
+        for s in b.stmts {
+            let .Let { pat, init, otherwise } = s.kind else { continue }
+            if init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE { continue }
+            for id in w.raw_binds(b, pat, init, held).items_view() { let _ = held.insert(id.clone()) }
+        }
+        if held.len() == before { break }
+    }
+    if held.len() == 0 { return }
+    let above = bloodclaat.emit.expr_parents(b)
+    loop {
+        let lost: Vec<u64> = []
+        for e in 0..b.exprs.len() {
+            let .Var { id } = b.exprs[e].kind else { continue }
+            if held.contains(id) && !w.raw_use(b, above, e, held) { lost.push(id) }
+        }
+        for s in b.stmts {
+            let .Let { pat, init, .. } = s.kind else { continue }
+            if init == bloodclaat.thir.NONE { continue }
+            // A local fed from one that was taken away, or a pair only part of which fits.
+            let now = w.raw_binds(b, pat, init, held)
+            let ids: Vec<u64> = []
+            slice_names(pat, mut ids)
+            for id in ids { if held.contains(id) && !now.contains(id) { lost.push(id) } }
+        }
+        if lost.len() == 0 { break }
+        for id in lost { let _ = held.remove(id.clone()) }
+    }
+    if held.len() == 0 { return }
+    for id in held.items_view() { let _ = c.raw_vars.insert(id.clone()) }
+    for e in 0..b.exprs.len() {
+        match b.exprs[e].kind {
+            .Index { of, .. } => if w.raw_value(b, of, held) { let _ = c.raw_nodes.insert(e) },
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => if w.raw_element_of(b, lhs, held) is .Some(_) { let _ = c.raw_nodes.insert(e) },
+            .Call { args, .. } => if cut_of(b, e) is .Some((of, _)) && w.raw_value(b, of, held) { let _ = c.raw_nodes.insert(e) } else if args.len() > 0 && (w.raw_value(b, args[0], held) || args.len() > 1 && w.raw_value(b, args[1], held) && call_name(b, e) == "copy_from_slice") { let _ = c.raw_nodes.insert(e) },
+            _ => {}
+        }
+    }
+}
+
+priv fn call_name(b: bloodclaat.thir.Body, e: u64) -> str {
+    let .Call { path, .. } = b.exprs[e].kind else { return "" }
+    last_name(short(path))
+}
+
+/// Whether `e` is such a slice: what makes one, a local that holds one, or a part of one.
+priv fn World.raw_value(w: World, b: bloodclaat.thir.Body, e: u64, held: Set<u64>) -> bool {
+    if e >= b.exprs.len() { return false }
+    match b.exprs[e].kind {
+        .Wrap { of } | .Deref { of } => w.raw_value(b, of, held),
+        .Coerce { of, .. } | .Borrow { of, .. } => w.raw_value(b, of, held),
+        .Block { id } => b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE && w.raw_value(b, b.blocks[id].tail, held),
+        .Var { id } => held.contains(id),
+        .Call { path, args, .. } => if cut_of(b, e) is .Some((of, _)) { w.raw_value(b, of, held) } else { args.len() == 2 && short(path) == "core::slice::raw::from_raw_parts_mut" && w.slice_element(b.exprs[e].ty).is_some() },
+        .Index { .. } => cut_of(b, e) is .Some((of, _)) && w.raw_value(b, of, held),
+        _ => false,
+    }
+}
+
+/// The slice and index of an element of one.
+priv fn World.raw_element_of(w: World, b: bloodclaat.thir.Body, e: u64, held: Set<u64>) -> Option<(u64, u64)> {
+    let .Index { of, at } = b.exprs[strip(b, e)].kind else { return .None }
+    if b.exprs[at].ty.is_int() && w.raw_value(b, of, held) { .Some((of, at)) } else { .None }
+}
+
+/// The locals `let pat = init` makes hold such slices: one, or both halves of `split_at_mut`.
+priv fn World.raw_binds(w: World, b: bloodclaat.thir.Body, pat: bloodclaat.thir.Pat, init: u64, held: Set<u64>) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    match pat.kind {
+        .Bind { id, by_ref, sub, .. } => if !by_ref && sub.len() == 0 && w.raw_value(b, init, held) { let _ = out.insert(id) },
+        .Leaf { subs, .. } => {
+            let at = strip(b, init)
+            if subs.len() != 2 || call_name(b, at) != "split_at_mut" { return out }
+            let .Call { args, .. } = b.exprs[at].kind else { return out }
+            if !w.raw_value(b, args[0], held) { return out }
+            for s in subs {
+                if s.kind is .Bind { id, by_ref, sub, .. } && !by_ref && sub.len() == 0 { let _ = out.insert(id) }
+            }
+            if out.len() != 2 { return Set.new() }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Whether the use `e` of a local that holds a slice is one of those that are written out.
+priv fn World.raw_use(w: World, b: bloodclaat.thir.Body, above: Map<u64, u64>, e: u64, held: Set<u64>) -> bool {
+    let u = e
+    loop {
+        let .Some(p) = above.get_cloned(u) else { return false }
+        match b.exprs[p].kind {
+            .Wrap { .. } | .Coerce { .. } | .Borrow { .. } | .Deref { .. } => u = p,
+            .Block { id } => {
+                if b.blocks[id].tail == u && b.blocks[id].stmts.len() == 0 {
+                    u = p
+                    continue
+                }
+                for s in b.blocks[id].stmts {
+                    let .Let { pat, init, .. } = b.stmts[s].kind else { continue }
+                    if init != u { continue }
+                    let now = w.raw_binds(b, pat, init, held)
+                    return now.len() > 0 && (now.items_view().all { x => held.contains(x.clone()) })
+                }
+                return false
+            }
+            .Index { of, at } => {
+                if of != u { return false }
+                if !b.exprs[at].ty.is_int() {
+                    u = p
+                    continue
+                }
+                // An element is read, or written; a borrow of one is not followed.
+                let q = p
+                loop {
+                    let .Some(next) = above.get_cloned(q) else { return true }
+                    if b.exprs[next].kind is .Wrap { .. } {
+                        q = next
+                        continue
+                    }
+                    return !(b.exprs[next].kind is .Borrow { unique: true, .. } | .RawBorrow { .. })
+                }
+            }
+            .Call { args, .. } => {
+                if cut_of(b, p) is .Some((of, _)) && of == u {
+                    u = p
+                    continue
+                }
+                let name = call_name(b, p)
+                if args.len() > 0 && args[0] == u {
+                    if name is "len" | "is_empty" | "fill" | "as_ptr" | "as_mut_ptr" | "copy_from_slice" { return true }
+                    // The pair is bound at once.
+                    if name != "split_at_mut" { return false }
+                    u = p
+                    continue
+                }
+                return args.len() > 1 && args[1] == u && name == "copy_from_slice"
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The element of such a slice: a number or a pointer, with its size.
+priv fn World.slice_element(w: World, slice: bloodclaat.thir.Ty) -> Option<(bloodclaat.thir.Ty, u64)> {
+    let inner: view bloodclaat.thir.Ty = slice.peel()
+    if inner.args.len() == 0 { return .None }
+    let of: view bloodclaat.thir.Ty = inner.args[0]
+    if !(of.kind == .Ptr || of.kind == .Prim && !(of.name is "u128" | "i128" | "f16" | "f128")) { return .None }
+    let .Some((size, _)) = w.layout(of) else { return .None }
+    .Some((of.to_owned(), size))
+}
+
+/// `let` of a local that holds such a slice, or of the two halves of one.
+pub fn World.raw_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, init: u64) -> str {
+    match pat.kind {
+        .Bind { name, id, .. } => {
+            let v = w.raw_slice_value(b, mut c, init)
+            let own = c.declare(id, name, pat.ty.clone())
+            "${v.pre}let $own: ${c.rt(w, "Slice")} = ${v.s}\n"
+        }
+        .Leaf { subs, .. } => {
+            let .Call { args, .. } = b.exprs[strip(b, init)].kind.clone() else { return "" }
+            let of = w.raw_slice_value(b, mut c, args[0])
+            let at = w.expr(b, mut c, args[1], true)
+            let (_, size) = w.slice_element(b.exprs[args[0]].ty) ?? return ""
+            let names: Vec<str> = []
+            for s in subs { if s.kind is .Bind { name, id, .. } { names.push(c.declare(id, name, s.ty.clone())) } }
+            let cut = c.fresh("cut")
+            let pair = c.fresh("half")
+            "${of.pre}${at.pre}let $cut = ${at.s}\nlet $pair = ${c.rt(w, "raw_part")}(${of.s}, 0, $cut, $size)\nlet ${names[0]}: ${c.rt(w, "Slice")} = $pair\nlet ${names[1]}: ${c.rt(w, "Slice")} = ${c.rt(w, "raw_part")}(${of.s}, $cut, ${of.s}.len, $size)\n"
+        }
+        _ => c.problem("a pattern of a slice made from an address").s,
+    }
+}
+
+/// The `rt.Slice` that `e` is.
+priv fn World.raw_slice_value(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Out {
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } | .Deref { of } => w.raw_slice_value(b, mut c, of),
+        .Coerce { of, .. } | .Borrow { of, .. } => w.raw_slice_value(b, mut c, of),
+        .Block { id } => w.raw_slice_value(b, mut c, b.blocks[id].tail),
+        .Var { id } => atom(c.names.lookup(id) ?? "UNSUPPORTED"),
+        .Call { args, .. } => {
+            if cut_of(b, e) is .Some((of, at)) { return w.raw_cut(b, mut c, of, at) }
+            let p = w.expr(b, mut c, args[0], false)
+            let n = w.expr(b, mut c, args[1], true)
+            Out { pre: "${p.pre}${n.pre}", s: "${c.rt(w, "Slice")} { at: ${p.under(ATOM)}.addr, len: ${n.s} }", p: ATOM }
+        }
+        .Index { of, at } => w.raw_cut(b, mut c, of, at),
+        _ => c.problem("a slice made from an address, made another way"),
+    }
+}
+
+priv fn World.raw_cut(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, at: u64) -> Out {
+    let from = w.raw_slice_value(b, mut c, of)
+    let (_, size) = w.slice_element(b.exprs[of].ty) ?? return c.problem("part of a slice made from an address")
+    let held = c.fresh("cut")
+    let .Some((lo, hi)) = w.bounds(b, mut c, at, "$held.len") else { return c.problem("part of a slice by these bounds") }
+    Out { pre: "${from.pre}let $held = ${from.s}\n", s: "${c.rt(w, "raw_part")}($held, $lo, $hi, $size)", p: ATOM }
+}
+
+/// What works on such a slice, `e` being in `c.raw_nodes`.
+pub fn World.raw_op(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Out {
+    let x = b.exprs[e].clone()
+    match x.kind {
+        .Index { of, at } => {
+            if !b.exprs[at].ty.is_int() { return w.raw_slice_value(b, mut c, e) }
+            let (ty, size) = w.slice_element(b.exprs[of].ty) ?? return c.problem("an element of a slice made from an address")
+            let s = w.raw_slice_value(b, mut c, of)
+            let i = w.expr(b, mut c, at, true)
+            Out { pre: "${s.pre}${i.pre}", s: "${c.rt(w, "raw_at")}<${w.ty(mut c, ty)}>(${s.s}, ${i.s}, $size)", p: ATOM }
+        }
+        .Assign { lhs, rhs } => w.raw_write(b, mut c, lhs, rhs, ""),
+        .OpAssign { op, lhs, rhs } => {
+            let plain = if op.ends_with("Assign") { op[..op.len() - 6].clone() } else { op.clone() }
+            let (sign, p) = op_text(plain)
+            if p == 0 { return c.problem("operator $op") }
+            if b.exprs[lhs].ty.peel().is_int() && plain is "Add" | "Sub" | "Mul" | "Shl" | "Shr" { c.wraps = true }
+            if plain is "Shl" | "Shr" { return c.problem("a shift of an element of a slice made from an address") }
+            w.raw_write(b, mut c, lhs, rhs, sign)
+        }
+        .Call { args, .. } => {
+            if cut_of(b, e).is_some() { return w.raw_slice_value(b, mut c, e) }
+            let name = call_name(b, e)
+            let slice = if name == "copy_from_slice" && !c.raw_is(b, args[0]) { args[1] } else { args[0] }
+            let (ty, size) = w.slice_element(b.exprs[slice].ty) ?? return c.problem("a slice made from an address of these values")
+            let element = w.ty(mut c, ty)
+            let s = w.raw_slice_value(b, mut c, slice)
+            match name {
+                "len" => Out { pre: s.pre.clone(), s: "${s.under(ATOM)}.len", p: ATOM },
+                "is_empty" => Out { pre: s.pre.clone(), s: "(${s.under(ATOM)}.len == 0)", p: ATOM },
+                "as_ptr" | "as_mut_ptr" => Out { pre: s.pre.clone(), s: "${c.rt(w, "Ptr")} { addr: ${s.under(ATOM)}.at }", p: ATOM },
+                "fill" => {
+                    let v = w.expr(b, mut c, args[1], true)
+                    Out { pre: "${s.pre}${v.pre}", s: "${c.rt(w, "raw_fill")}<$element>(${s.s}, ${v.s}, $size)", p: ATOM }
+                }
+                "copy_from_slice" => if c.raw_is(b, args[0]) && c.raw_is(b, args[1]) {
+                    let from = w.raw_slice_value(b, mut c, args[1])
+                    Out { pre: "${s.pre}${from.pre}", s: "${c.rt(w, "raw_move")}(${s.s}, ${from.s}, $size)", p: ATOM }
+                } else if c.raw_is(b, args[0]) {
+                    let from = w.seen(b, mut c, args, 1)
+                    Out { pre: s.pre.clone(), s: "${c.rt(w, "raw_put_list")}<$element>(${s.s}, $from, $size)", p: ATOM }
+                } else {
+                    let to = w.expr(b, mut c, args[0], true)
+                    let n = c.fresh("from")
+                    Out { pre: "${to.pre}${s.pre}let $n = ${s.s}\n", s: "${c.rt(w, "copy_from_slice")}(mut ${to.s}, ${c.rt(w, "view")}<$element>(${c.rt(w, "Ptr")} { addr: $n.at }, $n.len))", p: ATOM }
+                }
+                _ => c.problem("$name of a slice made from an address"),
+            }
+        }
+        _ => c.problem("a slice made from an address, used another way"),
+    }
+}
+
+/// `s[i] = v`, or `s[i] op= v` with `sign`.
+priv fn World.raw_write(w: World, b: bloodclaat.thir.Body, mut c: Cx, lhs: u64, rhs: u64, sign: str) -> Out {
+    let .Index { of, at } = b.exprs[strip(b, lhs)].kind.clone() else { return c.problem("a write to a slice made from an address") }
+    let (ty, size) = w.slice_element(b.exprs[of].ty) ?? return c.problem("an element of a slice made from an address")
+    let element = w.ty(mut c, ty)
+    let s = w.raw_slice_value(b, mut c, of)
+    let i = w.expr(b, mut c, at, true)
+    let v = w.expr(b, mut c, rhs, true)
+    let index = c.fresh("index")
+    let value = c.fresh("value")
+    let pre = "${s.pre}${i.pre}${v.pre}let $value: $element = ${v.s}\nlet $index = ${i.s}\n"
+    if sign.len() > 0 {
+        let old = c.fresh("old")
+        pre.push("let $old: $element = ${c.rt(w, "raw_at")}<$element>(${s.s}, $index, $size)\n$old $sign= $value\n")
+        return Out { pre, s: "${c.rt(w, "raw_put")}<$element>(${s.s}, $index, $old, $size)", p: ATOM }
+    }
+    Out { pre, s: "${c.rt(w, "raw_put")}<$element>(${s.s}, $index, $value, $size)", p: ATOM }
+}
+
+/// Whether `e` is, under what borrows it, such a slice as this function holds or makes.
+priv fn Cx.raw_is(c: Cx, b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Deref { of } => c.raw_is(b, of),
+        .Coerce { of, .. } | .Borrow { of, .. } => c.raw_is(b, of),
+        .Block { id } => b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE && c.raw_is(b, b.blocks[id].tail),
+        .Var { id } => c.raw_vars.contains(id),
+        .Call { path, .. } => if cut_of(b, e) is .Some((of, _)) { c.raw_is(b, of) } else { short(path) == "core::slice::raw::from_raw_parts_mut" },
+        .Index { of, at } => !b.exprs[at].ty.is_int() && c.raw_is(b, of),
+        _ => false,
+    }
+}
+
+/// Each expression's parent, what a closure takes of the body included.
+pub fn expr_parents(b: bloodclaat.thir.Body) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    for e in 0..b.exprs.len() {
+        let under: Vec<u64> = []
+        bloodclaat.emit.children(b, e, mut under)
+        if b.exprs[e].kind is .Closure { upvars, .. } { for u in upvars { under.push(u) } }
+        for x in under { if x != bloodclaat.thir.NONE { out.insert(x, e) } }
+    }
+    out
+}
+
+/// `s[a..b]`, which is a call of `index` or `index_mut` or an index expression: what is cut and by what.
+priv fn cut_of(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
+    match b.exprs[e].kind {
+        .Index { of, at } => if b.exprs[at].ty.is_int() { .None } else { .Some((of, at)) },
+        .Call { path, args, .. } => if args.len() == 2 && path.contains("::index::Index") && !b.exprs[args[1]].ty.is_int() { .Some((args[0], args[1])) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The locals `pat` binds, a reference among the halves of a pair included.
+pub fn slice_names(pat: bloodclaat.thir.Pat, mut into: Vec<u64>) {
+    match pat.kind {
+        .Bind { id, .. } => into.push(id),
+        .Leaf { subs, .. } => for s in subs { if s.kind is .Bind { id, .. } { into.push(id) } },
+        _ => {}
+    }
+}
