@@ -1,7 +1,7 @@
 // `Bytes` shares one block: clones and parts copy nothing and each ends on its own.
 // Buf, which the translator does not finish, leaves gaps in the crate itself.
 //@ gaps-in: bytes
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 struct Frame {
     head: Bytes,
@@ -35,6 +35,7 @@ fn main() {
     println!("{}", many());
     written();
     println!("{}", streamed());
+    buffered();
     let none = Bytes::new();
     let sum: u32 = frame.body.iter().map(|&b| b as u32).sum();
     println!("{} {sum} {:?}", none.len(), Bytes::from(String::from("a\"b\\\n\x01")));
@@ -101,4 +102,22 @@ fn streamed() -> u64 {
         sum += (head.len() + same.len()) as u64 + head[0] as u64;
     }
     sum
+}
+
+// `Buf` on the two, through a bound, and `BufMut::put_slice`.
+fn read<B: Buf>(mut from: B) -> u64 {
+    let mut sum = from.chunk()[0] as u64;
+    from.advance(2);
+    sum = sum * 1000 + from.remaining() as u64;
+    sum * 1000 + from.chunk()[0] as u64
+}
+
+fn buffered() {
+    let mut out = BytesMut::new();
+    out.put_slice(b"abcdefgh");
+    let frozen = out.clone().freeze();
+    println!("{} {}", read(frozen.clone()), read(out));
+    let mut rest = frozen.clone();
+    let part = rest.copy_to_bytes(3);
+    println!("{:?} {:?} {}", part, rest, rest.has_remaining());
 }
