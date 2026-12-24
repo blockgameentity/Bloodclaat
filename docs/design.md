@@ -164,6 +164,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | `ref mut` into an enum variant, or a variant within one | the arm binds copies and stores the variant back through `defer`; refused where the arm could reach the matched place another way or let the reference out, which what a call through a closure is given does not |
 | such an arm that matches on a call, which alone is handed what was taken | the copy is stored back once the call has answered, before its answer is taken apart, so the arm may write the matched place |
 | `*(if c { &mut a } else { &mut b }) = v` | the assignment goes into each branch |
+| `f(if c { &mut a } else { &mut b }, x)`, a method of such a choice, and `match` alike | the call is written in each branch; its other arguments must be inert, and those before the chosen one literals or shared references |
 | `let x = if c { &mut a } else { &mut b }`, or a `match` of places | the number of the branch is kept; `x` is a copy of the value there, stored back through `defer` |
 | `let x = if let Some(x) = e { x } else { return }`, or the `match` | the `let else` it spells out |
 
