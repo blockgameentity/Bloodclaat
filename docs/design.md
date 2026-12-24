@@ -215,13 +215,18 @@ adapter passed by value, which nothing could hand back: writing through those re
 The spans are not built yet; this is the rule the steps follow. `lent_as_it_lies` is built, for `as_ptr`.
 
 A field `&'a [T]`, `T` a number of a layout Rust fixes (later a struct C can lay out), stays a Blood view
-where all uses of its struct allow one. Where a value of the struct goes where Blood takes no view (into a
-`Vec`, `Option`, map or other value that outlives the statement, out through `unwrap` or another generic
-by value, or moved into what a function answers), the field is a span in the whole program: `rt.Span<T>`,
+where Blood takes it. Blood (0.0.19) moves a struct that holds only views, but refuses to move one that holds
+both a view and owned heap data, itself or in a field, through a generic function or `Vec.push`
+(`BorrowedReturn`; `struct Record { name: str  packed: [u8] }` is enough). So only the slice fields of such a
+struct change, and only where a value of it goes where Blood refuses it (into a `Vec`, `Option`, map or other
+value that outlives the statement, out through `unwrap` or another generic by value, or moved into what a
+function answers). There the field is a span in the whole program: `rt.Span<T>`,
 an address and a length. Reading it gives a view of the memory itself (`rt.view`), a part of it
 (`rec.packed[2..]`) is another span, and a copy of the struct copies two numbers. The bytes are never
 copied instead: a parser would pay for its whole input at every record. A span is `Copy` and compares
-nothing of its own; where Rust compares the slices, the contents are compared, and a derived trait that
+nothing of its own; where Rust compares the slices, the contents are compared. Reading takes `std.Unsafe`
+and `rt.Mem`, which no function can grant itself, so a derived trait that would read one (`Debug`, `==`),
+whose method must stay pure to stay in its trait, is a gap, as is a derived trait that
 would look at the two numbers is a gap. `&str` and `Option<&[T]>` fields stay what they are now.
 
 Rust has proved that the list outlives the span and is not changed meanwhile. The translator adds two
