@@ -31,4 +31,41 @@ fn main() {
         Ok(rt) => println!("{}", rt.block_on(double(8))),
         Err(e) => println!("{e}"),
     }
+    runtime.block_on(signals());
+}
+
+/// Signals the program sends itself.
+fn kill(which: &str, after: &str) -> std::process::Child {
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("sleep {after}; kill -{which} {}", std::process::id()))
+        .spawn()
+        .expect("a shell")
+}
+
+async fn signals() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate()).expect("a listener");
+    let mut hangup = signal(SignalKind::hangup()).expect("a listener");
+    let mut first = kill("TERM", "0.1");
+    terminate.recv().await;
+    println!("terminated");
+    first.wait().unwrap();
+    let mut second = kill("HUP", "0.1");
+    tokio::select! {
+        _ = terminate.recv() => println!("term again"),
+        _ = hangup.recv() => println!("hung up"),
+        _ = tokio::time::sleep(Duration::from_secs(30)) => println!("late"),
+    }
+    second.wait().unwrap();
+    let mut third = kill("INT", "0.2");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => println!("interrupted"),
+        _ = tokio::time::sleep(Duration::from_secs(30)) => println!("late"),
+    }
+    third.wait().unwrap();
+    let mut fourth = kill("INT", "0.1");
+    tokio::signal::ctrl_c().await.unwrap();
+    println!("interrupted again");
+    fourth.wait().unwrap();
 }

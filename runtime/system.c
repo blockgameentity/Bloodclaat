@@ -546,3 +546,24 @@ int64_t bc_udp_receive(int32_t fd, uint8_t *into, size_t size, uint8_t *text, si
     memcpy(length, &short_length, sizeof short_length);
     return n;
 }
+
+/* Signals a program listens for: each arrival is counted, and a listener waits for the count to
+ * pass the one it saw. */
+static volatile uint32_t signals_seen[65];
+
+static void count_signal(int sig) { __atomic_add_fetch(&signals_seen[sig], 1, __ATOMIC_SEQ_CST); }
+
+/* The arrivals of `sig` so far, listening for it from now on. Negative when it cannot be caught. */
+int64_t bc_signal_listen(int32_t sig) {
+    if (sig <= 0 || sig > 64 || sig == SIGKILL || sig == SIGSTOP || sig == SIGILL || sig == SIGFPE ||
+        sig == SIGSEGV)
+        return -1;
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = count_signal;
+    action.sa_flags = SA_RESTART;
+    if (sigaction(sig, &action, NULL) != 0) return -1;
+    return __atomic_load_n(&signals_seen[sig], __ATOMIC_SEQ_CST);
+}
+
+int64_t bc_signal_count(int32_t sig) { return __atomic_load_n(&signals_seen[sig], __ATOMIC_SEQ_CST); }
