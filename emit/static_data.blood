@@ -289,9 +289,18 @@ pub struct Global {
     pub once: bool = false
     /// A `static mut`, which the program replaces.
     pub mutable: bool = false
+    /// Which of the `Globals` layers holds it.
+    pub part: u64 = 0
 }
 
 pub const GLOBALS: str = "Globals"
+
+/// How many statics one `Globals` layer holds. The record Blood keeps of a layer grows with its
+/// functions, and it refuses one over 16 MiB: two thousand statics in one layer do not build.
+const LAYER_STATICS: u64 = 500
+
+/// The service of the statics of the layer `part`.
+pub fn globals_service(part: u64) -> str { if part == 0u64 { GLOBALS.clone() } else { "${GLOBALS}_${part + 1u64}" } }
 
 /// The static at `i` in `krate.consts`, whose body is `body`, if the service can hold it.
 pub fn Program.find_global(mut p: Program, o: Open, i: u64, path: str, body: bloodclaat.thir.Body) {
@@ -327,7 +336,9 @@ pub fn Program.find_global(mut p: Program, o: Open, i: u64, path: str, body: blo
     if value.kind == .Ptr || !w.copies_stand(value, 0) { return }
     // The service holds only what Blood can pass between threads, which a function in a field is not.
     if w.holds_function(value, 0) { return }
-    p.globals.insert(path.clone(), Global { value, module: k.module.clone(), body: from, maker, once, mutable: k.mutable })
+    // In the order they are found, so that a static keeps its layer as more of them are.
+    let part = if p.globals.lookup(path.clone()) is .Some(known) { known.part } else { p.globals.len() / LAYER_STATICS }
+    p.globals.insert(path.clone(), Global { value, module: k.module.clone(), body: from, maker, once, mutable: k.mutable, part })
 }
 
 /// Whether a static of type `t` is locks and what never changes, or an array or struct of such: a
@@ -390,7 +401,8 @@ pub fn World.global_of(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> Opti
 
 /// `module::NAME` to the name of one of the service's functions.
 fn World.global_op(w: World, mut c: Cx, path: str, op: str) -> str {
-    let service = "${w.krate.name}.$GLOBALS"
+    let part = if w.globals.lookup(path) is .Some(g) { g.part } else { 0u64 }
+    let service = "${w.krate.name}.${globals_service(part)}"
     c.need(service)
     c.uses.insert("$path#global")
     "$service.${w.operation(path, op)}"
@@ -465,71 +477,31 @@ priv fn lock(t: str, held: str, result: str, body: str) -> str {
     "std.sync.Shared.with_mutex<$t, $result>($held, |mut slot: $t| -> $result {\n$body\n})\n"
 }
 
-/// A handle of the `Globals` or `Cells` layer: its name, the type its mutex holds, and that value at first.
-pub struct Handle {
-    pub name: str
-    pub of: str
-    pub first: str
-}
-
-/// How many handles one record of the layer's state has.
-const STATE_PART: u64 = 32
-
-/// Where the layer finds the handle `name`, the `at`th of its state.
-pub fn held_at(at: u64, name: str) -> str { "state.p${at / STATE_PART + 1u64}.$name" }
-
-/// The layer's state: the handles in records of `STATE_PART`, each made and ended by a function of its
-/// own, and one record of those. A layer's own `let` for each handle is more than Blood takes: the
-/// record it keeps of the layer grows with the handles times the functions and it refuses one over
-/// 16 MiB, and a function with hundreds of them overflows its stack. It is also a value that can be
-/// handed on.
-pub fn state_text(k: str, service: str, held: Vec<Handle>) -> str {
-    let text = ""
-    let parts = (held.len() + STATE_PART - 1u64) / STATE_PART
-    let fields = ""
-    let made = ""
-    let taken = ""
-    let ends = ""
-    for p in 0..parts {
-        let n = p + 1u64
-        let decls = ""
-        let inits = ""
-        let names: Vec<str> = []
-        let releases = ""
-        for i in p * STATE_PART..std.num.min(held.len(), n * STATE_PART) {
-            let h: view Handle = held[i]
-            decls.push("pub ${h.name}: std.sync.Shared<std.sync.Mutex<${h.of}>>\n")
-            inits.push("${h.name}: std.sync.Shared.new_mutex<${h.of}>(${h.first}),\n")
-            names.push(h.name.clone())
-            releases.push("std.sync.Shared.release_mutex(move ${h.name})\n")
-        }
-        let record = "$service${n}"
-        text.push("\npub struct $record {\n$decls}\n\npriv fn $service.make_${n}() -> $record {\n$record {\n$inits}\n}\n\npriv fn $service.end_${n}(move part: $record) {\nlet $record { ${std.text.join(names, ", ")} } = part\n$releases}\n")
-        fields.push("pub p$n: $record\n")
-        made.push("p$n: $k.$service.make_${n}(),\n")
-        taken.push("${if p > 0u64 { ", " } else { "" }}p$n")
-        ends.push("$k.$service.end_${n}(move p$n)\n")
-    }
-    let state = "${service}State"
-    "$text\n/// What `$service.Store` holds.\npub struct $state {\n$fields}\n\npub fn $state.new() -> $state {\n$state {\n$made}\n}\n\npub fn $state.end(move state: $state) {\nlet $state { $taken } = state\n$ends}\n"
-}
-
-/// The layer's own lines: it makes its state and ends it.
-pub fn state_lines(k: str, service: str) -> str {
-    "let state: ${service}State = $k.${service}State.new();\ndefer $k.${service}State.end(move state);\n"
-}
-
-/// The `Globals` service and the layer behind it, empty when the program touches none.
+/// The `Globals` services and the layers behind them, empty when the program touches none. The
+/// first holds the tables of the statics that are found again by their address.
 pub fn World.global_service(w: World, mut c: Cx, uses: Set<str>) -> str {
+    let paths = w.used_globals(uses)
+    let last = 0u64
+    for path in paths { if w.globals.lookup(path) is .Some(g) { last = std.num.max(last, g.part) } }
+    let text = ""
+    for part in 0..last + 1u64 { text.push(w.global_layer(mut c, uses, paths, part)) }
+    text
+}
+
+/// The service of the layer `part` and the layer, empty when it holds nothing.
+priv fn World.global_layer(w: World, mut c: Cx, uses: Set<str>, paths: Vec<str>, part: u64) -> str {
     let decls = ""
     let fields: Vec<Handle> = []
     let ops = ""
-    let (tables, held_tables, table_ops) = w.identity_tables(mut c, uses)
-    decls.push(tables)
-    for h in held_tables { fields.push(h.clone()) }
-    ops.push(table_ops)
-    for path in w.used_globals(uses) {
+    if part == 0u64 {
+        let (tables, held_tables, table_ops) = w.identity_tables(mut c, uses)
+        decls.push(tables)
+        for h in held_tables { fields.push(h.clone()) }
+        ops.push(table_ops)
+    }
+    for path in paths {
         let .Some(g) = w.globals.lookup(path) else { continue }
+        if g.part != part { continue }
         let t = w.ty(mut c, g.value)
         let name = "held_${w.short_name(path)}"
         let held = held_at(fields.len(), name.clone())
@@ -570,9 +542,21 @@ pub fn World.global_service(w: World, mut c: Cx, uses: Set<str>) -> str {
     }
     if decls.len() == 0 { return "" }
     let k = w.krate.name
-    let state = state_lines(k.clone(), GLOBALS)
-    "${state_text(k.clone(), GLOBALS, fields)}\n/// The statics whose values are made while the program runs.\npub ${shareable(uses)}service $GLOBALS {\n$decls}\n\npub layer $GLOBALS.Store: $GLOBALS {\n$state$ops}\n"
+    let service = globals_service(part)
+    let state = state_lines(k.clone(), service.clone())
+    "${state_text(k.clone(), service.clone(), fields)}\n/// The statics whose values are made while the program runs.\npub ${shareable(uses)}service $service {\n$decls}\n\npub layer $service.Store: $service {\n$state$ops}\n"
 }
 
 /// Whether the program needs the `Globals` service.
-pub fn World.uses_global(w: World, uses: Set<str>) -> bool { w.used_globals(uses).len() > 0 || w.noted(uses).len() > 0 }
+/// The services of `Globals` the program needs a layer for.
+pub fn World.global_layers(w: World, uses: Set<str>) -> Vec<str> {
+    let parts: Set<u64> = Set.new()
+    for path in w.used_globals(uses) { if w.globals.lookup(path) is .Some(g) { let _ = parts.insert(g.part) } }
+    if w.noted(uses).len() > 0 { let _ = parts.insert(0u64) }
+    let out: Vec<u64> = []
+    for part in parts.items_view() { out.push(part) }
+    out.sort()
+    let names: Vec<str> = []
+    for part in out { names.push(globals_service(part)) }
+    names
+}

@@ -1,5 +1,10 @@
-// Eight hundred statics in one module: more handles than one layer's own `let`s can hold.
+// Eight hundred statics in one module: more than one layer of `Globals` holds.
 use std::sync::LazyLock;
+
+static Z_INNER: LazyLock<u64> = LazyLock::new(|| {
+    println!("inner is being made");
+    41
+});
 
 macro_rules! statics {
     ($total:ident: $($name:ident = $n:expr),*) => {
@@ -51,18 +56,13 @@ statics!(total_37: S740 = 740, S741 = 741, S742 = 742, S743 = 743, S744 = 744, S
 statics!(total_38: S760 = 760, S761 = 761, S762 = 762, S763 = 763, S764 = 764, S765 = 765, S766 = 766, S767 = 767, S768 = 768, S769 = 769, S770 = 770, S771 = 771, S772 = 772, S773 = 773, S774 = 774, S775 = 775, S776 = 776, S777 = 777, S778 = 778, S779 = 779);
 statics!(total_39: S780 = 780, S781 = 781, S782 = 782, S783 = 783, S784 = 784, S785 = 785, S786 = 786, S787 = 787, S788 = 788, S789 = 789, S790 = 790, S791 = 791, S792 = 792, S793 = 793, S794 = 794, S795 = 795, S796 = 796, S797 = 797, S798 = 798, S799 = 799);
 
-// Made when first read and no sooner, and once: the first of these reads the last, which the
-// statics between put in another record of the layer's state.
+// Made when first read and no sooner, and once: the first of these reads one declared ahead of the
+// others, which is held in another layer.
 static A_OUTER: LazyLock<u64> = LazyLock::new(|| {
     println!("outer is being made");
     let inner = *Z_INNER;
     println!("outer read {inner}");
     inner + 1
-});
-
-static Z_INNER: LazyLock<u64> = LazyLock::new(|| {
-    println!("inner is being made");
-    41
 });
 
 static NEVER: LazyLock<u64> = LazyLock::new(|| {
