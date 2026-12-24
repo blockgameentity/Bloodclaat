@@ -593,24 +593,30 @@ int32_t bc_socket_accept(int32_t fd) {
 }
 
 /* The address of one end as Rust prints it, and its port. */
+static int64_t printed_address(struct sockaddr_storage *s, socklen_t size, uint8_t *out, size_t room, uint8_t *port);
+
 int64_t bc_socket_name(int32_t fd, _Bool peer, uint8_t *out, size_t room, uint8_t *port) {
     struct sockaddr_storage s;
     socklen_t size = sizeof s;
     memset(&s, 0, sizeof s);
     if (peer ? getpeername(fd, (struct sockaddr *)&s, &size) : getsockname(fd, (struct sockaddr *)&s, &size)) return -errno;
+    return printed_address(&s, size, out, room, port);
+}
+
+static int64_t printed_address(struct sockaddr_storage *s, socklen_t size, uint8_t *out, size_t room, uint8_t *port) {
     char text[256] = "";
     uint16_t number = 0;
-    if (s.ss_family == AF_UNIX) {
-        struct sockaddr_un *u = (struct sockaddr_un *)&s;
+    if (s->ss_family == AF_UNIX) {
+        struct sockaddr_un *u = (struct sockaddr_un *)s;
         size_t len = size - offsetof(struct sockaddr_un, sun_path);
         if (size <= offsetof(struct sockaddr_un, sun_path)) snprintf(text, sizeof text, "(unnamed)");
         else if (!u->sun_path[0]) snprintf(text, sizeof text, "\"%.*s\" (abstract)", (int)len - 1, u->sun_path + 1);
         else snprintf(text, sizeof text, "\"%.*s\" (pathname)", (int)strnlen(u->sun_path, len), u->sun_path);
     } else {
         char host[NI_MAXHOST];
-        if (getnameinfo((struct sockaddr *)&s, size, host, sizeof host, 0, 0, NI_NUMERICHOST)) return -EINVAL;
-        number = ntohs(s.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&s)->sin6_port : ((struct sockaddr_in *)&s)->sin_port);
-        snprintf(text, sizeof text, s.ss_family == AF_INET6 ? "[%s]:%u" : "%s:%u", host, number);
+        if (getnameinfo((struct sockaddr *)s, size, host, sizeof host, 0, 0, NI_NUMERICHOST)) return -EINVAL;
+        number = ntohs(s->ss_family == AF_INET6 ? ((struct sockaddr_in6 *)s)->sin6_port : ((struct sockaddr_in *)s)->sin_port);
+        snprintf(text, sizeof text, s->ss_family == AF_INET6 ? "[%s]:%u" : "%s:%u", host, number);
     }
     size_t len = strlen(text);
     if (len > room) len = room;
@@ -642,4 +648,69 @@ int32_t bc_socket_timeout(int32_t fd, _Bool sends, uint64_t secs, uint32_t nanos
 int32_t bc_socket_dup(int32_t fd) {
     int got = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     return got < 0 ? -errno : got;
+}
+
+int32_t bc_socket_broadcast(int32_t fd, _Bool on) {
+    int v = on;
+    return setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &v, sizeof v) ? errno : 0;
+}
+
+/* The addresses a name and a port stand for, or -1000 less the code of getaddrinfo. */
+static int datagram_addresses(const uint8_t *host, size_t len, uint16_t port, struct addrinfo **found) {
+    char *name = terminated(host, len);
+    if (!name) return -EINVAL;
+    char service[8];
+    snprintf(service, sizeof service, "%u", port);
+    struct addrinfo hints = {0};
+    hints.ai_socktype = SOCK_DGRAM;
+    int code = getaddrinfo(name, service, &hints, found);
+    free(name);
+    return code ? -1000 - (code < 0 ? -code : code) : 0;
+}
+
+int32_t bc_udp_socket(const uint8_t *host, size_t len, uint16_t port) {
+    struct addrinfo *found = 0;
+    int got = datagram_addresses(host, len, port, &found);
+    if (got) return got;
+    got = -EINVAL;
+    for (struct addrinfo *a = found; a; a = a->ai_next) {
+        int fd = socket(a->ai_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) { got = -errno; continue; }
+        if (!bind(fd, a->ai_addr, a->ai_addrlen)) { got = fd; break; }
+        got = -errno;
+        close(fd);
+    }
+    freeaddrinfo(found);
+    return got;
+}
+
+int32_t bc_udp_toward(int32_t fd, const uint8_t *host, size_t len, uint16_t port, const uint8_t *data, size_t size, _Bool connects) {
+    struct addrinfo *found = 0;
+    int got = datagram_addresses(host, len, port, &found);
+    if (got) return got;
+    ssize_t n;
+    if (connects) n = connect(fd, found->ai_addr, found->ai_addrlen);
+    else do n = sendto(fd, data, size, MSG_NOSIGNAL, found->ai_addr, found->ai_addrlen); while (n < 0 && errno == EINTR);
+    got = n < 0 ? -errno : (int)n;
+    freeaddrinfo(found);
+    return got;
+}
+
+int64_t bc_udp_send(int32_t fd, const uint8_t *data, size_t size) {
+    ssize_t n;
+    do n = send(fd, data, size, MSG_NOSIGNAL); while (n < 0 && errno == EINTR);
+    return n < 0 ? -errno : n;
+}
+
+int64_t bc_udp_receive(int32_t fd, uint8_t *into, size_t size, uint8_t *text, size_t room, uint8_t *port, size_t port_size, uint8_t *length, size_t length_size) {
+    struct sockaddr_storage s;
+    socklen_t from = sizeof s;
+    memset(&s, 0, sizeof s);
+    ssize_t n;
+    do n = recvfrom(fd, into, size, 0, (struct sockaddr *)&s, &from); while (n < 0 && errno == EINTR);
+    if (n < 0) return -errno;
+    int64_t written = printed_address(&s, from, text, room, port);
+    uint16_t short_length = written < 0 ? 0 : written;
+    memcpy(length, &short_length, sizeof short_length);
+    return n;
 }
