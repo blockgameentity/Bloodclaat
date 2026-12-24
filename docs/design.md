@@ -71,6 +71,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | atomics, `Cell<T: Copy>` | `std.sync.Atomic`, `std.cell.Cell`: both change through a read borrow, so `&self` stays as it is |
 | an atomic field of a struct | `rt.Atom`, the address of a cell of its own; see Atomic fields |
 | `let x = a.get_mut()` of an atomic | a local of its value, stored back as the block is left, where nothing names the owner of the atomic after it |
+| a `match` guard with effects, or one that turns an array or a `Vec` into a slice, which Blood refuses in a guard | the arms up to it become an `if` chain, tried in order; the rest stays a `match` |
 | `?` | `match` with an early `return`; Rust errors stay ordinary `Result` values |
 | `Option` and `Result` methods | `match`, closure bodies spliced in; a closure that returns early stays a function |
 | `panic!` | `rt.panic`, which stops the program. It writes the message with `dbg`, which only a `blood build --dev` keeps: a release build stops without it |
