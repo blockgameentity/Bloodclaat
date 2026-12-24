@@ -693,6 +693,8 @@ rustdoc does not list what it holds. A path that matches nothing stays as writte
 ### What of a dependency is translated
 
 Only what the program reaches (`emit/reach.blood`); `--all` translates the whole of every crate. A
+crate that no crate of the program depends on, directly or through others, as what only a build script
+uses, is not read at all and is reported as left out. A
 crate is a dependency where its root is in Cargo's registry or a repository; the crate asked for never
 is, and nor is another crate of the workspace. All of those are roots, and so is what C or the linker
 can call.
