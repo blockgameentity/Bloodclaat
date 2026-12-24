@@ -11,24 +11,19 @@ namespace bloodclaat.emit
 /// ones it makes, and whether its bodies fit those chosen so far. It is asked of every crate
 /// before any is written, dependencies first, so that a struct some use of does not fit is
 /// rejected for the whole program. `bodies` are this crate's functions.
-pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, from: u64, to: u64) {
+pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, from: u64, to: u64) needs { std.tasks.Tasks } {
     let here: Set<str> = Set.new()
     for i in from..to { here.insert(p.krate.modules[i].path.clone()) }
     let skipped: Set<str> = Set.new()
     for i in p.skipped_fns.items_view() {
         if bodies.lookup(i) is .Some(path) { let _ = skipped.insert(path.clone()) }
     }
+    // The bodies are looked at on all threads, and what they show is noted in their order.
+    let numbers: Vec<u64> = []
+    for i in 0..o.dump.order.len() { numbers.push(i) }
+    let boxed = std.tasks.par_map_dynamic(numbers.clone(), 8) { i => p.world(o).boxed_raw(o.dump.order[i]) }
     let made: Vec<str> = []
-    {
-        let w = p.world(o)
-        for path in o.dump.order {
-            if !o.dump.says(path, "::into_raw") { continue }
-            let b = w.read_body(path)
-            for e in 0..b.exprs.len() {
-                if made_raw(b, e) is .Some((_, literal)) && !made.contains(b.exprs[literal].ty.name) { made.push(b.exprs[literal].ty.name.clone()) }
-            }
-        }
-    }
+    for one in boxed { for name in one { if !made.contains(name) { made.push(name.clone()) } } }
     for name in made {
         if p.tentative.contains(name) || p.rejected.contains(name) { continue }
         // Crates before this one have been looked at without it, which is right only where
@@ -43,7 +38,8 @@ pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, fro
             .None => { let _ = p.tentative.insert(name.clone()) }
         }
     }
-    for name in p.world(o).written_in_place(skipped) {
+    let written = p.world(o).written_in_place(skipped)
+    for name in written {
         if p.given.contains(name) || p.rejected.contains(name) { continue }
         let why = {
             let w = p.world(o)
@@ -61,12 +57,23 @@ pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, fro
     let chosen: Vec<str> = []
     for name in p.tentative.items_view() { chosen.push(name.clone()) }
     chosen.sort()
-    for name in chosen {
-        if p.world(o).misused(name, skipped) is .Some(why) {
-            let _ = p.tentative.remove(name)
-            p.rejected.insert(name.clone(), why)
+    if chosen.len() == 0 { return }
+    let seen = std.tasks.par_map_dynamic(numbers, 8) { i => p.world(o).pointer_uses(o.dump.order[i], chosen, skipped) }
+    let why: Vec<str> = Vec.filled<str>(chosen.len(), "")
+    let borrowed: Set<u64> = Set.new()
+    for one in seen {
+        for use_ in one {
+            if why[use_.name].len() == 0 { why[use_.name] = use_.misfit.clone() }
+            if use_.borrowed { let _ = borrowed.insert(use_.name) }
         }
-        if !p.given.contains(name) && !p.world(o).laid_out(name) && p.world(o).borrowed_mutably(name, skipped) { p.loaned.insert(name.clone()) }
+    }
+    for n in 0..chosen.len() {
+        let name: str = chosen[n].clone()
+        if why[n].len() > 0 {
+            let _ = p.tentative.remove(name)
+            p.rejected.insert(name.clone(), why[n].clone())
+        }
+        if borrowed.contains(n) && !p.given.contains(name) && !p.world(o).laid_out(name) { p.loaned.insert(name.clone()) }
     }
 }
 
@@ -95,33 +102,50 @@ pub fn Program.settle_resident(mut p: Program) {
     }
 }
 
-/// Whether a body of the crate borrows, to write it, something reached through a pointer to `name`.
-priv fn World.borrowed_mutably(w: World, name: str, skipped: Set<str>) -> bool {
-    for path in w.dump.order {
-        if skipped.contains(path) { continue }
-        if w.dump.says(path, last_name(name)) && borrows_through(w.read_body(path), name) { return true }
+/// The structs the body at `path` boxes and makes raw.
+priv fn World.boxed_raw(w: World, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !w.dump.says(path, "::into_raw") { return out }
+    let b = w.read_body(path)
+    for e in 0..b.exprs.len() {
+        if made_raw(b, e) is .Some((_, literal)) { out.push(b.exprs[literal].ty.name.clone()) }
     }
-    false
+    out
 }
 
-/// The first body of the crate that uses the struct `name` as its pointer cannot stand for.
-priv fn World.misused(w: World, name: str, skipped: Set<str>) -> Option<str> {
-    let given = w.given.contains(name)
-    let handle = given || !w.laid_out(name)
-    for path in w.dump.order {
-        if skipped.contains(path) { continue }
-        if !w.dump.says(path, last_name(name)) { continue }
-        let b = w.read_body(path)
+/// What one body does with one of the chosen structs.
+struct PointerUse {
+    /// Its place among the chosen.
+    name: u64
+    /// The first use that its pointer cannot stand for and where, or nothing.
+    misfit: str
+    /// Whether the body borrows, to write it, something reached through a pointer to it.
+    borrowed: bool
+}
+
+/// What the body at `path` does with each of `names` that it mentions. It is read once for all.
+priv fn World.pointer_uses(w: World, path: str, names: Vec<str>, skipped: Set<str>) -> Vec<PointerUse> {
+    let out: Vec<PointerUse> = []
+    if skipped.contains(path) { return out }
+    let mentioned: Vec<u64> = []
+    for n in 0..names.len() { if w.dump.says(path, last_name(names[n])) { mentioned.push(n) } }
+    if mentioned.len() == 0 { return out }
+    let b = w.read_body(path)
+    for n in mentioned {
+        let name: str = names[n].clone()
+        let handle = w.given.contains(name) || !w.laid_out(name)
         let found: Option<(str, u64)> = match w.misfit(b, name, handle) {
             .Some(use_) => Option<(str, u64)>.Some(use_),
             .None => if handle { writes_field(b, name) } else { .None },
         }
+        let misfit = ""
         if found is .Some((what, e)) {
             let at = if e < b.exprs.len() { " at ${b.exprs[e].loc.file}:${b.exprs[e].loc.line}" } else { "" }
-            return .Some("$what in $path$at")
+            misfit = "$what in $path$at"
         }
+        out.push(PointerUse { name: n, misfit, borrowed: borrows_through(b, name) })
     }
-    .None
+    out
 }
 
 /// `Box::into_raw(Box::new(T { .. }))`: the two calls, as `Box::new`'s and the literal.
