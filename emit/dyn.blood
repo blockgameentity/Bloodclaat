@@ -13,7 +13,7 @@ pub fn World.implementers(w: World, path: str) -> Vec<u64> {
     let all: Vec<u64> = []
     for n in w.blocks_of(path) {
         let block: view bloodclaat.krate.Impl = w.krate.trait_impls[n]
-        if block.self_ty.kind != .Adt || block.generics.len() > 0 || w.skipped_blocks.contains(n) { continue }
+        if block.self_ty.kind != .Adt || !w.block_of_dyn(path, n) || w.skipped_blocks.contains(n) { continue }
         let i = w.type_def(block.self_ty.name)
         if i != bloodclaat.thir.NONE && w.krate.types[i].generics.len() == 0 && !all.contains(i) { all.push(i) }
     }
@@ -25,7 +25,7 @@ pub fn World.std_implementers(w: World, path: str) -> Vec<(str, bloodclaat.thir.
     let all: Vec<(str, bloodclaat.thir.Ty)> = []
     for n in w.blocks_of(path) {
         let block: view bloodclaat.krate.Impl = w.krate.trait_impls[n]
-        if block.generics.len() > 0 || w.skipped_blocks.contains(n) { continue }
+        if !w.block_of_dyn(path, n) || block.generics.len() > 0 || w.skipped_blocks.contains(n) { continue }
         let name = held_variant(w.held_self(n)) ?? continue
         // `usize` and `u64` are one type to Blood, as are `String` and `str`: the first block is written.
         let quiet = Cx.new("", "")
@@ -299,7 +299,7 @@ pub fn World.dyn_refusal(w: World, path: str) -> str {
     w.with_supers(path, mut traits)
     for i in traits {
         let t: view bloodclaat.krate.Trait = w.krate.traits[i]
-        if t.generics.len() > 0 || t.types.len() > 0 { return "a trait with parameters" }
+        if w.dyn_args(i).is_none() || t.types.len() > 0 { return "a trait with parameters" }
         if t.consts.len() > 0 { return "a trait with constants" }
         for m in t.methods {
             if m.generics.len() > 0 { continue }
@@ -447,4 +447,108 @@ pub fn World.any_decls(w: World, out: Output) -> str {
     let rt = "${w.krate.name}.rt"
     text.push("\nimpl $rt.Debug for DynAny {\nfn fmt_debug(this: DynAny, mut f: $rt.Formatter) -> Result<(), $rt.FmtError> {\nf.pad(\"Any { .. }\")\n}\n}\n")
     text
+}
+
+/// What `dyn` of trait `i` puts for the trait's parameters, by name; nothing where one has no
+/// closed default.
+pub fn World.dyn_args(w: World, i: u64) -> Option<Map<str, bloodclaat.thir.Ty>> {
+    let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+    let args: Map<str, bloodclaat.thir.Ty> = Map.new()
+    let at = 0u64
+    for g in t.generics {
+        if g.is_const { return .None }
+        if at >= t.arg_defaults.len() || t.arg_defaults[at].kind == .Other || names_any_param(t.arg_defaults[at]) { return .None }
+        args.insert(g.name.clone(), t.arg_defaults[at].clone())
+        at += 1
+    }
+    .Some(args)
+}
+
+/// Whether block `n` of `path` implements the trait that `dyn path` stands for: any block of a
+/// trait without parameters that has none of its own, else one whose trait arguments are the
+/// defaults or parameters of its own.
+pub fn World.block_of_dyn(w: World, path: str, n: u64) -> bool {
+    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[n]
+    let i = w.trait_at(path) ?? return block.generics.len() == 0
+    let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+    if t.generics.len() == 0 { return block.generics.len() == 0 }
+    if t.path != path || w.dyn_args(i).is_none() { return false }
+    let quiet = Cx.new("", "")
+    for k in 0..block.trait_args.len() {
+        let given: view bloodclaat.thir.Ty = block.trait_args[k]
+        if given.kind == .Param && block.generics.any({ g => g.name == param_base(given.name) }) { continue }
+        if k >= t.arg_defaults.len() || w.ty(mut quiet, given) != w.ty(mut quiet, t.arg_defaults[k]) { return false }
+    }
+    true
+}
+
+/// The `<..>` behind the trait's name in the `impl` for its `dyn` enum.
+pub fn World.dyn_trait_args(w: World, mut c: Cx, i: u64) -> str {
+    let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+    if t.generics.len() == 0 { return "" }
+    let args = w.dyn_args(i) ?? return ""
+    let spelled: Vec<str> = []
+    for g in t.generics { if args.lookup(g.name) is .Some(a) { spelled.push(w.ty(mut c, a)) } }
+    "<${std.text.join(spelled, ", ")}>"
+}
+
+/// `m` of trait `i` as `dyn` calls it: the trait's parameters replaced by their defaults.
+pub fn World.dyn_method(w: World, i: u64, m: bloodclaat.krate.FnDef) -> bloodclaat.krate.FnDef {
+    let at = m.clone()
+    let args = w.dyn_args(i) ?? return at
+    if args.len() == 0 { return at }
+    for p in 0..at.params.len() { at.params[p] = substituted(at.params[p].clone(), args) }
+    at.output = substituted(at.output.clone(), args)
+    at
+}
+
+/// Writes at the defaults each block whose parameters its type does not name, as `impl<T>
+/// Visit<T> for Total`: Blood has no such `impl`, nothing binds its `T`. A use at other arguments
+/// then finds no block, which `blood check` says.
+pub fn Program.default_unbound(mut p: Program, o: Open, from: u64, to: u64) {
+    let here: Set<str> = Set.new()
+    for i in from..to { here.insert(p.krate.modules[i].path.clone()) }
+    for n in 0..p.krate.trait_impls.len() {
+        let block: view bloodclaat.krate.Impl = p.krate.trait_impls[n]
+        if !here.contains(block.module) || block.generics.len() == 0 { continue }
+        let at: Map<str, bloodclaat.thir.Ty> = Map.new()
+        {
+            let w = p.world(o)
+            let i = w.trait_at(block.of_trait) ?? continue
+            let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+            let args = w.dyn_args(i) ?? continue
+            for k in 0..std.num.min(block.trait_args.len(), t.generics.len()) {
+                let given: view bloodclaat.thir.Ty = block.trait_args[k]
+                if given.kind != .Param || names_param(block.self_ty, param_base(given.name)) { continue }
+                if args.lookup(t.generics[k].name) is .Some(a) { at.insert(param_base(given.name), a.clone()) }
+            }
+        }
+        if at.len() == 0 { continue }
+        let id = block.at.id
+        let module: str = block.module.clone()
+        let generics: Vec<bloodclaat.krate.Generic> = []
+        for g in p.krate.trait_impls[n].generics { if !at.contains(g.name) { generics.push(g.clone()) } }
+        p.krate.trait_impls[n].generics = generics
+        for k in 0..p.krate.trait_impls[n].trait_args.len() {
+            p.krate.trait_impls[n].trait_args[k] = substituted(p.krate.trait_impls[n].trait_args[k].clone(), at)
+        }
+        for k in p.fns_in.lookup(module) ?? [] {
+            if p.krate.fns[k].block != id { continue }
+            let own: Vec<bloodclaat.krate.Generic> = []
+            let outer = p.krate.fns[k].outer
+            let dropped = 0u64
+            for g in 0..p.krate.fns[k].generics.len() {
+                if g < outer && at.contains(p.krate.fns[k].generics[g].name) {
+                    dropped += 1
+                } else {
+                    own.push(p.krate.fns[k].generics[g].clone())
+                }
+            }
+            p.krate.fns[k].generics = own
+            p.krate.fns[k].outer = outer - dropped
+            for q in 0..p.krate.fns[k].params.len() { p.krate.fns[k].params[q] = substituted(p.krate.fns[k].params[q].clone(), at) }
+            p.krate.fns[k].output = substituted(p.krate.fns[k].output.clone(), at)
+            if p.fn_body.lookup(k) is .Some(path) { p.defaulted.insert(path.clone(), at.clone()) }
+        }
+    }
 }
