@@ -218,7 +218,7 @@ that a signature puts in another type. Gaps: a pattern that binds such a field, 
 struct or enum, and a view in one struct with the owned data in the one around it.
 
 A field `&'a [T]`, `T` a number of a layout Rust fixes (later a struct C can lay out), stays a Blood view
-where Blood takes it. Blood (0.0.19) moves a struct that holds only views, but refuses to move one that holds
+where Blood takes it. Blood (0.0.22) moves a struct that holds only views, but refuses to move one that holds
 both a view and owned heap data, itself or in a field, through a generic function or `Vec.push`
 (`BorrowedReturn`; `struct Record { name: str  packed: [u8] }` is enough). So only the slice fields of such a
 struct change, and only where a value of it goes where Blood refuses it (into a `Vec`, `Option`, map or other

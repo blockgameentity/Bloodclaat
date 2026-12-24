@@ -48,8 +48,8 @@ need changes in `thir/`. Last used with 1.102.0-nightly (2026-12-13).
 
 ## Blood versions
 
-Bloodclaat is written for Blood 0.0.19, and so are the packages it writes: each is pinned with
-`toolchain` in its `package.blood`. Blood promises nothing between versions, and 0.0.20 refuses a
+Bloodclaat is written for Blood 0.0.22, and so are the packages it writes: each is pinned with
+`toolchain` in its `package.blood`. Blood promises nothing between versions: 0.0.22 refuses a
 package pinned to 0.0.19; `BLOOD_TOOLCHAIN=0.0.19` runs it all the same.
 
     bloodclaat migrate DIR [--to X.Y.Z] [--check]     # any Blood package, translated or not

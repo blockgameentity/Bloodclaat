@@ -5,7 +5,7 @@
     let
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
       # The Blood that Bloodclaat is written for; tests/versions holds it to the other places.
-      bloodVersion = "0.0.19";
+      bloodVersion = "0.0.22";
     in {
       # Blood itself comes from ~/.blood. It needs clang, and lld because GNU ld
       # rejects the TLS symbols in Blood's std archive.
