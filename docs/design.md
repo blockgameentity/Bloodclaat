@@ -948,6 +948,17 @@ the background; `PGSERVICE`, which `sqlx` ignores, is still read by libpq; `veri
 of an `Error` whose cause is another crate's stops the program; TLS is the system library's, not rustls; a query a `timeout`
 ends has its connection closed, where `sqlx` gives it back and reads the answer away.
 
+## HTTP
+
+`reqwest` is a mapped crate over the system's libcurl (`runtime/http.blood`, `runtime/clients.c`), which go only into a package that calls it;
+`clients.c` declares what it uses of libcurl, so building needs the library and no header. A `Client` is its settings and a request is one
+`curl_easy_perform`; its `async` and `blocking` calls are the same. Handles are pooled, so connections are kept, and each is used by one
+thread at a time. Certificates are verified, redirects, `Referer`, proxies from the environment and URLs in errors are as `reqwest` has
+them. Mapped: `new`, `builder` with `user_agent`, `timeout`, `connect_timeout`, `redirect` (`Policy::none`, `limited`) and `https_only`, `add_root_certificate`, `tls_certs_only`, `identity`, `danger_accept_invalid_certs` (`Certificate` and `Identity` from PEM or DER), `get`, `post`, `put`, `patch`, `delete`, `head`, `header`, `bearer_auth`, `request`, `headers` and the response's `headers` (the `http` crate is mapped onto `runtime/httptypes.blood`, which every program has), `query` and `form` of pairs of texts, `basic_auth`, `json` both ways (written out in the caller as `serde_json::to_vec` and `from_slice`, with `serde_json` given to the caller as a dependency; `is_decode`), `bytes` and `chunk` (which answers the whole body at once: where `reqwest` cuts it depends on the network),
+`body`, `send`, `status`, `text`, `content_length`, `error_for_status`, the errors' `is_*`, `status` and `without_url`, and `StatusCode`'s
+classes; anything else is reported, `json` among it. Differences: the response's body is read whole by `send`; an error's `Debug` has no
+cause and its causes are libcurl's; TLS is the system library's, not rustls.
+
 ## Async
 
 A future does nothing until it is awaited, and runs once, so one awaited where it is made is what it runs: `f(x).await` is the call

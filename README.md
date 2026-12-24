@@ -32,7 +32,7 @@ Like `std`, these crates are not translated but mapped onto Blood's parallel loo
 `rayon`, `rayon_core`, `crossbeam_channel`, `arc_swap`, `once_cell`'s `Lazy`, `lock_api`, `parking_lot`, `hashbrown`, `smallvec`, `sharded_slab`,
 `thread_local`, `dashmap`, `anyhow`, `zerocopy`, `bitvec`, `ahash`, `bytemuck`, `slotmap`, `ringbuf`,
 `cpp_demangle`, and `rkyv` with its helper crates. Of `tokio` and `futures`, `block_on`, `#[tokio::main]`,
-`tokio::spawn`, its handles, `sleep`, `mpsc`, `oneshot`, `broadcast`, `watch`, `Mutex`, `RwLock`, `timeout` of a receive or a handle, `interval`, `Semaphore`, `Notify`, the runtime `Builder` and `block_on`, `signal` and `ctrl_c`, `select!` of receives, handles, sleeps and ticks are mapped so far, and of `sqlx` the PostgreSQL pool and its queries, over libpq.
+`tokio::spawn`, its handles, `sleep`, `mpsc`, `oneshot`, `broadcast`, `watch`, `Mutex`, `RwLock`, `timeout` of a receive or a handle, `interval`, `Semaphore`, `Notify`, the runtime `Builder` and `block_on`, `signal` and `ctrl_c`, `select!` of receives, handles, sleeps and ticks are mapped so far, as is the client of `reqwest` over libcurl, and of `sqlx` the PostgreSQL pool and its queries, over libpq.
 
 The largest gaps: generic functions copied for a type Blood has no name for, temporaries and calls that may drop a value with drop
 work, raw addresses, and writes through a `&mut` that a struct holds.
@@ -40,7 +40,7 @@ Anything unsupported is listed with its file and line, and that function's body 
 
 ## Use
 
-Needs Blood, clang and lld (`nix develop` gives the last two; translated `sqlx` programs link libpq 17 or later), and a nightly Rust toolchain on `PATH`.
+Needs Blood, clang and lld (`nix develop` gives the last two, and libcurl, which translated `reqwest` programs link; translated `sqlx` programs link libpq 17 or later), and a nightly Rust toolchain on `PATH`.
 
     tools/translate MANIFEST_DIR OUT_DIR      # a crate and what it reaches of its dependencies -> one Blood package
     tools/closure DUMPS TARGET OUT PATTERN    # the same from dumps tools/rustc-dump already made

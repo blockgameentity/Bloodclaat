@@ -10,7 +10,7 @@
       # Blood itself comes from ~/.blood. It needs clang, and lld because GNU ld
       # rejects the TLS symbols in Blood's std archive.
       devShells.x86_64-linux.default = pkgs.mkShell {
-        packages = [ pkgs.clang pkgs.lld pkgs.zstd ];
+        packages = [ pkgs.clang pkgs.lld pkgs.zstd pkgs.curl ];
         shellHook = ''
           export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=${pkgs.clang}/bin/clang
           blood --version 2>/dev/null | grep -q "^blood ${bloodVersion} " ||

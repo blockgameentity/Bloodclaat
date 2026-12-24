@@ -402,11 +402,11 @@ pub fn World.call_io(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, ar
     c.problem("call to std::io::$name")
 }
 
-// `http`, mapped: its types are those of `runtime/httptypes.blood`.
+// `reqwest`, mapped: its calls are those of `runtime/http.blood`, over libcurl. Its `async` and
+// `blocking` forms are the same calls, as a task is a thread.
 
-/// The runtime type standing for the type of `http` named `name`, or an empty string.
+/// The runtime type standing for the type of `reqwest` named `name`, or an empty string.
 pub fn http_type(name: str) -> str {
-    if !name.starts_with("http::") { return "" }
     match name {
         "http::request::Request" | "http::Request" => return "MsgRequest",
         "http::response::Response" | "http::Response" => return "MsgResponse",
@@ -417,8 +417,24 @@ pub fn http_type(name: str) -> str {
         "http::response::Parts" => return "MsgResponseParts",
         _ => {}
     }
-    let own = last_name(name)
-    if own is "Method" | "HeaderName" | "HeaderValue" | "HeaderMap" | "StatusCode" | "Uri" | "InvalidMethod" | "InvalidHeaderName" | "InvalidHeaderValue" | "ToStrError" | "InvalidStatusCode" { own.clone() } else { "" }
+    // `reqwest` re-exports them, and rustc may name one by that path.
+    if name.starts_with("http::") || name.starts_with("reqwest::") {
+        let own = last_name(name)
+        if own is "Method" | "HeaderName" | "HeaderValue" | "HeaderMap" | "StatusCode" | "Uri" | "InvalidMethod" | "InvalidHeaderName" | "InvalidHeaderValue" | "ToStrError" | "InvalidStatusCode" { return own.clone() }
+    }
+    if !name.starts_with("reqwest::") { return "" }
+    match last_name(name) {
+        "Client" => "HttpClient",
+        "ClientBuilder" => "HttpClientBuilder",
+        "RequestBuilder" => "HttpRequest",
+        "Response" => "HttpResponse",
+        "Error" => "HttpError",
+        "StatusCode" => "StatusCode",
+        "Policy" => "HttpPolicy",
+        "Certificate" => "HttpCertificate",
+        "Identity" => "HttpIdentity",
+        _ => "",
+    }
 }
 
 /// A constant of the mapped `http`: a method, a status or a standard header's name.
@@ -432,90 +448,73 @@ pub fn World.http_const(w: World, mut c: Cx, path: str) -> Option<Out> {
     .Some(atom("${c.rt(w, "HeaderName")} { text: \"$text\" }"))
 }
 
-/// A call into `http`.
+/// A call into `reqwest` or `http`.
 pub fn World.call_http(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
-    if !path.starts_with("http::") || w.fn_at.contains(path) { return .None }
-    // The method's type is the receiver's, or for `Method::from_bytes` and its kin the one that is answered.
+    let reqwest = path.starts_with("reqwest::")
+    if !reqwest && !(path.starts_with("http::") && !w.fn_at.contains(path)) { return .None }
+    // The method's type is the receiver's, or for `Client::new` and its kin the one that is answered.
     let of: view bloodclaat.thir.Ty = if args.len() > 0 && http_type(b.exprs[args[0]].ty.peel().name).len() > 0 { b.exprs[args[0]].ty.peel() } else { made_type(b.exprs[e].ty) }
     let kind = std.text.lower(http_type(of.name))
     let name = last_name(path)
-    let helper = "${kind}_$name"
+    // The three calls that `lower_json` wrote.
+    let helper = if name is "json_bytes" { "httprequest_json" } else if name is "json_body" { "httpresponse_json_body" } else if name == "json_decoded" { "httpresponse_json_decoded" } else { "${kind}_$name" }
+    // A header given as `http`'s types keeps them.
+    if name == "header" && args.len() == 3 && kind == "httprequest" && http_type(b.exprs[args[2]].ty.peel().name) == "HeaderValue" { helper = "httprequest_header_named" }
+    if kind == "httprequest" && name == "body" && args.len() == 2 && b.exprs[args[1]].ty.peel().is_std("Vec") { helper = "${helper}_bytes" }
     // A builder takes a text where it takes a value of `http`'s.
     if (kind is "msgrequestbuilder" | "msgresponsebuilder") && args.len() > 1 {
         let last: view bloodclaat.thir.Ty = b.exprs[args[args.len() - 1]].ty.peel()
         if name is "method" | "uri" | "header" && (last.kind == .Str || last.is_std("String")) { helper = "${helper}_text" }
         if name == "status" && last.is_int() { helper = "${helper}_number" }
     }
-    if kind.len() == 0 || !w.helpers.contains(helper) { return .Some(c.problem("call to $path")) }
+    if kind.len() == 0 && !name.starts_with("json_") || !w.helpers.contains(helper) { return .Some(c.problem("call to $path")) }
+    // A header is a name and a value given as text.
+    if helper != "httprequest_header_named" && kind.starts_with("http") && name is "header" | "bearer_auth" | "user_agent" {
+        for i in 1..args.len() {
+            let given: view bloodclaat.thir.Ty = b.exprs[args[i]].ty.peel()
+            if !(given.kind == .Str || given.is_std("String")) { return .Some(c.problem("`$name` given ${given.name}")) }
+        }
+    }
+    // `query` and `form` take what serde writes: pairs of texts in a list are what is covered.
+    if name is "query" | "form" && args.len() == 2 && !text_pairs(b.exprs[args[1]].ty.peel()) { return .Some(c.problem("`$name` of what is no list of pairs of texts")) }
     let pre = ""
     let parts: Vec<str> = []
     // What takes `&mut self` is given the value's own place, not a copy of it.
-    let changes = name is "insert" | "append" | "remove" | "clear" | "reserve" | "set_sensitive"
+    let changes = name is "chunk" | "insert" | "append" | "remove" | "clear" | "reserve" | "set_sensitive"
     // A map is asked by a name or by a text.
     let keyed = kind == "headermap" && name is "insert" | "append" | "get" | "get_all" | "remove" | "contains_key" || (kind is "msgrequestbuilder" | "msgresponsebuilder") && name == "header"
     for i in 0..args.len() {
         let lent = changes && i == 0
         let value = if lent { w.expr(b, mut c, args[i], true) } else { w.value(b, mut c, args[i], true) }
         pre.push(value.pre.clone())
-        let named = keyed && i == 1 && http_type(b.exprs[args[i]].ty.peel().name) == "HeaderName"
+        let named = (keyed || helper == "httprequest_header_named") && i == 1 && http_type(b.exprs[args[i]].ty.peel().name) == "HeaderName"
         parts.push(if lent { "mut ${value.flat()}" } else if named { "${value.under(ATOM)}.text" } else { value.flat() })
     }
     .Some(Out { pre, s: "${c.rt(w, helper)}(${std.text.join(parts, ", ")})", p: ATOM })
 }
 
-/// The type a call that takes none of `http`'s makes: what it answers, or what its `Result` holds.
+/// The type a call that takes none of `reqwest`'s makes: what it answers, or what its `Result` holds.
 priv fn made_type(t: bloodclaat.thir.Ty) -> view bloodclaat.thir.Ty {
     if t.is_std("Result") && t.args.len() == 2 { t.args[0].peel() } else { t.peel() }
 }
 
-priv fn message_fields(own: str) -> Vec<str> {
-    match own {
-        "MsgRequest" => ["method", "uri", "headers", "body"],
-        "MsgResponse" => ["status", "headers", "body"],
-        // In the order `http` declares them: what is not held is named, so that `blood check` refuses it.
-        "MsgRequestParts" => ["method", "uri", "version", "headers", "extensions"],
-        "MsgResponseParts" => ["status", "version", "headers", "extensions"],
-        _ => [],
-    }
+priv fn text_pairs(t: bloodclaat.thir.Ty) -> bool {
+    if !(t.kind == .Array || t.kind == .Slice || t.is_std("Vec")) || t.args.len() == 0 { return false }
+    let pair: view bloodclaat.thir.Ty = t.args[0].peel()
+    pair.kind == .Tuple && pair.args.len() == 2 && (pair.args.all { a => a.peel().kind == .Str || a.peel().is_std("String") })
 }
 
-/// What a request or an answer of `http` holds is a field of the runtime's struct: the calls that
-/// reach it are made that place, so that it is lent and written as any field is.
-pub fn lower_messages(mut b: bloodclaat.thir.Body) {
-    let count = b.exprs.len()
-    for e in 0..count {
-        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
-        if !path.starts_with("http::") || args.len() != 1 { continue }
-        let held: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
-        let fields = message_fields(http_type(held.name))
-        let name = last_name(path)
-        let field = match name { "headers_mut" => "headers", "body_mut" | "into_body" => "body", "status_mut" => "status", _ => name }
-        let index = 0u64
-        while index < fields.len() && fields[index] != field { index += 1 }
-        if index == fields.len() { continue }
-        let whole = held.to_owned()
-        let loc = b.exprs[e].loc.clone()
-        let scope = b.exprs[e].scope
-        let of = match b.exprs[strip(b, args[0])].kind.clone() {
-            .Borrow { of, .. } => of,
-            _ => if b.exprs[args[0]].ty.kind == .Ref || b.exprs[args[0]].ty.kind == .RefMut {
-                b.exprs.push(bloodclaat.thir.Expr { kind: .Deref { of: args[0] }, ty: whole, scope, loc: loc.clone() })
-                b.exprs.len() - 1
-            } else { args[0] },
+/// Makes the package of crate `name` build `clients.c`, link libcurl and provide the service.
+pub fn link_http(mut out: Output, name: str) {
+    for i in 0..out.files.len() {
+        if out.files[i].text.contains(".rt.Procs, ") {
+            let text = out.files[i].text.clone()
+            out.files[i].text = std.text.replace(text, ".rt.Procs, ", ".rt.Procs, $name.rt.Https, ")
         }
-        let answered = b.exprs[e].ty.clone()
-        let place: bloodclaat.thir.Kind = .Field { of, variant: 0u64, index }
-        if answered.kind == .Ref || answered.kind == .RefMut {
-            b.exprs.push(bloodclaat.thir.Expr { kind: place, ty: answered.args[0].clone(), scope, loc })
-            b.exprs[e].kind = .Borrow { unique: answered.kind == .RefMut, of: b.exprs.len() - 1 }
-        } else {
-            b.exprs[e].kind = place
-        }
-    }
-    // The last expression is the body's own: it stays last.
-    if b.exprs.len() > count {
-        let root = b.exprs[count - 1].clone()
-        b.exprs[count - 1].kind = .Tuple { items: [] }
-        b.exprs.push(root)
+        if out.files[i].path != "package.blood" { continue }
+        let text = out.files[i].text.clone()
+        // `sqlx`, linked before, may have put the file and its library there.
+        let sources = if text.contains("\"clients.c\"") { text.clone() } else { std.text.replace(text, "c_sources: [", "c_sources: [\"clients.c\", ") }
+        out.files[i].text = if sources.contains("libs: [") { std.text.replace(sources, "libs: [", "libs: [\"curl\", ") } else { std.text.replace(sources, "c_sources: [", "libs: [\"curl\"], c_sources: [") }
     }
 }
