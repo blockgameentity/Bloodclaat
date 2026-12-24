@@ -64,4 +64,43 @@ fn main() {
     println!("{}", d.held);
     println!("{:?}", copied(Some(&c)));
     println!("{:?}", copied(None));
+    callbacks::run();
+}
+
+// A struct of function pointers, as `VkAllocationCallbacks`, which Blood lays out otherwise.
+mod callbacks {
+    use super::RawPtr;
+    use std::ffi::c_void;
+
+    type Free = Option<unsafe extern "C" fn(u64) -> u64>;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Allocator {
+        pub user: *mut c_void,
+        pub alloc: Free,
+        pub free: Free,
+        pub size: u64,
+    }
+
+    unsafe extern "C" fn twice(x: u64) -> u64 {
+        x * 2
+    }
+
+    unsafe extern "C" {
+        // Reads the struct into words, so that the case sees each field as C does.
+        #[link_name = "memcpy"]
+        fn words(to: *mut u64, from: *const Allocator, len: usize) -> *mut c_void;
+    }
+
+    pub fn run() {
+        let a = Allocator { user: std::ptr::null_mut(), alloc: Some(twice), free: None, size: 21 };
+        let given: Option<&Allocator> = Some(&a);
+        let none: Option<&Allocator> = None;
+        let mut out = [9u64; 4];
+        unsafe { words(out.as_mut_ptr(), given.as_raw_ptr(), 32) };
+        println!("{} {} {} {}", out[0], out[1] != 0, out[2], out[3]);
+        unsafe { words(out.as_mut_ptr(), none.as_raw_ptr(), 0) };
+        println!("{}", out[3]);
+    }
 }
