@@ -1,4 +1,5 @@
-use smallvec::{smallvec, SmallVec};
+use backend::smallvec::{smallvec, SmallVec};
+use backend::{Arg, Loud as Loud2, Message};
 
 struct Loud(u64);
 
@@ -52,7 +53,30 @@ fn numbers() {
     println!(" {:?} {}", v, a.iter().sum::<u32>());
 }
 
+fn request(n: u64) -> Message {
+    let args = {
+        let mut vec = SmallVec::new();
+        vec.push(Arg::Number(7));
+        vec.push(Arg::Owned(Loud2(n)));
+        vec
+    };
+    Message { opcode: 3, args }
+}
+
+fn sent() {
+    let message = request(40);
+    let listed: Message = Message { opcode: 4, args: smallvec![Arg::Owned(Loud2(41)), Arg::Number(1)] };
+    let numbers = |m: &Message| {
+        m.args.iter().fold(0u32, |sum, a| match a {
+            Arg::Number(n) => sum + n,
+            Arg::Owned(_) => sum + 100,
+        })
+    };
+    println!("sent {} {} {} {}", message.opcode, message.args.len(), numbers(&message), numbers(&listed));
+}
+
 fn main() {
+    sent();
     println!("{}", held());
     let mut small: SmallVec<[Loud; 2]> = SmallVec::new();
     small.push(Loud(20));
