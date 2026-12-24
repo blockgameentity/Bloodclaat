@@ -300,6 +300,9 @@ as never used, and counts neither way.
 An `impl` of one of the program's traits for such a type is copied with the type. A length or argument
 that a declaration names by a constant of its own module takes that constant's value.
 
+An `impl` of a program trait for `[T; N]` is written once for each length that a struct's bounded
+parameter, or a spelled type argument, is given (`SmallVec<[u8; 4]>` asks for `Array` at 4).
+
 Reported: a value written as any other expression in a declaration (`[u8; N * 2]`), and a trait that
 itself takes const generics.
 

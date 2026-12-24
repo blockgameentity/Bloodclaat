@@ -285,6 +285,47 @@ pub fn World.is_const_block(w: World, j: u64) -> bool {
     i != bloodclaat.thir.NONE && w.is_const_type(i)
 }
 
+/// Whether impl block `j` is of a trait of the program for arrays of any length, `[T; N]`, so that
+/// it is written for each length that is asked for.
+pub fn World.is_array_block(w: World, j: u64) -> bool {
+    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+    if block.self_ty.kind != .Array || array_length(block.self_ty.name) != bloodclaat.thir.NONE || w.trait_at(block.of_trait).is_none() { return false }
+    block.generics.any { g => g.is_const && g.name == block.self_ty.name }
+}
+
+/// Asks for the array implementations of the traits that bound a parameter given the array `t`.
+pub fn World.ask_lengths(w: World, mut c: Cx, bounds: Vec<bloodclaat.thir.Ty>, t: bloodclaat.thir.Ty) {
+    if t.kind != .Array || array_length(t.name) == bloodclaat.thir.NONE { return }
+    for b in bounds {
+        for j in w.blocks_of(b.name) {
+            if w.is_array_block(j) { c.uses.insert("#L $j ${t.name}") }
+        }
+    }
+}
+
+/// The copy of array block `j` for arrays of `length`, with copies of its methods. None where the
+/// trait has an implementation written for that length already.
+priv fn Program.copy_array_block(mut p: Program, j: u64, length: str) -> Option<OneCopy> {
+    let block = p.krate.trait_impls[j].clone()
+    for k in 0..p.krate.trait_impls.len() {
+        let other: view bloodclaat.krate.Impl = p.krate.trait_impls[k]
+        if other.of_trait == block.of_trait && other.self_ty.kind == .Array && other.self_ty.name == length { return .None }
+    }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    with.insert(block.self_ty.name.clone(), value(length))
+    let copy = block.clone()
+    let kept: Vec<bloodclaat.krate.Generic> = []
+    for g in block.generics { if !g.is_const { kept.push(g.clone()) } }
+    copy.generics = kept
+    copy.self_ty = bloodclaat.thir.Ty { kind: .Array, name: length.clone(), args: block.self_ty.args.clone() }
+    let module = p.block_methods(block, mut copy, with)
+    let place = p.krate.trait_impls.len()
+    add(mut p.impls_of, block.of_trait, place)
+    p.block_tags.push(type_tag(copy))
+    p.krate.trait_impls.push(copy)
+    .Some(OneCopy { of: "I $j", module, job: .Impl { at: place }, with })
+}
+
 /// The copy of const block `j` for the type at `path`, with copies of its methods.
 priv fn Program.copy_block(mut p: Program, j: u64, path: str) -> Option<OneCopy> {
     let block = p.krate.trait_impls[j].clone()
@@ -309,10 +350,21 @@ priv fn Program.copy_block(mut p: Program, j: u64, path: str) -> Option<OneCopy>
     copy.generics = kept
     copy.self_ty = bloodclaat.thir.Ty { kind: .Adt, name: path.clone(), args: rest }
     for k in 0..copy.trait_args.len() { copy.trait_args[k] = substituted(copy.trait_args[k].clone(), with) }
+    let module = p.block_methods(block, mut copy, with)
+    let place = p.krate.trait_impls.len()
+    add(mut p.impls_of, block.of_trait, place)
+    p.block_tags.push(type_tag(copy))
+    p.krate.trait_impls.push(copy)
+    .Some(OneCopy { of: "I $j", module, job: .Impl { at: place }, with })
+}
+
+/// Copies of the methods of `block` for `copy`, its own with the values `with`. Answers the module.
+priv fn Program.block_methods(mut p: Program, block: bloodclaat.krate.Impl, mut copy: bloodclaat.krate.Impl, with: Map<str, bloodclaat.thir.Ty>) -> u64 {
     // Its methods are found by the block's id, which no block of the JSON comes near.
     let id = (1u64 << 40) + p.krate.fns.len() + p.krate.trait_impls.len()
     copy.at.id = id
     let module = p.module_of(block.module)
+    let on = if copy.self_ty.kind == .Adt { copy.self_ty.name.clone() } else { "" }
     let own: Vec<u64> = []
     for k in p.fns_in.lookup(block.module) ?? [] {
         let f: view bloodclaat.krate.FnDef = p.krate.fns[k]
@@ -334,22 +386,18 @@ priv fn Program.copy_block(mut p: Program, j: u64, path: str) -> Option<OneCopy>
         for a in 0..m.params.len() { m.params[a] = substituted(m.params[a].clone(), with) }
         m.output = substituted(m.output.clone(), with)
         m.on = copy.self_ty.clone()
-        m.owner = path.clone()
+        if on.len() > 0 { m.owner = on.clone() }
         m.block = id
         if p.fn_body.lookup(k) is .Some(body) {
             let found = body.clone()
             p.fn_body.insert(next, found)
         }
-        add(mut p.trait_fns, path, next)
+        add(mut p.trait_fns, m.owner.clone(), next)
         add(mut p.fns_in, f.module, next)
         add(mut p.fns_named, f.name, next)
         p.krate.fns.push(m)
     }
-    let place = p.krate.trait_impls.len()
-    add(mut p.impls_of, block.of_trait, place)
-    p.block_tags.push(type_tag(copy))
-    p.krate.trait_impls.push(copy)
-    .Some(OneCopy { of: "I $j", module, job: .Impl { at: place }, with })
+    module
 }
 
 /// Makes the copy of the type at `path`, and asks for the standard traits it implements.
@@ -456,6 +504,12 @@ pub fn Program.specialise(mut p: Program, crates: Vec<(u64, u64, str)>, mut out:
                 continue
             }
             let rest: str = request[3..].clone()
+            if request.starts_with("#L ") {
+                let split = rest.find(" ") ?? continue
+                let j = std.text.parse_u64(rest[..split]) ?? continue
+                if p.copy_array_block(j, rest[split + 1..].clone()) is .Some(one) { copies.push(one) }
+                continue
+            }
             if request.starts_with("#D ") {
                 let split = rest.find(" ") ?? continue
                 let i = std.text.parse_u64(rest[..split]) ?? continue
@@ -523,7 +577,7 @@ priv fn Program.tally_copies(p: Program, crates: Vec<(u64, u64, str)>, whole: Ma
                 if !f.foreign && (whole.contains("F $i") || !p.skipped_fns.contains(i)) && (p.needs.contains(i) || !p.trait_places.contains(f.of_trait) && w.is_const_fn(f)) { keys.push("F $i") }
             }
             for j in 0..p.krate.trait_impls.len() {
-                if p.krate.trait_impls[j].module == path && w.is_const_block(j) { keys.push("I $j") }
+                if p.krate.trait_impls[j].module == path && (w.is_const_block(j) || w.is_array_block(j)) { keys.push("I $j") }
             }
             for key in keys {
                 if whole.lookup(key) is .Some(ok) {
