@@ -17,6 +17,7 @@ fn line(text: &str) -> usize {
 }
 
 fn main() {
+    chained();
     let block = flat(&[&[1, 2], &[3]]);
     let text = line("ab") as *mut u8;
     let junk = vec![7u16; 6];
@@ -24,5 +25,24 @@ fn main() {
         *block.add(1) = 9;
         println!("{} {} {} {}", *block, *block.add(1), *block.add(2), junk.len());
         println!("{} {} {}", *text, *text.add(1), *text.add(2));
+    }
+}
+
+// A list leaked where its address is asked.
+struct Text {
+    units: *mut u16,
+    zeros: *mut u16,
+}
+
+fn unicode(text: &str) -> Text {
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    Text { units: wide.leak().as_mut_ptr(), zeros: Box::leak(Box::new([0u16; 2])).as_mut_ptr() }
+}
+
+fn chained() {
+    let text = unicode("hi");
+    unsafe {
+        *text.zeros = 7;
+        println!("{} {} {} {}", *text.units, *text.units.add(1), *text.units.add(2), *text.zeros);
     }
 }
