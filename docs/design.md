@@ -23,6 +23,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 |---|---|
 | workspace with its dependencies | one package, one top-level namespace per crate; a second version of a crate gets a suffix |
 | module, struct, enum, `impl` method | namespace, struct, enum, `Type.method` |
+| two methods of one name on a type | one keeps `Type.name`: a trait of the program's goes by `Type.Trait_name`, others are numbered, `name_2`; a copy for const generics is named as its original |
 | `usize`, `isize`, `char` | `u64`, `i64`, `u32`. Generic code that formats a parameter is copied where it is given a `char`; an impl that cannot be copied (formatting, `Drop` or a trait of the program on a generic type) given one is a gap |
 | `String`, `&str`, `OsStr`, `OsString`, `Path` | `str`; what could make one that is not UTF-8 is a gap |
 | `str` and `String` methods | `runtime/str.blood`; an iterator such as `split` is the list of its pieces, made at once; parse and UTF-8 errors print as Rust's |
