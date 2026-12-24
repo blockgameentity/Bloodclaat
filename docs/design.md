@@ -918,6 +918,12 @@ sent, not as it is received, and the oldest is dropped from a queue over the cap
 a panic in a task ends the program, so the only `JoinError` is that of an aborted task; a program's threads are limited by Blood's pool, where `tokio` holds any
 number of tasks; what still runs when `main` returns is ended with the process, not dropped; a `thread_local` is one for each task.
 
+A function of the program that only hands its one parameter to the runtime, as a program with one runtime writes its own `spawn`,
+`spawn_blocking` and `await_sync` (`Handle::current().spawn(f)`, `block_in_place(|| runtime().block_on(f))`), is read as what it
+forwards to at every call and is not written (`World.runtime_forward`). Which runtime it asks for does not matter. What is given to a
+spawning one moves into a thread of its own, which ends it; what is given to a blocking one runs where it is written. An async block
+run where it is written that took values with drop work is a function of its own, which ends them as it ends its parameters.
+
 `tokio::select!` of receives (`mpsc`, `oneshot`), `JoinHandle`s and `sleep`s stays in its task: nothing is polled on the side and no future is made. The
 runtime looks at each source without waiting and sleeps until a send, a channel's end or a deadline wakes it (`emit/tasks.blood`,
 `rt.select_ready`), so only the arm that wins takes a message. Guards are read once, a pattern such as `Some(v)` that the channel's end
