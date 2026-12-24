@@ -24,7 +24,7 @@ struct Block {
     order: u64
 }
 
-priv fn Block.new(order: u64) -> Block {
+pub fn Block.new(order: u64) -> Block {
     Block { names: [], is_const: [], types: [], paths: [], at: [], items: [], fits: [], order }
 }
 
@@ -473,4 +473,99 @@ priv fn World.is_empty_body(w: World, path: str) -> bool {
         return b.blocks[id].stmts.len() == 0 && b.blocks[id].tail == bloodclaat.thir.NONE
     }
     false
+}
+
+/// Whether `t`, behind any references, is an `Option` of a `&mut` to a value that is not itself shared.
+pub fn World.optional_mut(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let o: view bloodclaat.thir.Ty = t.peel()
+    o.is_std("Option") && o.args.len() == 1 && o.args[0].kind == .RefMut && !w.shares(o.args[0].peel(), mut Set.new())
+}
+
+/// The parameters of function `n` that are lent this way, by number.
+pub fn World.lent_options(w: World, n: u64) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for k in 0..w.krate.fns[n].params.len() {
+        if w.lent_option(n, k, mut seen) { out.push(k) }
+    }
+    out
+}
+
+/// `seen` holds the functions being asked about: one that hands the parameter to itself may.
+priv fn World.lent_option(w: World, n: u64, k: u64, mut seen: Set<u64>) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.of_trait.len() > 0 || f.foreign || k >= f.params.len() || w.makers.contains(n) { return false }
+    // `&mut Option<&mut T>` is taken the same way.
+    let ty: view bloodclaat.thir.Ty = if f.params[k].kind == .RefMut { f.params[k].args[0] } else { f.params[k] }
+    if ty.kind != .Adt || !w.optional_mut(ty) || w.needs_drop(ty.args[0].peel().to_owned()) { return false }
+    let .Some(path) = w.fn_body.lookup(n) else { return false }
+    if !w.has_body(path) { return false }
+    let b = w.body(path)
+    if k >= b.params.len() { return false }
+    let .Bind { id, by_ref, sub, .. } = b.params[k].pat.kind else { return false }
+    if by_ref || sub.len() > 0 { return false }
+    if seen.contains(n * 64 + k) { return true }
+    seen.insert(n * 64 + k)
+    let held: Set<u64> = Set.new()
+    held.insert(id)
+    w.writes_through(b, mut held, false) && w.only_taken_apart(b, id, mut seen)
+}
+
+/// What `e` is a borrow of, as `as_mut` or `as_deref_mut` also make one.
+priv fn borrowed_option(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Borrow { of, .. } | .Deref { of } => borrowed_option(b, of),
+        .Call { path, args, .. } => if args.len() == 1 && short(path) is "core::option::as_mut" | "core::option::as_deref_mut" { borrowed_option(b, args[0]) } else { at },
+        _ => at,
+    }
+}
+
+priv fn takes_some(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Deref { sub } => takes_some(sub[0]),
+        .Variant { .. } | .Wild => true,
+        _ => false,
+    }
+}
+
+/// Whether `id` is only matched, asked whether it is there, or lent on.
+priv fn World.only_taken_apart(w: World, b: bloodclaat.thir.Body, id: u64, mut seen: Set<u64>) -> bool {
+    let taken: Set<u64> = Set.new()
+    for x in b.exprs {
+        match x.kind {
+            .Is { value, pat } => if takes_some(pat) { taken.insert(borrowed_option(b, value)) },
+            .Match { on, arms, .. } => if (arms.all { a => takes_some(b.arms[a].pat) }) { taken.insert(borrowed_option(b, on)) },
+            .Call { path, args, .. } => {
+                if args.len() == 1 && short(path) is "core::option::is_some" | "core::option::is_none" { taken.insert(borrowed_option(b, args[0])) }
+                if w.fn_at.lookup(path) is .Some(n) {
+                    for k in 0..args.len() { if w.lent_option(n, k, mut seen) { taken.insert(borrowed_option(b, args[k])) } }
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in b.stmts { if s.kind is .Let { pat, init, .. } { if init != bloodclaat.thir.NONE && takes_some(pat) && !(pat.kind is .Wild) { taken.insert(borrowed_option(b, init)) } } }
+    for e in 0..b.exprs.len() { if b.exprs[e].kind is .Var { id: v } && v == id && !taken.contains(e) { return false } }
+    true
+}
+
+/// `p`, borrowing what it takes out as a match on a `&mut Option` does.
+priv fn borrowing(p: bloodclaat.thir.Pat) -> bloodclaat.thir.Pat {
+    let out = p.clone()
+    out.kind = match p.kind.clone() {
+        .Deref { sub } => {
+            let parts: Vec<bloodclaat.thir.Pat> = []
+            for q in sub { parts.push(borrowing(q)) }
+            .Deref { sub: parts }
+        }
+        .Variant { path, index, subs, fields } => {
+            let parts: Vec<bloodclaat.thir.Pat> = []
+            for q in subs { parts.push(borrowing(q)) }
+            .Variant { path, index, subs: parts, fields }
+        }
+        .Bind { name, id, by_ref, mutable, sub } => if p.ty.kind == .RefMut && sub.len() == 0 { .Bind { name, id, by_ref: true, mutable: true, sub } } else { .Bind { name, id, by_ref, mutable, sub } },
+        k => k,
+    }
+    out
 }
