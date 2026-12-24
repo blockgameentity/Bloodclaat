@@ -1,8 +1,4 @@
-// A generic type that holds itself does not link in Blood: what names it is a gap, not a
-// translation that `blood check` passes and the build refuses.
-//@ gap: unlinkable_generic::Tree is or holds a generic type that holds itself
-//@ gap: unlinkable_generic::Forest is or holds a generic type that holds itself
-
+// A tree of any type, and a struct that holds trees of one: written as the copy at that type.
 enum Tree<T> {
     Leaf(T),
     Node(Vec<Tree<T>>),

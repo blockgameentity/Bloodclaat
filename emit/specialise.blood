@@ -466,9 +466,56 @@ pub fn Program.find_unlinkable(mut p: Program) {
         }
         if !grew { break }
     }
+    p.choose_copied(holds, marked)
+}
+
+/// Of the marked types, chooses those to be copied per type argument: the generic ones, without const
+/// generics, that no `impl` of a trait is written for. A copy is named where the type is written with
+/// arguments, and no generic form is left beside it, so a type is chosen only when nothing that stays
+/// unlinkable holds it or is held by it. What is then not reached by an unchosen one links.
+fn Program.choose_copied(mut p: Program, holds: Vec<Vec<u64>>, marked: Vec<bool>) {
+    let types = p.krate.types.len()
+    let with_impls: Set<str> = Set.new()
+    for block in p.krate.trait_impls { let _ = with_impls.insert(block.self_ty.peel().name.clone()) }
+    let chosen: Vec<bool> = Vec.filled<bool>(holds.len(), false)
+    for i in 0..types {
+        let d: view bloodclaat.krate.TypeDef = p.krate.types[i]
+        chosen[i] = marked[i] && d.generics.len() > 0 && !(d.generics.any { g => g.is_const }) && !with_impls.contains(d.path)
+    }
+    let bad: Vec<bool> = Vec.filled<bool>(holds.len(), false)
+    loop {
+        for i in 0..types { bad[i] = marked[i] && !chosen[i] && p.krate.types[i].generics.any({ g => !g.is_const }) }
+        loop {
+            let grew = false
+            for i in 0..holds.len() {
+                if !bad[i] && holds[i].any({ n => bad[n] }) {
+                    bad[i] = true
+                    grew = true
+                }
+            }
+            if !grew { break }
+        }
+        let dropped = false
+        for i in 0..types {
+            if chosen[i] && bad[i] {
+                chosen[i] = false
+                dropped = true
+            }
+            // A generic one left as it is would name a chosen one with its own parameters.
+            if !chosen[i] && marked[i] && p.krate.types[i].generics.len() > 0 {
+                for n in holds[i] {
+                    if chosen[n] {
+                        chosen[n] = false
+                        dropped = true
+                    }
+                }
+            }
+        }
+        if !dropped { break }
+    }
     for i in 0..holds.len() {
-        if !marked[i] { continue }
-        let _ = p.unlinkable.insert(if i < types { p.krate.types[i].path.clone() } else { p.krate.traits[i - types].path.clone() })
+        if chosen[i] { let _ = p.per_type.insert(p.krate.types[i].path.clone()) }
+        if bad[i] { let _ = p.unlinkable.insert(if i < types { p.krate.types[i].path.clone() } else { p.krate.traits[i - types].path.clone() }) }
     }
 }
 
@@ -501,4 +548,39 @@ pub fn World.refuse_unlinkable(w: World, b: bloodclaat.thir.Body, mut c: Cx) {
     for p in b.params { if found.is_none() { found = w.unlinkable_in(p.ty) } }
     for e in b.exprs { if found.is_none() { found = w.unlinkable_in(e.ty) } }
     if found is .Some(name) { let _ = c.problem("$name is or holds a generic type that holds itself, which Blood does not link") }
+}
+
+/// The declaration of the copy at `path` of a chosen type, for the types `request` names. Its
+/// methods are asked for where they are called.
+pub fn Program.copy_chosen(mut p: Program, path: str, request: str, mut out: Output) -> Option<OneCopy> {
+    if p.krate.type_at.contains(path) { return .None }
+    let base: str = path[..path.find("#") ?? return .None].clone()
+    let copies = 0u64
+    for d in p.krate.types { if d.path.starts_with(base) && d.path.len() > base.len() && d.path.byte(base.len()) == '#' { copies += 1 } }
+    if copies >= 256 {
+        out.problems.push(Problem { what: "more than 256 copies of one type", file: "", line: 0, item: path.clone() })
+        return .None
+    }
+    let none = Open.none("")
+    let i = p.world(none).type_def(path)
+    if i == bloodclaat.thir.NONE { return .None }
+    let d = p.krate.types[i].clone()
+    let given = decode_types(request)
+    if given.len() != d.generics.len() { return .None }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    for k in 0..given.len() { with.insert(d.generics[k].name.clone(), given[k].clone()) }
+    let copy = d.clone()
+    copy.path = path.clone()
+    copy.name = p.world(none).type_name(i, path)
+    copy.generics = []
+    for v in 0..copy.variants.len() {
+        for f in 0..copy.variants[v].fields.len() { copy.variants[v].fields[f].ty = p.named_copy(substituted(copy.variants[v].fields[f].ty.clone(), with)) }
+    }
+    let at = p.krate.types.len()
+    p.krate.type_at.insert(path.clone(), at)
+    if p.droppers.contains(d.path) { let _ = p.droppers.insert(path.clone()) }
+    let module = p.module_of(d.module)
+    add(mut p.types_in, d.module, at)
+    p.krate.types.push(copy)
+    .Some(OneCopy { of: "T $i", module, job: .Type { at }, with })
 }
