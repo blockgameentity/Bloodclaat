@@ -35,6 +35,7 @@ struct Local {
     tid: Cell<u16>,
     ring: Cell<Option<u32>>,
     busy: Cell<bool>,
+    last: Cell<Option<u64>>,
     bursts: [Cell<Burst>; 4],
     hook: Open,
 }
@@ -48,6 +49,7 @@ thread_local! {
             tid: Cell::new(n as u16),
             ring: Cell::new(None),
             busy: Cell::new(false),
+            last: Cell::new(None),
             bursts: [const { Cell::new(Burst { calls: 0, ns: 0 }) }; 4],
             hook: Open::new(),
         }
@@ -70,6 +72,8 @@ fn record(slot: usize, ns: u64) -> u32 {
                 Some(r) => r,
                 None => register(l),
             };
+            let before = l.last.take();
+            l.last.set(Some(before.unwrap_or(0) + ns));
             let mut b = l.bursts[slot].get();
             b.calls += 1;
             b.ns += ns;
@@ -81,6 +85,10 @@ fn record(slot: usize, ns: u64) -> u32 {
             ring + again
         })
         .unwrap_or(9)
+}
+
+fn last(l: &Local) -> Option<u64> {
+    l.last.take()
 }
 
 fn told() -> String {
@@ -109,5 +117,7 @@ fn main() {
     println!("{}", other.join().unwrap());
     println!("{}", record(3, 1));
     println!("{}", told());
+    println!("{:?}", LOCAL.try_with(last));
+    println!("{:?}", LOCAL.with(last));
     println!("made {}", MADE.load(Ordering::SeqCst));
 }
