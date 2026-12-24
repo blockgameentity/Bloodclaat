@@ -86,13 +86,70 @@ pub fn World.bounds_argument(w: World, name: str, n: u64, path: str) -> bool {
     false
 }
 
-/// What a parameter that can be given its method's answer asks for.
-struct Answered {
+/// A parameter bound by a trait that has arguments, of a function of the program.
+pub struct Answered {
     /// The parameter's place among the callee's.
     at: u64
     /// The trait, in the program's list.
     of: u64
     args: Vec<bloodclaat.thir.Ty>
+    /// Whether it can be given what the trait's method answers.
+    takes: bool
+}
+
+/// Notes what the blankets need of the bodies of the crates now open: a later crate's calls ask.
+pub fn Program.note_blankets(mut p: Program, o: Open) {
+    let (converts, in_place, answered) = p.world(o).blanket_facts()
+    for (j, variant) in converts { p.converts.insert(j, variant) }
+    for j in in_place { let _ = p.in_place.insert(j) }
+    for (n, list) in move answered { p.answered.insert(n, list) }
+}
+
+priv fn World.blanket_facts(w: World) -> (Vec<(u64, u64)>, Vec<u64>, Vec<(u64, Vec<Answered>)>) {
+    let converts: Vec<(u64, u64)> = []
+    let in_place: Vec<u64> = []
+    let answered: Vec<(u64, Vec<Answered>)> = []
+    for j in 0..w.krate.trait_impls.len() {
+        if w.converts.contains(j) || w.in_place.contains(j) { continue }
+        let n = w.trait_at(w.krate.trait_impls[j].of_trait) ?? continue
+        if w.krate.traits[n].methods.len() != 1 || w.krate.traits[n].generics.len() == 0 { continue }
+        let b = w.method_of_block(j) ?? continue
+        if wraps_converted(b) is .Some(variant) { converts.push((j, variant)) }
+        if answers_itself(b) { in_place.push(j) }
+    }
+    for n in 0..w.krate.fns.len() {
+        if w.krate.fns[n].generics.len() == 0 || w.answered.contains(n) { continue }
+        let list = w.bounded_params(n)
+        if list.len() > 0 { answered.push((n, list)) }
+    }
+    (converts, in_place, answered)
+}
+
+/// The parameters of function `n` whose type is bound by such a trait. One that is an `impl Tr<X>` of a
+/// trait of one method, taking `self` by value, which the function calls on the parameter before
+/// anything else and does nothing else with, can be given the answer.
+priv fn World.bounded_params(w: World, n: u64) -> Vec<Answered> {
+    let out: Vec<Answered> = []
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    let .Some(path) = w.fn_body.lookup(n) else { return out }
+    for g in f.generics {
+        for bound in g.bounds {
+            if bound.args.len() == 0 { continue }
+            let i = w.trait_at(bound.name) ?? continue
+            let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+            if t.methods.len() != 1 || t.generics.len() != bound.args.len() || !w.has_body(path) { continue }
+            let m: view bloodclaat.krate.FnDef = t.methods[0]
+            let shaped = g.synthetic && g.bounds.len() == 1 && m.has_self && m.params.len() == 1 && !(m.params[0].kind is .Ref | .RefMut)
+            let b = w.thir(path)
+            for k in 0..b.params.len() {
+                // Rustc names the parameter an `impl Trait` stands for by what is written.
+                let of: view bloodclaat.thir.Ty = b.params[k].ty
+                let named = of.kind == .Param && (param_base(of.name) == g.name || g.synthetic && of.name.starts_with("impl ") && same_bound(of.name, g.name))
+                if named { out.push(Answered { at: k, of: i, args: bound.args.clone(), takes: shaped && calls_first(b, k, "${t.name}::${m.name}") }) }
+            }
+        }
+    }
+    out
 }
 
 pub fn World.lower_blankets(w: World, mut b: bloodclaat.thir.Body) {
@@ -107,7 +164,8 @@ pub fn World.lower_blankets(w: World, mut b: bloodclaat.thir.Body) {
         let changed = args.clone()
         let types = targs.clone()
         let any = false
-        for wanted in w.answered_params(n) {
+        for wanted in w.answered.lookup(n) ?? [] {
+            if !wanted.takes { continue }
             if wanted.at >= args.len() { continue }
             // The conversion moves ahead of the arguments written after this one.
             let last = true
@@ -142,7 +200,7 @@ pub fn World.written_at_calls(w: World, j: u64) -> bool {
     if t.methods.len() != 1 || t.generics.len() != 1 { return false }
     let m: view bloodclaat.krate.FnDef = t.methods[0]
     if !m.has_self || m.params.len() != 1 || m.params[0].kind is .Ref | .RefMut { return false }
-    if wraps_converted(w.method_of_block(j) ?? return false) is .None { return false }
+    if !w.converts.contains(j) { return false }
     w.answers_in_place(i, block.trait_args)
 }
 
@@ -152,7 +210,7 @@ priv fn World.answers_in_place(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>)
     if answer.kind != .Adt { return false }
     let (own, _) = w.impls_for(i, answer, targs)
     if own.len() != 1 || w.set_apart_blocks.contains(own[0]) { return false }
-    answers_itself(w.method_of_block(own[0]) ?? return false)
+    w.in_place.contains(own[0])
 }
 
 priv fn World.answered_type(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> bloodclaat.thir.Ty {
@@ -189,50 +247,12 @@ priv fn World.calls_the_blanket(w: World, path: str, targs: Vec<bloodclaat.thir.
 /// Whether a parameter of function `n` that is bound by such a trait is still given, by `args`, a
 /// type that only the blanket gives it.
 priv fn World.still_needs_blanket(w: World, b: bloodclaat.thir.Body, n: u64, args: Vec<u64>) -> bool {
-    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
-    if f.generics.len() == 0 { return false }
-    let .Some(path) = w.fn_body.lookup(n) else { return false }
-    for g in f.generics {
-        for bound in g.bounds {
-            let .Some(i) = w.trait_at(bound.name) else { continue }
-            if bound.args.len() == 0 || !w.has_body(path) { continue }
-            let callee = w.thir(path)
-            for k in 0..callee.params.len() {
-                if k >= args.len() { continue }
-                let of: view bloodclaat.thir.Ty = callee.params[k].ty
-                let named = of.kind == .Param && (param_base(of.name) == g.name || g.synthetic && of.name.starts_with("impl ") && same_bound(of.name, g.name))
-                if named && w.only_blanket(i, b.exprs[args[k]].ty, bound.args) { return true }
-            }
-        }
+    let .Some(list) = w.answered.get_view(n) else { return false }
+    for k in 0..list.len() {
+        let one: view Answered = list[k]
+        if one.at < args.len() && w.only_blanket(one.of, b.exprs[args[one.at]].ty, one.args.clone()) { return true }
     }
     false
-}
-
-/// The parameters of function `n` that are an `impl Tr<X>` of a trait of one method, taking `self` by
-/// value, which the function calls on the parameter before anything else and does nothing else with.
-priv fn World.answered_params(w: World, n: u64) -> Vec<Answered> {
-    let out: Vec<Answered> = []
-    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
-    if !(f.generics.any { g => g.synthetic }) { return out }
-    let .Some(path) = w.fn_body.lookup(n) else { return out }
-    if !w.has_body(path) { return out }
-    let b = w.thir(path)
-    for g in f.generics {
-        if !g.synthetic || g.bounds.len() != 1 { continue }
-        let .Some(i) = w.trait_at(g.bounds[0].name) else { continue }
-        let t: view bloodclaat.krate.Trait = w.krate.traits[i]
-        if t.methods.len() != 1 || t.generics.len() == 0 || t.generics.len() != g.bounds[0].args.len() { continue }
-        let m: view bloodclaat.krate.FnDef = t.methods[0]
-        if !m.has_self || m.params.len() != 1 || m.params[0].kind is .Ref | .RefMut { continue }
-        for k in 0..b.params.len() {
-            // Rustc names the parameter an `impl Trait` stands for by what is written.
-            let of: view bloodclaat.thir.Ty = b.params[k].ty
-            if of.kind == .Param && of.name.starts_with("impl ") && same_bound(of.name, g.name) && calls_first(b, k, "${t.name}::${m.name}") {
-                out.push(Answered { at: k, of: i, args: g.bounds[0].args.clone() })
-            }
-        }
-    }
-    out
 }
 
 /// Whether rustc's name of an `impl Trait` parameter and rustdoc's are of one bound: each prints the
@@ -380,7 +400,7 @@ priv fn World.answer_at(w: World, mut b: bloodclaat.thir.Body, arg: u64, i: u64,
     // The answer must be taken where the argument was.
     let (own, _) = w.impls_for(i, answer, targs)
     if own.len() != 1 || w.set_apart_blocks.contains(own[0]) { return .None }
-    if !answers_itself(w.method_of_block(own[0]) ?? return .None) { return .None }
+    if !w.in_place.contains(own[0]) { return .None }
     let (named, blanket) = w.impls_for(i, given, targs)
     let loc = b.exprs[arg].loc.clone()
     let scope = b.exprs[arg].scope
@@ -393,7 +413,7 @@ priv fn World.answer_at(w: World, mut b: bloodclaat.thir.Body, arg: u64, i: u64,
         return .Some(b.exprs.len() - 1)
     }
     if named.len() > 0 || blanket.len() != 1 || targs.len() != 1 { return .None }
-    let variant = wraps_converted(w.method_of_block(blanket[0]) ?? return .None) ?? return .None
+    let variant = w.converts.lookup(blanket[0]) ?? return .None
     b.exprs.push(bloodclaat.thir.Expr { kind: .Call { path: "core::convert::Into::into", targs: [given.clone(), targs[0].clone()], fun: bloodclaat.thir.NONE, args: [arg] }, ty: targs[0].clone(), scope, loc: loc.clone() })
     let value = b.exprs.len() - 1
     b.exprs.push(bloodclaat.thir.Expr { kind: .Adt { path: answer.name.clone(), variant, fields: [bloodclaat.thir.FieldInit { field: 0, value }], base: bloodclaat.thir.NONE }, ty: answer, scope, loc })
