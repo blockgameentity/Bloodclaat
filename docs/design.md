@@ -726,6 +726,10 @@ in `into_raw(Box::new(..))` and appears by value nowhere else; no field has its 
 and a field or the struct is written only as above or under a `&mut` (below), an atomic one not as a whole. Anything else keeps the gap at `into_raw`, which names it. Not yet: `Drop`, `from_raw` whose box
 is kept.
 
+A field that is an `Option` of a reference holds the value and only `None` is ever put there: a slot keeps no view.
+Putting `Some` there, or a `&mut` of the field anywhere but to `as_mut` or a pattern, is a gap, so what reads it
+finds nothing.
+
 ### A `&mut` of a handle struct
 
 Where reached code writes a handle struct through its pointer by borrowing it (`&mut *p`, `(*p).a.bump()`), the
