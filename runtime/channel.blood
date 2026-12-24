@@ -75,6 +75,10 @@ fn chose_one(mut all: Vec<Notice>, n: u64) {
     }
 }
 
+/// A `tokio` broadcast channel: each receiver has a channel of its own, which every message is put
+/// in, the oldest dropped from one that holds more than `cap`, and how many it lost is counted.
+struct Cast { senders: u64, cap: u64, subs: Vec<u64> }
+
 /// Every channel the program makes, by number.
 pub shareable service Chans {
     fn create(bound: Option<u64>) -> u64
@@ -111,6 +115,14 @@ pub shareable service Chans {
     fn notify_leave(n: u64, ticket: u64)
     fn notify_one(n: u64)
     fn notify_all(n: u64)
+    fn cast_new(cap: u64) -> u64
+    fn cast_join(c: u64, chan: u64)
+    fn cast_count(c: u64, up: bool) -> Vec<u64>
+    fn cast_targets(c: u64) -> Vec<u64>
+    fn cast_cap(c: u64) -> u64
+    fn cast_lag(chan: u64)
+    fn cast_behind(chan: u64) -> u64
+    fn cast_lagged(chan: u64) -> u64
 }
 
 pub layer Chans.Store: Chans {
@@ -122,6 +134,55 @@ pub layer Chans.Store: Chans {
     let joined: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64);
     let permits: std.sync.Shared<std.sync.Mutex<Vec<Permits>>> = std.sync.Shared.new_mutex<Vec<Permits>>([]);
     let notices: std.sync.Shared<std.sync.Mutex<Vec<Notice>>> = std.sync.Shared.new_mutex<Vec<Notice>>([]);
+    let casts: std.sync.Shared<std.sync.Mutex<Vec<Cast>>> = std.sync.Shared.new_mutex<Vec<Cast>>([]);
+    let lost: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([]);
+
+    fn cast_new(cap: u64) -> u64 {
+        casts.with_mutex { mut all =>
+            all.push(Cast { senders: 1, cap, subs: [] })
+            all.len() - 1
+        }
+    }
+    fn cast_join(c: u64, chan: u64) { casts.with_mutex { mut all => all[c].subs.push(chan) } }
+    // Answers the receivers' channels when the last sender has gone, for them to be closed.
+    fn cast_count(c: u64, up: bool) -> Vec<u64> {
+        casts.with_mutex { mut all =>
+            if up { all[c].senders += 1 } else { all[c].senders -= 1 }
+            let gone: Vec<u64> = []
+            if all[c].senders == 0 { for i in 0..all[c].subs.len() { gone.push(all[c].subs[i]) } }
+            gone
+        }
+    }
+    fn cast_targets(c: u64) -> Vec<u64> {
+        casts.with_mutex { mut all =>
+            let heard: Vec<u64> = []
+            for i in 0..all[c].subs.len() {
+                let n = all[c].subs[i]
+                let alive = ends.with_mutex { mut of => of[n].receivers > 0 }
+                if alive { heard.push(n) }
+            }
+            all[c].subs.clear()
+            for i in 0..heard.len() { all[c].subs.push(heard[i]) }
+            heard
+        }
+    }
+    fn cast_cap(c: u64) -> u64 { casts.with_mutex { mut all => all[c].cap } }
+    fn cast_lag(chan: u64) {
+        lost.with_mutex { mut all =>
+            while all.len() <= chan { all.push(0u64) }
+            all[chan] += 1
+        }
+    }
+    fn cast_behind(chan: u64) -> u64 { lost.with_mutex { mut all => if chan < all.len() { all[chan] } else { 0 } } }
+    fn cast_lagged(chan: u64) -> u64 {
+        lost.with_mutex { mut all =>
+            if chan >= all.len() { 0 } else {
+                let n = all[chan]
+                all[chan] = 0
+                n
+            }
+        }
+    }
 
     fn notify_new() -> u64 {
         notices.with_mutex { mut all =>
@@ -465,7 +526,7 @@ pub fn channel_recv_timeout(r: view Receiver, d: Duration) -> Result<u64, RecvTi
 
 /// What one arm of a `select!` waits for: a message of channel `n`, and whether the arm only
 /// takes one, not the channel's end; or a time; or thread `t` to have ended.
-pub enum Source { Receive(u64, bool), After(u64), Thread(u64), Signal(i32, i64), Notify(u64, u64, u64) }
+pub enum Source { Receive(u64, bool), After(u64), Thread(u64), Signal(i32, i64), Notify(u64, u64, u64), Cast(u64) }
 
 /// The arm of a `sleep` of `d` that begins now.
 pub fn select_after(d: Duration) -> Source needs { std.sys.Clock } {
@@ -486,6 +547,10 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
         for i in 0..count {
             if (off >> i) & 1u64 != 0u64 { continue }
             match sources[i] {
+                .Cast(n) => {
+                    bloodclaat.rt.Chans.wait(n)
+                    joined.push(bloodclaat.rt.Chans.join(n, std.sync.Shared.share(flag)))
+                }
                 .Receive(n, _) => {
                     bloodclaat.rt.Chans.wait(n)
                     joined.push(bloodclaat.rt.Chans.join(n, std.sync.Shared.share(flag)))
@@ -519,6 +584,13 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
                     }
                 }
                 .Notify(n, ticket, epoch) => if bloodclaat.rt.Chans.notify_poll(n, ticket, epoch) { won = .Some((i, .None)) } else { left = true },
+                // One that fell behind is told so before it hears anything more.
+                .Cast(n) => if bloodclaat.rt.Chans.cast_behind(n) > 0 { won = .Some((i, .None)) } else {
+                    match channel_try_recv(Receiver { n }) {
+                        .Ok(at) => won = .Some((i, .Some(at))),
+                        .Err(why) => if why is .Empty { left = true } else { won = .Some((i, .None)) },
+                    }
+                },
                 .Receive(n, only) => match channel_try_recv(Receiver { n }) {
                     .Ok(at) => won = .Some((i, .Some(at))),
                     .Err(why) => if why is .Empty { left = true } else if only { off |= 1u64 << i } else { won = .Some((i, .None)) },
@@ -531,6 +603,11 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
         for i in 0..count {
             if (waited >> i) & 1u64 != 0u64 { continue }
             match sources[i] {
+                .Cast(n) => {
+                    bloodclaat.rt.Chans.leave(joined[at])
+                    bloodclaat.rt.Chans.stop_waiting(n)
+                    at += 1
+                }
                 .Receive(n, _) => {
                     bloodclaat.rt.Chans.leave(joined[at])
                     bloodclaat.rt.Chans.stop_waiting(n)
@@ -818,5 +895,163 @@ pub fn notify_wait(s: Notify) needs { bloodclaat.rt.Chans } {
         if waiting { let _ = flag.with { f => f.wait_timeout(1_000_000_000u64) } }
         bloodclaat.rt.Chans.leave(id)
         end_flag(move flag)
+    }
+}
+
+/// `tokio::sync::broadcast`: the sending end is the channel's number, a receiver its own channel's.
+pub struct CastSender { pub n: u64 }
+pub struct CastReceiver { pub chan: u64, cast: u64 }
+
+@derive(Copy, Eq)
+pub enum CastRecvError { Closed, Lagged(u64) }
+@derive(Copy, Eq)
+pub enum CastTryRecvError { Empty, Closed, Lagged(u64) }
+
+/// A new receiver, which hears what is sent from now on.
+fn cast_receiver(c: u64) -> CastReceiver needs { bloodclaat.rt.Chans } {
+    let chan = bloodclaat.rt.Chans.create(.None)
+    bloodclaat.rt.Chans.cast_join(c, chan)
+    CastReceiver { chan, cast: c }
+}
+
+pub fn broadcast_channel(cap: u64) -> (CastSender, CastReceiver) needs { bloodclaat.rt.Chans } {
+    if cap == 0 { let _ = panic<u8>("broadcast channel capacity cannot be zero") }
+    let held = 1u64
+    while held < cap { held *= 2 }
+    let c = bloodclaat.rt.Chans.cast_new(held)
+    (CastSender { n: c }, cast_receiver(c))
+}
+
+pub fn castsender_retain(s: view CastSender) needs { bloodclaat.rt.Chans } { let _ = bloodclaat.rt.Chans.cast_count(s.n, true) }
+pub fn castsender_close(move s: CastSender) needs { bloodclaat.rt.Chans } {
+    let CastSender { n } = move s
+    let gone = bloodclaat.rt.Chans.cast_count(n, false)
+    for i in 0..gone.len() {
+        bloodclaat.rt.Chans.drop_sender(gone[i])
+    }
+}
+pub fn castsender_subscribe(s: view CastSender) -> CastReceiver needs { bloodclaat.rt.Chans } { cast_receiver(s.n) }
+pub fn castsender_receiver_count(s: view CastSender) -> u64 needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.cast_targets(s.n).len() }
+
+/// The channels a message goes into.
+pub fn broadcast_targets(s: view CastSender) -> Vec<u64> needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.cast_targets(s.n) }
+
+/// Puts the slot `at` in the channel `chan`, answering the slot that has to make room for it.
+pub fn broadcast_push(s: view CastSender, chan: u64, at: u64) -> Option<u64> needs { bloodclaat.rt.Chans, std.sys.Clock } {
+    let cap = bloodclaat.rt.Chans.cast_cap(s.n)
+    let _ = channel_send(Sender { n: chan }, at)
+    if bloodclaat.rt.Chans.queued(chan) <= cap { return .None }
+    match channel_try_recv(Receiver { n: chan }) {
+        .Ok(old) => {
+            bloodclaat.rt.Chans.cast_lag(chan)
+            .Some(old)
+        }
+        .Err(_) => .None,
+    }
+}
+
+pub fn castreceiver_retain(r: view CastReceiver) needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.add_receiver(r.chan) }
+pub fn castreceiver_close(move r: CastReceiver) needs { bloodclaat.rt.Chans } {
+    let CastReceiver { chan, cast } = move r
+    bloodclaat.rt.Chans.drop_receiver(chan)
+}
+pub fn castreceiver_resubscribe(r: view CastReceiver) -> CastReceiver needs { bloodclaat.rt.Chans } { cast_receiver(r.cast) }
+// `tokio` counts what was lost too.
+pub fn castreceiver_len(r: view CastReceiver) -> u64 needs { bloodclaat.rt.Chans } { bloodclaat.rt.Chans.queued(r.chan) + bloodclaat.rt.Chans.cast_behind(r.chan) }
+pub fn castreceiver_is_empty(r: view CastReceiver) -> bool needs { bloodclaat.rt.Chans } { castreceiver_len(r) == 0 }
+pub fn castreceiver_ends(r: view CastReceiver) -> Receiver { Receiver { n: r.chan } }
+
+pub fn broadcast_recv(r: view CastReceiver) -> Result<u64, CastRecvError> needs { bloodclaat.rt.Chans, std.sys.Clock } {
+    let lost = bloodclaat.rt.Chans.cast_lagged(r.chan)
+    if lost > 0 { return .Err(.Lagged(lost)) }
+    match channel_recv(Receiver { n: r.chan }) {
+        .Some(at) => .Ok(at),
+        .None => .Err(.Closed),
+    }
+}
+
+pub fn broadcast_try_recv(r: view CastReceiver) -> Result<u64, CastTryRecvError> needs { bloodclaat.rt.Chans } {
+    let lost = bloodclaat.rt.Chans.cast_lagged(r.chan)
+    if lost > 0 { return .Err(.Lagged(lost)) }
+    match channel_try_recv(Receiver { n: r.chan }) {
+        .Ok(at) => .Ok(at),
+        .Err(why) => .Err(if why == .Empty { .Empty } else { .Closed }),
+    }
+}
+
+/// What a `recv` that won a `select!` answers.
+pub fn broadcast_taken(chan: u64, got: Option<u64>) -> Result<u64, CastRecvError> needs { bloodclaat.rt.Chans } {
+    match got {
+        .Some(at) => .Ok(at),
+        .None => {
+            let lost = bloodclaat.rt.Chans.cast_lagged(chan)
+            .Err(if lost > 0 { .Lagged(lost) } else { .Closed })
+        }
+    }
+}
+
+impl Debug for CastRecvError {
+    fn fmt_debug(this: CastRecvError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        match this {
+            .Closed => f.write_str("Closed"),
+            .Lagged(n) => f.write_str("Lagged($n)"),
+        }
+    }
+}
+
+impl Display for CastRecvError {
+    fn fmt_display(this: CastRecvError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        match this {
+            .Closed => f.write_str("channel closed"),
+            .Lagged(n) => f.write_str("channel lagged by $n"),
+        }
+    }
+}
+
+impl Debug for CastTryRecvError {
+    fn fmt_debug(this: CastTryRecvError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        match this {
+            .Empty => f.write_str("Empty"),
+            .Closed => f.write_str("Closed"),
+            .Lagged(n) => f.write_str("Lagged($n)"),
+        }
+    }
+}
+
+impl Display for CastTryRecvError {
+    fn fmt_display(this: CastTryRecvError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        match this {
+            .Empty => f.write_str("channel empty"),
+            .Closed => f.write_str("channel closed"),
+            .Lagged(n) => f.write_str("channel lagged by $n"),
+        }
+    }
+}
+
+/// `tokio`'s errors of a closed channel.
+pub struct AsyncSendError<T> { pub value: T }
+pub struct AsyncRecvError {}
+
+impl<T> Debug for AsyncSendError<T> {
+    fn fmt_debug(this: AsyncSendError<T>, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str("SendError { .. }")
+    }
+}
+
+impl<T> Display for AsyncSendError<T> {
+    fn fmt_display(this: AsyncSendError<T>, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str("channel closed")
+    }
+}
+
+impl Debug for AsyncRecvError {
+    fn fmt_debug(this: AsyncRecvError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str("RecvError(())")
+    }
+}
+
+impl Display for AsyncRecvError {
+    fn fmt_display(this: AsyncRecvError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        f.write_str("channel closed")
     }
 }
