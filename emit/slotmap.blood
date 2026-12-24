@@ -1,0 +1,118 @@
+/// `slotmap`: a `SlotMap<K, V>` is a `HashMap<K, V>` and the keys it gives (`runtime/slotmap.blood`),
+/// so what reads, changes and ends its values is what does so for a map. Iteration, `IndexMut` and
+/// the calls not named here are gaps.
+namespace bloodclaat.emit
+
+priv fn is_slot_map(t: bloodclaat.thir.Ty) -> bool { t.kind == .Tuple && t.args.len() == 2 && t.args[1].is_std("SlotKeys") }
+
+priv fn node(mut b: bloodclaat.thir.Body, like: u64, kind: bloodclaat.thir.Kind, ty: bloodclaat.thir.Ty) -> u64 {
+    let x = b.exprs[like].clone()
+    x.kind = kind.clone()
+    x.ty = ty.clone()
+    b.exprs.push(move x)
+    b.exprs.len() - 1
+}
+
+priv fn called(mut b: bloodclaat.thir.Body, like: u64, path: str, args: Vec<u64>, ty: bloodclaat.thir.Ty) -> u64 {
+    node(mut b, like, .Call { path: path.clone(), targs: [], fun: bloodclaat.thir.NONE, args: args.clone() }, ty)
+}
+
+/// A borrow of field `index` of the map that `of` is or leads to.
+priv fn part(mut b: bloodclaat.thir.Body, of: u64, index: u64, unique: bool) -> u64 {
+    let whole: view bloodclaat.thir.Ty = b.exprs[of].ty.peel().to_owned()
+    let place = match b.exprs[of].kind {
+        .Borrow { of: inner, .. } => inner,
+        _ => if b.exprs[of].ty.kind is .Ref | .RefMut { node(mut b, of, .Deref { of }, whole) } else { of },
+    }
+    let field = node(mut b, of, .Field { of: place, variant: 0, index }, whole.args[index])
+    lent(mut b, field, unique)
+}
+
+priv fn lent(mut b: bloodclaat.thir.Body, of: u64, unique: bool) -> u64 {
+    let ty = bloodclaat.thir.Ty { kind: if unique { .RefMut } else { .Ref }, args: [b.exprs[of].ty.clone()] }
+    node(mut b, of, .Borrow { unique, of }, ty)
+}
+
+/// Writes the calls of `slotmap` in `b` as ones of a map and of the runtime's keys.
+pub fn lower_slotmaps(mut b: bloodclaat.thir.Body) {
+    if b.exprs.len() == 0 { return }
+    // A body's last expression is the whole of it, and is again once the nodes here are added.
+    let root = b.exprs.len() - 1
+    for e in 0..root + 1 {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        let name = path[(path.rfind("::") ?? continue) + 2..].clone()
+        let ty = b.exprs[e].ty.clone()
+        if args.len() == 0 {
+            if is_slot_map(ty) && (path.starts_with("slotmap::") || path.ends_with("::default::Default::default")) && name is "new" | "with_key" | "default" {
+                let map = called(mut b, e, "std::collections::hash::map::new", [], ty.args[0])
+                let keys = called(mut b, e, "slotmap::keys_new", [], ty.args[1])
+                b.exprs[e].kind = .Tuple { items: [map, keys] }
+            }
+            continue
+        }
+        // A key of the program's is its `KeyData`, whose number the crate makes of both halves.
+        if args.len() == 1 && path.starts_with("slotmap::") && name == "data" && ty.is_std("KeyData") {
+            let whole: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel().to_owned()
+            let of = node(mut b, args[0], .Deref { of: args[0] }, whole)
+            b.exprs[e].kind = .Field { of, variant: 0, index: 0 }
+            continue
+        }
+        if args.len() == 1 && path.starts_with("slotmap::") && name == "as_ffi" && b.exprs[args[0]].ty.is_std("KeyData") {
+            b.exprs[e].kind = .Call { path: "slotmap::as_ffi", targs: [], fun: bloodclaat.thir.NONE, args: args.clone() }
+            continue
+        }
+        if !is_slot_map(b.exprs[args[0]].ty.peel()) { continue }
+        let index = path.ends_with("::ops::index::Index::index")
+        let changes = path.ends_with("::ops::index::IndexMut::index_mut")
+        if changes {
+            b.exprs[e].kind = .Call { path: "slotmap::index_mut", targs: [], fun: bloodclaat.thir.NONE, args: args.clone() }
+            continue
+        }
+        if !index && !path.starts_with("slotmap::") { continue }
+        if args.len() == 1 && name is "len" | "is_empty" {
+            let map = part(mut b, args[0], 0, false)
+            b.exprs[e].kind = .Call { path: "std::collections::hash::map::$name", targs: [], fun: bloodclaat.thir.NONE, args: [map] }
+        } else if args.len() == 2 && (index || name is "get" | "get_mut" | "contains_key") {
+            let map = part(mut b, args[0], 0, name == "get_mut")
+            let key = lent(mut b, args[1], false)
+            let call = if index { path.clone() } else { "std::collections::hash::map::$name" }
+            b.exprs[e].kind = .Call { path: call, targs: [], fun: bloodclaat.thir.NONE, args: [map, key] }
+        } else if args.len() == 2 && name == "remove" && b.exprs[strip(b, args[1])].kind is .Var { .. } {
+            // The key is read twice, so it is a local.
+            let map = part(mut b, args[0], 0, true)
+            let keys = part(mut b, args[0], 1, true)
+            let key = lent(mut b, args[1], false)
+            let gone = called(mut b, e, "std::collections::hash::map::remove", [map, key], ty)
+            let data = node(mut b, args[1], .Field { of: args[1], variant: 0, index: 0 }, bloodclaat.thir.Ty { kind: .Adt, name: "std::KeyData" })
+            b.exprs[e].kind = .Call { path: "slotmap::gave", targs: [], fun: bloodclaat.thir.NONE, args: [keys, data, gone] }
+        } else if args.len() == 2 && name == "insert" {
+            let map = part(mut b, args[0], 0, true)
+            let keys = part(mut b, args[0], 1, true)
+            let data = called(mut b, e, "slotmap::take", [keys], bloodclaat.thir.Ty { kind: .Adt, name: "std::KeyData" })
+            // The program's own `From<KeyData>` makes its key of it.
+            let key = called(mut b, e, "core::convert::From::from", [data], ty)
+            b.exprs[e].kind = .Call { path: "slotmap::put", targs: [], fun: bloodclaat.thir.NONE, args: [map, key, args[1]] }
+        }
+    }
+    if b.exprs.len() > root + 1 {
+        let x = b.exprs[root].clone()
+        b.exprs.push(move x)
+    }
+}
+
+/// A call that `lower_slotmaps` left to the runtime.
+pub fn World.slot_map_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, args: Vec<u64>) -> Option<Out> {
+    let helper = match path {
+        "slotmap::keys_new" => "slotkeys_new",
+        "slotmap::take" => "slotkeys_take",
+        "slotmap::put" => "slotkeys_put",
+        "slotmap::gave" => "slotkeys_gave",
+        "slotmap::as_ffi" => "keydata_as_ffi",
+        _ => return .None,
+    }
+    let parts: Vec<str> = []
+    for a in args {
+        parts.push(w.arg(b, mut c, a))
+    }
+    .Some(atom("${c.rt(w, helper)}(${std.text.join(parts, ", ")})"))
+}

@@ -21,7 +21,7 @@ That is an upper bound for what works. Taken with only its own dependencies, 35 
 build as one package still has 38 errors in names and syntax, so its types have not been checked yet. A crate counts as finished only when it also behaves as in Rust.
 Twenty-seven crates have no gap; nine of those hold no code.
 
-`rayon`, `rayon_core`, `crossbeam_channel`, `arc_swap`, `lock_api`, `parking_lot`, `hashbrown`, `ahash`, `bytemuck` and `ringbuf` are not translated, among others: like `std` they are
+`rayon`, `rayon_core`, `crossbeam_channel`, `arc_swap`, `lock_api`, `parking_lot`, `hashbrown`, `ahash`, `bytemuck`, `ringbuf` and `slotmap` are not translated, among others: like `std` they are
 mapped, onto Blood's parallel loops, channels, cells, locks, maps and runtime, so their items are not in the count. Neither are about 9,900 generic items that nothing in the build uses.
 
 The largest gaps: generic code over values with drop work, closures and unnamed types in copies made per type, reading a shared
