@@ -101,8 +101,11 @@ fn full(n: u64) -> bool needs { bloodclaat.rt.Chans } {
 pub fn sender_is_full(s: view Sender) -> bool needs { bloodclaat.rt.Chans } { full(s.n) }
 pub fn receiver_is_full(r: view Receiver) -> bool needs { bloodclaat.rt.Chans } { full(r.n) }
 
+fn room_source(n: u64) -> u64 { 0x1FFF_FFFF_FFFF_FFFFu64 - n }
+
 fn received(n: u64, at: u64) -> u64 needs { bloodclaat.rt.Chans } {
     bloodclaat.rt.Chans.count_taken(n)
+    if bloodclaat.rt.Chans.bound(n) is .Some(_) { bloodclaat.rt.Chans.wake(room_source(n)) }
     at
 }
 
@@ -159,7 +162,8 @@ pub fn channel_recv_timeout(r: view Receiver, d: Duration) -> Result<u64, RecvTi
 
 /// What one arm of a `select!` waits for: a message of channel `n`, and whether the arm only
 /// takes one, not the channel's end; or a time; or thread `t` to have ended.
-pub enum Source { Receive(u64, bool), After(u64), Thread(u64), Signal(i32, i64), Notify(u64, u64, u64), Cast(u64), Watched(u64, u64), Acquire(u64, u64, u64) }
+@derive(Copy)
+pub enum Source { Receive(u64, bool), After(u64), Thread(u64), Signal(i32, i64), Notify(u64, u64, u64), Cast(u64), Watched(u64, u64), Acquire(u64, u64, u64), Room(u64) }
 
 /// The arm of a `sleep` of `d` that begins now.
 pub fn select_after(d: Duration) -> Source needs { std.sys.Clock } {
@@ -171,15 +175,31 @@ pub fn select_after(d: Duration) -> Source needs { std.sys.Clock } {
 /// came; `sources.len()` when no arm is left. An arm whose channel ended without the message it asks
 /// for is left out. The arms are asked in order where `biased`, else from one that changes.
 pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64, Option<u64>) needs { bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
-    let off = skip
     let count = sources.len()
-    for i in 0..count {
-        if (off >> i) & 1u64 == 0u64 { continue }
+    turns_dropped(sources, skip)
+    let (won, slot, _) = await_sources(sources, skip, count, biased, true)
+    turns_over(sources, won)
+    notify_over(sources)
+    (won, slot)
+}
+
+/// An `acquire` that is disabled before it is waited for gives its turn up.
+fn turns_dropped(sources: view Vec<Source>, skip: u64) needs { bloodclaat.rt.Chans } {
+    for i in 0..sources.len() {
+        if (skip >> i) & 1u64 == 0u64 { continue }
         match sources[i] {
             .Acquire(n, turn, _) => bloodclaat.rt.Chans.sem_leave(n, turn),
             _ => {}
         }
     }
+}
+
+/// Waits until an arm of `sources` that `skip` does not have is ready, or with `wait` false only
+/// looks: the arm, or `sources.len()`, its message's slot, and the arms left out by now. The first
+/// `own` arms are the caller's and are asked first: once none of them is left, nothing is waited for.
+fn await_sources(sources: view Vec<Source>, skip: u64, own: u64, biased: bool, wait: bool) -> (u64, Option<u64>, u64) needs { bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    let off = skip
+    let count = sources.len()
     loop {
         // Joined before the look: what comes after the look finds the flag and sets it.
         let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
@@ -201,16 +221,19 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
                 .After(_) => {}
                 .Signal(_, _) => {}
                 .Notify(n, _, _) => joined.push(bloodclaat.rt.Chans.join(notify_source(n), std.sync.Shared.share(flag))),
+                .Room(n) => joined.push(bloodclaat.rt.Chans.join(room_source(n), std.sync.Shared.share(flag))),
             }
         }
         let now = std.sys.Clock.now()
-        let first = if biased || count == 0 { 0u64 } else { (now / 1000u64) % count }
+        let first = if biased || own == 0 { 0u64 } else { (now / 1000u64) % own }
         let waited = off
         let won: Option<(u64, Option<u64>)> = .None
         let due: u64 = 1_000_000_000_000_000
         let left = false
+        let mine = own == 0
         for k in 0..count {
-            let i = (first + k) % count
+            if k == own && !mine { break }
+            let i = if k < own { (first + k) % own } else { k }
             if (off >> i) & 1u64 != 0u64 { continue }
             match sources[i] {
                 .Thread(t) => if bloodclaat.rt.Threads.finished(t) { won = .Some((i, .None)) } else { left = true },
@@ -225,6 +248,7 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
                         if at - now < due { due = at - now }
                     }
                 }
+                .Room(n) => if !bloodclaat.rt.Chans.heard(n) || !full(n) { won = .Some((i, .None)) } else { left = true },
                 .Notify(n, ticket, epoch) => if bloodclaat.rt.Chans.notify_poll(n, ticket, epoch) { won = .Some((i, .None)) } else { left = true },
                 .Acquire(n, turn, permits) => {
                     let got = bloodclaat.rt.Chans.sem_take(n, turn, permits)
@@ -246,9 +270,10 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
                     .Err(why) => if why is .Empty { left = true } else if only { off |= 1u64 << i } else { won = .Some((i, .None)) },
                 },
             }
+            if k < own && (off >> i) & 1u64 == 0u64 { mine = true }
             if won is .Some(_) { break }
         }
-        if won is .None && left { let _ = flag.with { f => f.wait_timeout(due) } }
+        if won is .None && mine && left && wait { let _ = flag.with { f => f.wait_timeout(due) } }
         let at: u64 = 0
         for i in 0..count {
             if (waited >> i) & 1u64 != 0u64 { continue }
@@ -281,20 +306,90 @@ pub fn select_ready(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64,
                     bloodclaat.rt.Chans.leave(joined[at])
                     at += 1
                 }
+                .Room(_) => {
+                    bloodclaat.rt.Chans.leave(joined[at])
+                    at += 1
+                }
             }
         }
         end_flag(move flag)
-        if won is .Some(answer) {
-            turns_over(sources, answer.0)
-            notify_over(sources)
-            return answer
-        }
-        if !left {
-            turns_over(sources, count)
-            notify_over(sources)
-            return (count, .None)
-        }
+        if won is .Some(answer) { return (answer.0, answer.1, off) }
+        if !mine || !left || !wait { return (count, .None, off) }
     }
+}
+
+/// Begins a composite whose other arms are `sources`, a `timeout`'s its time (`select_after`).
+/// `watch_end` ends it on every way out.
+pub fn watch_begin(move sources: Vec<Source>) -> u64 needs { bloodclaat.rt.Procs, bloodclaat.rt.Chans } {
+    let id = bloodclaat.rt.Chans.watch_push(bloodclaat.rt.Procs.watch(), sources)
+    bloodclaat.rt.Procs.set_watch(id)
+    id
+}
+
+/// Ends the composite `id`: the arm of it that ended a wait inside and the slot of its message, or
+/// `.None` where none did. With `gave_up`, a wait failed `Cancelled` inside: a mapped op that saw
+/// its time pass noted no arm, so they are looked at once more.
+pub fn watch_end(id: u64, gave_up: bool) -> Option<(u64, Option<u64>)> needs { bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    let (sources, parent, off, won) = bloodclaat.rt.Chans.watch_pop(id)
+    bloodclaat.rt.Procs.set_watch(parent)
+    let count = sources.len()
+    let found = match won {
+        .Some(arm) => .Some(arm),
+        .None => if !gave_up { .None } else {
+            let (arm, slot, _) = await_sources(sources, off, count, true, false)
+            if arm == count { .None } else { .Some((arm, slot)) }
+        },
+    }
+    turns_over(sources, match found { .Some((arm, _)) => arm, .None => count })
+    notify_over(sources)
+    found
+}
+
+/// Waits as `select_ready` does, and asks the arms of the composites around it too. When one of those
+/// is ready first it is noted for its composite and the wait fails. With no arm of its own it only
+/// looks whether one is ready.
+pub fn watched(move sources: Vec<Source>, skip: u64, biased: bool) -> (u64, Option<u64>) needs { bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } fails { Cancelled } {
+    let own = sources.len()
+    let all: Vec<Source> = []
+    for i in 0..own { all.push(sources[i]) }
+    let off = skip
+    // Each watch and where its arms begin, the innermost first.
+    let levels: Vec<(u64, u64)> = []
+    let at = bloodclaat.rt.Procs.watch()
+    while at != 0 {
+        let (parent, more, left_out) = bloodclaat.rt.Chans.watch_read(at)
+        levels.push((at, all.len()))
+        off |= left_out << all.len()
+        for i in 0..more.len() { all.push(more[i]) }
+        at = parent
+    }
+    let count = all.len()
+    turns_dropped(sources, skip)
+    let (won, slot, out) = await_sources(all, off, own, biased, own > 0)
+    for k in 0..levels.len() {
+        let (id, start) = levels[k]
+        let next = if k + 1 < levels.len() { let (_, after) = levels[k + 1]
+            after } else { count }
+        bloodclaat.rt.Chans.watch_note(id, (out >> start) & ((1u64 << (next - start)) - 1u64), if won >= start && won < next { .Some((won - start, slot)) } else { .None })
+    }
+    if won < own {
+        turns_over(sources, won)
+        notify_over(sources)
+        return (won, slot)
+    }
+    if won == count {
+        turns_over(sources, own)
+        notify_over(sources)
+        return (own, .None)
+    }
+    turns_over(sources, own)
+    notify_over(sources)
+    fail Cancelled {}
+}
+
+/// Fails where an arm of a composite around is ready, without waiting: for a wait that looks in turns.
+pub fn watch_check() needs { bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } fails { Cancelled } {
+    if bloodclaat.rt.Procs.watch() != 0 { let _ = watched([], 0u64, true)? }
 }
 
 pub fn beam_try_recv(e: TryRecvError) -> BeamTryRecvError { if e == .Empty { .Empty } else { .Disconnected } }

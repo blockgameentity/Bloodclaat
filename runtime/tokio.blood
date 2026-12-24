@@ -454,18 +454,49 @@ fn signal_await(n: i32, seen: i64) needs { bloodclaat.rt.Signals, std.sys.Clock 
     while bloodclaat.rt.Signals.count(n) <= seen { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) }
 }
 
-/// What may end a wait besides what it waits for: the time of a `timeout`, and later the other
-/// arms of a `select!`. Every wait takes one; only the runtime looks into it.
+/// What may end a wait besides what it waits for: a time, and the watch of the composite it is in,
+/// 0 where there is none. Every wait takes one; only the runtime looks into it.
+///
+/// A composite, a `timeout` or `select!` round code that waits itself, is a watch: its arms, which
+/// every wait inside it asks as well (`watched`), so that the wait fails `Cancelled` when one of them
+/// is ready, and leaves by the way an error leaves. Watches nest, and a task has one, the innermost.
 @derive(Copy)
-pub struct Watch { until: u64 }
+pub struct Watch { until: u64, chain: u64 }
 
 /// Nothing ends the wait but what it waits for.
-pub fn watch_none() -> Watch { Watch { until: 0xFFFF_FFFF_FFFF_FFFFu64 } }
+pub fn watch_none() -> Watch { Watch { until: 0xFFFF_FFFF_FFFF_FFFFu64, chain: 0 } }
 
 /// Gives up `d` from now.
 pub fn watch_for(d: Duration) -> Watch needs { std.sys.Clock } {
     let secs = if d.secs < 9_000_000_000 { d.secs } else { 9_000_000_000 }
-    Watch { until: std.sys.Clock.now() + secs * 1_000_000_000 + d.nanos.to_u64() }
+    Watch { until: std.sys.Clock.now() + secs * 1_000_000_000 + d.nanos.to_u64(), chain: 0 }
+}
+
+/// The watch of the composite this runs in, for a wait of a mapped crate.
+pub fn watch_current() -> Watch needs { bloodclaat.rt.Procs, bloodclaat.rt.Chans } {
+    let until = 0xFFFF_FFFF_FFFF_FFFFu64
+    let chain = bloodclaat.rt.Procs.watch()
+    let at = chain
+    while at != 0 {
+        let (parent, sources, _) = bloodclaat.rt.Chans.watch_read(at)
+        for i in 0..sources.len() {
+            match sources[i] {
+                .After(time) => if time < until { until = time },
+                _ => {}
+            }
+        }
+        at = parent
+    }
+    Watch { until, chain }
+}
+
+/// Whether a wait of a mapped crate under `w` has to give up for an arm of a composite.
+fn watch_fired(w: Watch) -> bool needs { bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    if w.chain == 0 { return false }
+    try {
+        watch_check()?
+        false
+    } catch { Cancelled => true }
 }
 
 /// The nanoseconds a wait under `w` may still sleep: 0 once it has to give up.
@@ -484,11 +515,13 @@ pub struct Cancelled {}
 pub fn socket_wait(fd: i32, write: bool, watch: Watch) -> Result<bool, IoError> needs { bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
     loop {
         let left = watch_left(watch)
-        // A wait that may be ended looks again, for what a time does not tell of.
-        let most = if left > 1_000_000_000 { 1000u64 } else { (left + 999_999) / 1_000_000 }
+        // A wait that may be ended looks again, for what a time does not tell of: soon under a
+        // composite, whose arms cannot wake a `poll`.
+        let longest: u64 = if watch.chain == 0 { 1000 } else { 5 }
+        let most = if left > longest * 1_000_000 { longest } else { (left + 999_999) / 1_000_000 }
         let got = bloodclaat.rt.Procs.wait_fd(fd, if write { 1i32 } else { 0i32 }, most.to_i32())
         if got == 0i32 { return .Ok(true) }
         if got < 0i32 { return .Err(io_error_from_raw_os_error(0i32 - got)) }
-        if left == 0 { return .Ok(false) }
+        if left == 0 || watch_fired(watch) { return .Ok(false) }
     }
 }

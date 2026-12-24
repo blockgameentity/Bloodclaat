@@ -102,27 +102,20 @@ priv fn World.lower_run(w: World, mut b: bloodclaat.thir.Body, mut run: Set<u64>
             "tokio::time::sleep::sleep" => b.exprs[e].kind = plain_call("std::thread::functions::sleep", args),
             "tokio::time::timeout::timeout" if args.len() == 2 && spare != bloodclaat.thir.NONE => {
                 let waited = strip(b, args[1])
-                if b.exprs[waited].ty.peel().name == "std::JoinHandle" {
-                    b.exprs[e].kind = plain_call("bc::timeout_join", [args[0], waited])
+                let .Some((kind, of)) = w.askable(b, waited) else {
+                    b.exprs[e].kind = .Unknown { name: "`timeout` of what is no wait" }
                     return
                 }
-                if b.exprs[waited].kind.clone() is .Call { path, args: of, .. } && path.starts_with("tokio::sync::semaphore::") && path.contains("acquire") {
-                    let given: Vec<u64> = [args[0]]
+                let given: Vec<u64> = [args[0]]
+                // A oneshot receiver given by value is only looked into, and ends with its scope.
+                if kind == "o" && b.exprs[waited].ty.kind == .Adt {
+                    b.exprs[spare].kind = .Borrow { unique: false, of: waited }
+                    b.exprs[spare].ty = bloodclaat.thir.Ty { kind: .Ref, args: [b.exprs[waited].ty.clone()] }
+                    given.push(spare)
+                } else {
                     for a in of { given.push(a) }
-                    b.exprs[e].kind = plain_call("bc::acquire_within", given)
-                    return
                 }
-                let end = match b.exprs[waited].kind.clone() {
-                    .Call { path, args: of, .. } if short(path) == "tokio::sync::mpsc::bounded::recv" || short(path) == "tokio::sync::mpsc::unbounded::recv" => of[0],
-                    // A oneshot receiver, or a `&mut` of one.
-                    _ if b.exprs[waited].ty.peel().name == "std::Receiver" => {
-                        b.exprs[spare].kind = .Borrow { unique: false, of: waited }
-                        b.exprs[spare].ty = bloodclaat.thir.Ty { kind: .Ref, args: [b.exprs[waited].ty.clone()] }
-                        spare
-                    }
-                    _ => bloodclaat.thir.NONE,
-                }
-                b.exprs[e].kind = if end == bloodclaat.thir.NONE { .Unknown { name: "`timeout` of what is no receive" } } else { plain_call("std::sync::mpsc::recv_within", [end, args[0]]) }
+                b.exprs[e].kind = plain_call("bc::within $kind", given)
             }
             "tokio::sync::mpsc::bounded::send" => b.exprs[e].kind = plain_call("std::sync::mpsc::send", args),
             "tokio::sync::mpsc::bounded::recv" | "tokio::sync::mpsc::unbounded::recv" => {
@@ -320,65 +313,20 @@ priv fn World.selected(w: World, mut b: bloodclaat.thir.Body, e: u64, poll: u64)
     let sources: Vec<u64> = []
     let kinds = if biased { "b" } else { "r" }
     for i in 0..count {
-        let made = strip(b, items[i])
-        match b.exprs[made].kind.clone() {
-            .Call { path, args, .. } if short(path) == "tokio::sync::mpsc::bounded::recv" || short(path) == "tokio::sync::mpsc::unbounded::recv" => {
-                let .Some(needs) = needs_value(patterns[i], 1) else { return false }
-                sources.push(args[0])
-                kinds = "$kinds ${if needs { "R" } else { "r" }}"
-            }
-            .Call { path, .. } if path == "tokio::signal::ctrl_c::ctrl_c" => {
-                if needs_value(patterns[i], 0) is .Some(true) { return false }
-                sources.push(made)
-                kinds = "$kinds c"
-            }
-            .Call { path, args, .. } if path.starts_with("tokio::signal::unix::") && path.ends_with("::recv") => {
-                sources.push(args[0])
-                kinds = "$kinds g"
-            }
-            .Call { path, args, .. } if path.starts_with("tokio::sync::notify::") && path.ends_with("::notified") => {
-                if needs_value(patterns[i], 0) is .Some(true) { return false }
-                sources.push(args[0])
-                kinds = "$kinds n"
-            }
-            .Call { path, args, .. } if path.starts_with("tokio::sync::semaphore::") && path.contains("::acquire") && args.len() == 1 => {
-                if needs_value(patterns[i], 0) != .Some(false) { return false }
-                sources.push(args[0])
-                kinds = "$kinds a"
-            }
-            .Call { path, args, .. } if path.starts_with("tokio::sync::watch::") && path.ends_with("::changed") => {
-                if needs_value(patterns[i], 0) != .Some(false) { return false }
-                sources.push(args[0])
-                kinds = "$kinds w"
-            }
-            .Call { path, args, .. } if path.starts_with("tokio::sync::broadcast::") && path.ends_with("::recv") => {
-                if needs_value(patterns[i], 0) != .Some(false) { return false }
-                sources.push(args[0])
-                kinds = "$kinds b"
-            }
-            .Call { path, args, .. } if short(path) == "tokio::time::interval::tick" => {
-                if needs_value(patterns[i], 0) != .Some(false) { return false }
-                sources.push(args[0])
-                kinds = "$kinds i"
-            }
-            .Call { path, args, .. } if short(path) == "tokio::time::sleep::sleep" => {
-                if needs_value(patterns[i], 0) != .Some(false) { return false }
-                sources.push(args[0])
-                kinds = "$kinds t"
-            }
-            _ if b.exprs[made].ty.peel().name == "std::JoinHandle" => {
-                if needs_value(patterns[i], 0) != .Some(false) { return false }
-                sources.push(made)
-                kinds = "$kinds j"
-            }
-            _ => {
-                // A oneshot receiver, or a `&mut` of one.
-                if b.exprs[made].ty.peel().name != "std::Receiver" { return false }
-                let .Some(needs) = needs_value(patterns[i], 0) else { return false }
-                sources.push(made)
-                kinds = "$kinds ${if needs { "O" } else { "o" }}"
-            }
+        let .Some((letter, of)) = w.askable(b, strip(b, items[i])) else { return false }
+        // What a pattern may ask of the arm: a message, or nothing.
+        let needs = needs_value(patterns[i], if letter == "r" { 1u64 } else { 0u64 })
+        let asked: str = if letter is "r" | "o" {
+            let .Some(one) = needs else { return false }
+            if !one { letter.clone() } else if letter == "r" { "R" } else { "O" }
+        } else {
+            if letter is "c" | "n" { if needs is .Some(true) { return false } } else if needs != .Some(false) { return false }
+            letter.clone()
         }
+        // An `acquire` of several permits is no arm yet.
+        if of.len() != 1 { return false }
+        sources.push(of[0])
+        kinds = "$kinds $asked"
     }
 
     // The winner is its number, or `count` where every arm is disabled, and each arm's value.
@@ -435,25 +383,114 @@ priv fn World.selected(w: World, mut b: bloodclaat.thir.Body, e: u64, poll: u64)
     true
 }
 
+/// The wait the future `made` is, where it can be looked at without waiting: a letter for what it
+/// is, and what its source is made of.
+pub fn World.askable(w: World, b: bloodclaat.thir.Body, made: u64) -> Option<(str, Vec<u64>)> {
+    let _ = w
+    if b.exprs[made].kind.clone() is .Call { path, args, .. } {
+        let name = short(path)
+        if name == "tokio::sync::mpsc::bounded::recv" || name == "tokio::sync::mpsc::unbounded::recv" { return .Some(("r", [args[0]])) }
+        if path == "tokio::signal::ctrl_c::ctrl_c" { return .Some(("c", [made])) }
+        if path.starts_with("tokio::signal::unix::") && path.ends_with("::recv") { return .Some(("g", [args[0]])) }
+        if path.starts_with("tokio::sync::notify::") && path.ends_with("::notified") { return .Some(("n", [args[0]])) }
+        if path.starts_with("tokio::sync::semaphore::") && path.contains("::acquire") && args.len() > 0 {
+            let of: Vec<u64> = []
+            for a in args { of.push(a) }
+            return .Some(("a", of))
+        }
+        if path.starts_with("tokio::sync::watch::") && path.ends_with("::changed") { return .Some(("w", [args[0]])) }
+        if path.starts_with("tokio::sync::broadcast::") && path.ends_with("::recv") { return .Some(("b", [args[0]])) }
+        if name == "tokio::time::interval::tick" { return .Some(("i", [args[0]])) }
+        if name == "tokio::time::sleep::sleep" { return .Some(("t", [args[0]])) }
+    }
+    // A handle, or a oneshot receiver or a `&mut` of one.
+    let ty: view str = b.exprs[made].ty.peel().name
+    if ty == "std::JoinHandle" { return .Some(("j", [made])) }
+    if ty == "std::Receiver" { return .Some(("o", [made])) }
+    .None
+}
+
 /// What `join` answers for the thread of handle `held`, which has ended: `ty` is the `Result`.
 priv fn World.joined_result(w: World, mut c: Cx, ty: bloodclaat.thir.Ty, held: str) -> str {
     let release = w.cell_op(mut c, optional(ty.args[0]), "release")
     "match $release(${c.rt(w, "Handle")} { at: $held.at }) {\n.Some(.Some(value)) => .Ok(value),\n_ => ${c.rt(w, "panic")}(\"a thread joined twice\"),\n}"
 }
 
-/// `tokio::time::timeout` of a `JoinHandle`: the time, then the handle. A thread not done in time
-/// goes on, as a task whose handle is dropped does.
-pub fn World.call_timeout_join(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, args: Vec<u64>) -> Out {
+/// The `Source` of the arm of letter `kind` made of `args`, the lines that have to run before it, and
+/// the name its answer is taken by.
+priv fn World.arm_source(w: World, b: bloodclaat.thir.Body, mut c: Cx, kind: str, args: Vec<u64>, mut pre: str) -> (str, str) {
+    // A tick moves its interval on, so it is the interval itself and no copy of it.
+    let source = if kind is "i" | "g" | "w" { w.expr(b, mut c, args[0], true) } else { w.value(b, mut c, args[0], kind == "t") }
+    pre.push(source.pre)
+    let of: str = source.s.clone()
+    let made: str = match kind {
+        "t" => "${c.rt(w, "select_after")}($of)",
+        "i" => ".After(${c.rt(w, "interval_due")}($of))",
+        "a" => {
+            let permits: str = if args.len() > 1 { w.value(b, mut c, args[1], true).flat() } else { "1u32" }
+            "${c.rt(w, "semaphore_arm")}($of, $permits)"
+        }
+        "w" => "${c.rt(w, "watchreceiver_arm")}($of)",
+        "b" => ".Cast($of.chan)",
+        "n" => "${c.rt(w, "notify_arm")}($of)",
+        // The listener begins with the `select!`, as its future does when first polled.
+        "c" => ".Signal(2i32, ${c.rt(w, "signal_interrupts")}())",
+        "g" => {
+            let due = c.fresh("due")
+            pre.push("let $due = ${c.rt(w, "signal_due")}($of)\n")
+            ".Signal($due.0, $due.1)"
+        }
+        "j" => {
+            let held = c.fresh("joined")
+            pre.push("let $held = $of\n")
+            return (".Thread($held.t)", held)
+        }
+        _ => ".Receive($of.n, ${kind is "R" | "O"})",
+    }
+    (made, of)
+}
+
+/// What the future of the arm of letter `kind` answers, a `value`, once the arm has won: `of` is its
+/// name from `arm_source`, `slot` the slot its message came in.
+priv fn World.arm_answer(w: World, mut c: Cx, kind: str, of: str, value: bloodclaat.thir.Ty, slot: str) -> str {
+    match kind {
+        "t" | "n" => "()",
+        "i" => "${c.rt(w, "interval_take")}(mut $of)",
+        "a" => "${c.rt(w, "semaphore_taken")}($of, $slot)",
+        "w" => "${c.rt(w, "watchreceiver_changed")}(mut $of)",
+        "b" => {
+            let taken = c.fresh("taken")
+            let why = c.fresh("why")
+            let got = w.message(mut c, value.args[0], taken)
+            "match ${c.rt(w, "broadcast_taken")}($of.chan, $slot) {\n.Ok($taken) => .Ok($got),\n.Err($why) => .Err($why),\n}"
+        }
+        "c" => ".Ok(())",
+        "g" => "${c.rt(w, "signal_take")}(mut $of)",
+        "j" => w.joined_result(mut c, value, of),
+        _ => {
+            let taken = c.fresh("taken")
+            let got = w.message(mut c, value.args[0], taken)
+            let (some, none) = if kind is "r" | "R" { (".Some($got)", ".None") } else { (".Ok($got)", ".Err(${c.rt(w, if value.args[1].name == "std::AsyncRecvError" { "AsyncRecvError" } else { "RecvError" })} {})") }
+            "match $slot {\n.Some($taken) => $some,\n.None => $none,\n}"
+        }
+    }
+}
+
+/// `tokio::time::timeout` of one wait, the time first in `args`: a `select!` of the wait and a
+/// sleep, the wait asked first as `tokio` polls it first.
+pub fn World.call_within(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, kind: str, args: Vec<u64>) -> Out {
     let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
-    if !ty.is_std("Result") || !ty.args[0].is_std("Result") { return c.problem("a `timeout` of a handle that answers no `Result`") }
+    if !ty.is_std("Result") { return c.problem("a `timeout` that answers no `Result`") }
     let time = w.value(b, mut c, args[0], true)
-    let handle = w.value(b, mut c, args[1], true)
-    let (held, arm, slot) = (c.fresh("joined"), c.fresh("arm"), c.fresh("slot"))
-    let pre = "${time.pre}${handle.pre}let $held = ${handle.s}\n"
+    let pre = time.pre.clone()
+    let rest: Vec<u64> = []
+    for i in 1..args.len() { rest.push(args[i]) }
+    let (source, of) = w.arm_source(b, mut c, kind, rest, mut pre)
+    let (arm, slot) = (c.fresh("arm"), c.fresh("slot"))
     let ready = c.rt(w, "select_ready")
     let after = c.rt(w, "select_after")
-    let answer = w.joined_result(mut c, ty.args[0], held)
-    let text = "{\nlet ($arm, $slot) = $ready([.Thread($held.t), $after(${time.s})], 0u64, true)\nlet answer: ${w.ty(mut c, ty)} = if $arm == 0 { .Ok($answer) } else { .Err(()) }\nanswer\n}"
+    let answer = w.arm_answer(mut c, kind, of, ty.args[0], slot)
+    let text = "{\nlet ($arm, $slot) = $ready([$source, $after(${time.s})], 0u64, true)\nlet answer: ${w.ty(mut c, ty)} = if $arm == 0 { .Ok($answer) } else { .Err(()) }\nanswer\n}"
     Out { pre, s: text, p: ATOM }
 }
 
@@ -465,45 +502,12 @@ pub fn World.call_select(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, s
     let mask = w.value(b, mut c, args[0], true)
     let pre = mask.pre.clone()
     let sources: Vec<str> = []
-    // The handle of each arm that joins a thread, by the argument it is.
-    let handles: Map<u64, str> = Map.new()
+    // What each arm's answer is taken by, by the argument it is.
+    let of: Map<u64, str> = Map.new()
     for i in 1..args.len() {
-        let kind = letters[i].clone()
-        // A tick moves its interval on, so it is the interval itself and no copy of it.
-        let source = if kind is "i" | "g" | "w" { w.expr(b, mut c, args[i], true) } else { w.value(b, mut c, args[i], kind == "t") }
-        pre.push(source.pre)
-        if kind == "t" {
-            sources.push("${c.rt(w, "select_after")}(${source.s})")
-        } else if kind == "i" {
-            handles.insert(i, source.s.clone())
-            sources.push(".After(${c.rt(w, "interval_due")}(${source.s}))")
-        } else if kind == "a" {
-            handles.insert(i, source.s.clone())
-            sources.push("${c.rt(w, "semaphore_arm")}(${source.s}, 1u32)")
-        } else if kind == "w" {
-            handles.insert(i, source.s.clone())
-            sources.push("${c.rt(w, "watchreceiver_arm")}(${source.s})")
-        } else if kind == "b" {
-            handles.insert(i, source.s.clone())
-            sources.push(".Cast(${source.s}.chan)")
-        } else if kind == "n" {
-            sources.push("${c.rt(w, "notify_arm")}(${source.s})")
-        } else if kind == "c" {
-            // The listener begins with the `select!`, as its future does when first polled.
-            sources.push(".Signal(2i32, ${c.rt(w, "signal_interrupts")}())")
-        } else if kind == "g" {
-            handles.insert(i, source.s.clone())
-            let due = c.fresh("due")
-            pre.push("let $due = ${c.rt(w, "signal_due")}(${source.s})\n")
-            sources.push(".Signal($due.0, $due.1)")
-        } else if kind == "j" {
-            let held = c.fresh("joined")
-            pre.push("let $held = ${source.s}\n")
-            handles.insert(i, held.clone())
-            sources.push(".Thread($held.t)")
-        } else {
-            sources.push(".Receive(${source.s}.n, ${kind is "R" | "O"})")
-        }
+        let (source, named) = w.arm_source(b, mut c, letters[i], [args[i]], mut pre)
+        sources.push(source)
+        of.insert(i, named)
     }
     let (at, slot) = (c.fresh("arm"), c.fresh("slot"))
     let parts: Vec<str> = [at.clone()]
@@ -512,29 +516,7 @@ pub fn World.call_select(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, s
         let kind = letters[i].clone()
         // What the arm's future answers, out of the slot the message came in.
         let value: view bloodclaat.thir.Ty = ty.args[i].args[0]
-        let answer = if kind is "t" | "n" { "()" } else if kind == "i" {
-            "${c.rt(w, "interval_take")}(mut ${handles.lookup(i) ?? ""})"
-        } else if kind == "a" {
-            "${c.rt(w, "semaphore_taken")}(${handles.lookup(i) ?? ""}, $slot)"
-        } else if kind == "w" {
-            "${c.rt(w, "watchreceiver_changed")}(mut ${handles.lookup(i) ?? ""})"
-        } else if kind == "b" {
-            let taken = c.fresh("taken")
-            let why = c.fresh("why")
-            let got = w.message(mut c, value.args[0], taken)
-            "match ${c.rt(w, "broadcast_taken")}(${handles.lookup(i) ?? ""}.chan, $slot) {\n.Ok($taken) => .Ok($got),\n.Err($why) => .Err($why),\n}"
-        } else if kind == "c" {
-            ".Ok(())"
-        } else if kind == "g" {
-            "${c.rt(w, "signal_take")}(mut ${handles.lookup(i) ?? ""})"
-        } else if kind == "j" {
-            w.joined_result(mut c, value, handles.lookup(i) ?? "")
-        } else {
-            let taken = c.fresh("taken")
-            let got = w.message(mut c, value.args[0], taken)
-            let (some, none) = if kind is "r" | "R" { (".Some($got)", ".None") } else { (".Ok($got)", ".Err(${c.rt(w, if value.args[1].name == "std::AsyncRecvError" { "AsyncRecvError" } else { "RecvError" })} {})") }
-            "match $slot {\n.Some($taken) => $some,\n.None => $none,\n}"
-        }
+        let answer = w.arm_answer(mut c, kind, of.lookup(i) ?? "", value, slot)
         let part = c.fresh("part")
         lets = "${lets}let $part: ${w.ty(mut c, ty.args[i])} = if $at == ${i - 1} { .Some($answer) } else { .None }\n"
         parts.push(part)

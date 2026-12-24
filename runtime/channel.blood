@@ -31,6 +31,10 @@ struct Ends { senders: u64, receivers: u64, sent: u64, taken: u64, waiting: u64,
 /// One that waits for something to happen at `source`, a channel's number: its flag is set then.
 struct Waiter { source: u64, id: u64, flag: std.sync.Shared<std.sync.WaitFlag> }
 
+/// What a wait under a composite also asks: its other arms or its time, those `off` has left out, the
+/// arm that was ready first and its message's slot, and the watch around this one.
+struct Level { parent: u64, sources: Vec<Source>, off: u64, won: Option<(u64, Option<u64>)> }
+
 /// A `tokio` semaphore: the permits free, and the turns of those that wait, served in the order
 /// they came.
 struct Permits { free: u64, next: u64, serving: u64, closed: bool, gone: Vec<u64> }
@@ -106,6 +110,10 @@ pub shareable service Chans {
     fn join(source: u64, move flag: std.sync.Shared<std.sync.WaitFlag>) -> u64
     fn leave(id: u64)
     fn wake(source: u64)
+    fn watch_push(parent: u64, move sources: Vec<Source>) -> u64
+    fn watch_read(id: u64) -> (u64, Vec<Source>, u64)
+    fn watch_note(id: u64, off: u64, won: Option<(u64, Option<u64>)>)
+    fn watch_pop(id: u64) -> (Vec<Source>, u64, u64, Option<(u64, Option<u64>)>)
     fn sem_new(free: u64) -> u64
     fn sem_turn(n: u64) -> u64
     fn sem_take(n: u64, turn: u64, count: u64) -> u64
@@ -148,6 +156,54 @@ pub layer Chans.Store: Chans {
     let watched: std.sync.Shared<std.sync.Mutex<Vec<Watched>>> = std.sync.Shared.new_mutex<Vec<Watched>>([]);
     let casts: std.sync.Shared<std.sync.Mutex<Vec<Cast>>> = std.sync.Shared.new_mutex<Vec<Cast>>([]);
     let lost: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([]);
+
+    let levels: std.sync.Shared<std.sync.Mutex<Vec<Option<Level>>>> = std.sync.Shared.new_mutex<Vec<Option<Level>>>([]);
+
+    // A level's number is its place and one more: 0 is no watch.
+    fn watch_push(parent: u64, move sources: Vec<Source>) -> u64 {
+        levels.with_mutex { mut all =>
+            let at = all.len()
+            for i in 0..all.len() { if all[i] is .None && at == all.len() { at = i } }
+            let level = Level { parent, sources, off: 0, won: .None }
+            if at == all.len() { all.push(.Some(level)) } else { all[at] = .Some(level) }
+            at + 1
+        }
+    }
+    fn watch_read(id: u64) -> (u64, Vec<Source>, u64) {
+        levels.with_mutex { mut all =>
+            let sources: Vec<Source> = []
+            let parent = 0u64
+            let off = 0u64
+            if all[id - 1] is .Some(level) {
+                parent = level.parent
+                off = level.off
+                for i in 0..level.sources.len() { sources.push(level.sources[i]) }
+            }
+            (parent, sources, off)
+        }
+    }
+    fn watch_note(id: u64, off: u64, won: Option<(u64, Option<u64>)>) {
+        levels.with_mutex { mut all =>
+            match std.mem.replace(mut all[id - 1], .None) {
+                .Some(level) => {
+                    let Level { parent, sources, off: before, won: first } = move level
+                    all[id - 1] = .Some(Level { parent, sources, off, won: if won is .Some(_) { won } else { first } })
+                }
+                .None => {}
+            }
+        }
+    }
+    fn watch_pop(id: u64) -> (Vec<Source>, u64, u64, Option<(u64, Option<u64>)>) {
+        levels.with_mutex { mut all =>
+            match std.mem.replace(mut all[id - 1], .None) {
+                .Some(level) => {
+                    let Level { parent, sources, off, won } = move level
+                    (sources, parent, off, won)
+                }
+                .None => ([], 0u64, 0u64, .None),
+            }
+        }
+    }
 
     fn watched_new(slot: u64, lock: u64) -> u64 {
         watched.with_mutex { mut all =>

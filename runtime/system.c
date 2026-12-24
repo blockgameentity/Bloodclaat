@@ -578,3 +578,11 @@ int64_t bc_signal_listen(int32_t sig) {
 }
 
 int64_t bc_signal_count(int32_t sig) { return __atomic_load_n(&signals_seen[sig], __ATOMIC_SEQ_CST); }
+
+/* The watch of the running task: what its waits ask besides what they wait for (runtime/tokio.blood).
+ * A task is a thread. 0 is none. */
+static _Thread_local uint64_t bc_watched;
+
+uint64_t bc_watch(void) { return bc_watched; }
+
+void bc_set_watch(uint64_t id) { bc_watched = id; }
