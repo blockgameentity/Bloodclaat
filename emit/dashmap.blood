@@ -1,0 +1,174 @@
+/// `dashmap::DashMap`, a mapped type: a `Mutex` around a `HashMap`, so a `std::Slot` of one, its
+/// methods the map's (`thir/tree.blood`) on what the lock holds.
+///
+/// One lock where `dashmap` has one for each shard: a guard kept while the map is used again, which
+/// Rust lets pass for a key of another shard, would wait for ever. A guard is therefore followed
+/// only where nothing else happens while it lives; anything else is a gap.
+namespace bloodclaat.emit
+
+/// The method of a map at `e`, taking the lock. What answers no guard has it for the call alone.
+priv fn lower_map(mut b: bloodclaat.thir.Body, e: u64, mut guards: Vec<u64>) {
+    let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { return }
+    let name: str = last_name(path)
+    let map = place_of(b, args[0])
+    let held: bloodclaat.thir.Ty = b.exprs[map].ty.peel().args[0].clone()
+    let at = add_node(mut b, e, .Borrow { unique: false, of: map }, b.exprs[args[0]].ty.clone())
+    let guard_ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::GuardMut", args: [held.clone()] }
+    let lock = add_node(mut b, e, .Call { path: "bc::lock", targs: [], fun: bloodclaat.thir.NONE, args: [at] }, guard_ty.clone())
+    // The guard is only lent: given away it would not be dropped here.
+    let lent = add_node(mut b, e, .Borrow { unique: true, of: lock }, bloodclaat.thir.Ty { kind: .RefMut, args: [guard_ty.clone()] })
+    let inside = add_node(mut b, e, .Call { path: "bc::held", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }, bloodclaat.thir.Ty { kind: .RefMut, args: [held] })
+    let given = args.clone()
+    given[0] = inside
+    if name is "get" | "get_mut" | "entry" {
+        b.exprs[e].kind = .Call { path, targs, fun, args: given }
+        guards.push(lock)
+        return
+    }
+    let stmts: Vec<u64> = []
+    // The other operands are worked out before the lock is taken.
+    for k in 1..args.len() {
+        let id = (1u64 << 43) + (e << 4) + k
+        stmts.push(named_let(mut b, args[k], "asked_$k", id))
+        given[k] = add_node(mut b, args[k], .Var { id }, b.exprs[args[k]].ty.clone())
+    }
+    let id = (1u64 << 43) + (e << 4)
+    let lease = add_node(mut b, lock, b.exprs[lock].kind.clone(), guard_ty)
+    b.exprs[lock].kind = .Var { id }
+    stmts.push(named_let(mut b, lease, "map_held", id))
+    let call = add_node(mut b, e, .Call { path, targs, fun, args: given }, b.exprs[e].ty.clone())
+    b.blocks.push(bloodclaat.thir.Block { stmts, tail: call, scope: bloodclaat.thir.NONE, labelled: false, loc: bloodclaat.thir.no_loc() })
+    b.exprs[e].kind = .Block { id: b.blocks.len() - 1 }
+}
+
+/// Makes a gap of each guard of a map that does not end before anything else is done: what lives as
+/// long as it does must be the map's own method and `or_insert`, derefs and plain operators, and
+/// what it answers must hold no reference.
+priv fn refuse_overlapping(mut b: bloodclaat.thir.Body, mut guards: Vec<u64>) {
+    let parents: Map<u64, u64> = chain_parents(b)
+    let kept: Vec<u64> = []
+    for g in guards {
+        let of_map = b.exprs[g].ty.args.len() == 1 && b.exprs[g].ty.args[0].is_std("HashMap") && b.exprs[g].kind is .Call { args, .. } && b.exprs[args[0]].ty.peel().is_std("Slot") && maps_method(b, g) != bloodclaat.thir.NONE
+        if !of_map {
+            kept.push(g)
+            continue
+        }
+        let method = maps_method(b, g)
+        let top = g
+        let above = g
+        while parents.lookup(above) is .Some(p) {
+            above = p
+            if !(b.exprs[p].kind is .Borrow { .. } | .Coerce { .. } | .Wrap { .. }) { top = p }
+            if b.exprs[p].kind is .Match { .. } | .If { .. } { break }
+        }
+        if !answers_reference(b.exprs[top].ty) && alone(b, top, method, parents) {
+            kept.push(g)
+            continue
+        }
+        let .Call { path, .. } = b.exprs[method].kind.clone() else { continue }
+        // The whole of `entry(..).or_insert(..)`, so that it is what the gap names.
+        let at = method
+        if parents.lookup(method) is .Some(p) && b.exprs[p].kind is .Call { path: outer, .. } && last_name(outer) == "or_insert" { at = p }
+        b.exprs[at].kind = .Unknown { name: "a guard from `DashMap::${last_name(path)}` that may outlive another use of the map" }
+    }
+    guards = kept
+}
+
+/// The method call of a map that `guard` was taken for.
+priv fn maps_method(b: bloodclaat.thir.Body, guard: u64) -> u64 {
+    for e in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[e].kind else { continue }
+        if args.len() == 0 || !path.starts_with("std::collections::hash::map::") { continue }
+        if b.exprs[args[0]].kind is .Call { path: inside, args: of, .. } && inside == "bc::held" && b.exprs[of[0]].kind is .Borrow { of: lent, .. } && lent == guard { return e }
+    }
+    bloodclaat.thir.NONE
+}
+
+/// Which expression each one's value goes on into, as `name_temporaries` follows it.
+priv fn chain_parents(b: bloodclaat.thir.Body) -> Map<u64, u64> {
+    let parents: Map<u64, u64> = Map.new()
+    for e in 0..b.exprs.len() {
+        let child = match b.exprs[e].kind.clone() {
+            .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Deref { of } | .Field { of, .. } | .Index { of, .. } => of,
+            .Call { args, .. } => if args.len() > 0 { args[0] } else { bloodclaat.thir.NONE },
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => lhs,
+            .Match { on, .. } => on,
+            .Is { value, .. } => value,
+            .If { cond, .. } => if b.exprs[strip(b, cond)].kind is .Is { .. } { cond } else { bloodclaat.thir.NONE },
+            _ => bloodclaat.thir.NONE,
+        }
+        if child != bloodclaat.thir.NONE { parents.insert(child, e) }
+    }
+    parents
+}
+
+priv fn answers_reference(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind is .Ref | .RefMut { return true }
+    for a in t.args { if answers_reference(a) { return true } }
+    false
+}
+
+/// Whether nothing under `e` could use the map again while the guard of `method` lives.
+priv fn alone(b: bloodclaat.thir.Body, e: u64, method: u64, parents: Map<u64, u64>) -> bool {
+    if e >= b.exprs.len() { return true }
+    let under: Vec<u64> = []
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Deref { of } | .Field { of, .. } | .Cast { of } => under.push(of),
+        .Var { .. } | .Bool { .. } | .Int { .. } | .Float { .. } | .Char { .. } | .Text { .. } | .Scalar { .. } | .Const { .. } | .Continue { .. } => {}
+        .Binary { lhs, rhs, .. } | .Logic { lhs, rhs, .. } | .Assign { lhs, rhs } | .OpAssign { lhs, rhs, .. } => {
+            under.push(lhs)
+            under.push(rhs)
+        }
+        .Unary { arg, .. } => under.push(arg),
+        .Break { value, .. } | .Return { value } => under.push(value),
+        .If { cond, yes, no } => {
+            under.push(cond)
+            under.push(yes)
+            under.push(no)
+        }
+        .Is { value, .. } => under.push(value),
+        .Match { on, arms, .. } => {
+            under.push(on)
+            for a in arms {
+                under.push(b.arms[a].guard)
+                under.push(b.arms[a].body)
+            }
+        }
+        .Block { id } => {
+            for s in b.blocks[id].stmts {
+                match b.stmts[s].kind.clone() {
+                    .Eval { expr } => under.push(expr),
+                    .Let { init, otherwise, .. } => {
+                        under.push(init)
+                        if otherwise != bloodclaat.thir.NONE { return false }
+                    }
+                }
+            }
+            under.push(b.blocks[id].tail)
+        }
+        .Tuple { items } => for i in items { under.push(i) },
+        .Adt { fields, base, .. } => {
+            for f in fields { under.push(f.value) }
+            under.push(base)
+        }
+        .Zst { .. } => {}
+        .Call { path, args, .. } => {
+            // The chain from the lock to the method and on: the lock itself, the method, the
+            // `or_insert` of an entry and derefs of what they answer.
+            let name: str = last_name(path)
+            // A call of the standard library that is given only numbers and text reaches no map.
+            let plain = (path.starts_with("std::") || path.starts_with("alloc::") || path.starts_with("core::")) && args.all { a => is_data(b.exprs[a].ty) }
+            if !(plain || path.starts_with("bc::") || e == method || name is "deref" | "deref_mut" || name == "or_insert" && args.len() == 2 && strip(b, args[0]) == method) { return false }
+            for a in args { under.push(a) }
+        }
+        _ => return false,
+    }
+    for x in under { if !alone(b, x, method, parents) { return false } }
+    true
+}
+
+priv fn is_data(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind is .Ref | .RefMut { return t.args.len() == 1 && is_data(t.args[0]) }
+    if t.is_std("Option") || t.is_std("Result") || t.is_std("ControlFlow") { return t.args.all { a => is_data(a) } }
+    t.kind is .Prim | .Str | .Never || t.is_std("String") || t.is_std("Infallible") || t.kind == .Tuple && t.args.len() == 0
+}
