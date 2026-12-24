@@ -209,7 +209,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | `x.as_mut()` opened by `if let`, `match`, `let else` or `?` | the same as matching `&mut x` |
 | `x.as_mut().map(f)`, `and_then(f)`, `is_some_and(f)` | what `x` carries is moved out for `f` and put back as it ends; one whose answer borrows from it is a gap |
 | `if let Some(x) = o.as_mut() && more`, without an `else` | the chain is written as one `if` in another, so the first `let` stores back as a lone one does |
-| `ref mut` into an enum variant, or a variant within one | the arm binds copies and stores the variant back through `defer`; refused where the arm could reach the matched place another way or let the reference out, which what a call through a closure is given does not |
+| `ref mut` into an enum variant, or a variant within one | the arm binds copies and stores the variant back through `defer`; refused where the arm could reach the matched place another way or let the reference out, which what a call through a closure is given does not; the same for `Some(Variant(..))` of a `get_mut`, `last_mut` or `find` of a list or map, the element tested in place |
 | such an arm that matches on a call, which alone is handed what was taken | the copy is stored back once the call has answered, before its answer is taken apart, so the arm may write the matched place |
 | such an arm that assigns the matched place a new value, as a state machine does | the copy is stored back on the ways out that have not assigned it; refused where the old value has drop work |
 | `*(if c { &mut a } else { &mut b }) = v` | the assignment goes into each branch |
