@@ -18,6 +18,7 @@ fn line(text: &str) -> usize {
 
 fn main() {
     chained();
+    unsafe { println!("{} {}", *once(), *once().add(1)) };
     let block = flat(&[&[1, 2], &[3]]);
     let text = line("ab") as *mut u8;
     let junk = vec![7u16; 6];
@@ -45,4 +46,15 @@ fn chained() {
         *text.zeros = 7;
         println!("{} {} {} {}", *text.units, *text.units.add(1), *text.units.add(2), *text.zeros);
     }
+}
+
+// One a closure makes and leaks, as a `OnceLock` keeps a line made once.
+static ONCE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+fn once() -> *const u16 {
+    *ONCE.get_or_init(|| {
+        let leaked: &'static mut [u16] =
+            Box::leak("ok".encode_utf16().chain([0]).collect::<Box<[u16]>>());
+        leaked.as_mut_ptr() as usize
+    }) as *const u16
 }
