@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <limits.h>
+#include <locale.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -226,10 +227,14 @@ int32_t bc_hard_link(const uint8_t *from, size_t from_len, const uint8_t *to, si
     return failed;
 }
 
+/* The "C" locale, whatever the program sets: Rust writes a decimal point. */
+static locale_t plain;
+__attribute__((constructor)) static void make_plain(void) { plain = newlocale(LC_ALL_MASK, "C", 0); }
+
 /* Only text Rust takes as a float comes here. */
 float bc_parse_f32(const uint8_t *at, size_t len) {
     char *s = terminated(at, len);
-    float out = s ? strtof(s, 0) : 0;
+    float out = s ? strtof_l(s, 0, plain) : 0;
     free(s);
     return out;
 }
