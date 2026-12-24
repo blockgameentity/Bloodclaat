@@ -1,5 +1,5 @@
 // Addresses of C structs kept in pointer fields and variables, in the shapes ash code has: a tail
-// pointer built up under conditions, a struct assigned after its `let`, and one first assigned
+// pointer built up under conditions, a struct assigned after its `let`, locals bound together, and one first assigned
 // where it is linked.
 use std::ffi::c_void;
 
@@ -79,7 +79,20 @@ fn late(more: bool) -> u32 {
     unsafe { call(&head) }
 }
 
+fn paired() -> u32 {
+    let call: unsafe extern "C" fn(*const Head) -> u32 = walk;
+    let (mut a, mut b) = (Link::new(8), Link::new(9));
+    let mut tail: *const c_void = std::ptr::null();
+    a.p_next = tail;
+    tail = std::ptr::from_mut(&mut a).cast();
+    b.p_next = tail;
+    tail = std::ptr::from_mut(&mut b).cast();
+    let head = Head { kind: 1, p_next: tail };
+    unsafe { call(&head) }
+}
+
 fn main() {
+    println!("{}", paired());
     println!("{} {} {}", chain(true, true), chain(true, false), chain(false, false));
     println!("{} {}", assigned(true), assigned(false));
     println!("{} {}", late(true), late(false));
