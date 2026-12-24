@@ -804,6 +804,9 @@ A future does nothing until it is awaited, and runs once, so one awaited where i
 written is that block, and `futures::executor::block_on` runs what it is given (`emit/asynchronous.blood`). Nothing is started early: a
 future kept to be awaited later, and an async closure, are reported.
 
+A method that answers `Pin<Box<dyn Future<Output = T>>>`, as `async_trait` writes an `async fn` of a trait, is read as that
+`async fn`: its signature answers `T` and its body is the block it boxes.
+
 `tokio` is a mapped crate. `#[tokio::main]` makes no runtime: the block it would run runs in `main`, and `tools/crate-tests` runs a
 `#[tokio::test]` as the `tokio::main` that makes the same runtime. `tokio::spawn` of an async block
 written there, or of a call of an `async fn` with what the task may own, starts a thread (below), `.await` on its handle joins it, and `tokio::time::sleep` sleeps the thread. `tokio::sync`'s
