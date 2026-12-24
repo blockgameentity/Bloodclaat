@@ -75,7 +75,27 @@ fn sent() {
     println!("sent {} {} {} {}", message.opcode, message.args.len(), numbers(&message), numbers(&listed));
 }
 
+fn parse(msg: Message) -> u32 {
+    let mut rest = msg.args.into_iter();
+    match msg.opcode {
+        3 => {
+            if let (Some(Arg::Number(n)), Some(_)) = (rest.next(), rest.next()) {
+                println!("parsed {}", n);
+                n
+            } else {
+                0
+            }
+        }
+        _ => {
+            println!("unknown");
+            1
+        }
+    }
+}
+
 fn main() {
+    println!("{}", parse(request(50)));
+    println!("{}", parse(Message { opcode: 9, args: smallvec![Arg::Owned(Loud2(51))] }));
     sent();
     println!("{}", held());
     let mut small: SmallVec<[Loud; 2]> = SmallVec::new();
