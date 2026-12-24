@@ -1,0 +1,267 @@
+/// `std::panic::Location`. A `#[track_caller]` function that takes nothing and answers one can only
+/// ask where it was called, so each call of it is written as that place. A call that a macro made is
+/// where the macro was invoked, which the dump does not say: it is read from the source around what
+/// the caller wrote into the macro. Nothing is guessed: where it cannot be told, that is a gap.
+namespace bloodclaat.emit
+
+/// A call that answers or reads a `Location`. `None` for any other.
+pub fn World.caller_location(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
+    let called = short(path)
+    if called is "core::panic::location::file" | "core::panic::location::line" | "core::panic::location::column" && args.len() == 1 {
+        let at = w.expr(b, mut c, args[0], true)
+        let part = if called.ends_with("file") { "file" } else if called.ends_with("line") { "line" } else { "column" }
+        let copy = if part == "file" { ".clone()" } else { "" }
+        return .Some(Out { pre: at.pre.clone(), s: "${at.under(ATOM)}.$part$copy", p: ATOM })
+    }
+    if called == "core::panic::location::caller" {
+        // A closure in such a function is a place of its own.
+        if w.fn_at.lookup(b.path) is .Some(i) && w.krate.fns[i].tracks && !is_whole_body(b, e) { return .Some(c.problem("Location::caller in a longer #[track_caller] function")) }
+    } else {
+        let i = w.fn_at.lookup(path) ?? return .None
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if !f.tracks || args.len() > 0 || !(f.output.kind == .Ref && f.output.peel().is_std("Location")) { return .None }
+    }
+    let .Some((file, line, column)) = w.called_at(b, e) else { return .Some(c.problem("the place of a call made by a macro")) }
+    let name = file.replace("\\", "\\\\").replace("\"", "\\\"")
+    .Some(atom("${c.rt(w, "Location")} { file: \"$name\", line: $line, column: $column }"))
+}
+
+/// Whether `e` is all that the body answers with.
+priv fn is_whole_body(b: bloodclaat.thir.Body, e: u64) -> bool {
+    if b.exprs.len() == 0 { return false }
+    let at = strip(b, b.exprs.len() - 1)
+    while b.exprs[at].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { at = strip(b, b.blocks[id].tail) }
+    at == strip(b, e)
+}
+
+/// The file, line and column rustc gives the call `e`.
+priv fn World.called_at(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<(str, u64, u64)> {
+    let .Call { fun, .. } = b.exprs[e].kind else { return .None }
+    if !b.exprs[e].loc.expanded {
+        let l: view bloodclaat.thir.Loc = b.exprs[fun].loc
+        return .Some((l.file.clone(), l.line, l.col))
+    }
+    // The smallest part of the expansion around the call that holds something the caller wrote.
+    let above = parents(b)
+    let at = e
+    let written: Vec<u64> = []
+    loop {
+        written_under(b, at, mut written)
+        if written.len() > 0 { break }
+        let up = above.lookup(at) ?? return .None
+        // A `while` is made of a loop whose body the caller wrote, and so would answer for any macro
+        // in its condition.
+        if !b.exprs[up].loc.expanded || b.exprs[up].kind is .Loop { return .None }
+        at = up
+    }
+    let file = b.exprs[written[0]].loc.file.clone()
+    let found: Option<(u64, u64)> = .None
+    for x in written {
+        let l: view bloodclaat.thir.Loc = b.exprs[x].loc
+        if l.file != file { return .None }
+        let lines = w.sources.get_view(file) ?? w.kept_sources.get_view(file) ?? return .None
+        let around = macro_around(lines, l.line, l.col) ?? return .None
+        if found is .Some(other) && (other.0 != around.0 || other.1 != around.1) { return .None }
+        found = .Some(around)
+    }
+    let .Some((line, column)) = found else { return .None }
+    .Some((file, line, column))
+}
+
+/// The expressions right under `e`.
+priv fn children(b: bloodclaat.thir.Body, e: u64, mut out: Vec<u64>) {
+    match b.exprs[e].kind {
+        .Wrap { of } => out.push(of),
+        .Call { fun, args, .. } => {
+            out.push(fun)
+            for a in args { out.push(a) }
+        }
+        .Adt { fields, base, .. } => {
+            for f in fields { out.push(f.value) }
+            out.push(base)
+        }
+        .Field { of, .. } | .Cast { of } | .Borrow { of, .. } | .RawBorrow { of } | .Deref { of } | .Coerce { of, .. } => out.push(of),
+        .Binary { lhs, rhs, .. } | .Logic { lhs, rhs, .. } | .OpAssign { lhs, rhs, .. } | .Assign { lhs, rhs } => {
+            out.push(lhs)
+            out.push(rhs)
+        }
+        .Unary { arg, .. } => out.push(arg),
+        .If { cond, yes, no } => {
+            out.push(cond)
+            out.push(yes)
+            out.push(no)
+        }
+        .Is { value, .. } => out.push(value),
+        .Match { on, arms, .. } => {
+            out.push(on)
+            for a in arms {
+                out.push(b.arms[a].guard)
+                out.push(b.arms[a].body)
+            }
+        }
+        .Block { id } => {
+            for s in b.blocks[id].stmts {
+                match b.stmts[s].kind {
+                    .Eval { expr } => out.push(expr),
+                    .Let { init, .. } => out.push(init),
+                }
+            }
+            out.push(b.blocks[id].tail)
+        }
+        .Loop { body } => out.push(body),
+        .Break { value, .. } | .Return { value } => out.push(value),
+        .Index { of, at } => {
+            out.push(of)
+            out.push(at)
+        }
+        .Array { items } | .Tuple { items } => for i in items { out.push(i) },
+        .Repeat { value, .. } => out.push(value),
+        _ => {}
+    }
+}
+
+priv fn parents(b: bloodclaat.thir.Body) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    for e in 0..b.exprs.len() {
+        let under: Vec<u64> = []
+        children(b, e, mut under)
+        for x in under { if x != bloodclaat.thir.NONE { out.insert(x, e) } }
+    }
+    out
+}
+
+/// Adds those at or under `e` that no macro made.
+priv fn written_under(b: bloodclaat.thir.Body, e: u64, mut out: Vec<u64>) {
+    out.clear()
+    let next: Vec<u64> = [e]
+    while next.len() > 0 {
+        let x = next[next.len() - 1]
+        next.truncate(next.len() - 1)
+        if x == bloodclaat.thir.NONE { continue }
+        if !b.exprs[x].loc.expanded { out.push(x) }
+        children(b, x, mut next)
+    }
+}
+
+priv fn is_word(c: std.text.Char) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c > '~' }
+
+/// Where the path of the one macro invocation around `line:col` begins, lexing the source up to
+/// there. `None` in no invocation, and in one inside another.
+priv fn macro_around(lines: Vec<str>, line: u64, col: u64) -> Option<(u64, u64)> {
+    // The open delimiters, each with where its macro's path begins, or line 0 for none.
+    let open: Vec<(u64, u64)> = []
+    let comments = 0u64
+    // Inside a string: the number of `#` that close a raw one, or `plain`.
+    let plain = 1000u64
+    let quoted = false
+    let hashes = plain
+    let path = (0u64, 0u64)
+    // 1 after a word of a path, 2 after `::`, 3 after the `!`.
+    let seen = 0u64
+    for n in 0..lines.len() {
+        let s: Vec<std.text.Char> = []
+        for c in lines[n].chars() { s.push(c) }
+        let i = 0u64
+        while i < s.len() {
+            if n + 1 == line && i + 1 >= col {
+                let around: Vec<(u64, u64)> = []
+                for o in open { if o.0 > 0 { around.push(o) } }
+                return if around.len() == 1 { .Some(around[0]) } else { .None }
+            }
+            let c = s[i]
+            let after: std.text.Char = if i + 1 < s.len() { s[i + 1] } else { ' ' }
+            if quoted {
+                if hashes == plain && c == '\\' {
+                    i += 2
+                    continue
+                }
+                if c == '"' {
+                    let closing = if hashes == plain { 0u64 } else { hashes }
+                    let k = 0u64
+                    while k < closing && i + 1 + k < s.len() && s[i + 1 + k] == '#' { k += 1 }
+                    if k == closing {
+                        quoted = false
+                        i += closing
+                    }
+                }
+                i += 1
+                continue
+            }
+            if comments > 0 {
+                if c == '*' && after == '/' {
+                    comments -= 1
+                    i += 2
+                } else if c == '/' && after == '*' {
+                    comments += 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            if c == '/' && after == '/' { break }
+            if c == '/' && after == '*' {
+                comments += 1
+                i += 2
+                continue
+            }
+            if c == ' ' || c == '\t' || c == '\r' {
+                i += 1
+                continue
+            }
+            if is_word(c) {
+                let from = i
+                let word = ""
+                while i < s.len() && is_word(s[i]) {
+                    std.text.push_char(mut word, s[i])
+                    i += 1
+                }
+                if word is "r" | "br" | "cr" {
+                    let k = 0u64
+                    while i + k < s.len() && s[i + k] == '#' { k += 1 }
+                    if i + k < s.len() && s[i + k] == '"' {
+                        quoted = true
+                        hashes = k
+                        i += k + 1
+                        seen = 0
+                        continue
+                    }
+                }
+                if seen != 2 { path = (n + 1, from + 1) }
+                seen = 1
+                continue
+            }
+            if c == ':' && after == ':' {
+                if seen != 1 { path = (n + 1, i + 1) }
+                seen = 2
+                i += 2
+                continue
+            }
+            if c == '!' && seen == 1 && after != '=' {
+                seen = 3
+                i += 1
+                continue
+            }
+            if c is '(' | '[' | '{' {
+                open.push(if seen == 3 { path } else { (0u64, 0u64) })
+            } else if c is ')' | ']' | '}' {
+                if open.len() > 0 { open.truncate(open.len() - 1) }
+            } else if c == '"' {
+                quoted = true
+                hashes = plain
+            } else if c == '\'' {
+                // A `char`, or else a lifetime, whose name is a word like any other.
+                if after == '\\' {
+                    i += 3
+                    while i < s.len() && s[i] != '\'' { i += 1 }
+                } else if i + 2 < s.len() && s[i + 2] == '\'' {
+                    i += 2
+                }
+            }
+            seen = 0
+            i += 1
+        }
+        // A line ends a word, not the path it is part of.
+    }
+    .None
+}

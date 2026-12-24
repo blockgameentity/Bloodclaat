@@ -388,6 +388,14 @@ know the type reach it. Formatting what holds a shared atomic or a counted `Arc`
 type and no helper with a `Debug` bound, and reads the slot or the cell as it goes. A generic type keeps the gap,
 and a call through `T: Debug` or `dyn Debug` of a moved impl is refused by `blood check`.
 
+## Where a call was made
+
+A `#[track_caller]` function that takes nothing and answers a `&'static Location` can only ask where it was called,
+so each call of it is written as that place, a `rt.Location` (`emit/caller.blood`), and so is `Location::caller()`
+elsewhere. In a longer `#[track_caller]` function it is a gap. A call a macro made is where the macro was invoked,
+which the dump does not say: the source is lexed up to what the caller wrote into the macro, and the one `path!`
+group open there is the invocation. No such thing written, more than one group open, or no source at hand: a gap.
+
 ## Shared cells
 
 A slab's part of the `Cells` service has only the operations the program calls on it, each of them the slab's lock
