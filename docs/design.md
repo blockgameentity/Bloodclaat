@@ -414,6 +414,10 @@ copy of it that is not by its derived `Clone` or through a `Vec` or `Option`, an
 being cloned; a `RefCell` of a type parameter, of an enum, of a generic struct that derives `Default`, or
 of a struct that derives a comparison or `Hash` stays as it was.
 
+A function that makes, reads or sets a `OnceLock` of a type parameter is copied per type, as one that takes a lock
+is. A function that answers a reference into a `OnceLock`, where Blood writes it as a view, is a gap: what is read
+from the slot is a copy.
+
 A `Condvar` is a slot holding who waits, each by a ticket drawn while the lock is still held. `wait` lets
 the lock go, pauses until the ticket is woken and takes the lock again. Nothing else wakes a waiter, which
 std allows and `parking_lot` promises, and `notify_one` wakes the longest waiting. A timed wait gives its ticket up when the time is out, and one that
