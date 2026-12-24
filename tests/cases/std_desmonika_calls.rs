@@ -12,4 +12,7 @@ fn main() {
     let md = std::fs::metadata(&file).unwrap();
     println!("{:o} {}", md.permissions().mode() & 0o777, md.uid() == std::fs::metadata("/proc/self").unwrap().uid());
     std::fs::remove_file(&file).unwrap();
+    // Refused: there is no such file.
+    let gone = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+    println!("{:?}", gone.map_err(|e| e.kind()));
 }
