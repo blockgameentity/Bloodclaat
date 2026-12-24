@@ -4,8 +4,11 @@ trait Source {
 }
 
 trait SourceExt: Source {
+    fn one(&mut self) -> u8 {
+        self.pull()
+    }
     fn take_as<T: Copy>(&mut self, t: T) -> (T, u8) {
-        (t, self.pull())
+        (t, self.one())
     }
     fn count<P: Copy>(&mut self, n: u8, p: P) -> (P, u32) {
         let mut sum = 0;
@@ -31,7 +34,7 @@ impl Source for Up {
 
 fn drain<S: Source>(s: &mut S) -> u32 {
     let a = s.take_as(1u32);
-    a.0 + u32::from(a.1) + s.count(2, 'x').1
+    a.0 + u32::from(a.1) + s.count(2, 'x').1 + u32::from(s.one())
 }
 
 fn main() {
@@ -39,5 +42,5 @@ fn main() {
     let a = u.take_as(true).1;
     let (c, n) = u.count(3, true);
     println!("{a} {c} {n} {}", drain(&mut u));
-    println!("{}", u.at);
+    println!("{} {}", u.one(), u.at);
 }
