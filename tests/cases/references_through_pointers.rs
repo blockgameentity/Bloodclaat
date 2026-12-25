@@ -48,4 +48,26 @@ fn main() {
     let o = p as *const Object;
     println!("{} {} {}", add_ref(o), add_ref(o), refs_of(o));
     println!("{} {}", completed(o), flags(o));
+    matched();
+}
+
+// Two references made in one `let`, as a callback takes its arguments apart.
+#[repr(C)]
+struct Match {
+    at: u64,
+    hits: u64,
+}
+
+fn found(info: &u64, data: *mut u8) {
+    let (info, m) = unsafe { (&*info, &mut *data.cast::<Match>()) };
+    m.at = *info + 1;
+    m.hits += 1;
+}
+
+fn matched() {
+    let mut memory = vec![0u64; 2];
+    let data = memory.as_mut_ptr() as *mut u8;
+    found(&5, data);
+    found(&7, data);
+    println!("{} {}", memory[0], memory[1]);
 }
