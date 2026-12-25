@@ -961,10 +961,14 @@ number, never freed: any use of any pool, and making one, closes what is past it
 `test_before_acquire`, `connect`, `connect_with`), `PgConnectOptions` read from a URL, the `PG*` variables and `.pgpass` as `sqlx`
 reads them, `query`, `query_scalar`, `bind` of `bool`, the integers, floats, text, bytes and `Option`s of these, `execute` and the
 three fetches on a pool, also under `timeout`, `Row::get` and `try_get` by name or number, `rows_affected`, `close`, `is_closed`, `Error` and a database
-error's `code`, `constraint` and message. Differences: a pool's connections are closed when a pool is next used, not by a task in
+error's `code`, `constraint` and message; `begin`, `commit`, `rollback`, a transaction inside a transaction (a savepoint), `acquire`, and
+`PgConnection` as a parameter or an executor. A transaction or a connection of one's own is the number of a connection held, the depth
+it was begun at and whether it gives the connection back; dropping it sends `ROLLBACK` (or the savepoint's) without waiting for the
+answer. `begin`, `commit` and `acquire` under `timeout` are not mapped. Differences: a pool's connections are closed when a pool is next used, not by a task in
 the background; `PGSERVICE`, which `sqlx` ignores, is still read by libpq; `verify-ca` and `verify-full` are refused; the `Debug`
 of an `Error` whose cause is another crate's stops the program; TLS is the system library's, not rustls; a query a `timeout`
-ends has its connection closed, where `sqlx` gives it back and reads the answer away.
+ends has its connection closed, where `sqlx` gives it back and reads the answer away; a connection dropped with an answer still unread
+is closed, where `sqlx` would keep it.
 
 ## HTTP
 

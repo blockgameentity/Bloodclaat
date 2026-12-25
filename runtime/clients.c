@@ -350,6 +350,7 @@ int PQsendPrepare(PGconn *c, const char *name, const char *sql, int n, const Oid
 int PQsendClosePrepared(PGconn *c, const char *name);
 int PQsendQueryPrepared(PGconn *c, const char *name, int n, const char *const *values, const int *lengths,
                         const int *formats, int result);
+int PQsendQuery(PGconn *c, const char *query);
 int PQflush(PGconn *c);
 int PQconsumeInput(PGconn *c);
 int PQisBusy(PGconn *c);
@@ -441,6 +442,11 @@ int32_t bc_pg_send(int64_t h, const uint8_t *name, size_t named, const uint8_t *
 }
 
 /* What is left to send: 0 nothing, 1 wait until the socket takes more, -1 failed. */
+/* One command without parameters, ended by a NUL, as `BEGIN`. */
+int32_t bc_pg_send_text(int64_t h, const uint8_t *sql, size_t n) {
+    (void)n;
+    return PQsendQuery(pg(h)->c, (const char *)sql);
+}
 int32_t bc_pg_flush(int64_t h) { return PQflush(pg(h)->c); }
 
 /* Reads what has arrived: 1 an answer can be taken, 0 wait for more, -1 failed. */
