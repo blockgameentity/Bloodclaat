@@ -278,8 +278,9 @@ a function that is a method of a trait or generic.
 A function that only answers a `&mut` of a field or element of an argument, or of what an `Option` there
 holds (`self.obj.as_mut().unwrap()`), is not called: its call is
 replaced by the place, so whatever is done with the `&mut` is done to the owner. So are `index_mut` and `as_mut` that a type of
-the program implements so, where it has one of them; any other such implementation is a gap. An index it computes
-from its arguments (fields, casts, arithmetic) is written into the caller, which then reads an argument
+the program implements so, where it has one of them (`IndexMut<Id>` for `[T]` or `Vec<T>` is found through
+`Id`); any other such implementation is a gap. An index it computes
+from its arguments (fields, casts, arithmetic, a method that only does those) is written into the caller, which then reads an argument
 a second time, so that argument must be a place. A trait's method is
 such a function where the receiver's type is a struct or enum of the crates with one `impl` of the
 trait; on a type parameter or a `dyn` it stays a call, and a write through it a gap.
