@@ -279,7 +279,8 @@ A function that only answers a `&mut` of a field or element of an argument, or o
 holds (`self.obj.as_mut().unwrap()`), is not called: its call is
 replaced by the place, so whatever is done with the `&mut` is done to the owner. So are `index_mut` and `as_mut` that a type of
 the program implements so, where it has one of them (`IndexMut<Id>` for `[T]` or `Vec<T>` is found through
-`Id`); any other such implementation is a gap. An index it computes
+`Id`), and one that only takes its receiver apart for a field (`let (_, b, ..) = self; b` on a tuple) is that
+field; any other such implementation is a gap. An index it computes
 from its arguments (fields, casts, arithmetic, a method that only does those) is written into the caller, which then reads an argument
 a second time, so that argument must be a place. A trait's method is
 such a function where the receiver's type is a struct or enum of the crates with one `impl` of the
