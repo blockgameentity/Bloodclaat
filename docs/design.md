@@ -106,7 +106,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | a `match` guard with effects, or one that turns an array or a `Vec` into a slice, which Blood refuses in a guard | the arms up to it become an `if` chain, tried in order; the rest stays a `match` |
 | `?` | `match` with an early `return`; Rust errors stay ordinary `Result` values |
 | `Option` and `Result` methods | `match`, closure bodies spliced in; a closure that returns early stays a function |
-| a `&[u8]` field of an enum that holds itself and is cloned (serde's `Content::Bytes`) | a list of its own, as `&str` is a `str`: Blood takes a clone of an enum that keeps a view for a view of the source. One copy for each value made. `as_ptr` or `ptr::eq` on a binding of it is a gap; other enums over bytes keep the view |
+| a `&[u8]` field of an enum that holds itself and is cloned (serde's `Content::Bytes`), or of an enum a struct holds by value (`Unexpected::Bytes`) | a list of its own, as `&str` is a `str`: Blood takes a clone of an enum that keeps a view for a view of the source. One copy for each value made. `as_ptr` or `ptr::eq` on a binding of it is a gap; other enums over bytes keep the view |
 | `panic!` | `rt.panic`, which stops the program. It writes the message with `dbg`, which only a `blood build --dev` keeps: a release build stops without it |
 | I/O and other effects | `needs` on each function, computed over the call graph (`emit/effects.blood`); runtime helpers declare their own; trait methods that need effects leave their trait |
 | `std::time`, `env`, `fs`, `path`, `io` | runtime helpers named after type and method (`emit/system.blood`); `Path` is `str`; files go through the same system calls as Rust, so errors carry its `errno` |
