@@ -1,0 +1,432 @@
+/// C functions that a body declares, and items other files of this folder had no room for: makers of enums
+/// that keep a `&mut`, text locals that are only narrowed, and tables of methods.
+namespace bloodclaat.emit
+
+// rustdoc lists no item inside a body, so a C function declared in one is read off the calls and its declaration.
+
+/// Adds the foreign functions that the bodies of `o` declare and call.
+pub fn Program.foreign_in_bodies(mut p: Program, o: Open) {
+    let made: Set<str> = Set.new()
+    for path in o.dump.order {
+        // Only a body of a function can hold an `extern` block that its own calls name.
+        let item = path.clone()
+        while item.ends_with("}") {
+            let at = item.rfind("::{closure#") ?? break
+            item = item[..at].clone()
+        }
+        let .Some(i) = p.fn_at.lookup(item) else { continue }
+        let place = body_loc(o.dump, item)
+        let text = ""
+        let w = p.world(o)
+        for n in place.line..place.end_line + 1 {
+            text.push(w.line(place.file, n))
+            text.push("\n")
+        }
+        if !text.contains("extern") { continue }  // Said by the text, before a body is read for it.
+        let body = w.read_body(path)
+        for x in body.exprs {
+            let .Call { path: called, args, .. } = x.kind.clone() else { continue }
+            let .Some(at) = (try called.find("::{extern#")).ok() else { continue }
+            let .Some(end) = (try called.find_from("}", at)).ok() else { continue }
+            let module = called[..at].clone()
+            if module != path && !path.starts_with("$module::{closure#") { continue }
+            let name = last_name(called)
+            let key = "$module::$name"
+            if !made.insert(key.clone()) { continue }
+            let given: Vec<bloodclaat.thir.Ty> = []
+            for a in args { given.push(body.exprs[a].ty.clone()) }
+            let .Some(declared) = read_foreign(text, name) else { continue }
+            if declared.variadic && declared.fixed > given.len() || !declared.variadic && declared.fixed != given.len() { continue }
+            let params: Vec<bloodclaat.thir.Ty> = []
+            for k in 0..declared.fixed { params.push(given[k].clone()) }
+            let at = bloodclaat.krate.Where { file: place.file.clone(), line: place.line, end: place.end_line, id: o.dump.place(path) }
+            p.foreign_at.insert(key, p.krate.fns.len())
+            p.krate.fns.push(bloodclaat.krate.FnDef {
+                module, owner: "", of_trait: "", trait_args: [], name, docs: "", public: false, generics: [], outer: 0, unread_generics: false, has_self: false,
+                params, param_names: [], output: x.ty.clone(), abi: declared.abi.clone(), foreign: true, symbol: declared.symbol.clone(), variadic: declared.variadic, libs: declared.libs.clone(), at,
+            })
+        }
+    }
+}
+
+struct Declared {
+    abi: str
+    symbol: str
+    variadic: bool
+    fixed: u64
+    libs: Vec<str>
+}
+
+priv fn read_foreign(text: str, name: str) -> Option<Declared> {
+    let code = ""
+    for l in text.lines() {
+        if !l.trim().starts_with("//") {
+            code.push(l)
+            code.push("\n")
+        }
+    }
+    let at = declaration_of(code, name, 0) ?? return .None
+    if declaration_of(code, name, at + 1).is_some() { return .None }
+    let head = code[..at].clone()
+    let block = (try head.rfind("extern")).ok() ?? return .None
+    let opened = head[block + 6..].trim()
+    let abi: str = "C"
+    if opened.starts_with("\"") { abi = opened[1..(try opened[1..].find("\"")).ok()? + 1].clone() }
+    let from = block
+    if (try head.rfind("{")).ok() is .Some(k) && k > from { from = k }
+    if (try head.rfind(";")).ok() is .Some(k) && k > from { from = k }
+    let symbol = quoted_after(head[from..], "link_name") ?? ""
+    let libs: Vec<str> = []
+    let before = head[..block].clone()
+    if (try before.rfind("#[link(")).ok() is .Some(k) && !before[k..].contains(";") && !before[k..].contains("{") {
+        if quoted_after(before[k..], "name") is .Some(lib) { libs.push(lib) }
+    }
+    let open = (try code.find_from("(", at)).ok() ?? return .None
+    let depth = 0u64
+    let fixed = 0u64
+    let some = false
+    let variadic = false
+    let previous: u8 = ' '
+    for i in open..code.len() {
+        let c = code.byte(i)
+        if c is '(' | '[' | '<' {
+            depth += 1
+        } else if c is ')' | ']' || c == '>' && previous != '-' {
+            if depth == 0 { return .None }
+            depth -= 1
+            if depth == 0 { break }
+        } else if c == ',' && depth == 1 {
+            if some { fixed += 1 }
+            some = false
+        } else if c == '.' && depth == 1 {
+            variadic = true
+            some = false
+            break
+        } else if !(c == ' ' || c == '\n' || c == '\t' || c == '\r') {
+            some = true
+        }
+        previous = c
+    }
+    if some { fixed += 1 }
+    .Some(Declared { abi, symbol, variadic, fixed, libs })
+}
+
+priv fn declaration_of(code: str, name: str, from: u64) -> Option<u64> {
+    let start = from
+    loop {
+        let at = (try code.find_from("fn $name", start)).ok() ?? return .None
+        let rest = code[at + 3 + name.len()..].trim()
+        if rest.starts_with("(") || rest.starts_with("<") { return .Some(at) }
+        start = at + 1
+    }
+}
+
+priv fn quoted_after(text: str, key: str) -> Option<str> {
+    let at = (try text.find(key)).ok() ?? return .None
+    let open = (try text.find_from("\"", at)).ok() ?? return .None
+    let close = (try text.find_from("\"", open + 1)).ok() ?? return .None
+    .Some(text[open + 1..close].clone())
+}
+
+/// Whether `t` is `Table<N>([*const (); N])` of the program.
+pub fn Program.method_table(p: Program, t: bloodclaat.thir.Ty) -> bool {
+    if t.kind != .Adt { return false }
+    let .Some(j) = p.krate.type_at.lookup(t.name[..t.name.find("#") ?? t.name.len()].clone()) else { return false }
+    let of: view bloodclaat.krate.TypeDef = p.krate.types[j]
+    if of.is_enum || of.variants[0].fields.len() != 1 { return false }
+    let only: view bloodclaat.thir.Ty = of.variants[0].fields[0].ty
+    only.kind == .Array && only.args.len() == 1 && only.args[0].kind == .Ptr
+}
+
+/// What a run gets from a constant, which it runs as the constant's body says, or from a tuple.
+pub fn World.run_parts(w: World, b: bloodclaat.thir.Body, e: u64, mut m: Run, mut reached: Reached) -> Option<Fixed> {
+    match b.exprs[e].kind.clone() {
+        .Const { path, .. } => {
+            let body = w.read_body(path)
+            if body.exprs.len() == 0 { return m.refuse("the constant $path, which has no body") }
+            // Its locals are its own.
+            let outer = std.mem.replace(mut m.env, Map.new())
+            let answer = w.run_expr(body, body.exprs.len() - 1, mut m, mut reached)
+            m.env = outer
+            answer
+        }
+        .Tuple { items } => {
+            let parts: Vec<Fixed> = []
+            for item in items { parts.push(w.run_expr(b, item, mut m, mut reached)?) }
+            .Some(.Struct(parts))
+        }
+        _ => m.refuse("an expression that is not followed"),
+    }
+}
+
+/// Binds the names of `pat`, a name or a tuple of names, to the parts of `v`; false for another pattern.
+pub fn bind_run(pat: bloodclaat.thir.Pat, move v: Fixed, mut m: Run) -> bool {
+    match pat.kind {
+        .Wild => true,
+        .Bind { id, by_ref: false, .. } => {
+            m.env.insert(id, move v)
+            true
+        }
+        .Leaf { subs, fields } => {
+            let .Struct(parts) = v else { return false }
+            for i in 0..subs.len() {
+                if fields[i] >= parts.len() || !bind_run(subs[i], parts[fields[i]].clone(), mut m) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether method `n` answers an enum that keeps the value its `&mut self` points at, as
+/// serde_json's `serialize_map`: the enum owns the value while it lives, and it is moved in only as
+/// the answer is made, so a failing call leaves the owner as it was. Every variant has one such
+/// field, and the other values written beside it read nothing.
+pub fn World.enum_maker(w: World, n: u64, path: str) -> Option<u64> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.of_trait.len() > 0 || f.params.len() == 0 || f.param_names.len() == 0 || f.param_names[0] != "self" || f.params[0].kind != .RefMut || f.params[0].args[0].kind != .Adt { return .None }
+    let owner: view bloodclaat.thir.Ty = f.params[0].args[0]
+    let answered = f.output.clone()
+    while (answered.is_std("Option") || answered.is_std("Result")) && answered.args.len() > 0 { answered = answered.args[0].clone() }
+    let i = if answered.kind == .Adt { w.type_def(answered.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !w.krate.types[i].is_enum || w.type_def(owner.name) == bloodclaat.thir.NONE || w.needs_drop(owner.to_owned()) { return .None }
+    for v in w.krate.types[i].variants {
+        let kept = 0u64
+        for x in v.fields { if x.ty.kind == .RefMut && x.ty.args[0].kind == .Adt && x.ty.args[0].name == owner.name { kept += 1 } }
+        if kept != 1 { return .None }
+    }
+    let b = w.body(path)
+    if b.exprs.len() == 0 || b.params.len() == 0 { return .None }
+    let .Bind { id: receiver, .. } = b.params[0].pat.kind else { return .None }
+    let leaves = answer_leaves(b) ?? return .None
+    for at in leaves {
+        match b.exprs[at].kind.clone() {
+            .Adt { path: made, variant, fields, base, .. } => {
+                if w.type_def(made) != i || base != bloodclaat.thir.NONE || variant >= w.krate.types[i].variants.len() { return .None }
+                for x in fields {
+                    if x.field >= w.krate.types[i].variants[variant].fields.len() { return .None }
+                    if w.krate.types[i].variants[variant].fields[x.field].ty.kind == .RefMut {
+                        let .Some(of) = lender(b, x.value) else { return .None }
+                        if !(b.exprs[of].kind is .Var { id } && id == receiver) { return .None }
+                    } else {
+                        let value: view bloodclaat.thir.Expr = b.exprs[strip(b, x.value)]
+                        let quiet = match value.kind {
+                            .Bool { .. } | .Int { .. } | .Const { .. } => true,
+                            .Var { id } => id != receiver,
+                            .Adt { fields, .. } => fields.len() == 0,
+                            _ => false,
+                        }
+                        if !quiet { return .None }
+                    }
+                }
+            }
+            // Handed on: what another such method of the same value answers.
+            .Call { path: to, targs, args, .. } => {
+                let k = w.reached(to, targs) ?? return .None
+                if args.len() == 0 || !(w.holders.lookup(k) is .Some(held) && held.len() == 1 && held[0].0 == bloodclaat.thir.NONE) { return .None }
+                let .Some(of) = lender(b, args[0]) else { return .None }
+                if !(b.exprs[of].kind is .Var { id } && id == receiver) || w.program_answered(w.krate.fns[k].output) != i { return .None }
+            }
+            _ => return .None,
+        }
+    }
+    .Some(i)
+}
+
+/// `v.last_mut().is_some_and(|x| ..)` and `is_none_or`: the closure runs on the element where it is.
+pub fn World.asked_element(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Option<Out> {
+    if !(name is "is_some_and" | "is_none_or") || args.len() != 2 || !w.names_element(b, args[0]) { return .None }
+    let path = closure_at(b, args[1])
+    if path.len() == 0 { return .None }
+    let body = w.body(path)
+    let params = closure_params(body)
+    if params.len() != 1 || returns(body) { return .None }
+    let .Bind { name: bound, id, sub, .. } = params[0].pat.kind else { return .None }
+    if sub.len() > 0 { return .None }
+    let slot = w.slot(b, mut c, args[0]) ?? return .None
+    c.alias(id, bound, slot.place, params[0].pat.ty)
+    let o = w.value(body, mut c, body.exprs.len() - 1, true)
+    let none = if name == "is_none_or" { "true" } else { "false" }
+    .Some(Out { pre: slot.pre.clone(), s: "if ${slot.cond} {\n${slot.inside}${o.pre}${o.s}\n} else {\n$none\n}", p: 0 })
+}
+
+/// What the `&mut` that `e` makes or passes on points at.
+priv fn lender(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let at = place_of(b, e)
+    match b.exprs[at].kind {
+        .Borrow { of, .. } => .Some(place_of(b, of)),
+        .Var { .. } => .Some(at),
+        .Field { .. } => .Some(at),
+        _ => .None,
+    }
+}
+
+/// Whether `t` is, or leads to, a `dyn` of a trait: a closure's is its own matter.
+priv fn becomes_dyn(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind == .Dyn { return !t.name.contains("ops::Fn") && t.args.len() == 0 }
+    for a in t.args { if becomes_dyn(a) { return true } }
+    false
+}
+
+/// Whether evaluating `e` does nothing, so that what follows may be computed before it.
+pub fn is_quiet(b: bloodclaat.thir.Body, e: u64) -> bool {
+    b.exprs[place_of(b, e)].kind is .Var { .. } | .Int { .. } | .Float { .. } | .Bool { .. } | .Text { .. } | .Char { .. } | .Const { .. }
+}
+
+/// The makers that hand on what one found later answers, as `serialize_struct` does `serialize_map`.
+pub fn Program.find_handing_on(mut p: Program, o: Open, from: u64, to: u64) {
+    let found = true
+    while found {
+        found = false
+        for m in from..to {
+            for n in p.fns_in.lookup(p.krate.modules[m].path) ?? [] {
+                if p.holders.contains(n) { continue }
+                let .Some(path) = p.fn_body.lookup(n) else { continue }
+                let .Some(e) = p.world(o).enum_maker(n, path) else { continue }
+                p.note_maker(n, e)
+                found = true
+            }
+        }
+    }
+}
+
+/// `*const T` and `*mut T` are one type here, so of the blocks for the two only the first is written.
+/// It stands for both where all they write is the same (`same_impls`); where not, a call of generic
+/// method `name` for either is a gap.
+pub fn World.pointer_blocks(w: World, on: bloodclaat.thir.Ty, name: str, mut found: Vec<u64>) -> Option<str> {
+    if on.kind != .Ptr || !(found.all { j => w.krate.trait_impls[j].self_ty.kind == .Ptr }) { return .None }
+    let of = w.krate.trait_impls[found[0]].of_trait.clone()
+    let written = bloodclaat.thir.NONE
+    for j in w.blocks_of(of) {
+        if w.krate.trait_impls[j].self_ty.kind != .Ptr { continue }
+        if !w.doubled.contains(j) { if written == bloodclaat.thir.NONE { written = j } }
+        else if !w.twins.contains(j) { return .Some("generic method `$name`, whose trait's blocks for `*const` and `*mut` pointers differ") }
+    }
+    if written != bloodclaat.thir.NONE { found = [written] }
+    .None
+}
+
+// A text local that is only ever narrowed, as `rest = &rest[n..]` in a reader of markup, is written as a
+// view, so that a turn copies nothing of what is left.
+
+/// `let mut rest = text` of such a local.
+pub fn World.narrow_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, id: u64, name: str, init: u64) -> Option<str> {
+    if !(pat.ty.kind == .Ref && pat.ty.args[0].kind == .Str) || !only_narrowed(b, id) { return .None }
+    let from = place_of(b, init)
+    let source = match b.exprs[from].kind {
+        .Var { id: of } => of,
+        _ => sliced(b, from)?,
+    }
+    if source == id || assigned_to(b, source) { return .None }
+    let place = w.expr(b, mut c, from, true)
+    let cut = if b.exprs[from].kind is .Var { .. } { "[0..]" } else { "" }
+    let _ = c.narrowed.insert(id)
+    .Some("${place.pre}let ${c.declare(id, name, pat.ty)}: view str = ${place.under(ATOM)}$cut\n")
+}
+
+/// `rest = &rest[n..]` of such a local.
+pub fn World.narrows_on(w: World, b: bloodclaat.thir.Body, mut c: Cx, lhs: u64, rhs: u64) -> Option<Out> {
+    let .Var { id } = b.exprs[strip(b, lhs)].kind else { return .None }
+    if !c.narrowed.contains(id) { return .None }
+    let name = w.local(mut c, id).s
+    let tail = w.expr(b, mut c, place_of(b, rhs), true)
+    .Some(Out { pre: tail.pre.clone(), s: "$name = ${tail.under(ATOM)}", p: 0 })
+}
+
+/// The local that `e` is a range of.
+priv fn sliced(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let of = match b.exprs[place_of(b, e)].kind {
+        .Index { of, .. } => of,
+        .Call { path, args, .. } => {
+            if !(short(path) is "core::ops::index::Index::index") || args.len() != 2 { return .None }
+            args[0]
+        }
+        _ => return .None,
+    }
+    let .Var { id } = b.exprs[place_of(b, of)].kind else { return .None }
+    .Some(id)
+}
+
+/// Whether local `id` is assigned anywhere or lent to be written.
+priv fn assigned_to(b: bloodclaat.thir.Body, id: u64) -> bool {
+    for x in b.exprs {
+        let target = match x.kind {
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => lhs,
+            .Borrow { unique: true, of } => of,
+            _ => continue,
+        }
+        if b.exprs[place_of(b, target)].kind is .Var { id: own } && own == id { return true }
+    }
+    false
+}
+
+/// Whether local `id` is assigned ranges of itself only, and otherwise only read where it is: what
+/// keeps it, a `let`, an answer, a struct or a closure, would need the copy.
+priv fn only_narrowed(b: bloodclaat.thir.Body, id: u64) -> bool {
+    let assigned = false
+    let read: Set<u64> = Set.new()
+    for x in b.exprs {
+        match x.kind {
+            .Assign { lhs, rhs } => {
+                if !(b.exprs[strip(b, lhs)].kind is .Var { id: own } && own == id) { continue }
+                if !(sliced(b, rhs) is .Some(of) && of == id) { return false }
+                let _ = read.insert(strip(b, lhs))
+                assigned = true
+            }
+            .Call { path, args, .. } => {
+                if !only_looks(b, short(path), args, x.ty) { continue }
+                for a in args { let _ = read.insert(place_of(b, a)) }
+            }
+            .Index { of, .. } => { let _ = read.insert(place_of(b, of)) }
+            .Binary { lhs, rhs, .. } => {
+                let _ = read.insert(place_of(b, lhs))
+                let _ = read.insert(place_of(b, rhs))
+            }
+            _ => {}
+        }
+    }
+    if !assigned { return false }
+    for i in 0..b.exprs.len() {
+        if b.exprs[i].kind is .Var { id: own } && own == id && !read.contains(i) { return false }
+    }
+    true
+}
+
+/// Whether a call of `path` answering `answer` only reads the texts it is given. An iterator over one
+/// (`chars`, `split`) is not among these: it would be out while the local is narrowed.
+priv fn only_looks(b: bloodclaat.thir.Body, path: str, args: Vec<u64>, answer: bloodclaat.thir.Ty) -> bool {
+    if path is "core::ops::index::Index::index" | "alloc::string::push_str" | "core::cmp::PartialEq::eq" | "core::cmp::PartialEq::ne" { return true }
+    if path is "core::str::len" | "core::str::is_empty" | "core::str::find" | "core::str::rfind" | "core::str::starts_with" | "core::str::ends_with"
+        | "core::str::contains" | "core::str::as_bytes" | "core::str::strip_prefix" | "core::str::strip_suffix" | "core::str::split_once"
+        | "core::str::trim" | "core::str::trim_start" | "core::str::trim_end" { return true }
+    // A function of the program whose answer borrows nothing and that is lent nothing to write.
+    is_own(path) && answer.kind != .Ref && !args.any { a => b.exprs[a].ty.kind == .RefMut }
+}
+
+/// `rest.as_bytes()` of such a local where the bytes are only read by position there: a view of the
+/// text, which `std.bytes.of_str` would copy whole each turn.
+pub fn World.narrowed_bytes(w: World, b: bloodclaat.thir.Body, mut c: Cx, text: u64, s: str) -> Option<Out> {
+    let .Var { id } = b.exprs[place_of(b, text)].kind else { return .None }
+    if !c.narrowed.contains(id) { return .None }
+    for i in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[i].kind else { continue }
+        if short(path) == "core::str::as_bytes" && args.len() == 1 && args[0] == text {
+            return if read_by_position(b, i) { .Some(atom("${c.rt(w, "str_bytes")}($s)")) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn read_by_position(b: bloodclaat.thir.Body, bytes: u64) -> bool {
+    for x in b.exprs {
+        match x.kind {
+            .Index { of, .. } => if place_of(b, of) == bytes { return true },
+            .Call { path, args, .. } => {
+                if args.len() == 0 || place_of(b, args[0]) != bytes { continue }
+                return short(path) is "core::slice::iter" | "core::slice::get" | "core::slice::first" | "core::slice::len" | "core::slice::is_empty" | "core::slice::starts_with" | "core::ops::index::Index::index"
+            }
+            _ => {}
+        }
+    }
+    false
+}
