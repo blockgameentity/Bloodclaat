@@ -71,6 +71,7 @@ pub fn run() -> String {
     let _ = early(false);
     more();
     threaded();
+    once();
     LOG.with(|l| l.borrow().clone())
 }
 
@@ -107,4 +108,35 @@ fn threaded() {
     .join()
     .unwrap();
     log(said);
+}
+
+fn job(name: &'static str) -> Box<dyn FnOnce() -> u64> {
+    let held = Noisy(name);
+    Box::new(move || {
+        let own = held;
+        log(format!("run {}", own.0));
+        own.0.len() as u64
+    })
+}
+
+fn reader(name: &'static str) -> Box<dyn FnOnce() -> u64> {
+    let held = Noisy(name);
+    Box::new(move || { let own = &held; own.0.len() as u64 })
+}
+
+fn once() {
+    let a = job("ran");
+    let n = a();
+    log(format!("got {n}"));
+    let b = reader("read");
+    log(format!("got {}", b()));
+    {
+        let _unused = job("never");
+        log("not called".to_string());
+    }
+    let mut queue = vec![job("queued"), job("dropped")];
+    let first = queue.remove(0);
+    first();
+    drop(queue);
+    log("done".to_string());
 }
