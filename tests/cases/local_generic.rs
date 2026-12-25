@@ -1,5 +1,6 @@
-//! A generic struct declared in a method, with a generic method: named, but not one Blood type yet.
-//@ gap: impl Visit
+//! A generic struct declared in a method, with a generic method: declared, but a conversion its
+//! method makes of the parameter is not translated.
+//@ gap: Seen_take.visit: conversion
 use std::marker::PhantomData;
 
 pub trait Visit {

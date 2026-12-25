@@ -203,59 +203,6 @@ priv fn Program.listed_twice(p: Program, name: str, called: str) -> bool {
     false
 }
 
-/// What the bodies show of a type declared in a function: by variant number, its fields' types.
-struct Shown {
-    variants: Map<u64, Map<u64, bloodclaat.thir.Ty>>
-    /// How many variants, and how many fields each, as far as they were seen.
-    count: u64
-    fields: Map<u64, u64>
-    /// Built or matched as a variant, which a struct never is.
-    is_enum: bool
-    /// Built with type arguments, which its uses would pass to a type written without.
-    generic: bool
-}
-
-pub fn Shown.field(mut s: Shown, variant: u64, index: u64, move ty: bloodclaat.thir.Ty) {
-    let of = s.variants.remove(variant) ?? Map.new()
-    of.insert(index, move ty)
-    s.variants.insert(variant, of)
-    if index >= (s.fields.lookup(variant) ?? 0) { s.fields.insert(variant, index + 1) }
-}
-
-priv fn Shown.field_ty(s: Shown, variant: u64, index: u64) -> Option<bloodclaat.thir.Ty> {
-    let of = s.variants.lookup(variant) ?? return .None
-    let ty = of.lookup(index) ?? return .None
-    .Some(ty.clone())
-}
-
-pub fn Shown.variant(mut s: Shown, index: u64) { if index >= s.count { s.count = index + 1 } }
-
-pub fn Shown.pattern(mut s: Shown, p: bloodclaat.thir.Pat, of: str) {
-    match p.kind {
-        .Variant { path, index, subs, fields } => {
-            if path == of {
-                s.is_enum = true
-                s.variant(index)
-                for i in 0..subs.len() { s.field(index, fields[i], subs[i].ty.clone()) }
-            }
-            for x in subs { s.pattern(x, of) }
-        }
-        .Leaf { subs, fields } => {
-            if p.ty.name == of { for i in 0..subs.len() { s.field(0, fields[i], subs[i].ty.clone()) } }
-            for x in subs { s.pattern(x, of) }
-        }
-        .Bind { sub, .. } => for x in sub { s.pattern(x, of) },
-        .Or { pats } => for x in pats { s.pattern(x, of) },
-        .Deref { sub } => for x in sub { s.pattern(x, of) },
-        .Slice { prefix, rest, suffix } => {
-            for x in prefix { s.pattern(x, of) }
-            for x in rest { s.pattern(x, of) }
-            for x in suffix { s.pattern(x, of) }
-        }
-        _ => {}
-    }
-}
-
 /// Adds `h` as an enum, or else as a tuple struct, if every field has an expression or a pattern
 /// that says its type. An enum's variants are called by their numbers: only its declaration has
 /// their names, and a `Debug` of it has those as text in its body.
@@ -279,7 +226,7 @@ priv fn Program.hidden_struct(mut p: Program, o: Open, h: Hidden) -> bool {
             }
         }
     }
-    if s.generic { return false }
+    if s.generic { return !s.is_enum && p.hidden_generic(o, h) }
     let variants: Vec<bloodclaat.krate.Variant> = []
     for v in 0..std.num.max(s.count, if s.is_enum { 0 } else { 1 }) {
         let list: Vec<bloodclaat.krate.Field> = []
@@ -291,14 +238,45 @@ priv fn Program.hidden_struct(mut p: Program, o: Open, h: Hidden) -> bool {
         let shape = if s.is_enum && list.len() == 0 { bloodclaat.krate.Shape.Unit } else { bloodclaat.krate.Shape.Tuple }
         variants.push(bloodclaat.krate.Variant { name, docs: "", shape, fields: list, discriminant: "" })
     }
+    p.declare_hidden(h, s.is_enum, [], variants)
+    true
+}
+
+priv fn Program.declare_hidden(mut p: Program, h: Hidden, is_enum: bool, move generics: Vec<bloodclaat.krate.Generic>, move variants: Vec<bloodclaat.krate.Variant>) {
     let n = p.krate.types.len()
     p.krate.type_at.insert(h.path.clone(), n)
     add(mut p.types_in, h.module, n)
     p.krate.types.push(bloodclaat.krate.TypeDef {
-        path: h.path.clone(), module: h.module.clone(), name: h.name.clone(), docs: "", public: false, is_enum: s.is_enum, generics: [], repr: bloodclaat.krate.Repr { kind: "rust", int: "", align: 0, packed: 0 },
+        path: h.path.clone(), module: h.module.clone(), name: h.name.clone(), docs: "", public: false, is_enum, generics, repr: bloodclaat.krate.Repr { kind: "rust", int: "", align: 0, packed: 0 },
         variants, derives: [], at: bloodclaat.krate.Where { file: "", line: 0, end: 0, id: n },
     })
-    true
+}
+
+/// A struct with type parameters is read off one literal that builds it with a parameter for each, all
+/// distinct: what that fills each field with says the field in those names, which no other body need use.
+priv fn Program.hidden_generic(mut p: Program, o: Open, h: Hidden) -> bool {
+    for path in o.dump.order {
+        if !o.dump.builds(path, h.printed) { continue }
+        let body = p.world(o).read_body(path)
+        for x in body.exprs {
+            if !(x.kind is .Adt { path: of, .. } && of == h.path) || x.ty.args.len() == 0 { continue }
+            let names: Set<str> = Set.new()
+            if (x.ty.args.any { a => a.kind != .Param || !names.insert(a.name.clone()) }) { continue }
+            let .Adt { fields: given, .. } = x.kind else { continue }
+            let list: Vec<bloodclaat.krate.Field> = []
+            for i in 0..given.len() {
+                for f in given { if f.field == i { list.push(bloodclaat.krate.Field { name: "$i", ty: body.exprs[f.value].ty.clone(), docs: "", public: false, lasting: false }) } }
+            }
+            // A field that `..base` fills is not written.
+            if list.len() != given.len() { continue }
+            let generics: Vec<bloodclaat.krate.Generic> = []
+            for a in x.ty.args { generics.push(bloodclaat.krate.Generic { name: param_base(a.name), bounds: [], synthetic: false, is_const: false, closure: false }) }
+            let shape = bloodclaat.krate.Shape.Tuple
+            p.declare_hidden(h, false, move generics, [bloodclaat.krate.Variant { name: h.name.clone(), docs: "", shape, fields: list, discriminant: "" }])
+            return true
+        }
+    }
+    false
 }
 
 /// Adds the trait impls written in function bodies on the types in `added`, which the JSON does not
