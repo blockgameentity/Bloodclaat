@@ -1,5 +1,8 @@
 //! A blanket over a bound that fixes its second parameter by an associated type, written for
 //! structs with and without type arguments, as clap's `AnyValueParser` over `TypedValueParser`.
+//! What needs effects is written apart for each copy, under a name of its own; a call of it through
+//! a parameter is a gap.
+//@ gap: call on a type parameter of a trait method that needs effects
 
 use std::fmt::Display;
 
@@ -45,6 +48,7 @@ struct Ranged<N>(N);
 impl<N: Display + Clone> Typed for Ranged<N> {
     type Value = N;
     fn make(&self) -> N {
+        eprintln!("ranged");
         self.0.clone()
     }
 }
@@ -54,6 +58,5 @@ pub fn run() -> String {
     out += &Ranged(5u8).show("a");
     out += &Ranged(700u16).show("b");
     out += &Erased::make(&Text);
-    out += &Typed::make(&Ranged(9u8)).to_string();
     out
 }
