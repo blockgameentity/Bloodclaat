@@ -1013,11 +1013,15 @@ form here. `runtime/route.blood` matches paths by `matchit`'s rules, `runtime/ax
 handler. A handler is a number. Where a function is made one, its answering function is written (each extractor
 in turn, then the answer as `IntoResponse` makes it), and `axum_dispatch` in the root module calls it.
 **A panic in a request ends the whole program, unlike in Rust.** Mapped so far: `Router::new`, `route`, `merge`,
-`nest`, `fallback`; `get` and the other methods, `any`, `MethodRouter::merge` and `fallback`; `serve`, with
+`nest`, `fallback`, `with_state`; `get` and the other methods, `any`, `MethodRouter::merge` and `fallback`; `serve`, with
 `tokio`'s `TcpListener::bind` and `local_addr`; handlers that are `async fn`s of the program, not generic,
-taking `Path` of numbers, `bool`, texts or a tuple of them, and the body as a `String`; answers of `()`, texts,
+taking `Path` of numbers, `bool`, texts or a tuple of them, `State`, and the body as a `String`; answers of `()`, texts,
 bytes, `StatusCode`, `(StatusCode, T)`, `Result`, `Html`, `Response` and the program's own `IntoResponse`. A
 router given anything else is a gap with its whole function: no route is served without what was asked for it.
+
+A router keeps each state it is given once, and a handler's number says which one its route has. All states are
+variants of the root's `AxumState`, so there is one kind of router. `State<T>` is a copy of the state per request,
+counting up the handles in it, or what the program's `FromRef` takes of it. `MethodRouter::with_state` is a gap.
 
 `sqlx` is a mapped crate over the system's libpq, 17 or later (`runtime/pg*.blood` and `sqlx`'s part of
 `runtime/clients.c`), which go only into a package that calls it; the C declares what it uses of libpq, so building needs the library and no

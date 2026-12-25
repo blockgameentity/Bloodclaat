@@ -150,10 +150,64 @@ pub fn axum_type(t: bloodclaat.thir.Ty) -> str {
 }
 
 /// Whether `name` is an extractor or a responder that is translated as the value it holds.
-pub fn axum_transparent(name: str) -> bool { axum_path_type(name) || name == "axum::response::Html" }
+pub fn axum_transparent(name: str) -> bool { axum_path_type(name) || axum_state_type(name) || name == "axum::response::Html" }
 
 /// `Path`, by either of the names rustc prints it by.
 priv fn axum_path_type(name: str) -> bool { name is "axum::extract::Path" | "axum::extract::path::Path" }
+
+priv fn axum_state_type(name: str) -> bool { name is "axum::extract::State" | "axum::extract::state::State" }
+
+/// The type `axum` calls `name`, as `c` writes it. A router is over the program's states.
+pub fn World.axum_spelled(w: World, mut c: Cx, name: str) -> str {
+    let spelled = c.rt(w, name)
+    if name == "AxumRouter" { "$spelled<${w.axum_states(mut c)}>" } else { spelled }
+}
+
+/// The root's enum of the states, one variant a type that a router is given.
+priv fn World.axum_states(w: World, mut c: Cx) -> str {
+    let _ = c.uses.insert("${AXUM}e")
+    w.spell(mut c, w.krate.name, "AxumState")
+}
+
+/// The variant of that enum for a state of type `t`.
+priv fn World.axum_variant(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> str {
+    let d = Cx.new(w.krate.name, "axum")
+    d.loc = c.loc.clone()
+    let spelled = w.ty(mut d, t)
+    if d.problems.len() > 0 { return c.problem("a state of type `${t.name}`").s }
+    for u in d.uses.items_view() { let _ = c.uses.insert(u.clone()) }
+    let own = "${w.krate.name}."
+    let short = std.text.replace(spelled, own, "")
+    let name = "Of_"
+    for n in 0..short.len() {
+        let byte = short.byte(n)
+        if byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9' {
+            name.push(std.text.from_scalar(byte.to_u32()))
+        } else if !name.ends_with("_") {
+            name.push("_")
+        }
+    }
+    let _ = c.uses.insert("${AXUM}v$AXUM_FIELD$name$AXUM_FIELD$spelled")
+    name
+}
+
+/// `State<t>` of the state at `at`: a copy of the state where it is a `t`, or what the program's
+/// `FromRef` takes of it.
+priv fn World.axum_state(w: World, mut d: Cx, t: bloodclaat.thir.Ty, name: str) -> str {
+    // The copy counts up the handles in it, as `Clone` does; `from_ref` answers a value of its own.
+    let held = w.retains(mut d, t, "copied")
+    let copy: str = if held.len() == 0 { "state.clone()" } else { "{\nlet copied = state.clone()\n${held}copied\n}" }
+    let arms = ".${w.axum_variant(mut d, t)}(state) => $copy,\n"
+    for f in w.krate.fns {
+        if f.name != "from_ref" || last_name(f.of_trait) != "FromRef" || f.on.name != t.name || f.trait_args.len() == 0 { continue }
+        let variant = w.axum_variant(mut d, f.trait_args[0])
+        d.called(f.module, w.fn_name(f))
+        let target = w.spell(mut d, f.module, w.fn_name(f))
+        arms.push(".$variant(state) => $target(state),\n")
+    }
+    let spelled = w.ty(mut d, t)
+    "let $name = match states[at - 1u64] {\n${arms}_ => ${d.rt(w, "panic")}<$spelled>(\"a route without its state\"),\n}\n"
+}
 
 /// Binds what `Path(x): Path<T>` names to the value itself. An `async fn` takes its parameters
 /// apart by a `let` in its block.
@@ -176,7 +230,7 @@ pub fn lower_axum(mut b: bloodclaat.thir.Body) {
 }
 
 priv fn inside_path(p: bloodclaat.thir.Pat) -> Option<bloodclaat.thir.Pat> {
-    if !axum_path_type(p.ty.name) || p.ty.args.len() != 1 { return .None }
+    if !(axum_path_type(p.ty.name) || axum_state_type(p.ty.name)) || p.ty.args.len() != 1 { return .None }
     let .Leaf { subs, .. } = p.kind.clone() else { return .None }
     if subs.len() != 1 { return .None }
     .Some(subs[0].clone())
@@ -205,6 +259,8 @@ pub fn World.call_axum(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
     let handler = bloodclaat.thir.NONE
     let moved: Vec<u64> = []
     let method = ""
+    // The argument that is a state.
+    let state = bloodclaat.thir.NONE
     if listener {
         if name == "bind" && args.len() == 1 {
             let given: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
@@ -245,6 +301,10 @@ pub fn World.call_axum(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
             helper = "axum_merge"
             moved.push(0u64)
             moved.push(1u64)
+        } else if name == "with_state" && args.len() == 2 {
+            helper = "axum_with_state"
+            state = 1
+            moved.push(0u64)
         } else if name == "fallback" && args.len() == 2 {
             helper = "axum_fallback"
             handler = 1
@@ -266,7 +326,13 @@ pub fn World.call_axum(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
         }
         let value = w.value(b, mut c, args[i], true)
         pre.push(value.pre.clone())
-        parts.push(if moved.contains(i) && is_place(b, args[i]) { "move ${value.flat()}" } else { value.flat() })
+        let given: str = if moved.contains(i) && is_place(b, args[i]) { "move ${value.flat()}" } else { value.flat() }
+        if i == state {
+            let variant = w.axum_variant(mut c, b.exprs[args[i]].ty)
+            parts.push("${w.axum_states(mut c)}.$variant($given)")
+        } else {
+            parts.push(given)
+        }
     }
     let call = if serve {
         let _ = c.uses.insert("${AXUM}s")
@@ -274,7 +340,8 @@ pub fn World.call_axum(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
         c.called(root, "axum_serve")
         w.spell(mut c, root, "axum_serve")
     } else {
-        c.rt(w, helper)
+        let called = c.rt(w, helper)
+        if helper == "axum_router" { "$called<${w.axum_states(mut c)}>" } else { called }
     }
     .Some(Out { pre, s: "$call(${std.text.join(parts, ", ")})", p: ATOM })
 }
@@ -331,6 +398,8 @@ priv fn World.axum_answering(w: World, mut d: Cx, f: bloodclaat.krate.FnDef, id:
                 parts.push(name)
             }
             if inner.kind == .Tuple { value = "(${std.text.join(parts, ", ")}${if parts.len() == 1 { "," } else { "" }})" }
+        } else if axum_state_type(t.name) && t.args.len() == 1 {
+            lines.push(w.axum_state(mut d, t.args[0], value))
         } else if t.peel().kind == .Str || t.is_std("String") {
             lines.push("let a$i = match ${d.rt(w, "axum_string")}(work.failed, work.body[0..work.body.len()]) {\n.Ok(text) => text,\n.Err(refused) => return refused,\n}\n")
         } else {
@@ -344,7 +413,7 @@ priv fn World.axum_answering(w: World, mut d: Cx, f: bloodclaat.krate.FnDef, id:
     let out = w.axum_output(f)
     let answer = w.axum_answer_of(mut d, out, "$target(${std.text.join(given, ", ")})")
     let work = d.rt(w, "WireWork")
-    "\npub const axum_h_$id: u64 = ${OPEN_NUMBER}$id$OPEN_NUMBER\n\npriv fn axum_answer_$id(move work: $work, params: ${d.rt(w, "AxumParams")}) -> ${d.rt(w, "WireAnswer")}${slot("$root::axum_answer_$id")} {\n$lines$answer\n}\n"
+    "\npub const axum_h_$id: u64 = ${OPEN_NUMBER}$id$OPEN_NUMBER\n\npriv fn axum_answer_$id(move work: $work, params: ${d.rt(w, "AxumParams")}, states: Vec<${w.axum_states(mut d)}>, at: u64) -> ${d.rt(w, "WireAnswer")}${slot("$root::axum_answer_$id")} {\n$lines$answer\n}\n"
 }
 
 /// The value of the capture at `k` of `count`, of type `t`, bound to `name`.
@@ -433,14 +502,27 @@ pub fn axum_root(root: str, uses: Set<str>) -> str {
     found.sort()
     let text = ""
     let arms = ""
+    let states: Vec<str> = []
+    for u in uses.items_view() { if u.starts_with("${AXUM}v$AXUM_FIELD") { states.push(u.clone()) } }
+    states.sort()
+    if uses.contains("${AXUM}e") {
+        let variants = ""
+        let last = ""
+        for u in states {
+            let p = std.text.split(u, AXUM_FIELD)
+            if p[1] != last { variants.push("${p[1]}(${p[2]}),\n") }
+            last = p[1].clone()
+        }
+        text.push("\n/// The states the program's routers are given.\npub enum AxumState {\nNothing,\n$variants}\n")
+    }
     for n in 0..found.len() {
         let p = std.text.split(found[n].clone(), AXUM_FIELD)
         text.push(std.text.replace(p[2].clone(), "$OPEN_NUMBER${p[1]}$OPEN_NUMBER", "${n + 1}u64"))
-        arms.push("if call.handler == axum_h_${p[1]} {\nreturn $root.rt.axum_allowed(axum_answer_${p[1]}(move work, call.params), call.allow)\n}\n")
+        arms.push("if call.handler == axum_h_${p[1]} {\nreturn $root.rt.axum_allowed(axum_answer_${p[1]}(move work, call.params, router.states, call.state), call.allow)\n}\n")
     }
     if !uses.contains("${AXUM}s") { return text }
-    text.push("\npub fn axum_dispatch(router: $root.rt.AxumRouter, move work: $root.rt.WireWork) -> $root.rt.WireAnswer${slot("$root::axum_dispatch")} {\nmatch move $root.rt.axum_find(router, work.head.method, work.head.target) {\n.Err(answer) => answer,\n.Ok(call) => {\n$arms$root.rt.panic(\"a request for a handler that is not there\")\n}\n}\n}\n")
-    text.push("\n/// `axum::serve`, which does not return. Unlike in Rust, a panic in a request ends the whole program.\npub fn axum_serve(move listener: $root.rt.TcpListener, move router: $root.rt.AxumRouter) -> Result<(), $root.rt.IoError>${slot("$root::axum_serve")} {\n$root.rt.wire_serve(listener.fd, ${AXUM_LIMIT}u64, { move work, mut out, done, ack => axum_dispatch(router, move work) })\n.Ok(())\n}\n")
+    text.push("\npub fn axum_dispatch(router: $root.rt.AxumRouter<AxumState>, move work: $root.rt.WireWork) -> $root.rt.WireAnswer${slot("$root::axum_dispatch")} {\nmatch move $root.rt.axum_find(router, work.head.method, work.head.target) {\n.Err(answer) => answer,\n.Ok(call) => {\n$arms$root.rt.panic(\"a request for a handler that is not there\")\n}\n}\n}\n")
+    text.push("\n/// `axum::serve`, which does not return. Unlike in Rust, a panic in a request ends the whole program.\npub fn axum_serve(move listener: $root.rt.TcpListener, move router: $root.rt.AxumRouter<AxumState>) -> Result<(), $root.rt.IoError>${slot("$root::axum_serve")} {\n$root.rt.wire_serve(listener.fd, ${AXUM_LIMIT}u64, { move work, mut out, done, ack => axum_dispatch(router, move work) })\n.Ok(())\n}\n")
     text
 }
 
