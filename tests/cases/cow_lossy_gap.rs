@@ -1,4 +1,3 @@
-//@ gap: `to_string_lossy` making a `Cow` whose variant the program asks
 //@ gap: a `Cow` of a `CStr` or a path whose variant the program asks
 use std::borrow::Cow;
 use std::ffi::{CStr, CString};
