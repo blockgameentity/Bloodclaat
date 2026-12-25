@@ -1568,3 +1568,6 @@ A function that answers a slice with `slice::from_ref` in one arm (regex's `HirK
 answers every arm with a list of its own: Blood lends neither one value as a list nor an empty
 one. The caller reads it like the slice. The other arms copy what they would have lent, so a call
 costs as much as the list is large.
+
+The same holds where one answer is `&[]` and the elements are plain values (regex's
+`SimpleCaseFolder::mapping`): Blood returns no empty list, not even a constant's.
