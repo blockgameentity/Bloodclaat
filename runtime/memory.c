@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/file.h>
+#include <sys/random.h>
 #include <string.h>
 #include <time.h>
 #include <math.h>
@@ -539,3 +540,13 @@ static _Thread_local uint64_t bc_watched;
 uint64_t bc_watch(void) { return bc_watched; }
 
 void bc_set_watch(uint64_t id) { bc_watched = id; }
+
+/* All of `n` bytes from the kernel, or its errno: a signal is waited out, a short answer asked on. */
+int32_t bc_getrandom(uint8_t *out, size_t n) {
+    for (size_t at = 0; at < n;) {
+        ssize_t got = getrandom(out + at, n - at, 0);
+        if (got < 0 && errno != EINTR) return errno;
+        if (got > 0) at += (size_t)got;
+    }
+    return 0;
+}
