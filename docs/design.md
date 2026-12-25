@@ -809,6 +809,13 @@ call. A primitive or text that satisfies them is asked the same way, as toml_wri
 A second parameter that a bound fixes by an associated type (`P: Typed<Value = T>`, clap's
 `AnyValueParser`) is filled in per struct, one with arguments included.
 
+A method that takes `&mut self` and, by value, an argument of its trait's type parameter that some
+implementation puts into itself (winnow's `Accumulate::accumulate`) takes `self` by value and answers
+it, since Blood lets no view be kept through a `mut` parameter. The form is chosen from all its
+implementations in the program, and a call is `list = Accumulate.accumulate(move list, value)`, the
+other arguments run first. A receiver that cannot be moved out of its place (an element, a capture)
+is a gap, and so is `dyn` of such a trait. Not handled: a method that also answers something.
+
 What a reference reaches that Blood cannot lend. `as_bytes` kept in a `&[u8]` field (anstream's
 `StrippedStr`) is copied to memory that is never freed (`lasting_bytes`): Blood has no view of a
 `str`'s bytes. Gaps: a `&mut` parameter a trait method answers back (`AsLockedWrite`), and a

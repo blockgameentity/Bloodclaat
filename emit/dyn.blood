@@ -231,6 +231,7 @@ pub fn World.dyn_refusal(w: World, path: str) -> str {
         if t.consts.len() > 0 { return "a trait with constants" }
         for m in t.methods {
             if m.generics.len() > 0 || m.sized_only { continue }
+            if w.keeps_arg(t.path, m.name) { return "a method that keeps an argument" }
             if !m.has_self { return "a trait function without `self`" }
             for p in 1..m.params.len() { if mentions(m.params[p], "Self") { return "`Self` in a method's signature" } }
             if mentions(m.output, "Self") { return "`Self` in a method's signature" }
@@ -483,4 +484,87 @@ pub fn Program.default_unbound(mut p: Program, o: Open, from: u64, to: u64) {
 
 pub fn is_none(b: bloodclaat.thir.Body, e: u64) -> bool {
     b.exprs[under(b, e)].kind is .Adt { path, fields, .. } && path == "std::Option" && fields.len() == 0
+}
+
+/// Whether method `name` of the trait at `path` hands `self` back: it takes `&mut self` and, by value,
+/// an argument of the trait's own type parameter that some implementation puts into itself, as
+/// `Accumulate::accumulate` does. Blood lets no view be kept through a `mut` parameter, so the method
+/// takes `self` by value and answers it, in the trait, in every implementation and at every call.
+pub fn World.keeps_arg(w: World, path: str, name: str) -> bool {
+    let i = w.trait_at(path) ?? return false
+    let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+    for m in t.methods {
+        if m.name != name { continue }
+        if !m.has_self || !m.output.is_unit() || m.generics.len() > 0 || m.params.len() < 2 { return false }
+        if m.params[0].kind != .RefMut || !(m.params[0].args[0].kind == .Param && m.params[0].args[0].name == "Self") { return false }
+        for k in 1..m.params.len() {
+            if m.params[k].kind != .Param { continue }
+            for g in 0..t.generics.len() {
+                if t.generics[g].name != m.params[k].name { continue }
+                for j in w.blocks_of(path) {
+                    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+                    if g >= block.trait_args.len() { continue }
+                    if (block.generics.any { p => mentions(block.trait_args[g], p.name) && mentions(block.self_ty, p.name) }) { return true }
+                }
+            }
+        }
+        return false
+    }
+    false
+}
+
+/// For a method that hands `self` back, the receiver is moved in and put where it was. The other
+/// arguments run first, as they see the receiver. Answers the statements before and the place.
+pub fn World.move_receiver(w: World, b: bloodclaat.thir.Body, mut c: Cx, receiver: u64, mut parts: Vec<str>) -> Option<(str, str)> {
+    let at = reached_place(b, receiver)
+    let place: Option<Out> = if movable(b, at) { .Some(w.expr(b, mut c, at, true)) } else { .None }
+    let .Some(place) = place else {
+        let _ = c.problem("an argument kept by a receiver that Blood cannot move out of its place")
+        return .None
+    }
+    if place.pre.len() > 0 { let _ = c.problem("an argument kept by a receiver that Blood cannot move out of its place") }
+    let first = ""
+    for k in 1..parts.len() {
+        let moved = parts[k].starts_with("move ")
+        let value: str = parts[k][if moved { 5u64 } else { 0u64 }..parts[k].len()].clone()
+        if is_name(value) && !value.contains(".") { continue }
+        let held = c.fresh("kept")
+        first.push("let $held = $value\n")
+        parts[k] = if moved { "move $held" } else { held }
+    }
+    parts[0] = "move ${place.s}"
+    .Some((first, place.s.clone()))
+}
+
+/// Whether `e` is a local, a parameter or a field of one, which can be moved out and put back.
+priv fn movable(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[e].kind.clone() {
+        .Var { id } => b.exprs[e].ty.kind != .RefMut || (b.params.any { p => p.pat.kind is .Bind { id: own, .. } && own == id }),
+        .Field { of, .. } => movable(b, reached_place(b, of)),
+        _ => false,
+    }
+}
+
+priv fn reached_place(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Deref { of } => reached_place(b, of),
+        _ => e,
+    }
+}
+
+/// Whether `e` is a `&T` of a parameter that a binding or a field holds, not a parameter of the
+/// function, which is lent as a `T`.
+pub fn may_be_view(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if ty.kind != .Ref || ty.args[0].kind != .Param { return false }
+    match b.exprs[place_of(b, e)].kind {
+        .Var { id } => {
+            for p in b.params { if p.pat.kind is .Bind { id: own, .. } && own == id { return false } }
+            true
+        }
+        // A method that answers with a reference answers with a view.
+        // A `?` is a `match`, which answers what its arms bind.
+        .Field { .. } | .Index { .. } | .Call { .. } | .Match { .. } => true,
+        _ => false,
+    }
 }
