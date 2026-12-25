@@ -550,3 +550,11 @@ int32_t bc_getrandom(uint8_t *out, size_t n) {
     }
     return 0;
 }
+
+/* When the file was made, in nanoseconds, or INT64_MIN where that is not recorded: `stat` has no
+ * field for it. */
+int64_t bc_birth_ns(int32_t fd) {
+    struct statx got;
+    if (statx(fd, "", AT_EMPTY_PATH, STATX_BTIME, &got) != 0 || !(got.stx_mask & STATX_BTIME)) return INT64_MIN;
+    return (int64_t)got.stx_btime.tv_sec * 1000000000 + got.stx_btime.tv_nsec;
+}
