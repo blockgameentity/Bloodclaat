@@ -597,3 +597,56 @@ pub fn World.index_named(w: World, mut c: Cx, a: Out, i: str) -> Out {
     pre.push("let $name = ${a.s}\n")
     Out { pre, s: "$name[$i]", p: ATOM }
 }
+
+/// The variable that the place at `e` is, or a field of, through references and derefs, with the fields
+/// on the way, and where that variable is named.
+priv fn chain(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, str, u64)> {
+    let at = below_refs(b, e)
+    match b.exprs[at].kind {
+        .Var { id } => .Some((id, "", at)),
+        .Field { of, variant, index } => {
+            let (id, fields, root) = chain(b, of)?
+            .Some((id, "$fields.$variant.$index", root))
+        }
+        // What a lock guard holds is reached through the guard.
+        .Call { path, args, .. } if path == "bc::held" || args.len() == 1 && is_deref(short(path)) => chain(b, args[0]),
+        _ => .None,
+    }
+}
+
+/// The `map.remove(&key)` statements within `arm`, of the map and the key that a value was taken out of.
+/// Rust has them only where the value is done with: each then says that it is not put back. Answers the
+/// flag that says so, nothing where there is none, and where those statements name the map.
+pub fn World.dropped_in(w: World, b: bloodclaat.thir.Body, mut c: Cx, map: u64, key: u64, arm: bloodclaat.thir.Loc) -> (str, Set<u64>) {
+    let named: Set<u64> = Set.new()
+    let flag = ""
+    let of: view bloodclaat.thir.Ty = b.exprs[map].ty.peel()
+    let .Some((held, fields, _)) = chain(b, map) else { return (flag, named) }
+    let .Some((keyed, part, _)) = chain(b, key) else { return (flag, named) }
+    // A key that is written meanwhile is not the one taken out, and a value with drop work is ended by `remove`.
+    if of.args.len() < 2 || w.droppy(of.args[1], mut Set.new()) { return (flag, named) }
+    for x in b.exprs {
+        let lhs = match x.kind { .Assign { lhs, .. } | .OpAssign { lhs, .. } => lhs, _ => continue }
+        if chain(b, lhs) is .Some((id, _, _)) && id == keyed { return (flag, named) }
+    }
+    for s in b.stmts {
+        let .Eval { expr } = s.kind else { continue }
+        if !within(b.exprs[expr].loc, arm) { continue }
+        let call = strip(b, expr)
+        let .Call { path, args, .. } = b.exprs[call].kind else { continue }
+        if short(path) != "alloc::collections::btree::map::remove" || args.len() != 2 { continue }
+        let .Some((from, at, root)) = chain(b, args[0]) else { continue }
+        let .Some((by, step, _)) = chain(b, args[1]) else { continue }
+        if !(from == held && at == fields && by == keyed && step == part) { continue }
+        if flag.len() == 0 { flag = c.fresh("kept") }
+        c.overwrites.insert(call, flag.clone())
+        let _ = named.insert(root)
+    }
+    (flag, named)
+}
+
+/// The `defer` that puts a value back with `store`, where the flag `kept`, if any, still says so.
+pub fn kept_back(kept: str, store: str) -> str {
+    if kept.len() == 0 { return "defer { $store }\n" }
+    "let $kept = true\ndefer { if $kept { $store } }\n"
+}
