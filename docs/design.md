@@ -927,6 +927,10 @@ A primitive or text that satisfies them is asked the same way, as toml_write's `
 A second parameter that a bound fixes by an associated type (`P: Typed<Value = T>`, clap's
 `AnyValueParser`) is filled in per struct, one with arguments included.
 
+A trait whose only blankets are over std's traits (toml_write's `impl<W: fmt::Write> TomlWrite for W`) gets
+no `impl` for any type, its methods being plain functions per type, so a generic function is not bounded
+by it; it keeps the supertraits' bounds.
+
 A method that takes `&mut self` and, by value, an argument of its trait's type parameter that some
 implementation puts into itself (winnow's `Accumulate::accumulate`) takes `self` by value and answers
 it, since Blood lets no view be kept through a `mut` parameter. The form is chosen from all its
