@@ -25,6 +25,14 @@ impl Matcher {
     }
 }
 
+// The answer is dropped, behind another call's work, as clap's parser only makes room.
+fn record(m: &mut Matcher, last: &str) {
+    if !last.is_empty() {
+        m.pending_values_mut("a", true);
+        m.pending_values_mut("a", false).push(last.to_string());
+    }
+}
+
 fn main() {
     let mut m = Matcher { pending: None };
     m.pending_values_mut("a", false).push("one".to_string());
@@ -35,6 +43,7 @@ fn main() {
     let vals = &mut m.pending.as_mut().unwrap().raw_vals;
     vals.push("five".to_string());
     vals.push("six".to_string());
+    record(&mut m, "seven");
     let p = m.pending.unwrap();
     println!("{} {:?} {:?}", p.id, p.raw_vals, p.trailing_idx);
 }
