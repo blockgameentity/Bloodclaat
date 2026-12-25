@@ -25,29 +25,7 @@ fn either<'a>(t: &'a mut Table, long: bool) -> &'a mut u64 {
     }
 }
 
-#[derive(Debug)]
-enum Node {
-    Null,
-    Number(u64),
-    Object(BTreeMap<String, Node>),
-}
-
-fn index_or_insert<'v>(k: &str, v: &'v mut Node) -> &'v mut Node {
-    if let Node::Null = v {
-        *v = Node::Object(BTreeMap::new());
-    }
-    match v {
-        Node::Object(map) => map.entry(k.to_owned()).or_insert(Node::Null),
-        _ => panic!("cannot access key {:?}", k),
-    }
-}
-
 fn main() {
-    let mut n = Node::Null;
-    *index_or_insert("a", &mut n) = Node::Number(1);
-    *index_or_insert("a", &mut n) = Node::Number(2);
-    *index_or_insert("b", &mut n) = Node::Null;
-    println!("{n:?}");
     let mut t = Table { counts: BTreeMap::new(), names: HashMap::new() };
     *count("a", &mut t) = 1;
     *count("a", &mut t) = 2;

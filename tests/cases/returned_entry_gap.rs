@@ -8,6 +8,6 @@ fn count<'a>(k: u64, counts: &'a mut BTreeMap<u64, u64>) -> &'a mut u64 {
 
 fn main() {
     let mut counts = BTreeMap::new();
-    *count(1, &mut counts) += 1;
+    println!("{}", count(1, &mut counts));
     println!("{counts:?}");
 }
