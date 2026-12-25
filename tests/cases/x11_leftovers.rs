@@ -40,7 +40,14 @@ fn home(set: Option<&str>) -> PathBuf {
     path
 }
 
+#[derive(Debug, Default)]
+struct Event<'a> {
+    event: std::borrow::Cow<'a, [u8; 32]>,
+}
+
 fn main() {
+    let e = Event::default();
+    println!("{:?}", e.event);
     println!("{}", home(Some("/home/a")).display());
     println!("{}", home(None).display());
     println!("{}", Frame::default().id);
