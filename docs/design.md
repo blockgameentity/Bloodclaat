@@ -929,9 +929,7 @@ Blood itself refuses a generic `impl` whose method stores a type parameter into 
 
 `dyn Trait` is `DynTrait`, declared beside the trait with a variant for each implementing type, so calls
 and generic functions reach it as any other implementer. A `&mut self` method takes the value out of
-its variant and puts it back, and a borrowed result is cloned. The enum holds its value: a `&T` seen as A `&mut self` method whose answer truly borrows
-from `self` cannot be called through the enum: it is a named gap, never a copy, and a trait with one
-implementer gets no form of its own until a program needs it.
+its variant and puts it back, and a borrowed result is cloned. The enum holds its value: a `&T` seen as
 `&dyn Trait` is a copy, refused if `T` can change through a shared borrow, and `&mut T` as `&mut dyn` is
 refused except as an argument of the program's own function, where the enum takes the value for the call
 and hands it back after. A `Vec` or an `Option` of one of the program's types and `()` with a block of
@@ -943,6 +941,10 @@ variant when something is turned into the `dyn` from it; `usize` and `u64` are o
 reported, and so is seeing its type as `dyn`. A blanket
 `impl for &T` that hands every method on is dropped. Generic implementers and other non-struct, non-enum ones are left out of the
 enum, and seeing one as `dyn` is reported.
+
+A `&mut self` method called through a `dyn` enum whose answer truly borrows from `self`, as where a
+caller writes through it, is a named gap: not a copy, and a trait with a single implementer gets no
+form of its own until a program needs one.
 
 A trait whose one method writes into a `Formatter`, implemented over every implementer of another
 trait (serde's `Expected` over `Visitor`), is not an `impl` in Blood. A call on a covered type goes to
