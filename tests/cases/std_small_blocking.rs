@@ -47,6 +47,7 @@ pub fn run() -> String {
     let mut out = String::new();
     out += &named();
     out += &format!("{}{}{}{} ", folded(b"URN:uuid:", b"urn:UUID:"), folded(b"ab", b"abc"), folded(b"a@[", b"a`{"), folded(&[195, 137], &[195, 169]));
+    out += &formatted();
     out += &shared();
     out += &format!(" {}\n", ENDED.load(Ordering::SeqCst));
     out += &format!("{:?} {:?}\n", chunks(&[1, 0, 0, 0, 9]), chunks(&[1, 2]));
@@ -79,4 +80,22 @@ pub fn named() -> String {
 /// `eq_ignore_ascii_case` of byte slices, as `uuid`'s parser asks of a prefix.
 pub fn folded(a: &[u8], b: &[u8]) -> bool {
     a.eq_ignore_ascii_case(b)
+}
+
+#[derive(Clone, Copy)]
+struct Id([u8; 4]);
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct Shown(Id);
+
+/// `&Id` as `&Shown`, as `uuid` hands out its formatters.
+fn shown(id: &Id) -> &Shown {
+    unsafe { std::mem::transmute::<&Id, &Shown>(id) }
+}
+
+pub fn formatted() -> String {
+    let id = Id([1, 2, 3, 4]);
+    let lent = shown(&id);
+    format!("{:?} {}", (lent.0).0, id.0[3])
 }
