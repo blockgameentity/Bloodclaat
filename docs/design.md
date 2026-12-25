@@ -1045,7 +1045,8 @@ form here. `runtime/route.blood` matches paths by `matchit`'s rules, `runtime/ax
 handler. A handler is a number. Where a function is made one, its answering function is written (each extractor
 in turn, then the answer as `IntoResponse` makes it), and `axum_dispatch` in the root module calls it.
 **A panic in a request ends the whole program, unlike in Rust.** Mapped so far: `Router::new`, `route`, `merge`,
-`nest`, `fallback`, `with_state`; `get` and the other methods, `any`, `MethodRouter::merge` and `fallback`; `serve`, with
+`nest`, `fallback`, `with_state`, `layer` of `from_fn` and `from_fn_with_state`; `get` and the other methods, `any`,
+`MethodRouter::merge`, `fallback` and `layer`; `serve`, with
 `tokio`'s `TcpListener::bind` and `local_addr`; handlers that are `async fn`s of the program, not generic,
 taking `Path` of numbers, `bool`, texts or a tuple of them, `State`, and the body as a `String`; answers of `()`, texts,
 bytes, `StatusCode`, `(StatusCode, T)`, `Result`, `Html`, `Response` and the program's own `IntoResponse`. A
@@ -1054,6 +1055,12 @@ router given anything else is a gap with its whole function: no route is served 
 A router keeps each state it is given once, and a handler's number says which one its route has. All states are
 variants of the root's `AxumState`, so there is one kind of router. `State<T>` is a copy of the state per request,
 counting up the handles in it, or what the program's `FromRef` takes of it. `MethodRouter::with_state` is a gap.
+
+A route holds a chain of numbers: its handler, then each layer round it. `nest` adds a mark that strips its prefix, so what
+is inside sees the path below it. The function `from_fn` is given takes extractors, the `Request` and `Next`; `Next` is a
+function of the request, which runs the rest of the chain. The request's and answer's bodies are read whole. Gaps: any other
+layer, `route_layer`, a middleware that is a closure or takes its request by another type, and `from_fn_with_state` on a
+`MethodRouter` (its state would have no router to be kept in).
 
 The server reads requests strictly (`runtime/wirehead.blood`), so some that `axum::serve` takes are refused. It refuses
 each of these with `400`, `content-length: 0` and `connection: close`, save the last:
