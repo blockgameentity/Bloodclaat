@@ -611,7 +611,8 @@ of a struct that derives a comparison or `Hash` stays as it was.
 
 A function that makes, reads or sets a `OnceLock` of a type parameter is copied per type, as one that takes a lock
 is. A function that answers a reference into a `OnceLock`, where Blood writes it as a view, is a gap: what is read
-from the slot is a copy.
+from the slot is a copy. What a function answers of a `static` it makes once there,
+`get_or_init` or a `LazyLock`, also as `Option<&T>` by `as_ref` or `as_deref`, is such a copy and its head says `T`.
 
 A `Condvar` is a slot holding who waits, each by a ticket drawn while the lock is still held. `wait` lets
 the lock go, pauses until the ticket is woken and takes the lock again. Nothing else wakes a waiter, which
