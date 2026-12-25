@@ -26,6 +26,7 @@ pub fn World.collection(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, ho
     if home == "core::array" && name is "map" | "from_fn" { return .Some(w.build_array(b, mut c, name, args, ty)) }
     if name is "or_insert" | "or_insert_with" | "or_default" && is_entry(b, e) { return w.entry_value(b, mut c, name, args) }
     let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    if w.ordered_apart(on) && !apart_does(name, shape(on) == "tree") { return .Some(c.problem("$name of a BTreeMap or BTreeSet with arrays in its keys")) }
     match shape(on) {
         "list" => if name == "copy_from_slice" && bloodclaat.emit.raw_slice(b, args[0]) is .Some(_) { w.copy_into_raw(b, mut c, args) } else { w.list_method(b, mut c, e, name, args) },
         "map" | "tree" => w.map_method(b, mut c, e, name, args),
@@ -48,9 +49,9 @@ priv fn World.make_collection(w: World, b: bloodclaat.thir.Body, mut c: Cx, ty: 
         "list" => "Vec",
         "map" => "Map",
         "set" => "Set",
-        "tree" => "std.BTreeMap",
+        "tree" => w.tree_head(mut c, ty, "std.BTreeMap", "Tree"),
         "deque" => c.rt(w, "Deque"),
-        _ => "std.BTreeSet",
+        _ => w.tree_head(mut c, ty, "std.BTreeSet", "TreeSet"),
     }
     if name == "new" { return .Some(atom(if kind == "list" && typed { "[]" } else { "$head.new<$of>()" })) }
     if args.len() != 1 { return .None }
@@ -425,7 +426,7 @@ priv fn World.map_method(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, n
     let found = if !copies && !(lent && !tree) && !is_text(on.args[1]) { "get_view" } else if tree { "get_cloned" } else { "lookup" }
     let done: Out = match name {
         "len" | "clear" => atom("$r.$name()"),
-        "pop_first" | "pop_last" if tree => atom("${c.rt(w, "tree_pop")}(mut $r, ${name == "pop_last"})"),
+        "pop_first" | "pop_last" if tree => atom(if w.ordered_apart(on) { "$r.pop(${name == "pop_last"})" } else { "${c.rt(w, "tree_pop")}(mut $r, ${name == "pop_last"})" }),
         "is_empty" => bind("$r.len() == 0", 10),
         "contains_key" => atom("$r.contains(${w.seen(b, mut c, args, 1)})"),
         // The key the map holds, asked for by `entry_held.blood`'s constructors.
@@ -470,4 +471,80 @@ pub fn World.coroutine_of(w: World, b: bloodclaat.thir.Body) -> Option<str> {
             _ => return .None,
         }
     }
+}
+
+/// Whether ordering two values of `t` orders arrays that are not a type of the program's to order:
+/// one of its types has an order, derived or written (`order_by_hand`).
+fn World.compares_arrays(w: World, t: bloodclaat.thir.Ty) -> bool {
+    t.kind == .Array || (t.args.any { a => w.compares_arrays(a) })
+}
+
+/// Whether a field of type `t` holds arrays where Blood's derived order does not reach: it goes
+/// through a field that is itself an array of numbers, and not through an array in an `Option`.
+fn World.buried_array(w: World, t: bloodclaat.thir.Ty) -> bool {
+    !(t.kind == .Array && t.args.len() == 1 && t.args[0].kind == .Prim) && w.compares_arrays(t)
+}
+
+/// Whether the derived order of `d` is written out.
+pub fn World.writes_order(w: World, d: view bloodclaat.krate.TypeDef) -> bool {
+    d.generics.len() == 0 && (d.derives.contains("std::Ord") || d.derives.contains("std::PartialOrd")) && (d.variants.any { v => v.fields.any { f => w.buried_array(f.ty) } })
+}
+
+/// Rust's derived order of `d`: by variant as declared, then field by field.
+pub fn World.order_by_hand(w: World, mut c: Cx, d: view bloodclaat.krate.TypeDef) -> str {
+    let ranks = ""
+    for k in 0..d.variants.len() { ranks.push("        ${arm_of(d.variants[k].clone(), "_")} => ${k}u64,\n") }
+    let arms = ""
+    for k in 0..d.variants.len() {
+        let v = d.variants[k].clone()
+        let steps = ""
+        for n in 0..v.fields.len() {
+            let ty: view bloodclaat.thir.Ty = v.fields[n].ty
+            if w.compares_arrays(ty) && !w.has_rust_order(ty) { let _ = c.problem("derived order over an array in ${ty.name}") }
+            let how = if w.compares_arrays(ty) { "${c.rt(w, "Order")}.order" } else { "std.Ord.cmp" }
+            let (x, y) = if d.is_enum { ("x$n", "y$n") } else { ("this.${field_name(v, n)}", "other.${field_name(v, n)}") }
+            steps.push("let by_$n = $how($x, $y)\nif by_$n != .Equal { return by_$n }\n")
+        }
+        if !d.is_enum {
+            arms = "$steps.Equal\n"
+        } else {
+            let apart = if d.variants.len() > 1 { ", _ => std.Ord.cmp(${k}u64, match other {\n$ranks        })" } else { "" }
+            arms.push("        ${arm_of(v, "x")} => match other { ${arm_of(v, "y")} => {\n$steps.Equal\n}$apart },\n")
+        }
+    }
+    let body = if d.is_enum { "    match this {\n$arms    }\n" } else { arms.clone() }
+    "\nimpl std.Ord for ${d.name} {\nfn cmp(this: ${d.name}, other: ${d.name}) -> Ordering {\n${body}}\nfn unordered(this: ${d.name}) -> bool { false }\n}\n"
+}
+
+/// Whether `t` is a `BTreeMap` or `BTreeSet` whose keys hold arrays. Blood gives arrays no order, so
+/// such a one is the runtime's `Tree` or `TreeSet` (`runtime/ordered.blood`).
+pub fn World.ordered_apart(w: World, t: bloodclaat.thir.Ty) -> bool {
+    t.name is "std::BTreeMap" | "std::BTreeSet" && t.args.len() > 0 && w.compares_arrays(t.args[0])
+}
+
+/// Whether the runtime's `Order` orders `t`.
+pub fn World.has_rust_order(w: World, t: bloodclaat.thir.Ty) -> bool {
+    match t.kind {
+        .Prim => t.name is "bool" | "u8" | "u16" | "u32" | "u64" | "usize" | "i32" | "i64" | "isize",
+        .Str => true,
+        .Ref => w.has_rust_order(t.args[0]),
+        .Tuple => (t.args.len() == 2 || t.args.len() == 3) && (t.args.all { a => w.has_rust_order(a) }),
+        .Array => t.args.len() == 1 && t.args[0].kind == .Prim && match t.args[0].name {
+            "u8" => array_length(t.name) is 2 | 4 | 8 | 16,
+            "u32" => array_length(t.name) is 2 | 3 | 4 | 10 | 13 | 14 | 27,
+            "u64" | "usize" => array_length(t.name) is 2 | 4,
+            _ => false,
+        },
+        _ => t.is_std("String") || t.is_std("Option") && t.args.len() == 1 && w.has_rust_order(t.args[0]),
+    }
+}
+
+/// How a `BTreeMap` or `BTreeSet` of type `t` is named: `plain`, or the runtime's `apart`.
+pub fn World.tree_head(w: World, mut c: Cx, t: bloodclaat.thir.Ty, plain: str, apart: str) -> str {
+    if w.ordered_apart(t) { c.rt(w, apart) } else { plain.clone() }
+}
+
+/// Whether the runtime's trees do what `name` asks of one.
+pub fn apart_does(name: str, map: bool) -> bool {
+    if map { name is "len" | "clear" | "is_empty" | "contains_key" | "get" | "get_mut" | "insert" | "remove" | "pop_first" | "pop_last" | "entry" } else { name is "len" | "clear" | "is_empty" | "contains" | "insert" | "remove" | "first" | "last" }
 }

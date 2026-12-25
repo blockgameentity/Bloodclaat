@@ -1,37 +1,40 @@
-//@ gap: an array in a key of a BTreeMap or BTreeSet
+//! A key of a `BTreeMap` or `BTreeSet` that is a struct or enum of the program with arrays in
+//! it, as victory-gpu's table of views.
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 struct Tag {
+    at: u8,
     bytes: [u8; 2],
 }
 
-fn ids() -> usize {
-    let mut data: BTreeMap<(usize, [u8; 2]), u32> = BTreeMap::new();
-    for (address, id) in [(1, 1u8), (2, 1), (2, 2), (3, 1)] {
-        data.insert((address, [id, id]), u32::from(id));
-    }
-    data.len()
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum View {
+    Constant(u64, u32),
+    Shader(usize, Option<[u32; 10]>),
+    Sampler([u32; 13]),
 }
 
-fn tags() -> usize {
+fn tags() -> String {
     let mut seen: BTreeSet<Tag> = BTreeSet::new();
-    seen.insert(Tag { bytes: [1, 2] });
-    seen.len()
+    seen.insert(Tag { at: 1, bytes: [2, 0] });
+    seen.insert(Tag { at: 1, bytes: [1, 9] });
+    seen.insert(Tag { at: 0, bytes: [7, 7] });
+    seen.iter().map(|t| format!("{}{}", t.at, t.bytes[0])).collect()
 }
 
-fn pairs() -> usize {
-    let found: BTreeSet<[u8; 2]> = [1u8, 2, 1].iter().map(|&n| [n, n]).collect();
-    found.len()
+fn views() -> String {
+    let mut index: BTreeMap<View, u32> = BTreeMap::new();
+    index.insert(View::Sampler([3; 13]), 1);
+    index.insert(View::Shader(4, Some([1; 10])), 2);
+    index.insert(View::Shader(4, None), 3);
+    index.insert(View::Constant(9, 9), 4);
+    index.insert(View::Shader(4, Some([0; 10])), 5);
+    let found = index.get(&View::Shader(4, Some([1; 10]))).copied().unwrap_or(0);
+    let order: Vec<u32> = index.values().copied().collect();
+    format!("{found} {order:?}")
 }
 
-fn words() -> usize {
-    let mut names: BTreeSet<(u8, u32)> = BTreeSet::new();
-    names.insert((2, 1));
-    names.insert((2, 1));
-    names.len()
-}
-
-pub fn run() -> String {
-    format!("{} {} {} {}", ids(), tags(), pairs(), words())
+fn main() {
+    println!("{} {}", tags(), views());
 }
