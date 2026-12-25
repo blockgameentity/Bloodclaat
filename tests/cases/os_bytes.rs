@@ -12,6 +12,12 @@ fn there_and_back(bytes: &[u8]) -> String {
     format!("{name:?} {} {:?} {:?}", name.len(), name.as_bytes(), back)
 }
 
+fn split(name: &OsStr, at: usize) -> (&OsStr, &OsStr) {
+    let (first, rest) = name.as_encoded_bytes().split_at(at);
+    // SAFETY: both halves are bytes of `name`, cut between two characters.
+    unsafe { (OsStr::from_encoded_bytes_unchecked(first), OsStr::from_encoded_bytes_unchecked(rest)) }
+}
+
 fn refused(dir: &Path) -> String {
     let name = OsStr::from_bytes(b"a\0b");
     match fs::write(dir.join(name), "x") {
@@ -22,6 +28,7 @@ fn refused(dir: &Path) -> String {
 
 pub fn run() -> String {
     let mut out = format!("{}; {}; {}", there_and_back(b"abc"), there_and_back(b""), there_and_back("é\t\"x".as_bytes()));
+    out += &format!("; {:?}", split(OsStr::new("--né=1"), 5));
     let dir = PathBuf::from(format!("/tmp/bloodclaat-os-bytes-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     out += &format!("; {}", refused(&dir));
