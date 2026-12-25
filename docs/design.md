@@ -839,6 +839,9 @@ function. The call is
 routed to the copy for the Rust types it names (`World.copied_run_method`), so two impls whose types Blood reads as
 one, as of `u64` and `NonZeroU64`, stay two functions; a request for a copy carries the NonZero mark for the same.
 
+A copy binds the associated types of the types it is for, those of the program's traits by their impls and
+`IntoIterator::Item` of a list, slice or array, lent as it is, by the type itself.
+
 `Default` is a trait of Blood's too, and needs no second trait: one that needs effects, written by hand or derived for a struct
 that holds a lock, is the plain function `Type.default`, which a call spells the same way (`tests/cases/default_effects.rs`). A
 derive that reaches such a field is written out, so that it passes the effects on. `T::default()` on a type parameter does not
