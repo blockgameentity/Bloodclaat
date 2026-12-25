@@ -139,6 +139,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | C function pointer | its address, `u64`; calls through it go to a C shim |
 | C function pointer to a Rust function | C definition in front of an `@c_fn`, which Blood keeps only while something names it |
 | a function C calls that reaches what `Globals` or `Cells` holds | `main` puts the state of each such service in a `std.hot` shared box and gives C the number, which the C definition passes on; the `@c_fn` provides the layer on it, so it sees the program's values on any thread. One that runs while `main` has not filled the box, or after it, stops the program. A library without a `main` publishes nothing |
+| `Box::into_raw` of a boxed closure, `&*p` and `drop(Box::from_raw(p))` of that pointer | the `dyn Fn` enum in a slot, the pointer the address of its cell, as a struct behind a handle; reading through it copies the closure, so a call may end the box it was reached by |
 | a `bool` constant of a trait declared in a function, whose initialiser asserts its own value | `true`: rustc has evaluated it wherever it is used |
 | `Option<(&str, &S)>` or `(.., &S)` answered from a field of a `match` or closure binding, as clap's `ArgMatches::subcommand` | every borrowed part is a copy and so is the answer's type, since Blood lends no field of a binding inside a pair; a struct with cells or a function value is left borrowed, and Blood refuses it |
 | C function pointer to a copy made for const values | named for the function and the values; the copy is exported once made |
