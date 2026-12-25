@@ -929,7 +929,9 @@ Blood itself refuses a generic `impl` whose method stores a type parameter into 
 
 `dyn Trait` is `DynTrait`, declared beside the trait with a variant for each implementing type, so calls
 and generic functions reach it as any other implementer. A `&mut self` method takes the value out of
-its variant and puts it back, and a borrowed result is cloned. The enum holds its value: a `&T` seen as
+its variant and puts it back, and a borrowed result is cloned. The enum holds its value: a `&T` seen as A `&mut self` method whose answer truly borrows
+from `self` cannot be called through the enum: it is a named gap, never a copy, and a trait with one
+implementer gets no form of its own until a program needs it.
 `&dyn Trait` is a copy, refused if `T` can change through a shared borrow, and `&mut T` as `&mut dyn` is
 refused except as an argument of the program's own function, where the enum takes the value for the call
 and hands it back after. A `Vec` or an `Option` of one of the program's types and `()` with a block of
