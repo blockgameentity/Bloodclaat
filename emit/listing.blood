@@ -1,0 +1,455 @@
+/// What a program can tell of when a chain's items are made, and the parameters that take them as
+/// a list.
+namespace bloodclaat.emit
+
+/// Whether the stages of `p` may run before function `f` asks for its items as parameter `n`, though
+/// one of them may panic: the closures change nothing and reach nothing outside, `f` takes every item
+/// and reaches nothing outside either. Then only the moment of the same panic differs.
+pub fn World.taken_whole(w: World, b: bloodclaat.thir.Body, c: Cx, p: Pipe, f: bloodclaat.krate.FnDef, n: u64) -> bool {
+    if p.pull.len() > 0 || p.item.parts.len() > 0 { return false }
+    for s in p.stages {
+        if !(s.kind is "map" | "filter" | "filter_map" | "map_while" | "take_while" | "skip_while" | "flat_map" | "flatten" | "cloned" | "copied" | "take" | "skip" | "step_by" | "enumerate") { return false }
+        if !runs_code(s.kind) { continue }
+        let from = if s.inside.len() > 0 { w.read_body(s.inside) } else { b.clone() }
+        let path = closure_at(from, s.arg)
+        if path.len() == 0 { path = closure_bound(from, s.arg) }
+        let named: view bloodclaat.thir.Expr = from.exprs[place_of(from, s.arg)]
+        if path.len() == 0 && named.ty.kind == .FnDef && w.fn_at.lookup(named.ty.name) is .Some(i) && w.fn_body.lookup(i) is .Some(body) { path = body.clone() }
+        if path.len() == 0 && named.ty.kind == .FnDef && (named.ty.name.ends_with("::{constructor#0}") || only_reads(short(named.ty.name))) { continue }
+        let seen: Set<str> = Set.new()
+        if path.len() == 0 || !w.changes_nothing_lent(c, path) || !w.reaches_nothing(path, mut seen) { return false }
+    }
+    // A copy made for the types of one call is read where the function is declared.
+    let found = false
+    for i in 0..w.krate.fns.len() {
+        let g: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if !(g.at.id == f.at.id && g.module == f.module && (g.name == f.name || f.name.starts_with("${g.name}_"))) { continue }
+        let .Some(path) = w.fn_body.lookup(i) else { return false }
+        let seen: Set<str> = Set.new()
+        if !(w.walks_whole(path, n) && w.reaches_nothing(path, mut seen)) { return false }
+        found = true
+    }
+    // What drops between two items runs too.
+    for i in 0..w.krate.fns.len() {
+        if !(w.krate.fns[i].name == "drop" && w.krate.fns[i].of_trait.ends_with("Drop")) { continue }
+        let .Some(path) = w.fn_body.lookup(i) else { return false }
+        let seen: Set<str> = Set.new()
+        if !w.reaches_nothing(path, mut seen) { return false }
+    }
+    found
+}
+
+/// Whether a std trait's method `name`, called on a value of a type that is not known here, can only
+/// run program code that reaches nothing: every method of the program it could run is looked at.
+priv fn World.generic_reaches_nothing(w: World, name: str, mut seen: Set<str>) -> bool {
+    let run = if name == "into" { "from" } else if name == "to_string" { "fmt" } else { name.clone() }
+    for i in 0..w.krate.fns.len() {
+        if !(w.krate.fns[i].name == run && w.krate.fns[i].of_trait.len() > 0) { continue }
+        let .Some(path) = w.fn_body.lookup(i) else { return false }
+        if !w.reaches_nothing(path, mut seen) { return false }
+    }
+    true
+}
+
+/// Whether the body at `path` takes every item of its parameter `n`: it hands it to one `for`,
+/// `extend` or `collect`, and nothing in the body leaves early or panics.
+priv fn World.walks_whole(w: World, path: str, n: u64) -> bool {
+    if !w.dump.has(path) { return false }
+    let b = w.read_body(path)
+    if n >= b.params.len() { return false }
+    let .Bind { id, .. } = b.params[n].pat.kind else { return false }
+    let uses = 0u64
+    let taken = 0u64
+    let loops = 0u64
+    let breaks = 0u64
+    for x in b.exprs {
+        match x.kind {
+            .Var { id: v } => if v == id { uses += 1 },
+            .Return { .. } | .Index { .. } => return false,
+            .Break { .. } => { breaks += 1 }
+            .Loop { .. } => { loops += 1 }
+            .Binary { op, .. } => if !is_compare(op) { return false },
+            .Call { path: callee, args, .. } => {
+                let name = short(callee)
+                if name.starts_with("core::panicking::") || last_name(name) is "unwrap" | "expect" || name.starts_with("bc::exits") { return false }
+                let at: u64 = if name == "core::iter::traits::collect::IntoIterator::into_iter" || name == "core::iter::traits::iterator::Iterator::collect" { 0 } else if name is "core::iter::traits::collect::Extend::extend" | "alloc::vec::extend" { 1 } else { continue }
+                if at < args.len() && b.exprs[strip(b, args[at])].kind is .Var { id: v } && v == id { taken += 1 }
+            }
+            _ => {}
+        }
+    }
+    // The one `break` of a `for` is its own, where the items end.
+    uses == 1 && taken == 1 && loops <= 1 && breaks == loops
+}
+
+/// Whether the body at `path` writes to no file or stream, sends, locks and stores to nothing that
+/// another can read, itself or through what it calls of the program.
+priv fn World.reaches_nothing(w: World, path: str, mut seen: Set<str>) -> bool {
+    if !seen.insert(path.clone()) { return true }
+    if !w.dump.has(path) { return false }
+    let b = w.read_body(path)
+    for x in b.exprs {
+        match x.kind.clone() {
+            .Static { .. } | .Asm { .. } | .RawBorrow { .. } | .Unknown { .. } => return false,
+            .Closure { path: inner, .. } => if !w.reaches_nothing(inner, mut seen) { return false },
+            .Call { path: callee, args, .. } => {
+                if callee.len() == 0 || callee.starts_with("core::ops::function::") || is_effect(callee) { return false }
+                if w.fn_at.lookup(callee) is .Some(i) {
+                    let .Some(body) = w.fn_body.lookup(i) else { return false }
+                    if !w.reaches_nothing(body, mut seen) { return false }
+                    continue
+                }
+                let owner = callee[..(callee.rfind("::") ?? 0)].clone()
+                if w.trait_at(owner).is_some() { return false }
+                // A method of a std trait on a type of the program is that type's own.
+                if args.len() == 0 { continue }
+                let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+                if on.kind is .Param | .Other | .Dyn {
+                    if !w.generic_reaches_nothing(last_name(short(callee)), mut seen) { return false }
+                    continue
+                }
+                let i = if on.kind == .Adt { w.type_def(on.name) } else { bloodclaat.thir.NONE }
+                if i == bloodclaat.thir.NONE { continue }
+                for k in w.trait_fns.lookup(w.krate.types[i].path) ?? [] {
+                    if w.krate.fns[k].name != last_name(short(callee)) { continue }
+                    let .Some(body) = w.fn_body.lookup(k) else { return false }
+                    if !w.reaches_nothing(body, mut seen) { return false }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether the closure or function at `path` writes nothing it did not make: it takes nothing by
+/// `&mut` and writes to none of what it captures.
+priv fn World.changes_nothing_lent(w: World, c: Cx, path: str) -> bool {
+    if !w.dump.has(path) { return false }
+    let body = w.read_body(path)
+    if (closure_params(body).any { p => p.ty.kind == .RefMut }) { return false }
+    let caps: Vec<u64> = []
+    let muts: Vec<bool> = []
+    w.captures(c, body, mut caps, mut muts)
+    !(muts.any { m => m })
+}
+
+/// The closure literal that `e` names, where it is a local bound to one and never assigned.
+pub fn closure_bound(b: bloodclaat.thir.Body, e: u64) -> str {
+    let .Var { id } = b.exprs[place_of(b, e)].kind else { return "" }
+    for s in b.stmts {
+        let .Let { pat, init, .. } = s.kind else { continue }
+        if init == bloodclaat.thir.NONE { continue }
+        let .Bind { id: bound, mutable, by_ref, .. } = pat.kind else { continue }
+        if bound == id && !mutable && !by_ref { return closure_at(b, init) }
+    }
+    ""
+}
+
+/// Whether the closures of `p` can run earlier than Rust runs them, or for items Rust never reaches:
+/// they change nothing, cannot panic and run none of the program's code.
+pub fn World.pure_stages(w: World, b: bloodclaat.thir.Body, p: Pipe) -> bool { w.stages_quiet(b, p, false) }
+
+/// Whether the closures of `p` can run again for an item and nothing tells: they change nothing and
+/// run none of the program's code, and may panic, as they then did the first time.
+pub fn World.replays(w: World, b: bloodclaat.thir.Body, p: Pipe) -> bool {
+    // A chain kept in a local says how it is pulled, which is nothing a closure does.
+    let stages = p.clone()
+    stages.pull = ""
+    w.stages_quiet(b, stages, true)
+}
+
+priv fn World.stages_quiet(w: World, b: bloodclaat.thir.Body, p: Pipe, panics: bool) -> bool {
+    if p.pull.len() > 0 || p.item.parts.len() > 0 { return false }
+    for s in p.stages {
+        // A side listed ahead is only read by its position.
+        if s.kind == "zip" && s.with.len() == 1 && s.with[0].stages.len() == 0 && s.with[0].over.starts_with("move ") { continue }
+        if !(s.kind is "map" | "filter" | "filter_map" | "map_while" | "take_while" | "skip_while" | "flat_map" | "flatten" | "cloned" | "copied" | "take" | "skip" | "step_by" | "enumerate") { return false }
+        // These run none of the program's code; a count was worked out where the chain was made.
+        if s.kind is "flatten" | "cloned" | "copied" | "take" | "skip" | "step_by" | "enumerate" { continue }
+        let from = if s.inside.len() > 0 { w.read_body(s.inside) } else { b.clone() }
+        let path = closure_at(from, s.arg)
+        // A closure kept in a local and handed by the local's name is that closure.
+        if path.len() == 0 { path = closure_bound(from, s.arg) }
+        // A function of the crate handed by name is read as a closure would be.
+        let named: view bloodclaat.thir.Expr = from.exprs[place_of(from, s.arg)]
+        if path.len() == 0 && named.ty.kind == .FnDef && w.fn_at.lookup(named.ty.name) is .Some(i) && w.fn_body.lookup(i) is .Some(body) { path = body.clone() }
+        // A constructor, or a method of the standard library that only reads, handed by name.
+        if path.len() == 0 && named.ty.kind == .FnDef && (named.ty.name.ends_with("::{constructor#0}") || only_reads(short(named.ty.name))) { continue }
+        if path.len() == 0 || !w.quiet_body(path, panics) { return false }
+    }
+    true
+}
+
+/// A call that only makes an iterator of one of the standard library, or adapts one: its closures
+/// are looked through where they are written.
+priv fn makes_iterator(name: str) -> bool {
+    name is "core::slice::iter" | "core::option::iter" | "core::iter::traits::collect::IntoIterator::into_iter"
+        | "core::iter::traits::iterator::Iterator::copied" | "core::iter::traits::iterator::Iterator::cloned"
+        | "core::iter::traits::iterator::Iterator::map" | "core::iter::traits::iterator::Iterator::filter"
+        | "core::iter::traits::iterator::Iterator::filter_map" | "core::iter::traits::iterator::Iterator::chain"
+        | "core::iter::traits::iterator::Iterator::flat_map" | "core::iter::traits::iterator::Iterator::flatten"
+        | "core::iter::traits::iterator::Iterator::enumerate"
+}
+
+/// Whether `t` is the standard library's, so that adapting or walking it runs none of the program.
+priv fn std_value(t: bloodclaat.thir.Ty) -> bool { t.kind is .Slice | .Array || t.kind == .Adt && (t.name.starts_with("std::") || t.name.starts_with("core::") || t.name.starts_with("alloc::")) }
+
+/// Whether the body at `path` changes nothing, cannot panic and runs none of the program's code.
+priv fn World.quiet_body(w: World, path: str, panics: bool) -> bool {
+    for x in w.read_body(path).exprs {
+        match x.kind {
+            .Index { .. } => if !panics { return false },
+            .Assign { .. } | .OpAssign { .. } | .Asm { .. } => return false,
+            .Closure { path: inner, .. } => if !w.quiet_body(inner, panics) { return false },
+            // Arithmetic can overflow.
+            .Binary { op, .. } => if !panics && !is_compare(op) { return false },
+            .Call { path: callee, args, .. } => {
+                let name = short(callee)
+                if !only_reads(name) && !(makes_iterator(name) && args.len() > 0 && std_value(w.read_body(path).exprs[args[0]].ty.peel())) { return false }
+            }
+            _ => {},
+        }
+    }
+    true
+}
+
+/// A function written at its uses that only filters a list's elements by functions that change
+/// nothing, as the function that lists them: a use that wants the iterator itself, as an argument
+/// of another function, takes what it would yield.
+pub fn World.listing(w: World, i: u64) -> Option<(bloodclaat.krate.FnDef, str, bloodclaat.thir.Body)> {
+    let .Some((where_, tail, lets, after)) = w.written_at_uses(i) else { return .None }
+    if lets.len() > 0 || after.len() > 0 { return .None }
+    let b = w.body(where_)
+    let e = place_of(b, tail)
+    let filters = 0u64
+    while b.exprs[e].kind is .Call { path, args, .. } && path == "core::iter::traits::iterator::Iterator::filter" && args.len() == 2 {
+        let named: view bloodclaat.thir.Expr = b.exprs[place_of(b, args[1])]
+        if named.ty.kind != .FnDef { return .None }
+        let .Some(k) = w.fn_at.lookup(named.ty.name) else { return .None }
+        let .Some(path_) = w.fn_body.lookup(k) else { return .None }
+        if !w.quiet_body(path_, false) { return .None }
+        e = place_of(b, args[0])
+        filters += 1
+    }
+    let .Call { path, args, .. } = b.exprs[e].kind else { return .None }
+    if filters == 0 || args.len() != 1 || !path.starts_with("core::slice::") || last_name(path) != "iter" { return .None }
+    let listed: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    if listed.kind != .Slice { return .None }
+    let ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [listed.args[0].clone()] }
+    let answered = b.exprs[tail].ty.clone()
+    let out = b.exprs[tail].clone()
+    out.kind = .Call { path: "core::iter::traits::iterator::Iterator::collect", targs: [answered, ty.clone()], fun: tail, args: [tail] }
+    out.ty = ty.clone()
+    b.exprs.push(move out)
+    let f = w.krate.fns[i].clone()
+    f.output = ty
+    .Some((f, where_.clone(), b))
+}
+
+/// Whether the function `name` of the standard library changes nothing and cannot panic.
+priv fn only_reads(name: str) -> bool {
+    name is "core::clone::Clone::clone" | "core::ops::deref::Deref::deref" | "alloc::borrow::ToOwned::to_owned" | "alloc::string::ToString::to_string"
+        | "alloc::string::as_str" | "alloc::string::len" | "alloc::string::is_empty" | "core::str::len" | "core::str::is_empty" | "core::str::trim"
+        | "alloc::vec::len" | "alloc::vec::is_empty" | "alloc::vec::as_slice" | "core::slice::len" | "core::slice::is_empty"
+        | "core::option::is_some" | "core::option::is_none" | "core::option::as_ref" | "core::option::as_deref"
+}
+
+/// What stands for a parameter `g` declares, when its bounds ask only to walk it.
+pub fn listed_type(g: bloodclaat.krate.Generic) -> Option<bloodclaat.thir.Ty> {
+    if g.is_const || g.closure || g.nested { return .None }
+    let found: Option<bloodclaat.thir.Ty> = .None
+    let list = false
+    let option: Option<bloodclaat.thir.Ty> = .None
+    for bound in g.bounds {
+        if bound.name == "std::Into" && bound.args.len() == 1 && (bound.args[0].is_std("Option") || bound.args[0].is_std("String") || bound.args[0].kind is .Prim | .Param) {
+            option = .Some(bound.args[0].clone())
+        } else if bound.name is "std::IntoIterator" | "std::Iterator" {
+            for a in bound.args {
+                if a.kind == .Other && a.name == "Item" && a.args.len() == 1 {
+                    list = bound.name == "std::IntoIterator"
+                    found = .Some(a.args[0].clone())
+                }
+            }
+        } else if !(bound.name is "std::Clone" | "std::Sized" | "std::Send" | "std::Sync" | "std::ExactSizeIterator" | "std::DoubleEndedIterator") {
+            return .None
+        }
+    }
+    if option is .Some(to) { return if found is .None { .Some(to.clone()) } else { .None } }
+    let .Some(item) = found else { return .None }
+    let args: Vec<bloodclaat.thir.Ty> = [item]
+    .Some(bloodclaat.thir.Ty { kind: .Adt, name: if list { "std::Vec" } else { "std::IntoIter" }, args })
+}
+
+/// Whether `g` is an `impl Trait` written within another's bounds, which no parameter has for its
+/// own type.
+pub fn within_another(f: bloodclaat.krate.FnDef, g: bloodclaat.krate.Generic) -> bool {
+    g.synthetic && (f.generics.any { other => other.synthetic && other.name != g.name && (other.bounds.any { b => names_impl(b, g.name) }) })
+}
+
+fn names_impl(t: bloodclaat.thir.Ty, name: str) -> bool {
+    (t.kind == .Param && t.name[..t.name.find("/#") ?? t.name.len()] == name) || (t.args.any { a => names_impl(a, name) })
+}
+
+/// Rewrites the types of `b`, a body of `f`, where they name a listed parameter or what it yields.
+pub fn list_params(f: bloodclaat.krate.FnDef, mut b: bloodclaat.thir.Body) {
+    // What is lent to be written, though the body takes it by value: see `lend_writers` in the items.
+    for i in 0..std.num.min(b.params.len(), f.params.len()) {
+        if f.params[i].kind == .RefMut && b.params[i].ty.kind == .Param { b.params[i].ty = bloodclaat.thir.Ty { kind: .RefMut, args: [b.params[i].ty.clone()] } }
+    }
+    let hidden: Vec<str> = []
+    for p in b.params { impl_params(p.ty, mut hidden) }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    let next: u64 = 0
+    for g in f.generics {
+        let name = g.name.clone()
+        let outer = ""
+        if within_another(f, g) { continue }
+        if g.synthetic {
+            if next >= hidden.len() { break }
+            outer = hidden[next].clone()
+            name = hidden[next][..hidden[next].find("/#") ?? hidden[next].len()].clone()
+            next += 1
+        }
+        let .Some(to) = listed_type(g) else { continue }
+        number_inner(mut to, outer)
+        if to.name is "std::Vec" | "std::IntoIter" {
+            let item = to.args[0].clone()
+            with.insert("$name::Item", item.clone())
+            let cursor = bloodclaat.thir.Ty { kind: .Adt, name: "std::IntoIter", args: [item.clone()] }
+            with.insert("$name::IntoIter", cursor)
+        }
+        with.insert(name, if to.name == "std::Vec" && to.args[0].kind == .RefMut { list_in_place(to) } else { to.clone() })
+    }
+    if with.len() == 0 { return }
+    let none: Vec<str> = []
+    retype(mut b, with, none)
+}
+
+/// The type parameter `i` of `f` turns into, when it is a listed one.
+pub fn listed_param(f: bloodclaat.krate.FnDef, i: u64) -> Option<bloodclaat.thir.Ty> {
+    if i >= f.params.len() { return .None }
+    let p: view bloodclaat.thir.Ty = f.params[i].peel()
+    if p.kind == .Param {
+        for g in f.generics { if !g.synthetic && g.name == p.name { return listed_type(g) } }
+        return .None
+    }
+    // An `impl Trait` parameter has no name in the signature: they are told apart by order.
+    if p.kind != .Other { return .None }
+    let before: u64 = 0
+    let unnamed: u64 = 0
+    for j in 0..f.params.len() {
+        if f.params[j].peel().kind != .Other { continue }
+        if j < i { before += 1 }
+        unnamed += 1
+    }
+    let written: u64 = 0
+    for g in f.generics { if g.synthetic && !g.closure && !within_another(f, g) { written += 1 } }
+    if written != unnamed { return .None }
+    for g in f.generics {
+        if !g.synthetic || g.closure || within_another(f, g) { continue }
+        if before == 0 { return listed_type(g) }
+        before -= 1
+    }
+    .None
+}
+
+/// Where `to` is a type parameter, as of `S: Into<K>`, what this call's arguments say it is.
+pub fn converted_to(b: bloodclaat.thir.Body, f: bloodclaat.krate.FnDef, args: Vec<u64>, to: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    if to.kind != .Param { return to.clone() }
+    for i in 0..f.params.len() { if i < args.len() && standing_for(f.params[i], b.exprs[args[i]].ty, param_name(to.name)) is .Some(t) { return t } }
+    to.clone()
+}
+
+/// What stands in `given` where `declared` names the parameter `name`.
+priv fn standing_for(declared: bloodclaat.thir.Ty, given: bloodclaat.thir.Ty, name: str) -> Option<bloodclaat.thir.Ty> {
+    if declared.kind == .Param { return if param_name(declared.name) == name { .Some(given.clone()) } else { .None } }
+    for k in 0..(if declared.args.len() == given.args.len() { declared.args.len() } else { 0 }) {
+        if standing_for(declared.args[k], given.args[k], name) is .Some(t) { return .Some(t) }
+    }
+    .None
+}
+
+/// The argument `e` for a parameter that became `to`.
+pub fn World.listed_arg(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, f: bloodclaat.krate.FnDef, n: u64, to: bloodclaat.thir.Ty, mut pre: str) -> str {
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if to.name == "std::IntoIter" && cursor_item(ty).is_some() { return w.arg(b, mut c, e) }
+    if to.name == "std::Vec" && ty.kind == .Adt && ty.name == "std::Vec" { return w.arg(b, mut c, e) }
+    if to.kind == .Param && ty.kind == .Param || to.kind == .Adt && to.name != "std::Option" && w.same_type(ty, to) && w.same_type(to, ty) { return w.arg(b, mut c, e) }
+    if to.kind == .Param { return c.problem("conversion from ${ty.name} to ${to.name}").s.clone() }
+    if to.kind == .Prim || to.name == "std::String" {
+        // What `Into<T>` takes: converted here, so that the function has a `T`.
+        if to.kind == ty.kind && to.name == ty.name { return w.arg(b, mut c, e) }
+        if to.kind == .Prim && ty.kind == .Prim {
+            let value = w.expr(b, mut c, e, false)
+            return w.cast(mut c, value, ty, to).flat()
+        }
+        if to.kind == .Adt && (ty.peel().kind == .Str || ty.peel().is_std("String")) { return w.value(b, mut c, e, true).flat() }
+        if w.from_impl(mut c, ty, to) is .Some(f) { return "$f(${w.arg(b, mut c, e)})" }
+        return c.problem("conversion from ${ty.name} to ${to.name}").s.clone()
+    }
+    if to.name == "std::Option" {
+        // What `Into<Option<T>>` takes: an `Option<T>` as it is, a `T` as `Some` of it.
+        if ty.is_std("Option") { return w.arg(b, mut c, e) }
+        if ty.kind != to.args[0].kind || !w.copies(to.args[0]) { return c.problem("conversion into an Option of another type").s.clone() }
+        return ".Some(${w.expr(b, mut c, e, true).flat()})"
+    }
+    let of: view bloodclaat.thir.Ty = to.args[0]
+    if to.name == "std::Vec" && of.kind == .RefMut { return w.in_place_arg(b, mut c, e, mut pre) }
+    if ty.kind == .RefMut || w.shares(of, mut Set.new()) { return c.problem("an iterator passed on that the caller keeps").s.clone() }
+    if to.name == "std::IntoIter" {
+        let o = w.cursor_value(b, mut c, e, of)
+        pre.push(o.pre)
+        return o.s.clone()
+    }
+    let p = w.pipe(b, mut c, e)
+    if p.bad { return "UNSUPPORTED" }
+    if (p.stages.any { s => runs_code(s.kind) }) && !w.pure_stages(b, p) && !w.taken_whole(b, c, p, f, n) { return c.problem("an iterator that runs closures, passed as a list").s.clone() }
+    let (lines, items) = w.gather(b, mut c, move p, of)
+    pre.push(lines)
+    "move $items"
+}
+
+/// The crate's own `from_iter` or `extend` for `t`, when there is just the one.
+pub fn World.own_collector(w: World, t: bloodclaat.thir.Ty, of_trait: str, name: str) -> Option<u64> {
+    let p = t.peel()
+    if p.kind != .Adt { return .None }
+    let i = w.type_def(p.name)
+    if i == bloodclaat.thir.NONE { return .None }
+    let found: Option<u64> = .None
+    for n in w.trait_fns.lookup(w.krate.types[i].path) ?? [] {
+        if !(w.krate.fns[n].of_trait == of_trait && w.krate.fns[n].name == name) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(n)
+    }
+    found
+}
+
+/// Whether a stage of a chain runs some of the program's code, so that making the chain's items
+/// early would run it early.
+pub fn runs_code(kind: str) -> bool { !(kind is "cloned" | "skip" | "take" | "step_by" | "enumerate" | "flatten" | "flatten_some") }
+
+/// The `impl Trait`s written within an `impl Trait` parameter's bounds, under the indices rustc
+/// gives them: they are numbered just before the parameter `outer` they are within.
+priv fn number_inner(mut t: bloodclaat.thir.Ty, outer: str) {
+    let inner = nested_impls(t)
+    let index = outer[(outer.find("/#") ?? return) + 2..].clone()
+    let at = std.text.parse_u64(index[..index.find("/") ?? index.len()].clone()) ?? return
+    if inner == 0 || inner > at { return }
+    let next = at - inner
+    number_from(mut t, mut next)
+}
+
+priv fn nested_impls(t: bloodclaat.thir.Ty) -> u64 {
+    let n = if t.kind == .Param && t.name.starts_with("impl ") && !t.name.contains("/#") { 1u64 } else { 0u64 }
+    for a in t.args { n += nested_impls(a) }
+    n
+}
+
+priv fn number_from(mut t: bloodclaat.thir.Ty, mut next: u64) {
+    if t.kind == .Param && t.name.starts_with("impl ") && !t.name.contains("/#") {
+        t.name = "${t.name}/#$next"
+        next += 1
+    }
+    for a in 0..t.args.len() { number_from(mut t.args[a], mut next) }
+}
