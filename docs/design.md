@@ -750,7 +750,8 @@ a gap.
 the `else` starts by dropping it (before 2024 an `if let` keeps it to the end). A `for` over items with
 drop work that names none of them (`for _ in`) binds each, so it ends with its turn of the loop.
 No lock is poisoned here, so `if let Ok(g) = m.lock() { g } else { .. }` and the `match` of that shape are
-read as `m.lock().unwrap()`, for `read` and `write` too (`never_poisoned`).
+read as `m.lock().unwrap()`, for `read` and `write` too (`never_poisoned`). Any other `if let Ok(g) = m.lock()`
+binds `g` to that and runs its block.
 Each operand of `&&` and `||` ends its own temporaries before the next runs, as Rust does; a `let` in a
 chain does not.
 A `match` whose arms take nothing with drop work of such a scrutinee matches it where it lies and ends it after: an arm
