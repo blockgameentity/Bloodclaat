@@ -53,7 +53,8 @@ impl Drop for Tree {
             _ => {}
         }
 
-        let empty = || Tree::Leaf(0);
+        let zero = || 0;
+        let empty = || Tree::Leaf(zero());
         let mut stack = vec![mem::replace(self, empty())];
         while let Some(mut tree) = stack.pop() {
             match tree {
@@ -84,7 +85,8 @@ impl Drop for Set {
             Set::Pair(..) => {}
         }
 
-        let empty_set = || Set::Item(Item::Empty(0));
+        let zero = || 0;
+        let empty_set = || Set::Item(Item::Empty(zero()));
         let mut stack = vec![mem::replace(self, empty_set())];
         while let Some(mut set) = stack.pop() {
             match set {
