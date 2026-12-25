@@ -1137,7 +1137,9 @@ package that calls it. A `ConnectionManager` is a number, never freed: its URL a
 or makes one, and gives it back only once every reply has been read, so no reply is read as another's; a connection something went wrong
 on is closed, and no request is sent again. Mapped so far: `Client::open` of `redis://` and `redis+unix://`, `ConnectionManager::new`,
 `cmd`, `pipe`, `atomic`, `ignore`, `arg` of text, the integers and `bool`, `query_async` into `()`, text, `i64`, `u64`, `bool`, `Option`,
-`Vec` and pairs, and `RedisError`'s `Display` and `Debug`; anything else is reported. Differences: the errors' texts are not all
+`Vec` and pairs, the `get`, `set`, `set_ex`, `del`, `sadd`, `srem`, `smembers`, `scard`, `sismember`, `expire`, `exists`, `ttl`, `publish`
+and `incr` of `AsyncCommands` and of a pipeline, a list of texts as an argument, `Script` with `key`, `arg` and `invoke_async` (sent as
+`EVAL` with its source, where `redis` sends `EVALSHA` and loads it on a miss), and `RedisError`'s `Display` and `Debug`; anything else is reported. Differences: the errors' texts are not all
 `redis`'s; TLS and RESP3 are not mapped; a `ConnectionManager` lasts as long as the program.
 
 ## HTTP

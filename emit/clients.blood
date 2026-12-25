@@ -246,8 +246,53 @@ pub fn redis_type(name: str) -> str {
         "Client" => "RedisClient",
         "RedisError" => "RedisError",
         "Value" => "RedisValue",
+        "Script" => "RedisScript",
+        "ScriptInvocation" => "RedisCall",
         _ => "",
     }
+}
+
+/// The command `redis`'s `Commands` method `name` sends, or an empty string.
+priv fn redis_verb(name: str) -> str {
+    match name {
+        "get" => "GET", "set" => "SET", "set_ex" => "SETEX", "del" => "DEL", "sadd" => "SADD", "srem" => "SREM",
+        "smembers" => "SMEMBERS", "scard" => "SCARD", "sismember" => "SISMEMBER", "expire" => "EXPIRE", "exists" => "EXISTS",
+        "ttl" => "TTL", "publish" => "PUBLISH", "incr" => "INCRBY",
+        _ => "",
+    }
+}
+
+/// How `redis` writes an argument of type `t`: a list gives each of its items.
+priv fn World.redis_kind(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> str {
+    let given: view bloodclaat.thir.Ty = t.peel()
+    if given.kind == .Str || given.is_std("String") { return "str" }
+    if given.kind is .Slice | .Array || given.is_std("Vec") {
+        let item: view bloodclaat.thir.Ty = given.args[0].peel()
+        return if item.kind == .Str || item.is_std("String") { "Vec<str>" } else { "" }
+    }
+    w.ty(mut c, given)
+}
+
+/// The statement that hands `value`, the expression `a`, to `helper` of the runtime.
+priv fn World.redis_put(w: World, b: bloodclaat.thir.Body, mut c: Cx, helper: str, on: str, a: u64, value: str) -> str {
+    let kind = w.redis_kind(mut c, b.exprs[a].ty.clone())
+    if kind == "" { return c.problem("a list argument of `redis` that is not of text").s }
+    let given: view bloodclaat.thir.Ty = b.exprs[a].ty.peel()
+    let text: str = if kind == "Vec<str>" && given.kind is .Array | .Slice { "$value.to_vec()" } else { value.clone() }
+    "${c.rt(w, helper)}<$kind>(mut $on, $text)"
+}
+
+/// What the command `on` answers on `conn`, as the type `made` says.
+priv fn World.redis_answered(w: World, mut c: Cx, made: bloodclaat.thir.Ty, helper: str, on: str, conn: str) -> str {
+    c.need("${w.krate.name}.rt.Mem")
+    c.need("std.os.Libc")
+    c.need("${w.krate.name}.rt.Redises")
+    let answered: view bloodclaat.thir.Ty = if made.is_std("Result") { made.args[0] } else { made }
+    if answered.is_unit() { return "${c.rt(w, "${helper}_run")}($on, $conn)" }
+    if answered.kind == .Tuple && answered.args.len() == 2 {
+        return "${c.rt(w, "${helper}_query_pair")}<${w.ty(mut c, answered.args[0])}, ${w.ty(mut c, answered.args[1])}>($on, $conn)"
+    }
+    "${c.rt(w, "${helper}_query")}<${w.ty(mut c, answered)}>($on, $conn)"
 }
 
 /// A call into `redis`, over `runtime/redis.blood`. The methods that build a command answer a
@@ -256,14 +301,17 @@ pub fn World.call_redis(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pa
     if !path.starts_with("redis::") { return .None }
     let name = last_name(path)
     let made: view bloodclaat.thir.Ty = b.exprs[e].ty
-    if !(name is "open" | "new" | "cmd" | "pipe" | "atomic" | "ignore" | "arg" | "query_async") { return .Some(c.problem("call to $path")) }
+    // A method of `Commands` or `AsyncCommands`, on a connection or on a pipeline.
+    let verb: str = if path.contains("Commands::") || path.starts_with("redis::commands::") { redis_verb(name) } else { "" }
+    if verb == "" && !(name is "open" | "new" | "cmd" | "pipe" | "atomic" | "ignore" | "arg" | "query_async" | "key" | "invoke_async") { return .Some(c.problem("call to $path")) }
     if w.asks(mut c, e) { return .Some(c.problem("`$name` of `redis` under a `timeout`")) }
+    // A constructor takes what it is given; a method acts on its first argument.
+    let free: bool = verb == "" && (name is "open" | "new" | "pipe" || name == "cmd" && args.len() == 1)
     let pre = ""
     let parts: Vec<str> = []
     for k in 0..args.len() {
         // The command acted on is the call or the local itself: the `&mut` it answered is not borrowed.
-        let on_command = k == 0 && name != "open" && (name != "cmd" || args.len() == 2)
-        let value = w.value(b, mut c, if on_command { behind_borrows(b, args[k]) } else { args[k] }, true)
+        let value = w.value(b, mut c, if k == 0 && !free { behind_borrows(b, args[k]) } else { args[k] }, true)
         pre.push(value.pre.clone())
         // The lines before it are in `pre` already: `flat` would write them a second time.
         let text: str = value.s.clone()
@@ -273,53 +321,70 @@ pub fn World.call_redis(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pa
                 break
             }
         }
-        // What `query_async` is handed is read where it is: a connection is not copied for it.
-        if name == "query_async" && text.ends_with(".clone()") { text = text[..text.len() - 8].clone() }
+        // What a query is handed is read where it is: a connection is not copied for it.
+        if name is "query_async" | "invoke_async" && text.ends_with(".clone()") { text = text[..text.len() - 8].clone() }
         parts.push(text)
     }
-    if name == "open" && args.len() == 1 { return .Some(Out { pre, s: "${c.rt(w, "client_open")}(${parts[0]})", p: ATOM }) }
-    if name == "cmd" && args.len() == 1 { return .Some(Out { pre, s: "${c.rt(w, "redis_cmd")}(${parts[0]})", p: ATOM }) }
-    if name == "pipe" && args.len() == 0 { return .Some(Out { pre, s: "${c.rt(w, "redis_pipe")}()", p: ATOM }) }
-    if args.len() == 0 { return .Some(c.problem("call to $path")) }
-    if name == "new" || name == "query_async" {
-        c.need("${w.krate.name}.rt.Mem")
-        c.need("std.os.Libc")
-        c.need("${w.krate.name}.rt.Redises")
+    let kind: str = if args.len() > 0 { redis_type(b.exprs[behind_borrows(b, args[0])].ty.peel().name) } else { "" }
+    if free {
+        if name == "pipe" && args.len() == 0 { return .Some(Out { pre, s: "${c.rt(w, "redis_pipe")}()", p: ATOM }) }
+        if args.len() != 1 { return .Some(c.problem("call to $path")) }
+        let helper: str = if name == "open" { "client_open" } else if name == "cmd" { "redis_cmd" } else if redis_type(made.name) == "RedisScript" { "script_new" } else { "connectionmanager_new" }
+        if helper == "connectionmanager_new" {
+            c.need("${w.krate.name}.rt.Mem")
+            c.need("std.os.Libc")
+            c.need("${w.krate.name}.rt.Redises")
+        }
+        return .Some(Out { pre, s: "${c.rt(w, helper)}(${parts[0]})", p: ATOM })
     }
-    if name == "new" && args.len() == 1 { return .Some(Out { pre, s: "${c.rt(w, "connectionmanager_new")}(${parts[0]})", p: ATOM }) }
+    if args.len() == 0 { return .Some(c.problem("call to $path")) }
     // The command the rest acts on: a local, or named here.
     let on = parts[0].clone()
-    let plain = names_local(on.clone())
-    if !plain {
+    if !names_local(on.clone()) || kind == "RedisScript" {
         let local = c.fresh("command")
-        pre.push("let $local = $on\n")
+        let made_of: str = if kind == "RedisScript" { "${c.rt(w, "redis_script_call")}($on)" } else { on.clone() }
+        pre.push("let $local = $made_of\n")
         on = local
     }
     if name == "query_async" && args.len() == 2 {
-        let answered: view bloodclaat.thir.Ty = if made.is_std("Result") { made.args[0] } else { made }
-        let call: str = if answered.is_unit() {
-            "${c.rt(w, "redis_run")}($on, ${parts[1]})"
-        } else if answered.kind == .Tuple && answered.args.len() == 2 {
-            "${c.rt(w, "redis_query_pair")}<${w.ty(mut c, answered.args[0])}, ${w.ty(mut c, answered.args[1])}>($on, ${parts[1]})"
-        } else {
-            "${c.rt(w, "redis_query")}<${w.ty(mut c, answered)}>($on, ${parts[1]})"
-        }
-        return .Some(Out { pre, s: call, p: ATOM })
+        let s = w.redis_answered(mut c, made.clone(), "redis", on, parts[1].clone())
+        return .Some(Out { pre, s, p: ATOM })
     }
-    let step: str = if name == "atomic" && args.len() == 1 {
-        "${c.rt(w, "redis_atomic")}(mut $on)"
-    } else if name == "ignore" && args.len() == 1 {
-        "${c.rt(w, "redis_ignore")}(mut $on)"
-    } else if name == "cmd" && args.len() == 2 {
-        "${c.rt(w, "redis_next")}(mut $on, ${parts[1]})"
-    } else if name == "arg" && args.len() == 2 {
-        let given: view bloodclaat.thir.Ty = b.exprs[args[1]].ty.peel()
-        let kind: str = if given.kind == .Str || given.is_std("String") { "str" } else { w.ty(mut c, given) }
-        "${c.rt(w, "redis_arg")}<$kind>(mut $on, ${parts[1]})"
+    if name == "invoke_async" && args.len() == 2 {
+        let s = w.redis_answered(mut c, made.clone(), "redis_invoke", on, parts[1].clone())
+        return .Some(Out { pre, s, p: ATOM })
+    }
+    if verb != "" && kind == "RedisConn" {
+        let local = c.fresh("command")
+        pre.push("let $local = ${c.rt(w, "redis_cmd")}(\"$verb\")\n")
+        // `set_ex` takes the value before the seconds, and `SETEX` the seconds first.
+        let order: Vec<u64> = if name == "set_ex" && args.len() == 4 { [1, 3, 2] } else { [] }
+        if order.len() == 0 { for k in 1..args.len() { order.push(k) } }
+        for k in order { pre.push("${w.redis_put(b, mut c, "redis_arg", local.clone(), args[k], parts[k].clone())}\n") }
+        let s = w.redis_answered(mut c, made.clone(), "redis", local, on)
+        return .Some(Out { pre, s, p: ATOM })
+    }
+    if verb != "" {
+        pre.push("${c.rt(w, "redis_next")}(mut $on, \"$verb\")\n")
+        let order: Vec<u64> = if name == "set_ex" && args.len() == 4 { [1, 3, 2] } else { [] }
+        if order.len() == 0 { for k in 1..args.len() { order.push(k) } }
+        for k in order { pre.push("${w.redis_put(b, mut c, "redis_arg", on.clone(), args[k], parts[k].clone())}\n") }
     } else {
-        return .Some(c.problem("call to $path"))
+        let step: str = if name == "atomic" && args.len() == 1 {
+            "${c.rt(w, "redis_atomic")}(mut $on)"
+        } else if name == "ignore" && args.len() == 1 {
+            "${c.rt(w, "redis_ignore")}(mut $on)"
+        } else if name == "cmd" && args.len() == 2 {
+            "${c.rt(w, "redis_next")}(mut $on, ${parts[1]})"
+        } else if name is "arg" | "key" && args.len() == 2 {
+            let script = kind is "RedisScript" | "RedisCall"
+            let helper: str = if name == "key" { "redis_script_key" } else if script { "redis_script_arg" } else { "redis_arg" }
+            w.redis_put(b, mut c, helper, on.clone(), args[1], parts[1].clone())
+        } else {
+            return .Some(c.problem("call to $path"))
+        }
+        pre.push("$step\n")
     }
-    pre.push("$step\n")
     // As a statement the chain ends with nothing, so that it does not give the local away.
     let ran = b.stmts.any { s => s.kind is .Eval { expr } && strip(b, expr) == e }
     .Some(Out { pre, s: if ran { "()" } else { on }, p: ATOM })
