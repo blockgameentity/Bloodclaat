@@ -278,6 +278,8 @@ them in an `if let` without `else`, `.filter(f)`, and in a `let else` `.and_then
 it lies, never a copy of it: where there is no such place, a gap.
 A `let` that reaches on past `get_or_insert_with` or its kin (`x.get_or_insert_default().entry(k).or_default()`)
 is read as two: what is filled gets a name of its own, held as such a `let` holds it.
+So is one of a part of `x.as_mut().unwrap()`, where each mention of the local then spells the part.
+
 A `&mut` of a part of a value written where it is kept (a tuple, list, `Some`, `Ok`, `Err`, or what a closure
 answers) would be a copy that takes the writes made through it: a gap where the function can write through what
 it keeps (it answers a `&mut`, hands a value holding one to a call, or writes through a name that holds one),
@@ -293,6 +295,9 @@ A function that answers a `&mut` into a map's entry on every path (`entry(k).or_
 another such function answers) is only translated as what `*f(..) = v` calls: it takes `v` first and
 assigns it where it would have pointed (`emit/chosen.blood`). Any other use of it is a gap, as is such
 a function that is a method of a trait or generic.
+
+A function that fills an `Option` of its receiver with `get_or_insert_with` or its kin, works on it and answers a field of it, as clap's
+`pending_values_mut`, stays called and answers nothing: its caller names that field behind the call (`emit/elements.blood`).
 
 A function that only answers a `&mut` of a field or element of an argument, or of what an `Option` there
 holds (`self.obj.as_mut().unwrap()`), is not called: its call is
