@@ -42,10 +42,24 @@ fn talk() -> std::io::Result<String> {
     Ok(format!("{line:?} {timeout:?}"))
 }
 
+fn borrowed() -> std::io::Result<String> {
+    let (near, far) = UnixStream::pair()?;
+    writeln!(&far, "first")?;
+    let mut line = String::new();
+    BufReader::new(&near).read_line(&mut line)?;
+    writeln!(&far, "second")?;
+    let mut reader = BufReader::new(&near);
+    reader.read_line(&mut line)?;
+    writeln!(&near, "reply")?;
+    BufReader::new(&far).read_line(&mut line)?;
+    Ok(line)
+}
+
 pub fn run() -> String {
     let mut out = format!("{:?} {:?} {:?}", clamped(1), clamped(40), clamped(900));
     out += &format!("\n{:?} {}", numbers("1,2.5,-3"), numbers("1,no").is_err());
     out += &format!("\n{}", command());
     out += &format!("\n{}", talk().unwrap());
+    out += &format!("\n{:?}", borrowed().unwrap());
     out
 }
