@@ -523,34 +523,6 @@ priv fn counted_params(t: bloodclaat.thir.Ty, f: bloodclaat.krate.FnDef, mut int
     for a in t.args { counted_params(a, f, mut into) }
 }
 
-/// Puts beside `io::copy(reader, writer)` at `e` the two calls its loop makes, on a buffer and on the
-/// part of it just read: they are translated, and their copies asked for, as the program's own are.
-pub fn World.lower_copy(w: World, mut b: bloodclaat.thir.Body, e: u64, reader: u64, writer: u64) {
-    let scope = b.exprs[e].scope
-    let loc = b.exprs[e].loc.clone()
-    let result: bloodclaat.thir.Ty = b.exprs[e].ty.clone()
-    if result.args.len() == 0 { return }
-    let bytes = bloodclaat.thir.Ty { kind: .Slice, args: [bloodclaat.thir.Ty.prim("u8")] }
-    let next = b.exprs.len()
-    // No local of rustc's has so high a number.
-    let ids = 1u64 << 52
-    b.exprs.push(bloodclaat.thir.Expr { kind: .Var { id: ids + 2 * e }, ty: bloodclaat.thir.Ty { kind: .RefMut, args: [bytes.clone()] }, scope, loc: loc.clone() })
-    b.exprs.push(bloodclaat.thir.Expr { kind: .Var { id: ids + 2 * e + 1 }, ty: bloodclaat.thir.Ty { kind: .Ref, args: [bytes] }, scope, loc: loc.clone() })
-    let sink: bloodclaat.thir.Ty = b.exprs[writer].ty.clone()
-    // A writer of the program without a `write_all` of its own has the trait's: a loop over `write`.
-    let by_write = w.local_type(sink.peel().to_owned()) != bloodclaat.thir.NONE && !w.writes_all(sink.peel().to_owned())
-    let into = if by_write { ("core::io::write::Write::write", bloodclaat.thir.Ty.prim("usize")) } else { ("core::io::write::Write::write_all", bloodclaat.thir.Ty { kind: .Tuple }) }
-    let sides = [(reader, "alloc::io::read::Read::read", bloodclaat.thir.Ty.prim("usize"), next), (writer, into.0, into.1.clone(), next + 1)]
-    for (side, path, answer, chunk) in sides {
-        let side_ty: bloodclaat.thir.Ty = b.exprs[side].ty.clone()
-        let of: bloodclaat.thir.Ty = side_ty.peel().to_owned()
-        let ty = result.clone()
-        ty.args[0] = answer.clone()
-        b.exprs.push(bloodclaat.thir.Expr { kind: .Call { path: path.clone(), targs: [of], fun: bloodclaat.thir.NONE, args: [side, chunk] }, ty, scope, loc: loc.clone() })
-    }
-    b.exprs[e].kind = bloodclaat.emit.plain_call("alloc::io::copy::copy", [reader, writer, next + 2, next + 3])
-}
-
 /// `io::copy` between any two sides: 8 KiB at a time, `Interrupted` tried again, and no flush.
 pub fn World.io_copy(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Out {
     // Each side is named in the loop, so it may not be a value made there.
@@ -565,7 +537,12 @@ pub fn World.io_copy(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64
     let .Var { id: part } = b.exprs[written_on[1]].kind else { return c.problem("`io::copy`") }
     let answered: bloodclaat.thir.Ty = b.exprs[args[2]].ty.clone()
     let error = w.ty(mut c, answered.args[1].clone())
-    c.names.insert(whole, "$buf[..]")
+    // A fifth argument is the count a `take` has left (`lower_copy_of_take`): no read goes past it.
+    let left: str = if args.len() == 5 { w.value(b, mut c, args[4], true).s } else { "" }
+    let room = if args.len() == 5 { c.fresh("room") } else { "" }
+    let bound: str = if args.len() == 5 { "if $left == 0 { break Result.Ok($total) }\nlet $room: u64 = if $left < 8192 { $left } else { 8192 }\n" } else { "" }
+    let spend: str = if args.len() == 5 { "$left -= $got\n" } else { "" }
+    c.names.insert(whole, "$buf[..$room]")
     let by_write = b.exprs[args[3]].kind is .Call { path, .. } && last_name(path) == "write"
     let at = c.fresh("at")
     c.names.insert(part, if by_write { "$buf[$at..$got]" } else { "$buf[..$got]" })
@@ -576,7 +553,7 @@ pub fn World.io_copy(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64
         let failed = c.fresh("failed")
         "let $at: u64 = 0\nlet $failed: Result<(), $error> = loop {\nif $at == $got { break Result.Ok(()) }\n${write.pre}match ${write.flat()} {\n.Ok(n) => {\nif n == 0 { break Result.Err($none) }\n$at += n\n}\n.Err(e) => if e.kind != .Interrupted { break Result.Err(e) },\n}\n}\nif $failed is .Err(e) { break Result.Err(e) }\n"
     }
-    let pre = "let $buf: Vec<u8> = Vec.new()\nfor _ in 0..8192 { $buf.push(0u8) }\nlet $total: u64 = 0\nlet $done: Result<u64, $error> = loop {\n${read.pre}let $got: u64 = match ${read.flat()} {\n.Ok(n) => n,\n.Err(e) => {\nif e.kind == .Interrupted { continue }\nbreak Result.Err(e)\n}\n}\nif $got == 0 { break Result.Ok($total) }\n$written$total += $got\n}\n"
+    let pre = "let $buf: Vec<u8> = Vec.new()\nfor _ in 0..8192 { $buf.push(0u8) }\nlet $total: u64 = 0\nlet $done: Result<u64, $error> = loop {\n$bound${read.pre}let $got: u64 = match ${read.flat()} {\n.Ok(n) => n,\n.Err(e) => {\nif e.kind == .Interrupted { continue }\nbreak Result.Err(e)\n}\n}\nif $got == 0 { break Result.Ok($total) }\n$spend$written$total += $got\n}\n"
     // A block of its own, so that what it answers is a value and may be given away.
     Out { pre: "", s: "{\n${pre}move $done\n}", p: ATOM }
 }
@@ -591,7 +568,9 @@ pub fn World.writes_all(w: World, t: bloodclaat.thir.Ty) -> bool {
 pub fn World.io_copy_needs(w: World, targs: Vec<bloodclaat.thir.Ty>, f: bloodclaat.krate.FnDef, mut direct: Vec<str>, mut calls: Vec<(u64, Vec<bloodclaat.thir.Ty>)>) {
     let sides = [(0u64, "read"), (1u64, "write_all"), (1u64, "write"), (1u64, "flush")]
     for (k, name) in sides {
-        let of: bloodclaat.thir.Ty = targs[k].clone()
+        // A `take` over a lent reader is read as that reader is.
+        let given: view bloodclaat.thir.Ty = targs[k]
+        let of: bloodclaat.thir.Ty = if given.is_std("Take") && given.args.len() == 1 { given.args[0].clone() } else { targs[k].clone() }
         if w.io_method(of, name) is .Some(g) { calls.push((g, w.block_args(g, of.clone()))) } else if of.peel().kind == .Param { params_in(of, f, mut direct) }
     }
 }

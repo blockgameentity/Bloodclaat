@@ -1327,7 +1327,9 @@ reader) they are a gap. A `for` over `lines()` closes the descriptor at the end 
 
 A `Read::take(n)` read at once (`r.take(n).read_to_end(..)`), of a reader given by value, is one bounded read that owns the
 reader and ends it: of a `File` (`read`, `read_to_end`, `read_to_string`), a `TcpStream` or `UnixStream` (`read_to_end`) and a
-`BufReader` (`read_to_end`, `read_to_string`). One kept, over a borrow, or over the program's own reader is a gap.
+`BufReader` (`read_to_end`, `read_to_string`). One kept, over a borrow, or over the program's own reader is a gap, but for
+`let mut rest = (&mut *r).take(n); io::copy(&mut rest, w); rest.limit()`, where nothing else reads `rest`: the local is
+the count that is left, and the copy reads `r` up to it.
 
 `Cursor` is a runtime struct over bytes (`runtime/io.blood`): over a `Vec<u8>` it is given, or over a copy of a slice it only
 reads. A `Cursor` that writes through a borrow (`&mut` of an array, a slice or a `Vec`), and one over anything but bytes, is a gap.
