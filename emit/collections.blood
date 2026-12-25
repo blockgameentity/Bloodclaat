@@ -548,3 +548,99 @@ pub fn World.tree_head(w: World, mut c: Cx, t: bloodclaat.thir.Ty, plain: str, a
 pub fn apart_does(name: str, map: bool) -> bool {
     if map { name is "len" | "clear" | "is_empty" | "contains_key" | "get" | "get_mut" | "insert" | "remove" | "pop_first" | "pop_last" | "entry" } else { name is "len" | "clear" | "is_empty" | "contains" | "insert" | "remove" | "first" | "last" }
 }
+
+// `dyn io::Write`: std's trait, so the enum of the writers the program turns into one is written
+// here, a variant each, whose methods call what a call on the writer itself would.
+
+pub fn is_io_write_dyn(t: bloodclaat.thir.Ty) -> bool { t.kind == .Dyn && t.name is "std::io::Write" | "core::io::write::Write" | "alloc::io::write::Write" }
+
+/// The enum, as the module of `c` writes it.
+pub fn World.io_write_type(w: World, mut c: Cx) -> str {
+    c.uses.insert("io-write")
+    w.spell(mut c, w.krate.name, "DynIoWrite")
+}
+
+/// The variant that holds a writer of type `from`, noted for the enum: a list of bytes, one of std's
+/// writers the runtime has, or a type of the program with a `Write` of its own.
+pub fn World.io_variant(w: World, mut c: Cx, from: bloodclaat.thir.Ty) -> Option<str> {
+    let p: view bloodclaat.thir.Ty = from.peel()
+    // The enum stands in the root module, which names the type as it sees it.
+    let at = Cx.new(w.krate.name, "DynIoWrite")
+    if p.is_std("Vec") && p.args.len() > 0 && p.args[0].is_prim("u8") {
+        c.uses.insert("io-write Vec|Vec<u8>|vec")
+        return .Some("Vec")
+    }
+    if p.kind != .Adt { return .None }
+    let std_name: str = system_type(p.name)
+    if std_name.len() > 0 {
+        let prefix = std.text.lower(std_name)
+        if !(["write", "write_all", "write_fmt", "flush"].all({ m => w.helpers.contains("${prefix}_$m") })) { return .None }
+        c.uses.insert("io-write $std_name|${w.ty(mut at, p.clone())}|$prefix")
+        return .Some(std_name)
+    }
+    let i = w.type_def(p.name)
+    if i == bloodclaat.thir.NONE { return .None }
+    let methods: Map<str, str> = Map.new()
+    for n in w.trait_fns.lookup(w.krate.types[i].path) ?? [] {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        if f.of_trait != "std::Write" || f.generics.len() > 0 { continue }
+        let name = w.fn_name(f)
+        c.called(f.module, name.clone())
+        methods.insert(f.name.clone(), w.spell(mut at, f.module, name))
+    }
+    if !methods.contains_str("write") || !methods.contains_str("flush") { return .None }
+    let variant = "Own_${last_name(w.krate.types[i].path.clone())}"
+    c.uses.insert("io-write $variant|${w.ty(mut at, p.clone())}||${methods.lookup("write") ?? ""}|${methods.lookup("flush") ?? ""}|${methods.lookup("write_all") ?? ""}|${methods.lookup("write_fmt") ?? ""}")
+    .Some(variant)
+}
+
+/// The enum, for the root module.
+pub fn World.io_write_decls(w: World, out: Output) -> str {
+    if !out.uses.contains("io-write") { return "" }
+    let marked = "io-write "
+    let made: Vec<str> = []
+    for u in out.uses.items_view() { if u.starts_with(marked) { made.push(u[marked.len()..].clone()) } }
+    std.slice.sort_by(mut made) { a, b => a.cmp(b) }
+    let rt = "${w.krate.name}.rt"
+    let variants = ""
+    let arms = Vec.filled<str>(4, "")
+    let last = ""
+    for u in made {
+        let parts = std.text.split(u, "|")
+        let variant: str = parts[0].clone()
+        if variant == last || parts.len() < 3 { continue }
+        last = variant.clone()
+        variants.push("$variant(${parts[1]}),\n")
+        let prefix: str = parts[2].clone()
+        let calls: Vec<str> = if prefix.len() > 0 {
+            ["$rt.${prefix}_write(mut inner, bytes)", "$rt.${prefix}_write_all(mut inner, bytes)", "$rt.${prefix}_write_fmt(mut inner, text)", "$rt.${prefix}_flush(mut inner)"]
+        } else {
+            let (write, flush, all, fmt) = (parts[3].clone(), parts[4].clone(), parts[5].clone(), parts[6].clone())
+            // What the type leaves out is std's: `write` until all of it is taken.
+            let whole: str = if all.len() > 0 { "$all(mut inner, bytes)" } else {
+                "{\nlet done: u64 = 0\nlet answer: Result<(), $rt.IoError> = .Ok(())\nwhile done < bytes.len() {\nmatch move $write(mut inner, bytes[done..].to_vec()) {\n.Ok(n) => {\nif n == 0 {\nanswer = .Err($rt.IoError { kind: .WriteZero, code: -1, text: \"failed to write whole buffer\", debug: \"\" })\nbreak\n}\ndone += n\n}\n.Err(e) => if !(e.kind is .Interrupted) {\nanswer = .Err(move e)\nbreak\n},\n}\n}\nanswer\n}"
+            }
+            let formatted: str = if fmt.len() > 0 { "$fmt(mut inner, text)" } else { "{\nlet bytes: [u8] = std.bytes.of_str(text)\n$whole\n}" }
+            ["$write(mut inner, bytes)", whole, formatted, "$flush(mut inner)"]
+        }
+        for k in 0..4 { arms[k].push(".$variant(v) => {\nlet inner = v\nlet done = ${calls[k]}\nthis = .$variant(move inner)\ndone\n},\n") }
+    }
+    let text = "\n/// Every `dyn io::Write`.\npub enum DynIoWrite {\n$variants}\n"
+    let heads = [("write", ", bytes: [u8]", "u64"), ("write_all", ", bytes: [u8]", "()"), ("write_fmt", ", text: str", "()"), ("flush", "", "()")]
+    for k in 0..4 {
+        let (name, given, answer) = heads[k].clone()
+        text.push("\npub fn DynIoWrite.$name(mut this: DynIoWrite$given) -> Result<$answer, $rt.IoError> needs { std.os.Libc } {\nmatch move this {\n${arms[k]}}\n}\n")
+    }
+    text
+}
+
+/// A writer made into a `dyn io::Write`. A stream is its descriptor, so a `&mut` of one may be
+/// copied: what is written through either reaches the same place.
+pub fn World.io_unsize(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Out {
+    let from: view bloodclaat.thir.Ty = b.exprs[of].ty
+    let .Some(variant) = w.io_variant(mut c, from) else { return c.problem("${from.peel().name} as dyn std::io::Write") }
+    if from.kind == .RefMut && variant != "Stream" { return c.problem("a `&mut` of a value as `&mut dyn`") }
+    let spelled = w.io_write_type(mut c)
+    let held = w.value(b, mut c, of, true)
+    Out { pre: held.pre.clone(), s: "$spelled.$variant(${held.s})", p: ATOM }
+}
