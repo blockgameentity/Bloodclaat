@@ -366,7 +366,9 @@ call, and is then such a local; only where the call's answer cannot borrow from 
 
 The value goes back through `defer` as the block ends. Where the block uses the owner again, after
 its last use of the struct and with no `return` or `break` between, it goes back before that statement
-instead (a `println!` or `write!` that names the owner is found by what its arguments are made of). A field `&mut dyn Trait` cannot hold the value: the trait's enum would hold itself. It holds an `rt.Handle`
+instead (a `println!` or `write!` that names the owner is found by what its arguments are made of). Where that use is in a branch on the
+answer of the very call that uses the struct last, or past the `?` of that call, the call is named first and the value handed back behind it,
+if its answer holds no borrow. A field `&mut dyn Trait` cannot hold the value: the trait's enum would hold itself. It holds an `rt.Handle`
 to a cell with the enum (`emit/kept_dyn.blood`): the value goes in as the struct is made, `*s.field`
 borrows the cell as a `RefCell` is borrowed, and the value comes back at the point above. So receivers
 can be nested in one another. A function that only puts its `&mut dyn` parameter into the field of the struct
