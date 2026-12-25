@@ -939,7 +939,9 @@ signature, and methods lending `&mut`. A primitive, `str` or `String` with a blo
 variant when something is turned into the `dyn` from it; `usize` and `u64` are one type to Blood, as are
 `String` and `str`, so only the first block of each pair is written. Where the other translates to the same code
 (compared while the trait's crate is open) the first stands for it and its variant holds either; otherwise it is
-reported, and so is seeing its type as `dyn`. A blanket
+reported, and so is seeing its type as `dyn`. `*const T` and `*mut T` are one type too: their blocks are one where
+all they write is the same, generic methods included (their names apart); where not, a call of a generic
+method for either is a gap. A blanket
 `impl for &T` that hands every method on is dropped. Generic implementers and other non-struct, non-enum ones are left out of the
 enum, and seeing one as `dyn` is reported.
 
