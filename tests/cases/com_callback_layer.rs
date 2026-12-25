@@ -1,6 +1,6 @@
-//! A vtable method that starts a thread: a C callback cannot provide the layer that keeps the
+//! A vtable method that starts a thread: a C callback cannot provide the layer that starts the
 //! threads, so it is a named gap rather than code Blood rejects.
-//@ gap: a C callback that needs the layer com_callback_layer.rt.Threads, which it cannot provide
+//@ gap: a C callback that needs the layer com_callback_layer.Spawner, which it cannot provide
 use std::ffi::c_void;
 
 #[repr(C)]

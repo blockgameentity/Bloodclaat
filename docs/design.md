@@ -149,7 +149,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | `extern` blocks, C-ABI calls, variadics | a generated C shim per callee, declared in the `bc_native` service, which is `shareable` so that a thread may call C: that the function takes it is the claim the Rust program makes with its `unsafe` |
 | C function pointer | its address, `u64`; calls through it go to a C shim |
 | C function pointer to a Rust function | C definition in front of an `@c_fn`, which Blood keeps only while something names it |
-| a function C calls that reaches what `Globals`, `Cells` or `Sites` holds | `main` puts the state of each such service in a `std.hot` shared box and gives C the number, which the C definition passes on; the `@c_fn` provides the layer on it, so it sees the program's values on any thread. One that runs while `main` has not filled the box, or after it, stops the program. A library without a `main` publishes nothing |
+| a function C calls that reaches what `Globals`, `Cells` or `Sites` holds, or channels, threads or rings | `main` puts the state of each such service in a `std.hot` shared box and gives C the number, which the C definition passes on; the `@c_fn` provides the layer on it, so it sees the program's values on any thread. One that runs while `main` has not filled the box, or after it, stops the program. A library without a `main` publishes nothing |
 | `Box::into_raw` of a boxed closure, `&*p` and `drop(Box::from_raw(p))` of that pointer | the `dyn Fn` enum in a slot, the pointer the address of its cell, as a struct behind a handle; reading through it copies the closure, so a call may end the box it was reached by; what the closure owns ends at `from_raw` |
 | `if let Some(p) = v.as_x_mut()`, where the method only answers what one variant of `v` holds | the `if let` of that variant on `v` itself, so what is written through `p` is stored back. The method, which answers a `&mut`, stays a gap for any other use |
 | a `bool` constant of a trait declared in a function, whose initialiser asserts its own value | `true`: rustc has evaluated it wherever it is used |
@@ -510,9 +510,10 @@ The `&'static` fields of these structs, and of whatever those references lead to
 no view in a constant, and nothing changes what they lead to. Two statics that name each other, as a callsite
 and its metadata do, meet at the variant. A C callback reaches one held by `Globals`, `Cells` (above) or `Sites`,
 whose values `main` publishes the same way, shared and without a lock, since only their atomics change; other
-programs keep them in the layer itself. One that needs
-the channels, the threads, the rings, the spawner, or a `Sites` with lock slots or atomic cells cannot be given
-them yet, and is a gap.
+programs keep them in the layer itself. The locks and atomic cells among them are made as `main` publishes, after
+the states they are made with. The layers of channels, threads and rings take such a box too (`ChansState`,
+`ThreadsState`, `RingsState`), and `main` puts theirs up first. A callback that spawns needs the spawner, which
+cannot be given to it yet, and is a gap.
 
 A struct with atomics of which a reference is kept (in a field for good, in an `AtomicPtr`, or answered by a function), as
 `tracing`'s `DefaultCallsite` is, is held another way. Its atomics are `rt.Atom` cells (see Atomic fields), which
