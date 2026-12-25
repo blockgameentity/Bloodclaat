@@ -18,7 +18,7 @@ Measured at 26cc994b (2026-12-25):
 | All | 150,450 of 155,378 (96.8%) | 4,928 |
 
 A generic function copied for a type counts as an item for each copy.
-Not in the count: 46,139 items that the program does not reach or that are generic and nothing uses (`--all`
+Not in the count: 46,166 items that the program does not reach or that are generic and nothing uses (`--all`
 translates the first too), and the mapped crates below.
 Every function that C calls now runs its translated body; at 15cbee65, 1,433 of them only stopped the program.
 
