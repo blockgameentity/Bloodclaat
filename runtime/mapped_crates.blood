@@ -1,0 +1,429 @@
+/// The runtime's types of mapped crates: `moka` (its `future::Cache`), `bitvec` (`BitVec` and
+/// `BitSlice`), `zerocopy` (what it reads from bytes and writes), `bytes` (`BytesMut`) and `ringbuf`.
+///
+/// A `moka` cache is a map with a limit and a time to live, kept in a slot that its clones share. No
+/// call waits, so none holds the slot across an await.
+namespace bloodclaat.rt
+
+/// What `Cache::builder()` collects. The largest `u64` is no limit and no end.
+pub struct MokaBuilder { pub capacity: u64, pub ttl: u64 }
+
+pub fn moka_builder() -> MokaBuilder { MokaBuilder { capacity: std.u64.MAX, ttl: std.u64.MAX } }
+
+pub fn MokaBuilder.max_capacity(move b: MokaBuilder, capacity: u64) -> MokaBuilder { MokaBuilder { capacity, ttl: b.ttl } }
+
+pub fn MokaBuilder.time_to_live(move b: MokaBuilder, ttl: Duration) -> MokaBuilder {
+    let nanos = if ttl.secs >= 10_000_000_000 { std.u64.MAX } else { ttl.secs * 1_000_000_000 + ttl.nanos.to_u64() }
+    MokaBuilder { capacity: b.capacity, ttl: nanos }
+}
+
+/// An entry: its value, when it ends and which insert made it.
+pub struct MokaEntry<V> { pub value: V, pub ends: u64, pub put: u64 }
+
+/// The entries, and each insert in order. All live as long, so that order is the order they end
+/// in: what has ended is taken from the front, and so is what goes where there are too many.
+pub struct MokaCache<K, V> {
+    held: Map<K, MokaEntry<V>>
+    order: Deque<(K, u64)>
+    capacity: u64
+    ttl: u64
+    puts: u64
+}
+
+pub fn MokaBuilder.build<K: std.Eq + std.Hash, V>(move b: MokaBuilder) -> MokaCache<K, V> {
+    MokaCache { held: Map.new(), order: Deque.new(), capacity: b.capacity, ttl: b.ttl, puts: 0 }
+}
+
+/// Drops the oldest inserts that no longer stand: ended, or replaced or invalidated since.
+fn moka_purge<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(mut c: MokaCache<K, V>, now: u64) {
+    loop {
+        if c.order.is_empty() { return }
+        let .Some((key, put)) = c.order.pop_front() else { return }
+        match c.held.lookup(key.clone()) {
+            .Some(e) if e.put == put => {
+                if e.ends > now {
+                    c.order.push_front((move key, put))
+                    return
+                }
+                let _ = c.held.remove(key)
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn MokaCache.insert<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(mut c: MokaCache<K, V>, move key: K, move value: V) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    moka_purge(mut c, now)
+    c.puts += 1
+    let ends = if c.ttl >= std.u64.MAX - now { std.u64.MAX } else { now + c.ttl }
+    c.order.push_back((key.clone(), c.puts))
+    let _ = c.held.insert(move key, MokaEntry { value: move value, ends, put: c.puts })
+    // Too many: the oldest insert that stands goes. Rust's moka picks by how often each is asked for.
+    while c.held.len() > c.capacity {
+        let .Some((old, put)) = c.order.pop_front() else { break }
+        if c.held.lookup(old.clone()) is .Some(e) && e.put == put { let _ = c.held.remove(old) }
+    }
+    // Inserts over the same keys leave their old places behind.
+    if c.order.len() > 2 * c.held.len() + 16 {
+        for _ in 0..c.order.len() {
+            let .Some((old, put)) = c.order.pop_front() else { break }
+            if c.held.lookup(old.clone()) is .Some(e) && e.put == put { c.order.push_back((move old, put)) }
+        }
+    }
+}
+
+/// A clone of the value of `key`, unless it has ended.
+pub fn MokaCache.get<K: std.Eq + std.Hash, V: std.Clone>(c: MokaCache<K, V>, key: K) -> Option<V> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match c.held.lookup(key) {
+        .Some(e) if e.ends > now => .Some(e.value.clone()),
+        _ => .None,
+    }
+}
+
+pub fn MokaCache.invalidate<K: std.Eq + std.Hash, V: std.Clone>(mut c: MokaCache<K, V>, key: K) {
+    let _ = c.held.remove(key)
+}
+
+/// How many entries stand: exact, where moka's is until its pending tasks have run.
+pub fn MokaCache.entry_count<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(mut c: MokaCache<K, V>) -> u64 needs { std.sys.Clock } {
+    moka_purge(mut c, std.sys.Clock.now())
+    c.held.len()
+}
+
+/// Moka's waiting work is done as each call comes: only what has ended is left to drop.
+pub fn MokaCache.run_pending_tasks<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(mut c: MokaCache<K, V>) needs { std.sys.Clock } {
+    moka_purge(mut c, std.sys.Clock.now())
+}
+
+// `bitvec::BitVec` and `BitSlice`: a bit for each place, in words of 64, those past the length
+// zero. The element type and order of the original show only in its memory, which is not asked for.
+
+@derive(Eq)
+pub struct Bits {
+    pub words: Vec<u64>,
+    pub len: u64,
+}
+
+pub fn Bits.new() -> Bits { Bits { words: [], len: 0 } }
+
+pub fn Bits.repeat(value: bool, len: u64) -> Bits {
+    let b = Bits.new()
+    b.resize(len, value)
+    b
+}
+
+pub fn Bits.len(b: Bits) -> u64 { b.len }
+
+pub fn Bits.is_empty(b: Bits) -> bool { b.len == 0 }
+
+pub fn Bits.at(b: Bits, i: u64) -> bool {
+    if i >= b.len { return panic<bool>("bit index out of range") }
+    (b.words[i / 64] >> (i % 64)) & 1 == 1
+}
+
+pub fn Bits.get(b: Bits, i: u64) -> Option<bool> { if i < b.len { .Some(b.at(i)) } else { .None } }
+
+pub fn Bits.set(mut b: Bits, i: u64, value: bool) {
+    assert i < b.len
+    let bit = 1u64 << (i % 64)
+    if value { b.words[i / 64] |= bit } else { b.words[i / 64] &= bit ^ 18446744073709551615 }
+}
+
+pub fn Bits.push(mut b: Bits, value: bool) {
+    if b.len % 64 == 0 { b.words.push(0) }
+    b.len += 1
+    b.set(b.len - 1, value)
+}
+
+pub fn Bits.pop(mut b: Bits) -> Option<bool> {
+    if b.len == 0 { return .None }
+    let last = b.at(b.len - 1)
+    b.truncate(b.len - 1)
+    .Some(last)
+}
+
+pub fn Bits.truncate(mut b: Bits, len: u64) {
+    if len >= b.len { return }
+    b.len = len
+    b.words.truncate((len + 63) / 64)
+    if len % 64 != 0 { b.words[len / 64] &= (1u64 << (len % 64)) - 1 }
+}
+
+pub fn Bits.clear(mut b: Bits) { b.truncate(0) }
+
+pub fn Bits.resize(mut b: Bits, len: u64, value: bool) {
+    if len <= b.len { b.truncate(len); return }
+    while b.len < len {
+        if b.len % 64 == 0 && len - b.len >= 64 {
+            b.words.push(if value { 18446744073709551615u64 } else { 0u64 })
+            b.len += 64
+        } else {
+            b.push(value)
+        }
+    }
+}
+
+pub fn Bits.fill(mut b: Bits, value: bool) {
+    let len = b.len
+    b.clear()
+    b.resize(len, value)
+}
+
+pub fn Bits.count_ones(b: Bits) -> u64 {
+    let n = 0u64
+    for w in 0..b.words.len() { n += b.words[w].popcount() }
+    n
+}
+
+pub fn Bits.any(b: Bits) -> bool { b.count_ones() > 0 }
+
+pub fn Bits.all(b: Bits) -> bool { b.count_ones() == b.len }
+
+pub fn Bits.not_any(b: Bits) -> bool { b.count_ones() == 0 }
+
+pub fn Bits.first_one(b: Bits) -> Option<u64> {
+    for w in 0..b.words.len() { if b.words[w] != 0 { return .Some(w * 64 + b.words[w].trailing_zeros()) } }
+    .None
+}
+
+pub fn Bits.first_zero(b: Bits) -> Option<u64> {
+    for w in 0..b.words.len() {
+        if b.words[w] == 18446744073709551615u64 { continue }
+        let at = w * 64 + (b.words[w] ^ 18446744073709551615).trailing_zeros()
+        return if at < b.len { .Some(at) } else { .None }
+    }
+    .None
+}
+
+/// Where the ones are, in order.
+pub fn Bits.ones(b: Bits) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.len { if b.at(i) { out.push(i) } }
+    out
+}
+
+// Bytes: what `zerocopy` reads out of them, little-endian numbers at any alignment, and `bytes`'s
+// `Bytes` (at the end).
+
+/// A number that `zerocopy` keeps as its little-endian bytes.
+@derive(Copy, Eq, Ord, Hash, Default)
+pub struct LittleEndian<T> { value: T }
+
+// Shown as its number; `Debug` names the width, as `zerocopy`'s does.
+impl<T: bloodclaat.rt.Display> bloodclaat.rt.Display for LittleEndian<T> { fn fmt_display(this: LittleEndian<T>, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { this.value.fmt_display(mut f) } }
+impl<T: bloodclaat.rt.LowerHex> bloodclaat.rt.LowerHex for LittleEndian<T> { fn fmt_lower_hex(this: LittleEndian<T>, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { this.value.fmt_lower_hex(mut f) } }
+impl<T: bloodclaat.rt.UpperHex> bloodclaat.rt.UpperHex for LittleEndian<T> { fn fmt_upper_hex(this: LittleEndian<T>, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { this.value.fmt_upper_hex(mut f) } }
+impl bloodclaat.rt.Debug for LittleEndian<u16> { fn fmt_debug(this: LittleEndian<u16>, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+    let d = bloodclaat.rt.debug_tuple(mut f, "U16")
+    if d.entry(mut f) {
+        let r = this.value.fmt_debug(mut f)
+        d.end(mut f, r)
+    }
+    d.finish(mut f)
+} }
+impl bloodclaat.rt.Debug for LittleEndian<u32> { fn fmt_debug(this: LittleEndian<u32>, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+    let d = bloodclaat.rt.debug_tuple(mut f, "U32")
+    if d.entry(mut f) {
+        let r = this.value.fmt_debug(mut f)
+        d.end(mut f, r)
+    }
+    d.finish(mut f)
+} }
+impl bloodclaat.rt.Debug for LittleEndian<u64> { fn fmt_debug(this: LittleEndian<u64>, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+    let d = bloodclaat.rt.debug_tuple(mut f, "U64")
+    if d.entry(mut f) {
+        let r = this.value.fmt_debug(mut f)
+        d.end(mut f, r)
+    }
+    d.finish(mut f)
+} }
+
+/// Why `zerocopy` would not read: the size is wrong. What it says of it is not kept.
+@derive(Copy, Eq)
+pub struct BytesError {}
+
+pub fn le_u16(of: [u8], at: u64) -> u16 { of[at].to_u16() | (of[at + 1].to_u16() << 8) }
+
+pub fn le_u32(of: [u8], at: u64) -> u32 { le_u16(of, at).to_u32() | (le_u16(of, at + 2).to_u32() << 16) }
+
+pub fn le_u64(of: [u8], at: u64) -> u64 { le_u32(of, at).to_u64() | (le_u32(of, at + 4).to_u64() << 32) }
+
+pub fn put_u16(mut into: Vec<u8>, value: u16) {
+    into.push((value & 0xff).to_u8())
+    into.push((value >> 8).to_u8())
+}
+
+pub fn put_u32(mut into: Vec<u8>, value: u32) {
+    put_u16(mut into, (value & 0xffff).to_u16())
+    put_u16(mut into, (value >> 16).to_u16())
+}
+
+pub fn put_u64(mut into: Vec<u8>, value: u64) {
+    put_u32(mut into, (value & 0xffff_ffff).to_u32())
+    put_u32(mut into, (value >> 32).to_u32())
+}
+
+
+/// `bytes::BytesMut`: a list of bytes of its own and where its value begins in it. Parts of one in Rust
+/// never share a byte that either may write, so each is a list of its own here; a split copies the
+/// smaller part and the other keeps the list.
+pub struct ByteBuf { pub list: Vec<u8>, pub start: u64 }
+
+pub fn ByteBuf.new() -> ByteBuf { ByteBuf { list: [], start: 0 } }
+
+pub fn bytebuf_len(b: ByteBuf) -> u64 { b.list.len() - b.start }
+
+pub fn bytebuf_is_empty(b: ByteBuf) -> bool { b.list.len() == b.start }
+
+pub fn bytebuf_extend_from_slice(mut b: ByteBuf, more: [u8]) {
+    reclaim(mut b)
+    for x in more { b.list.push(x) }
+}
+
+/// Gives up what lies before the value, once it is most of the list.
+priv fn reclaim(mut b: ByteBuf) {
+    if b.start <= b.list.len() / 2 || b.start < 64 { return }
+    b.list = copied_part(b.list, b.start, b.list.len())
+    b.start = 0
+}
+
+priv fn copied_part(of: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in from..to { out.push(of[i]) }
+    out
+}
+
+pub fn bytebuf_advance(mut b: ByteBuf, n: u64) {
+    if n > bytebuf_len(b) { let _: () = bloodclaat.rt.panic("cannot advance past `remaining`: ${n} <= ${bytebuf_len(b)}") }
+    b.start += n
+    if b.start == b.list.len() {
+        b.list.clear()
+        b.start = 0
+    }
+}
+
+pub fn bytebuf_truncate(mut b: ByteBuf, len: u64) {
+    while bytebuf_len(b) > len { let _ = b.list.pop() ?? 0 }
+}
+
+pub fn bytebuf_clear(mut b: ByteBuf) {
+    b.list.clear()
+    b.start = 0
+}
+
+pub fn bytebuf_resize(mut b: ByteBuf, len: u64, fill: u8) {
+    bytebuf_truncate(mut b, len)
+    while bytebuf_len(b) < len { b.list.push(fill) }
+}
+
+/// The first `at` bytes, which leave `b` with the rest.
+pub fn bytebuf_split_to(mut b: ByteBuf, at: u64) -> ByteBuf {
+    let len = bytebuf_len(b)
+    if at > len { let _: () = bloodclaat.rt.panic("split_to out of bounds: ${at} <= ${len}") }
+    if at <= len - at {
+        let head = ByteBuf { list: copied_part(b.list, b.start, b.start + at), start: 0 }
+        bytebuf_advance(mut b, at)
+        return head
+    }
+    let rest = ByteBuf { list: copied_part(b.list, b.start + at, b.list.len()), start: 0 }
+    let head = std.mem.replace(mut b, move rest)
+    bytebuf_truncate(mut head, at)
+    head
+}
+
+/// The bytes from `at` on, which leave `b` with those before.
+pub fn bytebuf_split_off(mut b: ByteBuf, at: u64) -> ByteBuf {
+    let len = bytebuf_len(b)
+    if at > len { let _: () = bloodclaat.rt.panic("split_off out of bounds: ${at} <= ${len}") }
+    if len - at <= at {
+        let tail = ByteBuf { list: copied_part(b.list, b.start + at, b.list.len()), start: 0 }
+        bytebuf_truncate(mut b, at)
+        return tail
+    }
+    let head = ByteBuf { list: copied_part(b.list, b.start, b.start + at), start: 0 }
+    let tail = std.mem.replace(mut b, move head)
+    bytebuf_advance(mut tail, at)
+    tail
+}
+
+/// `split`: everything, leaving `b` empty.
+pub fn bytebuf_split(mut b: ByteBuf) -> ByteBuf { std.mem.replace(mut b, ByteBuf.new()) }
+
+test "a split keeps both parts, whichever is smaller" {
+    let b = ByteBuf.new()
+    bytebuf_extend_from_slice(mut b, [1, 2, 3, 4, 5, 6])
+    let small = bytebuf_split_to(mut b, 1)
+    let large = bytebuf_split_to(mut b, 4)
+    assert bytebuf_len(small) == 1 && bytebuf_len(large) == 4 && bytebuf_len(b) == 1
+    let tail = bytebuf_split_off(mut large, 1)
+    assert bytebuf_len(large) == 1 && bytebuf_len(tail) == 3 && large.list[large.start] == 2 && tail.list[tail.start] == 3
+}
+
+/// The value where it is, to read and to write.
+pub fn bytebuf_view(b: ByteBuf) -> [u8] { b.list[b.start..] }
+
+pub fn bytebuf_copy_of(from: [u8]) -> ByteBuf {
+    let b = ByteBuf.new()
+    bytebuf_extend_from_slice(mut b, from)
+    b
+}
+
+// `ringbuf`'s heap ring of `f32`, split into its two ends. An end is a number, and the ring lives
+// until both ends are dropped, when its slot is given to the next one.
+
+/// A ring that is not split yet is only its size.
+pub struct RingBuffer { pub cap: u64 }
+pub struct RingProd { pub n: u64 }
+pub struct RingCons { pub n: u64 }
+
+/// `len` of the values from `head` on, round `data`, are waiting.
+struct RingState { data: Vec<f32>, head: u64, len: u64, ends: u64 }
+
+fn end_rings(move rings: std.sync.Shared<std.sync.Mutex<Vec<RingState>>>) {
+    std.sync.Shared.release_mutex_with(move rings) { move all => let _ = all.len() }
+}
+
+pub fn ringbuffer_new(cap: u64) -> RingBuffer {
+    if cap == 0 { bloodclaat.rt.panic<()>("a ring buffer of capacity 0") }
+    RingBuffer { cap }
+}
+
+pub fn ringbuffer_split(r: view RingBuffer) -> (RingProd, RingCons) needs { bloodclaat.rt.Rings } {
+    let n = bloodclaat.rt.Rings.create(r.cap)
+    (RingProd { n }, RingCons { n })
+}
+
+pub fn ringprod_push_slice(p: view RingProd, from: [f32]) -> u64 needs { bloodclaat.rt.Rings } {
+    let copy: Vec<f32> = []
+    let i: u64 = 0
+    while i < from.len() {
+        copy.push(from[i])
+        i += 1
+    }
+    bloodclaat.rt.Rings.push(p.n, copy)
+}
+
+pub fn ringcons_pop_slice(c: view RingCons, mut into: [f32]) -> u64 needs { bloodclaat.rt.Rings } {
+    let got = bloodclaat.rt.Rings.pop(c.n, into.len())
+    let i: u64 = 0
+    while i < got.len() {
+        into[i] = got[i]
+        i += 1
+    }
+    got.len()
+}
+
+pub fn ringcons_clear(c: view RingCons) -> u64 needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.clear(c.n) }
+
+pub fn ringprod_occupied_len(p: view RingProd) -> u64 needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.occupied(p.n) }
+pub fn ringprod_vacant_len(p: view RingProd) -> u64 needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.vacant(p.n) }
+pub fn ringprod_is_empty(p: view RingProd) -> bool needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.occupied(p.n) == 0 }
+pub fn ringcons_occupied_len(c: view RingCons) -> u64 needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.occupied(c.n) }
+pub fn ringcons_vacant_len(c: view RingCons) -> u64 needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.vacant(c.n) }
+pub fn ringcons_is_empty(c: view RingCons) -> bool needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.occupied(c.n) == 0 }
+
+pub fn ringprod_close(p: view RingProd) needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.drop_end(p.n) }
+pub fn ringcons_close(c: view RingCons) needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.drop_end(c.n) }
+
