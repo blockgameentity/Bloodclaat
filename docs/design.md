@@ -1147,6 +1147,14 @@ router. Mapped: `new`, `allow_origin` of an `AllowOrigin::list`, `any` or `exact
 a predicate or a mirrored origin among them, and the layer on a `MethodRouter`, is a gap. Every other layer of `tower-http`
 is one too.
 
+`DefaultBodyLimit` (`max`, `disable`) and `tower-http`'s `RequestBodyLimitLayer`, on a `Router` or a `MethodRouter`, are
+numbers in the chain too, with the bytes where a handler has its state. The server routes a request by its head to learn
+how much to read: the `DefaultBodyLimit` nearest the handler, 2 MiB with none, and no more than any
+`RequestBodyLimitLayer` allows. A longer body is refused by the extractor that reads it, and a `content-length` over a
+`RequestBodyLimitLayer` by the layer, as in Rust. The body is read before anything runs, so under `disable` a request is
+held in memory whole even where a layer goes on to refuse it, which Rust would not have read. A limit of 4 GiB or more
+is one byte less than that.
+
 The server reads requests strictly (`runtime/wirehead.blood`), so some that `axum::serve` takes are refused. It refuses
 each of these with `400`, `content-length: 0` and `connection: close`, save the last:
 
@@ -1156,7 +1164,7 @@ each of these with `400`, `content-length: 0` and `connection: close`, save the 
 | the same with `Transfer-Encoding` first | `200`, `[abc]` | `400` |
 | lines ended by `\n` alone: `GET / HTTP/1.1\nhost: x\nconnection: close\n\n` | `200`, `root` | `400` |
 | `CONNECT x:1 HTTP/1.1` | `404` | `400` |
-| `POST` announcing `Content-Length: 3000000` and sending no body | nothing: it waits for the bytes | `413` at once, from a handler that reads the body |
+| `POST` announcing a `Content-Length` over the route's limit and sending no body | nothing: it waits for the bytes | `413` at once, from a handler that reads the body |
 
 ## PostgreSQL
 
