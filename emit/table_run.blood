@@ -1,0 +1,487 @@
+/// What C writes for a static's starting value: the numbers Rust's const evaluation comes to, an
+/// initialiser read off the body, or one run through, as the tables `missing_table` makes are.
+namespace bloodclaat.emit
+
+/// Works out a static's starting value as Rust's const evaluation would, element by element.
+/// False when the initialiser does anything this does not follow.
+@overflow(wrap)
+pub fn World.evaluate(w: World, b: bloodclaat.thir.Body, e: u64, mut out: Vec<u64>, depth: u64) -> bool {
+    if e >= b.exprs.len() || depth > 40 { return false }
+    let x = b.exprs[e].clone()
+    match x.kind {
+        .Wrap { of } | .Deref { of } => w.evaluate(b, of, mut out, depth + 1),
+        .Int { digits, neg } => {
+            let .Some(n) = number(digits) else { return false }
+            out.push(truncated(if neg { 0 - n } else { n }, x.ty))
+            true
+        }
+        .Bool { yes } => {
+            out.push(if yes { 1 } else { 0 })
+            true
+        }
+        .Scalar { hex } => {
+            out.push(truncated(parse_hex(hex), x.ty))
+            true
+        }
+        .Call { path, args, .. } => {
+            if last_name(path) != "new" || args.len() != 1 || !interior(x.ty) && !x.ty.is_std("UnsafeCell") { return false }
+            w.evaluate(b, args[0], mut out, depth + 1)
+        }
+        .Const { path, .. } => {
+            let name = last_name(path)
+            if (path.starts_with("core::") || path.starts_with("std::")) && x.ty.is_int() && name is "MAX" | "MIN" {
+                let top = truncated(0 - 1u64, x.ty)
+                let high = if x.ty.is_signed() { top >> 1 } else { top }
+                out.push(if name == "MAX" { high } else { truncated(high + 1, x.ty) })
+                return true
+            }
+            let body = w.body(path)
+            body.stmts.len() == 0 && body.exprs.len() > 0 && w.evaluate(body, body.exprs.len() - 1, mut out, depth + 1)
+        }
+        .Block { id } => b.blocks[id].stmts.len() == 0 && w.evaluate(b, b.blocks[id].tail, mut out, depth + 1),
+        .Array { items } => {
+            for i in items { if !w.evaluate(b, i, mut out, depth + 1) { return false } }
+            true
+        }
+        .Repeat { value, count } => {
+            // A count written as a constant is in the array's type.
+            let n = (try std.num.parse_u64(count)).ok() ?? return false
+            let one: Vec<u64> = []
+            if n > 65536 || !w.evaluate(b, value, mut one, depth + 1) || one.len() == 0 || n * one.len() > 65536 { return false }
+            for _ in 0..n { for v in one { out.push(v) } }
+            true
+        }
+        .Unary { not, arg } => {
+            let one: Vec<u64> = []
+            if !w.evaluate(b, arg, mut one, depth + 1) || one.len() != 1 { return false }
+            let v = if !not { 0 - one[0] } else if x.ty.is_prim("bool") { one[0] ^ 1 } else { ~one[0] }
+            out.push(truncated(v, x.ty))
+            true
+        }
+        .Cast { of } => {
+            let one: Vec<u64> = []
+            if !is_scalar(x.ty) || !w.evaluate(b, of, mut one, depth + 1) || one.len() != 1 { return false }
+            out.push(truncated(extended(one[0], b.exprs[of].ty), x.ty))
+            true
+        }
+        .Binary { op, lhs, rhs } => {
+            let two: Vec<u64> = []
+            if !w.evaluate(b, lhs, mut two, depth + 1) || !w.evaluate(b, rhs, mut two, depth + 1) || two.len() != 2 { return false }
+            let l = two[0]
+            let r = two[1]
+            let signed = x.ty.is_signed()
+            let v = match op {
+                "Add" => l + r,
+                "Sub" => l - r,
+                "Mul" => l * r,
+                "BitAnd" => l & r,
+                "BitOr" => l | r,
+                "BitXor" => l ^ r,
+                "Shl" => l << r.to_u32(),
+                "Shr" if !signed => l >> r.to_u32(),
+                "Div" if !signed && r != 0 => l / r,
+                "Rem" if !signed && r != 0 => l % r,
+                _ => return false,
+            }
+            out.push(truncated(v, x.ty))
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn World.one_field(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && w.krate.types[i].variants.len() == 1 && w.krate.types[i].variants[0].fields.len() == 1
+}
+
+/// The C initialiser of the value `e`, or nothing where C cannot say the same.
+pub fn World.table_value(w: World, b: bloodclaat.thir.Body, e: u64, mut reached: Reached, depth: u64) -> Option<str> {
+    if e >= b.exprs.len() || depth > 40 { return .None }
+    let x = b.exprs[e].clone()
+    if x.ty.is_int() || x.ty.is_prim("bool") {
+        let bits: Vec<u64> = []
+        return if w.evaluate(b, e, mut bits, 0) && bits.len() == 1 { .Some("${bits[0]}ULL") } else { .None }
+    }
+    match x.kind {
+        // A function written as a typed field is the pointer it becomes.
+        .Zst { .. } => w.table_function(b, e, mut reached),
+        .Wrap { of } | .Coerce { of, .. } => w.table_value(b, of, mut reached, depth + 1),
+        .Cast { of } => {
+            if w.table_function(b, of, mut reached) is .Some(label) { return .Some(label) }
+            let v = w.table_value(b, of, mut reached, depth + 1) ?? return .None
+            .Some(if b.exprs[of].ty.is_int() { "(const void *)$v" } else { v })
+        }
+        .Borrow { of, .. } | .RawBorrow { of } => w.table_place(b, of, mut reached, depth + 1),
+        .Static { path } => {
+            if path.contains("::{extern#") {
+                let name = last_name(path)
+                let label = w.shim_name("outside_$name")
+                reached.outside.push("extern char $label[] __asm__(\"$name\");\n")
+                return .Some("(const void *)$label")
+            }
+            let i = w.const_at.lookup(path) ?? return .None
+            reached.uses.push(w.native_path(i))
+            .Some("(const void *)&${w.table_symbol(i)}")
+        }
+        .Block { id } => if b.blocks[id].stmts.len() == 0 { w.table_value(b, b.blocks[id].tail, mut reached, depth + 1) } else { .None },
+        .Const { path, .. } => {
+            let body = w.body(path)
+            if body.stmts.len() > 0 || body.exprs.len() == 0 { return .None }
+            w.table_value(body, body.exprs.len() - 1, mut reached, depth + 1)
+        }
+        .Bytes { bytes } => {
+            let out = "(const void *)\""
+            for byte in bytes { out.push("\\${byte / 64}${byte / 8 % 8}${byte % 8}") }
+            out.push("\"")
+            .Some(out)
+        }
+        .Call { path, args, .. } => {
+            let name = last_name(path)
+            if args.len() == 0 && name is "null" | "null_mut" { return .Some("0") }
+            if args.len() == 1 && name is "as_ptr" | "as_mut_ptr" { return w.table_value(b, args[0], mut reached, depth + 1) }
+            .None
+        }
+        .Adt { fields, base, .. } => {
+            if base != bloodclaat.thir.NONE { return .None }
+            if x.ty.is_std("Option") { return if fields.len() == 0 { .Some("0") } else { w.table_value(b, fields[0].value, mut reached, depth + 1) } }
+            if fields.len() == 0 { return .Some("0") }
+            if fields.len() == 1 && w.one_field(x.ty) { return w.table_value(b, fields[0].value, mut reached, depth + 1) }
+            let parts: Vec<str> = []
+            for _ in 0..fields.len() { parts.push("") }
+            for f in fields {
+                if f.field >= parts.len() { return .None }
+                parts[f.field] = w.table_value(b, f.value, mut reached, depth + 1) ?? return .None
+            }
+            .Some("{${std.text.join(parts, ", ")}}")
+        }
+        .Array { items } => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(w.table_value(b, item, mut reached, depth + 1) ?? return .None) }
+            .Some("{{${std.text.join(parts, ", ")}}}")
+        }
+        .Repeat { value, count } => {
+            let n = (try std.num.parse_u64(count)).ok() ?? return .None
+            if n > 4096 { return .None }
+            let one = w.table_value(b, value, mut reached, depth + 1) ?? return .None
+            let parts: Vec<str> = []
+            for _ in 0..n { parts.push(one.clone()) }
+            .Some("{{${std.text.join(parts, ", ")}}}")
+        }
+        _ => .None,
+    }
+}
+
+/// The C address of the place `e`.
+pub fn World.table_place(w: World, b: bloodclaat.thir.Body, e: u64, mut reached: Reached, depth: u64) -> Option<str> {
+    if depth > 40 { return .None }
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } => w.table_place(b, of, mut reached, depth + 1),
+        .Deref { of } => w.table_value(b, of, mut reached, depth + 1),
+        .Field { of, .. } => if w.one_field(b.exprs[of].ty.peel()) { w.table_place(b, of, mut reached, depth + 1) } else { .None },
+        _ => .None,
+    }
+}
+
+
+// Running the initialiser of a table through, as `missing_table::<KIND, N>()` and the slots set
+// after it: the result is static C data. Only what is known exactly is followed; anything else
+// ends the run with the construct named.
+
+/// A value the run has made.
+pub enum Fixed {
+    Num(u64)
+    /// What C writes for an address.
+    Code(str)
+    Array(Vec<Fixed>)
+    Struct(Vec<Fixed>)
+    Unit
+}
+
+pub struct Run {
+    /// The locals of the body being run.
+    pub env: Map<u64, Fixed>
+    /// The const generics of the function being run.
+    pub consts: Map<str, str>
+    pub steps: u64
+    /// Where control is going: 0 on, 1 a `break`, 2 a `continue`, 3 a `return`.
+    pub signal: u64
+    pub returned: Fixed
+    /// The construct that ended the run.
+    pub why: str
+}
+
+pub fn Run.new() -> Run { Run { env: Map.new(), consts: Map.new(), steps: 0, signal: 0, returned: .Unit, why: "" } }
+
+pub fn Run.refuse(mut m: Run, why: str) -> Option<Fixed> {
+    if m.why.len() == 0 { m.why = why.clone() }
+    .None
+}
+
+/// `a op b` on the unsigned type `t`, refused where Rust would refuse it.
+@overflow(wrap)
+pub fn fixed_binary(mut m: Run, op: str, a: u64, b: u64, t: bloodclaat.thir.Ty) -> Option<Fixed> {
+    let compared: Option<bool> = match op { "Lt" => Option.Some(a < b), "Le" => Option.Some(a <= b), "Gt" => Option.Some(a > b), "Ge" => Option.Some(a >= b), "Eq" => Option.Some(a == b), "Ne" => Option.Some(a != b), _ => Option.None }
+    if compared is .Some(yes) { return .Some(.Num(if yes { 1 } else { 0 })) }
+    if !(t.is_int() || t.is_prim("bool")) || t.is_signed() || t.bits() > 64 { return m.refuse("arithmetic on a type that is not unsigned") }
+    let most = if t.is_prim("bool") { 1 } else if t.bits() >= 64 { std.u64.MAX } else { (1u64 << t.bits().to_u32()) - 1 }
+    let made = match op {
+        "Add" => if a > most - b { return m.refuse("an addition that overflows") } else { a + b },
+        "Sub" => if b > a { return m.refuse("a subtraction that overflows") } else { a - b },
+        "Mul" => if b != 0 && a > most / b { return m.refuse("a multiplication that overflows") } else { a * b },
+        "Div" => if b == 0 { return m.refuse("a division by zero") } else { a / b },
+        "Rem" => if b == 0 { return m.refuse("a division by zero") } else { a % b },
+        "Shl" => if b >= 64 || b >= t.bits() { return m.refuse("a shift that overflows") } else { (a << b.to_u32()) & most },
+        "Shr" => if b >= 64 || b >= t.bits() { return m.refuse("a shift that overflows") } else { a >> b.to_u32() },
+        "BitAnd" => a & b,
+        "BitOr" => a | b,
+        "BitXor" => a ^ b,
+        _ => return m.refuse("the operator $op"),
+    }
+    .Some(.Num(made))
+}
+
+/// The C initialiser that says `v`.
+pub fn fixed_text(v: Fixed) -> Option<str> {
+    match v {
+        .Num(n) => .Some("${n}ULL"),
+        .Code(s) => .Some(s.clone()),
+        .Array(items) => .Some("{{${fixed_list(items)?}}}"),
+        .Struct(items) => .Some("{${fixed_list(items)?}}"),
+        .Unit => .None,
+    }
+}
+
+priv fn fixed_list(items: Vec<Fixed>) -> Option<str> {
+    let parts: Vec<str> = []
+    for item in items { parts.push(fixed_text(item)?) }
+    .Some(std.text.join(parts, ", "))
+}
+
+/// A call in a run: a `const fn` of the program, or one of the few of `core` that are known.
+pub fn World.run_call(w: World, b: bloodclaat.thir.Body, path: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>, mut m: Run, mut reached: Reached) -> Option<Fixed> {
+    let given: Vec<Fixed> = []
+    for a in args { given.push(w.run_expr(b, a, mut m, mut reached)?) }
+    let name = last_name(path)
+    if args.len() == 0 && name is "null" | "null_mut" { return .Some(.Code("0")) }
+    if args.len() == 1 && name == "len" && given[0] is .Array(items) { return .Some(.Num(items.len())) }
+    let .Some(i) = w.fn_at.lookup(path) else { return m.refuse("a call of $path") }
+    if !w.krate.fns[i].is_const { return m.refuse("a call of $path, which is no const fn") }
+    let .Some(at) = w.fn_body.lookup(i) else { return m.refuse("a call of $path, which has no body") }
+    let called = w.read_body(at)
+    if called.exprs.len() == 0 || called.params.len() != given.len() { return m.refuse("a call of $path, which has no body") }
+    let consts: Map<str, str> = Map.new()
+    let generics: view Vec<bloodclaat.krate.Generic> = w.krate.fns[i].generics
+    for k in 0..generics.len() {
+        if !generics[k].is_const { continue }
+        if k >= targs.len() { return m.refuse("a const generic that is not written") }
+        let .Some(v) = given_const(targs[k], m) else { return m.refuse("a const argument that is computed") }
+        consts.insert(generics[k].name.clone(), v)
+    }
+    let env: Map<u64, Fixed> = Map.new()
+    for n in 0..called.params.len() {
+        let .Bind { id, .. } = called.params[n].pat.kind else { return m.refuse("a parameter that is a pattern") }
+        env.insert(id, given[n].clone())
+    }
+    let outer_env = std.mem.replace(mut m.env, env)
+    let outer_consts = std.mem.replace(mut m.consts, consts)
+    let answer = w.run_expr(called, called.exprs.len() - 1, mut m, mut reached)
+    m.env = outer_env
+    m.consts = outer_consts
+    if m.signal == 3 {
+        m.signal = 0
+        return .Some(m.returned.clone())
+    }
+    answer
+}
+
+/// The number a const argument names, where it is written or one the running function was given.
+pub fn given_const(t: bloodclaat.thir.Ty, m: Run) -> Option<str> {
+    if bloodclaat.thir.is_literal(t.name) { return .Some(t.name.clone()) }
+    m.consts.lookup(t.name[..t.name.find("/") ?? t.name.len()].clone()).map { move v => v.clone() }
+}
+
+/// The value of `e`, run as Rust would, or nothing where that is not known, with `m.why` saying why.
+pub fn World.run_expr(w: World, b: bloodclaat.thir.Body, e: u64, mut m: Run, mut reached: Reached) -> Option<Fixed> {
+    m.steps += 1
+    if e >= b.exprs.len() || m.steps > 100000 { return m.refuse("more steps than a table takes") }
+    let t: view bloodclaat.thir.Ty = b.exprs[e].ty
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Deref { of } => w.run_expr(b, of, mut m, mut reached),
+        .Cast { of } => match w.run_expr(b, of, mut m, mut reached)? {
+            .Num(n) => if t.kind == .Ptr { .Some(.Code("(const void *)${n}ULL")) } else if t.is_int() && (t.bits() >= 64 || n < 1u64 << t.bits().to_u32()) { .Some(.Num(n)) } else { m.refuse("a cast that changes the number") },
+            v => .Some(v),
+        },
+        .Int { .. } | .Bool { .. } | .Scalar { .. } => {
+            let bits: Vec<u64> = []
+            if w.evaluate(b, e, mut bits, 0) && bits.len() == 1 { .Some(.Num(bits[0])) } else { m.refuse("a literal") }
+        }
+        .Var { id } => match m.env.lookup(id) { .Some(v) => .Some(v.clone()), .None => m.refuse("a variable from outside") },
+        .ConstParam { name } => match m.consts.lookup(name[..name.find("/") ?? name.len()].clone()) {
+            .Some(v) => .Some(.Num((try std.num.parse_u64(v)).ok()?)),
+            .None => m.refuse("the const parameter $name"),
+        },
+        .Block { id } => {
+            for s in b.blocks[id].stmts {
+                match b.stmts[s].kind.clone() {
+                    .Eval { expr } => { let _ = w.run_expr(b, expr, mut m, mut reached)? }
+                    .Let { pat, init, otherwise } => {
+                        let .Bind { id: local, .. } = pat.kind else { return m.refuse("a let of a pattern") }
+                        if init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE { return m.refuse("a let without a plain value") }
+                        let v = w.run_expr(b, init, mut m, mut reached)?
+                        m.env.insert(local, v)
+                    }
+                }
+                if m.signal != 0 { return .Some(.Unit) }
+            }
+            let tail = b.blocks[id].tail
+            if tail == bloodclaat.thir.NONE { .Some(.Unit) } else { w.run_expr(b, tail, mut m, mut reached) }
+        }
+        .Assign { lhs, rhs } => {
+            let v = w.run_expr(b, rhs, mut m, mut reached)?
+            w.run_store(b, lhs, v, mut m, mut reached)
+        }
+        .OpAssign { op, lhs, rhs } => {
+            let .Num(x) = w.run_expr(b, lhs, mut m, mut reached)? else { return m.refuse("arithmetic on what is no number") }
+            let .Num(y) = w.run_expr(b, rhs, mut m, mut reached)? else { return m.refuse("arithmetic on what is no number") }
+            let v = fixed_binary(mut m, op.replace("Assign", ""), x, y, b.exprs[lhs].ty.clone())?
+            w.run_store(b, lhs, v, mut m, mut reached)
+        }
+        .Binary { op, lhs, rhs } => {
+            let .Num(x) = w.run_expr(b, lhs, mut m, mut reached)? else { return m.refuse("arithmetic on what is no number") }
+            let .Num(y) = w.run_expr(b, rhs, mut m, mut reached)? else { return m.refuse("arithmetic on what is no number") }
+            fixed_binary(mut m, op, x, y, b.exprs[lhs].ty.clone())
+        }
+        .Unary { not, arg } => {
+            let .Num(x) = w.run_expr(b, arg, mut m, mut reached)? else { return m.refuse("arithmetic on what is no number") }
+            if not && t.is_prim("bool") { .Some(.Num(1 - x)) } else { m.refuse("a negation") }
+        }
+        .If { cond, yes, no } => {
+            let .Num(c) = w.run_expr(b, cond, mut m, mut reached)? else { return m.refuse("a condition") }
+            if c != 0 { w.run_expr(b, yes, mut m, mut reached) } else if no == bloodclaat.thir.NONE { .Some(.Unit) } else { w.run_expr(b, no, mut m, mut reached) }
+        }
+        .Loop { body } => {
+            loop {
+                let _ = w.run_expr(b, body, mut m, mut reached)?
+                if m.signal == 1 || m.signal == 3 { break }
+                m.signal = 0
+            }
+            if m.signal == 1 { m.signal = 0 }
+            .Some(.Unit)
+        }
+        .Break { value, .. } => if value != bloodclaat.thir.NONE { m.refuse("a break with a value") } else {
+            m.signal = 1
+            .Some(.Unit)
+        },
+        .Return { value } => {
+            m.returned = if value == bloodclaat.thir.NONE { .Unit } else { w.run_expr(b, value, mut m, mut reached)? }
+            m.signal = 3
+            .Some(.Unit)
+        }
+        .Array { items } => {
+            let out: Vec<Fixed> = []
+            for item in items { out.push(w.run_expr(b, item, mut m, mut reached)?) }
+            .Some(.Array(out))
+        }
+        .Repeat { value, count } => {
+            let n = (try std.num.parse_u64(given_const(bloodclaat.thir.Ty { kind: .Const, name: count }, m)?)).ok()?
+            if n > 4096 { return m.refuse("an array of more than 4096") }
+            let one = w.run_expr(b, value, mut m, mut reached)?
+            let out: Vec<Fixed> = []
+            for _ in 0..n { out.push(one.clone()) }
+            .Some(.Array(out))
+        }
+        .Index { of, at } => {
+            let .Array(items) = w.run_expr(b, of, mut m, mut reached)? else { return m.refuse("an index of what is no array") }
+            let .Num(n) = w.run_expr(b, at, mut m, mut reached)? else { return m.refuse("an index") }
+            if n < items.len() { .Some(items[n].clone()) } else { m.refuse("an index past the end") }
+        }
+        .Adt { fields, base, .. } => {
+            if base != bloodclaat.thir.NONE { return m.refuse("a struct update") }
+            if fields.len() == 1 && (w.one_field(t.clone()) || t.is_std("Option")) { return w.run_expr(b, fields[0].value, mut m, mut reached) }
+            if fields.len() == 0 { return .Some(.Num(0)) }
+            let parts: Vec<Fixed> = []
+            for _ in 0..fields.len() { parts.push(.Unit) }
+            for f in fields {
+                if f.field >= parts.len() { return m.refuse("a struct with fields left out") }
+                parts[f.field] = w.run_expr(b, f.value, mut m, mut reached)?
+            }
+            .Some(.Struct(parts))
+        }
+        .Zst { path, targs } => {
+            let given: Vec<bloodclaat.thir.Ty> = []
+            for a in targs {
+                if given_const(a, m) is .Some(v) { given.push(bloodclaat.thir.Ty { kind: .Const, name: v }) }
+                else if a.kind == .Const { return m.refuse("a const argument that is computed") }
+                else { given.push(a.clone()) }
+            }
+            let i = w.fn_at.lookup(path) ?? return m.refuse("the address of $path")
+            let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+            if f.foreign || f.abi.len() == 0 { return m.refuse("the address of $path, which has no C ABI") }
+            if given.len() > 0 { return match w.table_copy(i, given, mut reached) { .Some(s) => .Some(.Code(s)), .None => m.refuse("the address of a copy of $path") } }
+            let symbol = w.export_of(i)
+            if symbol.len() == 0 { return m.refuse("the address of $path, which C cannot call") }
+            let label = w.shim_name("method_${reached.fns.len()}_$i")
+            reached.fns.push(i)
+            reached.outside.push("extern void $label(void) __asm__(\"$symbol\");\n")
+            .Some(.Code("(const void *)&$label"))
+        }
+        .Call { path, targs, args, .. } => w.run_call(b, path, targs, args, mut m, mut reached),
+        _ => match w.table_value(b, e, mut reached, 0) { .Some(s) => .Some(.Code(s)), .None => m.refuse(construct(b.exprs[e].kind.clone())) },
+    }
+}
+
+/// Writes `v` to the local, or the element of the local array, that `at` names.
+priv fn World.run_store(w: World, b: bloodclaat.thir.Body, at: u64, move v: Fixed, mut m: Run, mut reached: Reached) -> Option<Fixed> {
+    match b.exprs[strip(b, at)].kind.clone() {
+        .Var { id } => m.env.insert(id, move v),
+        .Index { of, at: index } => {
+            let .Var { id } = b.exprs[strip(b, of)].kind else { return m.refuse("an assignment through a reference") }
+            let .Num(n) = w.run_expr(b, index, mut m, mut reached)? else { return m.refuse("an index") }
+            let .Array(items) = m.env.lookup(id).map({ move x => x.clone() })? else { return m.refuse("an index of what is no array") }
+            if n >= items.len() { return m.refuse("an index past the end") }
+            items[n] = v
+            m.env.insert(id, .Array(items))
+        }
+        _ => return m.refuse("an assignment that is not to a local or its element"),
+    }
+    .Some(.Unit)
+}
+
+/// The initialiser of the static `i`, run.
+pub fn World.run_table(w: World, i: u64, mut m: Run, mut reached: Reached) -> Option<str> {
+    let body = w.read_body(w.native_path(i))
+    if body.exprs.len() == 0 { return .None }
+    let v = w.run_expr(body, body.exprs.len() - 1, mut m, mut reached)?
+    fixed_text(v)
+}
+
+/// What an initialiser has that the run does not follow.
+priv fn construct(k: bloodclaat.thir.Kind) -> str {
+    match k {
+        .Match { for_loop, .. } => if for_loop { "a `for` loop" } else { "a `match`" },
+        .Is { .. } => "a pattern test",
+        .Logic { .. } => "`&&` or `||`",
+        .Field { .. } => "a field read",
+        .Tuple { .. } => "a tuple",
+        .Const { path, .. } => "the constant $path",
+        .Static { path } => "the static $path",
+        .Borrow { .. } | .RawBorrow { .. } => "the address of a local",
+        .Float { .. } => "a floating-point number",
+        .Text { .. } | .Char { .. } => "a text or character",
+        _ => "an expression that is not followed",
+    }
+}
+
+/// Why the static `i`, which holds addresses, is no C data: what ended the run of its
+/// initialiser.
+pub fn World.table_refusal(w: World, i: u64) -> Option<str> {
+    let body = w.body(w.native_path(i))
+    if body.exprs.len() == 0 { return .None }
+    let ctype = w.table_type(body.exprs[body.exprs.len() - 1].ty, 0)?
+    if !ctype.contains("void *") { return .None }
+    let m = Run.new()
+    let reached = Reached { uses: [], outside: [], fns: [], copies: [] }
+    if w.run_table(i, mut m, mut reached) is .Some(_) || m.why.len() == 0 { return .None }
+    .Some(m.why.clone())
+}
