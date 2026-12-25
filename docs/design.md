@@ -288,6 +288,9 @@ A `&mut` of a part of a value written where it is kept (a tuple, list, `Some`, `
 answers) would be a copy that takes the writes made through it: a gap where the function can write through what
 it keeps (it answers a `&mut`, hands a value holding one to a call, or writes through a name that holds one),
 and a copy where all of that is only read.
+`let (a, b) = (&mut x, &mut y)` keeps nothing: it is one `let` for each name, which stands for its place. Where
+an `if` or `match` chooses the tuple, the rest of the block is written in each branch, and what a branch binds
+is renamed so that it hides nothing the rest names.
 
 A `&mut` local that is only ever read through is a shared borrow by another name, and is translated as one. Pointing a `&mut` local again at the place it already names does nothing.
 
