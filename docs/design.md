@@ -1325,7 +1325,7 @@ Uses that fit now:
   only as `drop(Box::from_raw(p))`, which runs `Drop::drop` on the memory and then frees it;
 - its fields are read, written and borrowed through a reference or pointer; a pointer to it is
   stored, passed, returned, cast and asked whether it is null;
-- it appears nowhere by value: not as a local, parameter, pattern, field, constant or generic
+- it appears nowhere by value, but as a `static` that is not `mut`, which is C data at its address: not as a local, parameter, pattern, field, constant or generic
   argument.
 
 An array lies in line, element after element: one element is read and written at its place, the index checked
