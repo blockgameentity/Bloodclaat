@@ -8,17 +8,17 @@ The goal is whole codebases with all their external crates, as readable Blood wi
 One crate goes through completely: `victory-isa-ref` from Bloody (no dependencies, no `unsafe`), 199 of 199 items.
 The result type-checks and gives Rust's answers on every opcode, apart from the sign and payload of NaNs.
 
-The test build is the whole workspace of Bloody with what it reaches of its external crates: 185 crates with 155,378 items.
-Measured at 26cc994b (2026-12-25):
+The test build is the whole workspace of Bloody with what it reaches of its external crates: 185 crates with 155,431 items.
+Measured at 93b57101 (2026-12-25):
 
 | | Items without a reported gap | Left |
 |---|---|---|
-| Bloody's own 25 crates | 31,428 of 32,647 (96.3%) | 1,219 |
-| 160 external crates | 119,022 of 122,731 (97.0%) | 3,709 |
-| All | 150,450 of 155,378 (96.8%) | 4,928 |
+| Bloody's own 25 crates | 31,439 of 32,648 (96.3%) | 1,209 |
+| 160 external crates | 119,091 of 122,783 (97.0%) | 3,692 |
+| All | 150,530 of 155,431 (96.8%) | 4,901 |
 
 A generic function copied for a type counts as an item for each copy.
-Not in the count: 46,166 items that the program does not reach or that are generic and nothing uses (`--all`
+Not in the count: 46,168 items that the program does not reach or that are generic and nothing uses (`--all`
 translates the first too), and the mapped crates below.
 Every function that C calls now runs its translated body; at 15cbee65, 1,433 of them only stopped the program.
 
@@ -26,7 +26,7 @@ A generic item counts as left when the program uses it and no copy of it was mad
 those over, so their figures are not to be compared directly with these.
 
 It is an upper bound for what works: the translated program does not build yet. The last `blood check` of all of it
-(e2fa8a5d, 2026-12-25) gave 1,853 errors, about a third of them in Bloody's own crates, and errors of one step can hide
+(4b899ef8, 2026-12-25) refused 1,827 definitions, about three in ten of them in Bloody's own crates, and errors of one step can hide
 those of the next. A crate counts as finished only when it also behaves as in Rust. Thirty-five crates have no gap.
 
 Like `std`, these crates are not translated but mapped onto Blood's parallel loops, channels, cells, locks, maps and runtime:
