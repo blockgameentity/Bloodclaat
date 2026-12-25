@@ -357,6 +357,15 @@ the field at something else. A `&mut [T]` field is a view and hands nothing back
 no value to hold, a struct C reads holds addresses, and one whose pointee is a type parameter is mostly an
 adapter passed by value, which nothing could hand back: writing through those remains a gap.
 
+An enum may keep the `&mut` too, where a method of the value kept makes it from `&mut self` and answers it (in `Some` or `Ok`
+too), as serde_json's `serialize_map` does its `Compound`: every variant has one such field, and the other values written beside
+it read nothing. The value is taken only as the answer is made, so a failing call leaves the owner as it was, and
+`std.mem.replace` leaves an empty value behind. That one is never read: Rust's borrow keeps the owner from being named while the
+holder lives, and the holder puts the value back (`E.held`) as its block ends, on every `return` and `?`. A method of the enum
+that matches `self` and borrows what it keeps moves the parts out and puts the enum together again by `defer`, so that a call
+costs no copy of the value. Not yet: such a method of a trait, `self` by value, a function that only hands the enum on, a variant
+without the field, and `if let` or a catch-all arm that borrows from it.
+
 ## Iterators as objects
 
 A chain that is held, passed or stepped, and whose closures run the program's code, is a struct the translator writes for that chain:
