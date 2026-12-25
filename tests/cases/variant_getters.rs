@@ -1,4 +1,5 @@
 //@ gap-beside: binding into an enum
+//@ gap-beside: a `&mut` kept as a value, which would be a copy
 // `if let Some(p) = v.as_map()`, where the method only answers what a variant holds: what is
 // written through `p` is in `v` afterwards.
 use std::collections::BTreeMap;
