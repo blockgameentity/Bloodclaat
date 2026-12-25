@@ -957,7 +957,7 @@ spawned, on a channel, and the starter forks a task for it. The closure's captur
 parameters. A `JoinHandle` is the thread's number and a slot for its result. The process ends when Rust's `main` returns, whatever still
 runs.
 
-`thread::scope` is a Blood `scope`: `Scope::spawn` forks in it, the closure borrowing what it captures, and the scope joins on the way
+`thread::scope` is a Blood `scope`: `Scope::spawn` forks in it (as does `Builder::spawn_scoped`, with its name), the closure borrowing what it captures, and the scope joins on the way
 out. A scoped thread that changes a local it borrows, a scope passed on to another function and a `return` out of the scope are gaps.
 
 - A thread is a task of `PoolTasks`, which runs as many at once as there are cores. One that waits here (`join`, `sleep`) hands its turn
