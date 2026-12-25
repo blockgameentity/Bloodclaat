@@ -316,6 +316,8 @@ it runs (find the thread, or add it and answer the last), is translated to answe
 (`emit/slots.blood`). Its caller takes the number in a `let` before the statement and names the
 element. The right side of an assignment is taken before that, as Rust takes it; a statement that does
 anything else first is a gap. Such a function used as a value is not handled.
+A function that only passes on what such a one answers of a field of its argument, as clap's `ArgMatcher::get_mut` does of its map, answers the
+same places behind that field (`emit/elements.blood`).
 
 One that answers a `&mut`, or an `Option` of one, of one of several places of its `&mut` argument
 (fields, and elements found by a loop or a test, also one list within another: `a.lists[i].posts[j]`)
