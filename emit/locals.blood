@@ -433,3 +433,71 @@ priv fn World.all_cells(w: World, t: bloodclaat.thir.Ty) -> bool {
     let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
     i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && !w.droppers.contains(w.krate.types[i].path) && (w.krate.types[i].variants[0].fields.all { f => w.all_cells(f.ty) })
 }
+
+/// Writes the clone of a filtered walk that a local holds as the walk made again. Making one runs
+/// nothing and a copy of it starts where it stands, so the two are one while it has not been stepped
+/// and what it reads is not written.
+pub fn chains_made_again(mut b: bloodclaat.thir.Body) {
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+        let .Bind { id, .. } = pat.kind else { continue }
+        if init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE { continue }
+        let reads: Vec<u64> = []
+        if !is_chain_of_places(b, init, mut reads) || written_after(b, id, reads) { continue }
+        for e in 0..b.exprs.len() {
+            let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+            if args.len() != 1 || short(path) != "core::clone::Clone::clone" { continue }
+            let read = place_of(b, args[0])
+            if !(b.exprs[read].kind is .Var { id: of } && of == id) { continue }
+            b.exprs[e].kind = .Wrap { of: init }
+            // What was asked for the clone is no use of the walk any more: every pass reads all nodes.
+            b.exprs[read].kind = .Tuple { items: [] }
+        }
+    }
+}
+
+/// Whether `e` is a `filter` or `map` of a list's walk or of a range, over closures, with the locals
+/// that are read to make it.
+priv fn is_chain_of_places(b: bloodclaat.thir.Body, e: u64, mut reads: Vec<u64>) -> bool {
+    let .Call { path, args, .. } = b.exprs[strip(b, e)].kind.clone() else { return false }
+    if args.len() != 2 || !(short(path) is "core::iter::traits::iterator::Iterator::filter" | "core::iter::traits::iterator::Iterator::map") { return false }
+    let .Closure { upvars, .. } = b.exprs[strip(b, args[1])].kind.clone() else { return false }
+    for u in upvars { if !reads_local(b, u, mut reads) { return false } }
+    let of = strip(b, args[0])
+    match b.exprs[of].kind.clone() {
+        .Call { path: from, args: on, .. } => if on.len() == 1 && last_name(short(from)) == "iter" { reads_local(b, on[0], mut reads) } else { is_chain_of_places(b, of, mut reads) },
+        .Adt { fields, base, .. } => base == bloodclaat.thir.NONE && (fields.all { f => b.exprs[strip(b, f.value)].kind is .Int { .. } || reads_local(b, f.value, mut reads) }),
+        _ => false,
+    }
+}
+
+/// The local that a place, a borrow of one or the length of one reads, added to `reads`.
+priv fn reads_local(b: bloodclaat.thir.Body, e: u64, mut reads: Vec<u64>) -> bool {
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } | .Coerce { of, .. } | .Deref { of } | .Borrow { of, unique: false } => reads_local(b, of, mut reads),
+        .Field { of, .. } => reads_local(b, of, mut reads),
+        .Var { id } => { reads.push(id); true }
+        .Call { path, args, .. } => args.len() == 1 && (last_name(short(path)) == "len" || short(path) == "core::ops::deref::Deref::deref") && reads_local(b, args[0], mut reads),
+        _ => false,
+    }
+}
+
+/// Whether the walk `id` or one of the locals `reads` is written, stepped or lent to be changed.
+priv fn written_after(b: bloodclaat.thir.Body, id: u64, reads: Vec<u64>) -> bool {
+    b.exprs.any { x =>
+        let target = match x.kind {
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => lhs,
+            .Borrow { unique: true, of } => of,
+            _ => bloodclaat.thir.NONE,
+        }
+        target != bloodclaat.thir.NONE && (written_root(b, target) is .Some(v) && (v == id || reads.contains(v)))
+    }
+}
+
+priv fn written_root(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Coerce { of, .. } | .Deref { of } | .Borrow { of, .. } | .Field { of, .. } | .Index { of, .. } => written_root(b, of),
+        .Var { id } => .Some(id),
+        _ => .None,
+    }
+}
