@@ -1,4 +1,4 @@
-//@ gap: size: dyn dyn_refused_and_only_called::Sized_: no type is known to implement it
+//@ gap: rust_main: dyn_refused_and_only_called::Seven as dyn dyn_refused_and_only_called::Sized_
 trait Named {
     fn id(&self) -> u32;
 }
