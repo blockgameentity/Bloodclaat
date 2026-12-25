@@ -133,6 +133,8 @@ pub struct Table {
     pub outside: Vec<str>
     /// The functions of the program whose addresses it holds.
     pub fns: Vec<u64>
+    /// The copies of const generic functions it holds, each as the request that makes it.
+    pub copies: Vec<str>
 }
 
 /// What an initialiser points at.
@@ -141,6 +143,7 @@ struct Reached {
     outside: Vec<str>
     /// The functions of the program it holds the addresses of.
     fns: Vec<u64>
+    copies: Vec<str>
 }
 
 /// Makes a table of each static of the open crate that could not be a `const` and is one.
@@ -155,7 +158,7 @@ pub fn Program.find_tables(mut p: Program, o: Open, here: Set<str>) {
         if !table.ctype.contains("void *") { continue }
         // A raw pointer to a function or to another static is no Blood constant: such a static is
         // C data too.
-        if !changing && table.fns.len() == 0 && table.uses.len() == 0 { continue }
+        if !changing && table.fns.len() == 0 && table.copies.len() == 0 && table.uses.len() == 0 { continue }
         let path = w.native_path(i)
         p.tables.insert(path.clone(), table)
         added.push(path)
@@ -196,9 +199,9 @@ priv fn World.static_table(w: World, i: u64) -> Option<Table> {
     if body.exprs.len() == 0 { return .None }
     let e = body.exprs.len() - 1
     let ctype = w.table_type(body.exprs[e].ty, 0) ?? return .None
-    let reached = Reached { uses: [], outside: [], fns: [] }
+    let reached = Reached { uses: [], outside: [], fns: [], copies: [] }
     let init = w.table_value(body, e, mut reached, 0) ?? return .None
-    .Some(Table { at: i, ctype, init, uses: reached.uses.clone(), outside: reached.outside.clone(), fns: reached.fns.clone() })
+    .Some(Table { at: i, ctype, init, uses: reached.uses.clone(), outside: reached.outside.clone(), fns: reached.fns.clone(), copies: reached.copies.clone() })
 }
 
 priv fn Program.lacks(p: Program, uses: Vec<str>) -> bool {
@@ -356,7 +359,7 @@ pub fn World.data_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64)
     if body.exprs.len() == 0 { return .None }
     let e = body.exprs.len() - 1
     let ctype = w.table_type(body.exprs[e].ty, 0) ?? return .None
-    let reached = Reached { uses: [], outside: [], fns: [] }
+    let reached = Reached { uses: [], outside: [], fns: [], copies: [] }
     let init = w.table_value(body, e, mut reached, 0) ?? return .None
     if reached.uses.len() > 0 || reached.outside.len() > 0 { return .None }
     let shim = w.shim_name("addr_data_$i")
@@ -404,11 +407,13 @@ pub fn World.table_address(w: World, mut c: Cx, path: str) -> Out {
     // The functions it and the tables it points at hold are exported, and kept by being named.
     let held: Vec<u64> = []
     let seen: Vec<str> = [path.clone()]
+    let copies: Vec<str> = []
     let n = 0
     while n < seen.len() {
         if w.tables.lookup(seen[n]) is .Some(one) {
             for f in one.fns { if !held.contains(f) { held.push(f) } }
             for u in one.uses { if !seen.contains(u) { seen.push(u.clone()) } }
+            for one_copy in one.copies { if !copies.contains(one_copy) { copies.push(one_copy.clone()) } }
         }
         n += 1
     }
@@ -421,6 +426,20 @@ pub fn World.table_address(w: World, mut c: Cx, path: str) -> Out {
         params.push("keep$n: ${w.callback_type(f)}")
         taken.push("void *keep$n")
         roots.push(w.callback(mut c, f))
+    }
+    for listed in copies {
+        c.uses.insert("#F $listed")
+        c.uses.insert("#X $listed")
+        let at = listed.find(" ") ?? continue
+        let i = (try std.num.parse_u64(listed[..at])).ok() ?? continue
+        let values: Vec<str> = []
+        let given: str = listed[at + 1..].clone()
+        for v in given.split(",") { values.push("$v") }
+        let made = w.fn_copy(w.krate.fns[i], values) ?? continue
+        let n = params.len()
+        params.push("keep$n: ${w.signature_type(made, copy_key(i, values))}")
+        taken.push("void *keep$n")
+        roots.push(w.callback_to(mut c, made, copy_key(i, values)))
     }
     let taken = if taken.len() == 0 { "void" } else { std.text.join(taken, ", ") }
     let code = "extern char ${shim}_to[] __asm__(\"$symbol\");\nuint64_t $shim($taken) { return (uint64_t)${shim}_to; }\n"
@@ -461,11 +480,31 @@ priv fn World.table_function(w: World, b: bloodclaat.thir.Body, e: u64, mut reac
     let .Zst { path, targs } = b.exprs[at].kind else { return .None }
     let i = w.fn_at.lookup(path) ?? return .None
     let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
-    if f.foreign || f.abi.len() == 0 || targs.len() > 0 { return .None }
+    if f.foreign || f.abi.len() == 0 { return .None }
+    if targs.len() > 0 { return w.table_copy(i, targs, mut reached) }
     let symbol = w.export_of(i)
     if symbol.len() == 0 { return .None }
     let label = w.shim_name("method_${reached.fns.len()}_$i")
     reached.fns.push(i)
     reached.outside.push("extern void $label(void) __asm__(\"$symbol\");\n")
+    .Some("(const void *)&$label")
+}
+
+/// The C address of the copy of the const generic function `i` that `targs` names, which whoever
+/// takes the table's address asks to be made and exported.
+priv fn World.table_copy(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>, mut reached: Reached) -> Option<str> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if !w.is_const_fn(f) { return .None }
+    let values: Vec<str> = []
+    for k in 0..targs.len() {
+        if k >= f.generics.len() || !f.generics[k].is_const || targs[k].kind != .Const || !bloodclaat.thir.is_literal(targs[k].name) { return .None }
+        values.push(targs[k].name.clone())
+    }
+    let made = w.fn_copy(f, values) ?? return .None
+    let key = copy_key(i, values)
+    if w.export_symbol(made, key).len() == 0 { return .None }
+    let label = w.shim_name("copy_$key")
+    reached.copies.push("$i ${std.text.join(values, ",")}")
+    reached.outside.push("extern void $label(void) __asm__(\"${w.c_symbol(made, key)}\");\n")
     .Some("(const void *)&$label")
 }
