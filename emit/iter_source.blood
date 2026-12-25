@@ -194,9 +194,11 @@ priv fn plain_tuple(p: bloodclaat.thir.Pat) -> bool {
     p.ty.kind == .Tuple && subs.len() == p.ty.args.len() && subs.all { s => s.kind is .Wild | .Bind { by_ref: false, .. } && (if s.kind is .Bind { sub, .. } { sub.len() == 0 } else { true }) }
 }
 
-/// The body of function `i`, its tail and the `let`s before it, if it is written out wherever it is
-/// called: it answers `impl Iterator`, and binds plain names and returns at its end.
-pub fn World.written_at_uses(w: World, i: u64) -> Option<(str, u64, Vec<(bloodclaat.thir.Pat, u64)>)> {
+/// The body of function `i`, if it is written out wherever it is called: it answers `impl
+/// Iterator`, and binds plain names and returns at its end. Its tail and the `let`s before it, and
+/// what it assigns between the `let` of the chain it returns and its end, as a cursor moved to the
+/// end of what is left.
+pub fn World.written_at_uses(w: World, i: u64) -> Option<(str, u64, Vec<(bloodclaat.thir.Pat, u64)>, Vec<u64>)> {
     let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
     // `Filter` and its kin are answered by the name of an associated type, as `Self::Ret`.
     let iterator = f.output.name is "impl Iterator" | "std::Filter" | "std::Map" | "std::FilterMap"
@@ -208,18 +210,33 @@ pub fn World.written_at_uses(w: World, i: u64) -> Option<(str, u64, Vec<(bloodcl
     let root = strip(body, body.exprs.len() - 1)
     let tail = root
     let lets: Vec<(bloodclaat.thir.Pat, u64)> = []
+    let after: Vec<u64> = []
     if body.exprs[root].kind is .Block { id } {
         let blk: view bloodclaat.thir.Block = body.blocks[id]
         if blk.tail == bloodclaat.thir.NONE { return .None }
         for s in blk.stmts {
-            let .Let { pat, init, otherwise } = body.stmts[s].kind else { return .None }
-            if otherwise != bloodclaat.thir.NONE || init == bloodclaat.thir.NONE || !(pat.kind is .Bind { by_ref: false, .. } || plain_tuple(pat)) { return .None }
-            lets.push((pat.clone(), init))
+            match body.stmts[s].kind {
+                .Eval { expr } => {
+                    if !(body.exprs[strip(body, expr)].kind is .Assign { .. } | .OpAssign { .. }) { return .None }
+                    after.push(expr)
+                }
+                .Let { pat, init, otherwise } => {
+                    if after.len() > 0 || otherwise != bloodclaat.thir.NONE || init == bloodclaat.thir.NONE || !(pat.kind is .Bind { by_ref: false, .. } || plain_tuple(pat)) { return .None }
+                    lets.push((pat.clone(), init))
+                }
+            }
         }
         tail = blk.tail
     }
+    if after.len() > 0 {
+        // The last `let` is the chain returned: its closures run where it is walked, after these.
+        let .Var { id } = body.exprs[strip(body, tail)].kind else { return .None }
+        let (pat, init) = lets.pop() ?? return .None
+        if !(pat.kind is .Bind { id: bound, .. } && bound == id) { return .None }
+        tail = init
+    }
     for p in body.params { if !(p.pat.kind is .Bind { by_ref: false, .. }) { return .None } }
-    .Some((where_.clone(), tail, lets))
+    .Some((where_.clone(), tail, lets, after))
 }
 
 /// What a call of a function answering `impl Iterator` really answers, where that is a cursor and
@@ -248,7 +265,7 @@ priv fn World.written_out(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64)
     let .Call { path, targs, args, .. } = b.exprs[place_of(b, at)].kind else { return .None }
     let found: Option<u64> = if w.fn_at.lookup(path) is .Some(at) { .Some(at) } else { w.apart_fn(path, targs) }
     let .Some(i) = found else { return .None }
-    let .Some((where_, tail, lets)) = w.written_at_uses(i) else { return .None }
+    let .Some((where_, tail, lets, after)) = w.written_at_uses(i) else { return .None }
     let body = w.body(where_)
     if body.params.len() != args.len() { return .None }
     let pre = ""
@@ -257,7 +274,11 @@ priv fn World.written_out(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64)
         let value = w.expr(b, mut c, args[k], false)
         // A local lent to the function stands for its parameter: what the iterator yields may view
         // it, and a copy made here would end first.
-        if body.params[k].pat.ty.kind == .Ref && b.exprs[place_of(b, args[k])].kind is .Var { .. } && value.pre.len() == 0 && is_simple(value.s) {
+        let lent = body.params[k].pat.ty.kind
+        let stands = (lent == .Ref || lent == .RefMut) && b.exprs[place_of(b, args[k])].kind is .Var { .. } && value.pre.len() == 0 && is_simple(value.s)
+        // What the body writes through a `&mut` has to be the caller's own.
+        if lent == .RefMut && !stands { return .None }
+        if stands {
             let _ = c.declare(id, name, body.params[k].pat.ty)
             c.names.insert(id, value.s.clone())
             continue
@@ -267,6 +288,9 @@ priv fn World.written_out(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64)
         c.names.insert(id, own.clone())
         pre.push("${value.pre}let $own = ${value.s}\n")
     }
+    // One assignment: what it reads itself is what was there before it.
+    if after.len() > 1 { return .None }
+    for e in after { pre.push(w.read_before(mut body, mut c, e) ?? return .None) }
     for (pat, init) in lets {
         let value = w.value(body, mut c, init, false)
         let parts: Vec<bloodclaat.thir.Pat> = if pat.kind is .Leaf { subs, .. } { subs.clone() } else { [pat.clone()] }
@@ -287,6 +311,10 @@ priv fn World.written_out(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64)
     }
     let p = w.pipe(body, mut c, tail)
     p.pre = "$pre${p.pre}"
+    for e in after {
+        let o = w.expr(body, mut c, e, false)
+        p.pre = "${p.pre}${o.pre}${if o.s == "()" { "" } else { "${o.s}\n" }}"
+    }
     .Some(anchored(move p, where_))
 }
 
