@@ -434,3 +434,137 @@ pub fn answer_read(b: bloodclaat.thir.Body, e: u64) -> bool {
     }
     through.len() > 0
 }
+
+// Functions that answer a `&mut` into a map's entry, which Blood cannot answer: `*f(k, m) = v` calls
+// `f` made to take `v` first and put it where `f` would have pointed. Only an assignment does.
+/// What the path of a setter's body ends in, after the path of the function it is made of.
+pub const SET_BODY: str = "\u{2}set"
+
+/// The id of the local that holds the value in a setter's body, past any rustc gives.
+const GIVEN: u64 = 4000000000
+
+/// The path of the body that `path` is made of: itself, unless it is a setter's.
+pub fn set_base(path: str) -> str {
+    if path.ends_with(SET_BODY) { path[..path.len() - SET_BODY.len()].clone() } else { path.clone() }
+}
+
+/// Whether function `n` is called only to be assigned through: every answer of it is a map entry's
+/// `or_insert`, or what another such function answers.
+pub fn World.sets_through(w: World, n: u64) -> bool {
+    let .Some(path) = w.fn_body.lookup(n) else { return false }
+    if path.ends_with(SET_BODY) { return false }
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.of_trait.len() > 0 || f.generics.len() > 0 || f.output.kind != .RefMut || f.output.args.len() != 1 || f.output.args[0].kind is .Slice | .Str | .Dyn || !w.has_body(path) { return false }
+    let b = w.thir(path)
+    let calls: Vec<u64> = []
+    let way: Vec<u64> = []
+    if !answer_calls(b, mut calls, mut way) { return false }
+    calls.all { x => w.entry_answer(b, x, n) }
+}
+
+priv fn World.entry_answer(w: World, b: bloodclaat.thir.Body, x: u64, of: u64) -> bool {
+    let .Call { path, args, .. } = b.exprs[x].kind else { return false }
+    if w.fn_at.lookup(path) is .Some(m) { return m != of && w.sets_through(m) }
+    args.len() > 0 && b.exprs[args[0]].ty.name.ends_with("Entry") && (path.ends_with("::or_insert") || path.ends_with("::or_insert_with") || path.ends_with("::or_default"))
+}
+
+/// The calls whose results `b` answers, and the nodes on the way to them. False where it answers
+/// anything else.
+priv fn answer_calls(b: bloodclaat.thir.Body, mut calls: Vec<u64>, mut way: Vec<u64>) -> bool {
+    if b.exprs.len() == 0 || !answer_call(b, b.exprs.len() - 1, mut calls, mut way) { return false }
+    for x in b.exprs {
+        if x.kind is .Return { value } && !answer_call(b, value, mut calls, mut way) { return false }
+    }
+    calls.len() > 0
+}
+
+priv fn answer_call(b: bloodclaat.thir.Body, e: u64, mut calls: Vec<u64>, mut way: Vec<u64>) -> bool {
+    if e == bloodclaat.thir.NONE { return false }
+    match b.exprs[e].kind.clone() {
+        .Return { .. } => true,
+        .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Deref { of } => { way.push(e); answer_call(b, of, mut calls, mut way) }
+        .Block { id } => {
+            way.push(e)
+            b.blocks[id].tail == bloodclaat.thir.NONE || answer_call(b, b.blocks[id].tail, mut calls, mut way)
+        }
+        .If { yes, no, .. } => { way.push(e); answer_call(b, yes, mut calls, mut way) && answer_call(b, no, mut calls, mut way) }
+        .Match { arms, .. } => {
+            way.push(e)
+            arms.all { a => answer_call(b, b.arms[a].body, mut calls, mut way) }
+        }
+        _ => {
+            if b.exprs[e].ty.kind == .Never { return true }
+            if b.exprs[e].kind is .Call { .. } { calls.push(e) }
+            b.exprs[e].kind is .Call { .. }
+        }
+    }
+}
+
+/// Function `n` as its setter: the value first, then what it took.
+pub fn World.setter_of(w: World, n: u64) -> bloodclaat.krate.FnDef {
+    let f = w.krate.fns[n].clone()
+    f.name = "${f.name}_set"
+    let params: Vec<bloodclaat.thir.Ty> = [f.output.args[0].clone()]
+    for p in f.params { params.push(p.clone()) }
+    f.params = params
+    f.output = bloodclaat.thir.Ty { kind: .Tuple }
+    f
+}
+
+/// Makes each answer of `b` take the value: `answer` becomes `*answer = given`.
+pub fn set_answers(mut b: bloodclaat.thir.Body) {
+    let leaves: Vec<u64> = []
+    let way: Vec<u64> = []
+    if !answer_calls(b, mut leaves, mut way) { return }
+    let root = b.exprs.len() - 1
+    let value: bloodclaat.thir.Ty = b.exprs[leaves[0]].ty.args[0].clone()
+    for x in leaves {
+        let answer = b.exprs[x].clone()
+        b.exprs.push(move answer)
+        let of = b.exprs.len() - 1
+        let place = push(mut b, .Deref { of }, value.clone(), x)
+        let given = push(mut b, .Var { id: GIVEN }, value.clone(), x)
+        b.exprs[x].kind = .Assign { lhs: place, rhs: given }
+        b.exprs[x].ty = bloodclaat.thir.Ty { kind: .Tuple }
+    }
+    // A reborrow of what is answered has nothing to borrow now.
+    for x in way {
+        if b.exprs[x].kind is .Borrow { of, .. } { b.exprs[x].kind = .Wrap { of } }
+        if b.exprs[x].kind is .Deref { of } { b.exprs[x].kind = .Wrap { of } }
+        b.exprs[x].ty = bloodclaat.thir.Ty { kind: .Tuple }
+    }
+    let pat = bloodclaat.thir.Pat { kind: .Bind { name: "given", id: GIVEN, by_ref: false, mutable: false, sub: [] }, ty: value.clone(), loc: bloodclaat.thir.no_loc() }
+    let first = b.params[0].clone()
+    first.pat = pat
+    first.ty = value
+    let params: Vec<bloodclaat.thir.Param> = [move first]
+    for p in b.params { params.push(p.clone()) }
+    b.params = params
+    // The body's value is its last expression.
+    let value_of_body = b.exprs[root].clone()
+    b.exprs.push(move value_of_body)
+}
+
+/// `*f(..) = rhs` where `f` is one that only a setter can stand for.
+pub fn World.set_through(w: World, b: bloodclaat.thir.Body, mut c: Cx, lhs: u64, rhs: u64) -> Option<Out> {
+    let .Deref { of } = b.exprs[strip(b, lhs)].kind else { return .None }
+    let .Call { path, args, .. } = b.exprs[strip(b, of)].kind.clone() else { return .None }
+    let n = w.fn_at.lookup(path) ?? return .None
+    if !w.sets_through(n) { return .None }
+    c.uses.insert("#S $n ")
+    let given: Vec<u64> = [rhs]
+    for a in args { given.push(a) }
+    let none: Vec<bloodclaat.thir.Ty> = []
+    .Some(w.call_def(b, mut c, w.setter_of(n), none, given))
+}
+
+/// The setter of function `i`, to be translated.
+pub fn Program.copy_setter(mut p: Program, i: u64, mut out: Output) -> Option<OneCopy> {
+    let setter = p.world(Open.none("")).setter_of(i)
+    let at = p.krate.fns.len()
+    let path = p.fn_body.lookup(i) ?? return .None
+    let body = "$path$SET_BODY"
+    let copy = p.add_copy(i, setter, Map.new(), mut out)
+    p.fn_body.insert(at, body)
+    copy
+}

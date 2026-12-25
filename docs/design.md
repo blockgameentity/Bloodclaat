@@ -269,6 +269,11 @@ A function whose body only looks an element up in a list or map of its `&mut` fi
 on its parameters, as `fn get_mut(&mut self, k) -> Option<&mut V> { self.map.get_mut(k) }`, is not
 called either: the caller makes that lookup on the field, and opens the element as any other.
 
+A function that answers a `&mut` into a map's entry on every path (`entry(k).or_insert(..)`, or what
+another such function answers) is only translated as what `*f(..) = v` calls: it takes `v` first and
+assigns it where it would have pointed (`emit/chosen.blood`). Any other use of it is a gap, as is such
+a function that is a method of a trait or generic.
+
 A function that only answers a `&mut` of a field or element of an argument, or of what an `Option` there
 holds (`self.obj.as_mut().unwrap()`), is not called: its call is
 replaced by the place, so whatever is done with the `&mut` is done to the owner. So are `index_mut` and `as_mut` that a type of
