@@ -53,6 +53,7 @@ Needs Blood, clang and lld (`nix develop` gives the last two, and libcurl, which
     tests/run [PATTERN]                       # small Rust cases, run in both languages and compared
     tools/whole DUMPS TARGET OUT [PATTERN]     # a whole dumped build as one package, with a summary per crate
     tools/unpack DUMPS                        # unpack the dumps once for all later runs, instead of each for itself
+    tools/newstubs BEFORE AFTER               # what became a panic stub or an own-code gap between two tools/whole runs
 
 Of a dependency only what the program reaches is translated; `--all`, given last to `tools/translate` or
 `tools/whole`, translates the whole of every crate, except generic items that nothing uses with a type, which are only
