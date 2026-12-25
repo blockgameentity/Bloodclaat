@@ -1129,6 +1129,12 @@ function of the request, which runs the rest of the chain. The request's and ans
 layer, `route_layer`, a middleware that is a closure or takes its request by another type, and `from_fn_with_state` on a
 `MethodRouter` (its state would have no router to be kept in).
 
+`tower-http`'s `CorsLayer` on a `Router` (0.6.11's answers) is a reserved number in the chain and its settings a state of the
+router. Mapped: `new`, `allow_origin` of an `AllowOrigin::list`, `any` or `exact`, a `HeaderValue` or `Any`, `allow_methods`,
+`allow_headers` and `expose_headers` of an array, a list or `Any`, and `allow_credentials` of a `bool`. Every other setting,
+a predicate or a mirrored origin among them, and the layer on a `MethodRouter`, is a gap. Every other layer of `tower-http`
+is one too.
+
 The server reads requests strictly (`runtime/wirehead.blood`), so some that `axum::serve` takes are refused. It refuses
 each of these with `400`, `content-length: 0` and `connection: close`, save the last:
 

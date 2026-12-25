@@ -134,6 +134,8 @@ pub fn axum_type(t: bloodclaat.thir.Ty) -> str {
     if t.args.len() == 0 && axum_request_alias(t.name) { return "AxumAsked" }
     if axum_fn_layer(t) { return "AxumLayer" }
     if axum_next_type(t.name) { return "AxumNext" }
+    if t.name is "tower_http::cors::CorsLayer" { return "AxumCors" }
+    if t.name is "tower_http::cors::AllowOrigin" | "tower_http::cors::allow_origin::AllowOrigin" { return "AxumOrigins" }
     ""
 }
 
@@ -173,7 +175,8 @@ priv fn axum_method(name: str) -> str {
 /// A call into `axum`, or one of `tokio`'s listener, which it is given.
 pub fn World.call_axum(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
     let listener = path.starts_with("tokio::net::tcp::listener::")
-    if !listener && !path.starts_with("axum::") && !path.starts_with("axum_core::") || w.fn_at.contains(path) { return .None }
+    if !listener && !path.starts_with("axum::") && !path.starts_with("axum_core::") && !path.starts_with("tower_http::cors::") || w.fn_at.contains(path) { return .None }
+    if path.starts_with("tower_http::") { return .Some(w.call_axum_cors(b, mut c, path, args)) }
     let name = last_name(path)
     if path.starts_with("axum::response::Html") && args.len() == 1 { return .Some(w.value(b, mut c, args[0], true)) }
     if name == "into_response" && args.len() == 1 {
@@ -190,6 +193,8 @@ pub fn World.call_axum(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
     let method = ""
     // The argument that is a state.
     let state = bloodclaat.thir.NONE
+    // The argument that is a `CorsLayer`.
+    let cors = bloodclaat.thir.NONE
     if listener {
         if name == "bind" && args.len() == 1 {
             let given: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
@@ -237,6 +242,10 @@ pub fn World.call_axum(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
             helper = "axum_merge"
             moved.push(0u64)
             moved.push(1u64)
+        } else if name == "layer" && args.len() == 2 && axum_type(b.exprs[args[1]].ty) == "AxumCors" {
+            helper = "axum_layer"
+            moved.push(0u64)
+            cors = 1
         } else if name == "layer" && args.len() == 2 {
             if !axum_fn_layer(b.exprs[args[1]].ty) { return .Some(c.problem("the layer `${b.exprs[args[1]].ty.name}`")) }
             helper = "axum_layer"
@@ -268,7 +277,9 @@ pub fn World.call_axum(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
         let value = w.value(b, mut c, args[i], true)
         pre.push(value.pre.clone())
         let given: str = if moved.contains(i) && is_place(b, args[i]) { "move ${value.flat()}" } else { value.flat() }
-        if i == state {
+        if i == cors {
+            parts.push(w.axum_cors_given(mut c, b.exprs[args[i]].ty, given))
+        } else if i == state {
             let variant = w.axum_variant(mut c, b.exprs[args[i]].ty)
             parts.push("${w.axum_states(mut c)}.$variant($given)")
         } else {
@@ -338,7 +349,7 @@ pub fn axum_effects(root: str, uses: Set<str>, mut effects: Map<str, Effect>) {
     for n in ["rt::axum_status", "rt::axum_stripped", "rt::panic"] { let _ = run.calls.insert("$n") }
     effects.insert("$root::axum_run", run)
     let dispatch = Effect.new()
-    for n in ["$root::axum_run", "rt::axum_find", "rt::axum_allowed"] { let _ = dispatch.calls.insert("$n") }
+    for n in ["$root::axum_run", "rt::axum_find", "rt::axum_allowed", "rt::axum_bare"] { let _ = dispatch.calls.insert("$n") }
     effects.insert("$root::axum_dispatch", dispatch)
     let serve = Effect.new()
     for n in ["$root::axum_dispatch", "rt::wire_serve"] { let _ = serve.calls.insert(n.clone()) }
@@ -372,10 +383,15 @@ pub fn axum_root(root: str, uses: Set<str>) -> str {
         let rest: str = if p[2].contains("chain: Vec<u64>") { "chain, " } else { "" }
         arms.push("if handler == axum_h_${p[1]} {\nreturn axum_answer_${p[1]}(move work, ${rest}params, states, at)\n}\n")
     }
+    for u in uses.items_view() {
+        if !u.starts_with("${AXUM}c$AXUM_FIELD") { continue }
+        let p = std.text.split(u.clone(), AXUM_FIELD)
+        arms.push("if handler == $root.rt.AXUM_CORS {\nif states[at - 1u64] is .${p[1]}(cors) {\nif work.head.method == \"OPTIONS\" { return $root.rt.axum_cors_preflight(cors, work.head) }\nlet added = $root.rt.axum_cors_added(cors, work.head)\nreturn $root.rt.axum_cors_answer(added, axum_run(move chain, params, states, move work))\n}\n}\n")
+    }
     if !uses.contains("${AXUM}s") { return text }
     let rt = "$root.rt"
-    text.push("\n/// Goes down a route's chain: the outermost layer first.\npub fn axum_run(move chain: Vec<u64>, params: $rt.AxumParams, states: Vec<AxumState>, move work: $rt.WireWork) -> $rt.WireAnswer${slot("$root::axum_run")} {\nlet number = chain.pop() ?? $rt.AXUM_NOT_FOUND\nlet handler = number % 4294967296u64\nlet at = number / 4294967296u64\nif handler == $rt.AXUM_NOT_FOUND { return $rt.axum_status(404u16) }\nif handler == $rt.AXUM_NOT_ALLOWED { return $rt.axum_status(405u16) }\nif handler >= $rt.AXUM_STRIP {\nwork.head.target = $rt.axum_stripped(work.head.target, handler - $rt.AXUM_STRIP)\nreturn axum_run(move chain, params, states, move work)\n}\n$arms$rt.panic(\"a request for a handler that is not there\")\n}\n")
-    text.push("\npub fn axum_dispatch(router: $rt.AxumRouter<AxumState>, move work: $rt.WireWork) -> $rt.WireAnswer${slot("$root::axum_dispatch")} {\nmatch move $rt.axum_find(router, work.head.method, work.head.target) {\n.Err(answer) => answer,\n.Ok(call) => $rt.axum_allowed(axum_run(call.chain.clone(), call.params, router.states, move work), call.allow),\n}\n}\n")
+    text.push("\n/// Goes down a route's chain: the outermost layer first.\npub fn axum_run(move chain: Vec<u64>, params: $rt.AxumParams, states: Vec<AxumState>, move work: $rt.WireWork) -> $rt.WireAnswer${slot("$root::axum_run")} {\nlet number = chain.pop() ?? $rt.AXUM_NOT_FOUND\nlet handler = number % 4294967296u64\nlet at = number / 4294967296u64\nif handler == $rt.AXUM_NOT_FOUND { return $rt.axum_missing() }\nif handler == $rt.AXUM_NOT_ALLOWED { return $rt.axum_status(405u16) }\nif handler >= $rt.AXUM_STRIP {\nwork.head.target = $rt.axum_stripped(work.head.target, handler - $rt.AXUM_STRIP)\nreturn axum_run(move chain, params, states, move work)\n}\n$arms$rt.panic(\"a request for a handler that is not there\")\n}\n")
+    text.push("\npub fn axum_dispatch(router: $rt.AxumRouter<AxumState>, move work: $rt.WireWork) -> $rt.WireAnswer${slot("$root::axum_dispatch")} {\nmatch move $rt.axum_find(router, work.head.method, work.head.target) {\n.Err(answer) => answer,\n.Ok(call) => $rt.axum_bare($rt.axum_allowed(axum_run(call.chain.clone(), call.params, router.states, move work), call.allow), call.chain),\n}\n}\n")
     text.push("\n/// `axum::serve`, which does not return. Unlike in Rust, a panic in a request ends the whole program.\npub fn axum_serve(move listener: $root.rt.TcpListener, move router: $root.rt.AxumRouter<AxumState>) -> Result<(), $root.rt.IoError>${slot("$root::axum_serve")} {\n$root.rt.wire_serve(listener.fd, ${AXUM_LIMIT}u64, { move work, mut out, done, ack => axum_dispatch(router, move work) })\n.Ok(())\n}\n")
     text
 }
