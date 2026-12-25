@@ -2,7 +2,7 @@
 // it is taken out, applied to the value, and the value is lent on as any other.
 #[derive(Default)]
 struct Command {
-    deferred: Option<fn(Command) -> Command>,
+    deferred: Option<fn(Self) -> Self>,
     built: u32,
     names: Vec<String>,
 }
