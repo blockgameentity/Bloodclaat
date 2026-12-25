@@ -153,7 +153,12 @@ priv fn lender(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
 
 /// Lets the function's last expression make the struct it answers with.
 pub fn World.allow_holder(w: World, b: bloodclaat.thir.Body, mut c: Cx, n: u64) {
-    if w.holders.contains(n) { let _ = c.holding.insert(holder_key(b, made_by(b))) }
+    let held = w.holders.lookup(n) ?? return
+    if held.len() == 1 && held[0].0 == bloodclaat.thir.NONE {
+        for at in answer_leaves(b) ?? [] { let _ = c.holding.insert(holder_key(b, at)) }
+    } else {
+        let _ = c.holding.insert(holder_key(b, made_by(b)))
+    }
 }
 
 /// Whether `e` makes a holder, a struct with a `&mut` field, where nothing would hand the value back.
@@ -167,7 +172,7 @@ pub fn World.strays(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> bool {
             let listed = i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && !w.is_union(i) && !w.shifted(i) && (fields.all { f => f.field < w.krate.types[i].variants[variant].fields.len() })
             i != bloodclaat.thir.NONE && (w.held_enums.contains(i) || w.holds_mut(i) || listed && (fields.any { f => w.krate.types[i].variants[variant].fields[f.field].ty.kind == .Param && b.exprs[strip(b, f.value)].ty.kind == .RefMut }) || w.keeps_dyn(i) && !(fields.all { f => !kept_dyn(w.krate.types[i].variants[variant].fields[f.field].ty) || b.exprs[strip(b, f.value)].kind is .Call { path: "bc::same_cell", .. } }))
         }
-        .Call { path, .. } => w.fn_at.lookup(path) is .Some(n) && w.holders.contains(n),
+        .Call { path, targs, .. } => w.reached(path, targs) is .Some(n) && w.holders.contains(n),
         _ => false,
     }
     holds && !c.holding.contains(holder_key(b, e))
@@ -187,8 +192,8 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
             if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || !(w.holds_mut(i) || w.keeps_dyn(i)) || base != bloodclaat.thir.NONE { return .None }
             for x in fields { if w.owned_field(i, x.field) || kept_dyn(w.krate.types[i].variants[0].fields[x.field].ty) { lent.push((field_name(w.krate.types[i].variants[0], x.field), x.value)) } }
         }
-        .Call { path, args, .. } => {
-            let n = w.fn_at.lookup(path) ?? return .None
+        .Call { path, targs, args, .. } => {
+            let n = w.reached(path, targs) ?? return .None
             // A `&mut` given for a type of its own, as a writer to `Serializer::new`, is kept too.
             let params = w.holders.lookup(n) ?? []
             for one in params {
@@ -366,7 +371,9 @@ pub fn World.repoints(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
 pub fn World.takes_generic(w: World, path: str, k: u64) -> bool {
     if w.fn_at.lookup(path) is .Some(n) {
         let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
-        return k < f.params.len() && f.params[k].kind == .Param && (f.generics.any { g => g.name == f.params[k].name })
+        // A `self` already made `mut` is lent the same way: see `lend_held_selves`.
+        let lends = k == 0 && f.params.len() > 0 && f.param_names.len() > 0 && f.param_names[0] == "self" && f.params[0].kind == .RefMut
+        return lends || k < f.params.len() && f.params[k].kind == .Param && (f.generics.any { g => g.name == f.params[k].name })
     }
     let at = path.rfind("::") ?? return false
     let i = w.trait_at(path[..at]) ?? return false
@@ -378,124 +385,12 @@ pub fn World.takes_generic(w: World, path: str, k: u64) -> bool {
     false
 }
 
-/// Names a holder made in an argument of a call, in a block around the call, where it is a local
-/// like any other, and lends it: in the first argument where the call only borrows it and answers
-/// nothing that could come from it, and anywhere that the function takes it by value as a type
-/// parameter of its own (see `takes_holder_as`). A local so given is lent too: nothing names it after.
-pub fn World.name_holders(w: World, mut b: bloodclaat.thir.Body) {
-    let size = b.exprs.len()
-    for e in 0..size {
-        let call = b.exprs[e].clone()
-        let .Call { path, targs, fun, args } = call.kind.clone() else { continue }
-        let given = args.clone()
-        let first: Vec<u64> = []
-        let changed = false
-        // Whether what was evaluated before an argument would not notice it being evaluated first.
-        let quiet = true
-        for k in 0..args.len() {
-            let lent = strip(b, args[k])
-            let made = lent
-            let borrowed = false
-            while b.exprs[made].kind is .Borrow { of, .. } { borrowed = true; made = strip(b, of); if b.exprs[made].kind is .Deref { of: under } { made = strip(b, under) } }
-            let ty: view bloodclaat.thir.Ty = b.exprs[made].ty
-            let by_value = !borrowed && w.holder_type(ty) && w.takes_generic(path, k)
-            let builds = match b.exprs[made].kind {
-                .Adt { path: of_struct, .. } => w.holder_type(ty) && (by_value || k == 0 && borrowed && w.borrows_nothing(call.ty, 0)),
-                .Call { path: maker, .. } => by_value && w.fn_at.lookup(maker) is .Some(n) && w.holders.contains(n),
-                _ => false,
-            }
-            if builds && quiet {
-                let id = (5u64 << 44) + b.stmts.len()
-                first.push(push_let(mut b, made, "holder", id, b.exprs[made].ty.clone()))
-                let var = push_node(mut b, e, .Var { id }, b.exprs[made].ty.clone())
-                let as_ty = if by_value { bloodclaat.thir.Ty { kind: .RefMut, args: [b.exprs[made].ty.clone()] } } else { b.exprs[lent].ty.clone() }
-                given[k] = push_node(mut b, e, .Borrow { unique: true, of: var }, as_ty)
-                changed = true
-            } else if by_value && b.exprs[made].kind is .Var { .. } {
-                let as_ty = bloodclaat.thir.Ty { kind: .RefMut, args: [b.exprs[made].ty.clone()] }
-                given[k] = push_node(mut b, e, .Borrow { unique: true, of: made }, as_ty)
-                changed = true
-            }
-            if !is_quiet(b, args[k]) { quiet = false }
-        }
-        if !changed { continue }
-        let run = push_node(mut b, e, .Call { path, targs, fun, args: given }, call.ty.clone())
-        if first.len() == 0 {
-            b.exprs[e].kind = b.exprs[run].kind.clone()
-        } else {
-            b.blocks.push(bloodclaat.thir.Block { stmts: first, tail: run, scope: bloodclaat.thir.NONE, labelled: false, loc: call.loc.clone() })
-            b.exprs[e].kind = .Block { id: b.blocks.len() - 1 }
-        }
-    }
-    // The body's value stays the last expression.
-    if b.exprs.len() > size {
-        let value = b.exprs[size - 1].clone()
-        b.exprs.push(value)
-    }
-}
-
-/// Makes parameter `k` of a copy that takes a holder by value a `mut` one in its body, and says
-/// what the body does with it that would keep it from the caller.
-pub fn World.lend_holder_params(w: World, f: bloodclaat.krate.FnDef, mut b: bloodclaat.thir.Body) -> bool {
-    let kept = false
-    for k in 0..std.num.min(f.params.len(), b.params.len()) {
-        if f.params[k].kind != .RefMut || b.params[k].ty.kind == .RefMut || f.params[k].args.len() != 1 || !w.holder_type(f.params[k].args[0]) { continue }
-        b.params[k].ty = f.params[k].clone()
-        match b.params[k].pat.kind {
-            .Bind { id, by_ref, .. } => if by_ref || !stays_home(b, id) { kept = true },
-            .Wild => {}
-            _ => kept = true,
-        }
-    }
-    kept
-}
-
-/// Whether method `n` answers an enum that keeps the value its `&mut self` points at, as
-/// serde_json's `serialize_map`: the enum owns the value while it lives, and it is moved in only as
-/// the answer is made, so a failing call leaves the owner as it was. Every variant has one such
-/// field, and the other values written beside it read nothing.
-pub fn World.enum_maker(w: World, n: u64, path: str) -> Option<u64> {
-    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
-    if f.of_trait.len() > 0 || !f.has_self || f.params.len() == 0 || f.params[0].kind != .RefMut || f.params[0].args[0].kind != .Adt { return .None }
-    let owner: view bloodclaat.thir.Ty = f.params[0].args[0]
-    let answered = f.output.clone()
-    while (answered.is_std("Option") || answered.is_std("Result")) && answered.args.len() > 0 { answered = answered.args[0].clone() }
-    let i = if answered.kind == .Adt { w.type_def(answered.name) } else { bloodclaat.thir.NONE }
-    if i == bloodclaat.thir.NONE || !w.krate.types[i].is_enum || w.type_def(owner.name) == bloodclaat.thir.NONE || w.needs_drop(owner.to_owned()) { return .None }
-    for v in w.krate.types[i].variants {
-        let kept = 0u64
-        for x in v.fields { if x.ty.kind == .RefMut && x.ty.args[0].kind == .Adt && x.ty.args[0].name == owner.name { kept += 1 } }
-        if kept != 1 { return .None }
-    }
-    let b = w.body(path)
-    if b.exprs.len() == 0 || b.params.len() == 0 { return .None }
-    let at = made_by(b)
-    let .Adt { path: made, variant, fields, base, .. } = b.exprs[at].kind.clone() else { return .None }
-    if w.type_def(made) != i || base != bloodclaat.thir.NONE || variant >= w.krate.types[i].variants.len() { return .None }
-    let .Bind { id: receiver, .. } = b.params[0].pat.kind else { return .None }
-    for x in fields {
-        if x.field >= w.krate.types[i].variants[variant].fields.len() { return .None }
-        if w.krate.types[i].variants[variant].fields[x.field].ty.kind == .RefMut {
-            let .Some(of) = lender(b, x.value) else { return .None }
-            if !(b.exprs[of].kind is .Var { id } && id == receiver) { return .None }
-        } else {
-            let value: view bloodclaat.thir.Expr = b.exprs[strip(b, x.value)]
-            let quiet = match value.kind {
-                .Bool { .. } | .Int { .. } | .Const { .. } => true,
-                .Var { id } => id != receiver,
-                .Adt { fields, .. } => fields.len() == 0,
-                _ => false,
-            }
-            if !quiet { return .None }
-        }
-    }
-    .Some(i)
-}
-
 /// The value of the place `of` taken for a holder, an empty one left in it. Nothing reads that one:
 /// rustc's borrow keeps the owner from being named while the holder lives, and the holder puts the
 /// value back on every way out of its block.
 pub fn World.taken_value(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, t: bloodclaat.thir.Ty) -> Out {
+    // Blood has no empty value of a parameter: only a maker copied for its types would know one.
+    if !closed(t) { return c.problem("an enum keeping a value whose type names a type parameter, which has no empty value") }
     let at = place_of(b, of)
     let place = w.expr(b, mut c, at, true)
     let empty = w.default_of(mut c, t)
@@ -509,50 +404,6 @@ pub fn World.enum_held(w: World, mut c: Cx, t: bloodclaat.thir.Ty, own: str) -> 
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     "${w.spell(mut c, d.module, "${d.name}.held")}(move $own)"
 }
-
-/// `E.held(move h)`, what the holder `h` of held enum `i` keeps, whichever variant it is.
-pub fn World.held_fn(w: World, mut c: Cx, i: u64) -> str {
-    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
-    let names: Vec<str> = []
-    for g in d.generics {
-        if g.is_const { return c.problem("an enum keeping a `&mut` with a const parameter").s }
-        names.push(g.name.clone())
-    }
-    let over = if names.len() == 0 { "" } else { "<${std.text.join(names, ", ")}>" }
-    let arms: Vec<str> = []
-    let kept = ""
-    for v in d.variants {
-        let parts: Vec<str> = []
-        let bound = ""
-        for x in 0..v.fields.len() {
-            let ty: view bloodclaat.thir.Ty = v.fields[x].ty
-            if ty.kind != .RefMut { parts.push(if v.shape == .Tuple { "_" } else { "" }) }
-            if ty.kind != .RefMut { continue }
-            bound = if v.shape == .Tuple { "held" } else { ident(v.fields[x].name) }
-            parts.push(bound.clone())
-            kept = w.ty(mut c, ty.args[0])
-        }
-        let named: Vec<str> = []
-        for p in parts { if p.len() > 0 { named.push(p.clone()) } }
-        let pat = if v.shape == .Tuple { ".${v.name}(${std.text.join(parts, ", ")})" } else if named.len() < v.fields.len() { ".${v.name} { ${std.text.join(named, ", ")}, .. }" } else { ".${v.name} { ${std.text.join(named, ", ")} }" }
-        arms.push("        $pat => $bound,\n")
-    }
-    "pub fn ${d.name}.held$over(move h: ${d.name}$over) -> $kept {\n    match move h {\n${std.text.join(arms, "")}    }\n}\n"
-}
-
-/// Whether `p` borrows from the payload of a held enum, which the arm then has by `move`: a copy of
-/// what it keeps at each call would cost as much as all that was written.
-pub fn World.moves_held(w: World, p: bloodclaat.thir.Pat) -> bool {
-    if p.kind is .Deref { sub } { return w.moves_held(sub[0]) }
-    borrows_payload(p) && w.held_enums.contains(w.local_type(p.ty.peel().to_owned()))
-}
-
-/// Whether field `k` of variant `index` of `path` is what a held enum keeps, in a match that moves it.
-pub fn World.kept_by_enum(w: World, c: Cx, path: str, index: u64, k: u64) -> bool {
-    let i = w.type_def(path)
-    c.moving_held && i != bloodclaat.thir.NONE && w.held_enums.contains(i) && w.krate.types[i].variants[index].fields[k].ty.kind == .RefMut
-}
-
 /// Whether function `n` takes parameter `k` by `move`: a `&mut` it puts into the struct it answers,
 /// of a value that holds a function. Blood keeps every copy of one lent, so it goes in itself.
 pub fn World.moved_into_holder(w: World, n: u64, k: u64) -> bool {

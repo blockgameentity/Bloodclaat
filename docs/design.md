@@ -391,8 +391,18 @@ it read nothing. The value is taken only as the answer is made, so a failing cal
 `std.mem.replace` leaves an empty value behind. That one is never read: Rust's borrow keeps the owner from being named while the
 holder lives, and the holder puts the value back (`E.held`) as its block ends, on every `return` and `?`. A method of the enum
 that matches `self` and borrows what it keeps moves the parts out and puts the enum together again by `defer`, so that a call
-costs no copy of the value. Not yet: such a method of a trait, `self` by value, a function that only hands the enum on, a variant
-without the field, and `if let` or a catch-all arm that borrows from it.
+costs no copy of the value. Every branch and `return` of the method may make the enum, and a method that only answers what
+another of them does, as `serialize_struct` answers `self.serialize_map(..)`, is one too. A value whose type names a type
+parameter has no empty one to leave behind: a gap. Not yet: a variant
+without the field, and `if let` or a catch-all arm that borrows from it. A method of the enum that takes `self` by value, as
+`end(self)`, takes it as `mut` in the same way, so the value is still there for the caller: an inherent one as it stands
+(`lend_held_selves`), a trait's as the plain function described below.
+
+A trait method that takes `self` in an `impl` for `&mut T` (serde's `Serializer`) takes the value where the trait declares it, and
+would write a copy. Its body is a plain function with `mut this` (`take_by_mut`), and a call whose types are known goes there; a
+generic function given the `&mut T` is copied for it. The trait and its signatures stay as they are: owned implementers move out
+of `self`, which Blood refuses to do from a `mut` parameter, so the mode cannot change for them all. In the `impl` the method only
+stops, for a caller that was not copied.
 
 ## Iterators as objects
 
