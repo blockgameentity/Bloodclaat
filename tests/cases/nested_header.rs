@@ -48,6 +48,7 @@ fn main() {
     let header: *const Object = unsafe { &(*fence).object };
     println!("{}", unsafe { (*header).kind });
     println!("{}", value_of(fence.cast::<Object>()));
+    println!("{}", std::ptr::from_ref::<Fence>(unsafe { &*fence }) as usize == fence as usize);
     println!("{}", unsafe { &*fence }.object.label);
     unsafe { (*fence).value.store(9, Ordering::SeqCst) };
     println!("{} {}", unsafe { &*fence }.value.load(Ordering::SeqCst), unsafe { &*fence }.name);
