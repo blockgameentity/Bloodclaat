@@ -452,7 +452,7 @@ its body for the copy that lends it.
 
 Blood refuses a call of a trait method with `mut` on a value that holds a slice view, as serde_json's readers hold their input,
 while it takes the same call of a plain function. So each `&mut self` method such a type implements has a plain function beside the
-`impl` (`lend_view_selves`), with the same body, and calls whose types are known go there: also from a generic function, which is
+`impl` (`lend_view_selves`), with the same body, and calls whose types are known go there: also from a generic function that can reach such a call (`calls_over`; one that only stores the value, as a `new`, is not), which is
 copied for such a type. The `impl` stays. Not handled: a call Blood sees on such a value without a copy (through `dyn`, or from a
 generic function that cannot be copied), a generic `Self` whose view is in its argument, and `str` fields, which are no views.
 
