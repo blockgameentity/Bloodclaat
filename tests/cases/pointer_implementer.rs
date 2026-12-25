@@ -36,6 +36,11 @@ fn through<P: Ptr>(raw: *mut u32) -> (bool, u32) {
     (p.absent(), read)
 }
 
+fn untyped<P: Ptr>(p: P) -> bool {
+    let v: *mut std::ffi::c_void = Ptr::to(p);
+    v.is_null()
+}
+
 fn both(raw: *mut u32) -> bool {
     let c = <*const u32 as Ptr>::from(raw);
     let m = <*mut u32 as Ptr>::from(raw);
@@ -49,5 +54,5 @@ pub fn run() -> String {
     let b = through::<*mut u64>(&mut n);
     let c = through::<*mut u32>(std::ptr::null_mut());
     let d = through::<*const u32>(&mut n);
-    format!("{a:?} {b:?} {c:?} {d:?} {}", both(&mut n))
+    format!("{a:?} {b:?} {c:?} {d:?} {} {}", both(&mut n), untyped(&mut n as *mut u32))
 }
