@@ -15,11 +15,31 @@ impl Read for Numbers {
     }
 }
 
-struct Deserializer<R> {
-    read: R,
-    scratch: Vec<u8>,
-    taken: u64,
+// In a module of its own, with a field only that module sees, as regex_automata's `Minimizer` keeps
+// a `dense::DFA`: a copy of it is written by its full name.
+mod held {
+    pub struct Deserializer<R> {
+        pub read: R,
+        pub scratch: Vec<u8>,
+        taken: u64,
+    }
+
+    impl<R> Deserializer<R> {
+        pub fn new(read: R) -> Deserializer<R> {
+            Deserializer { read, scratch: Vec::new(), taken: 0 }
+        }
+
+        pub fn take(&mut self) {
+            self.taken += 1;
+        }
+
+        pub fn taken(&self) -> u64 {
+            self.taken
+        }
+    }
 }
+
+use held::Deserializer;
 
 struct SeqAccess<'a, R> {
     de: &'a mut Deserializer<R>,
@@ -33,7 +53,7 @@ impl<'a, R: Read> SeqAccess<'a, R> {
 
     fn element(&mut self) -> Option<u64> {
         let n = self.de.read.next()?;
-        self.de.taken += 1;
+        self.de.take();
         self.de.scratch.push(n as u8);
         self.first = false;
         Some(n)
@@ -51,7 +71,7 @@ fn drain<R: Read>(de: &mut Deserializer<R>) -> u64 {
 }
 
 fn main() {
-    let mut de = Deserializer { read: Numbers { left: vec![3, 1, 4] }, scratch: Vec::new(), taken: 0 };
+    let mut de = Deserializer::new(Numbers { left: vec![3, 1, 4] });
     println!("{}", drain(&mut de));
-    println!("{} {:?}", de.taken, de.scratch);
+    println!("{} {:?}", de.taken(), de.scratch);
 }
