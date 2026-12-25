@@ -72,6 +72,8 @@ pub fn run() -> String {
     more();
     threaded();
     once();
+    connected();
+    several();
     LOG.with(|l| l.borrow().clone())
 }
 
@@ -159,4 +161,17 @@ fn several() {
     let never: Job = Box::new(move |_, _, _| a * b);
     drop(never);
     log("done".to_string());
+}
+
+fn connect<F: Fn(u32, u8) -> usize + 'static>(all: &mut Vec<Box<dyn Fn(u32, u8) -> usize>>, f: F) {
+    all.push(Box::new(f));
+}
+
+fn connected() {
+    let mut all = Vec::new();
+    let held = Noisy("connected");
+    connect(&mut all, move |x, y| { let own = &held; own.0.len() + x as usize + y as usize });
+    log(format!("{}", (all[0])(1, 2)));
+    all.clear();
+    log("cleared".to_string());
 }
