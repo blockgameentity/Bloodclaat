@@ -19,7 +19,7 @@ Measured at bb03ca60 (2026-12-25):
 
 A generic function copied for a type counts as an item for each copy.
 Not in the count: 40,160 items that the program does not reach (`--all` translates them too, except
-generic ones that nothing then uses with a type: those are only counted as never used), 7,443 generic
+generic ones that nothing uses, which are listed beside the count), 7,443 generic
 items that nothing uses, and the mapped crates below.
 
 These figures are not to be compared directly with earlier ones. Since 0e3d55fc they are measured on release
@@ -56,8 +56,8 @@ Needs Blood, clang and lld (`nix develop` gives the last two, and libcurl, which
     tools/newstubs BEFORE AFTER               # what became a panic stub or an own-code gap between two tools/whole runs
 
 Of a dependency only what the program reaches is translated; `--all`, given last to `tools/translate` or
-`tools/whole`, translates the whole of every crate, except generic items that nothing uses with a type, which are only
-counted.
+`tools/whole`, translates the whole of every crate; a generic item that Blood cannot say as it stands and that nothing in the
+program uses is in no total, and is named on a line of its own, as such items of the program itself always are.
 `--force`: see Blood versions below.
 
 The dumps rely on unstable compiler output (`-Zunpretty=thir-flat`, rustdoc JSON), so a different nightly may

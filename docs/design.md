@@ -629,7 +629,12 @@ Translating a crate only asks for copies, for the values its types and calls nam
 translated, the copies are made and translated in rounds, since they may ask for more, up to a limit
 past which it is a gap. A type's copy brings the standard traits it implements, which nothing calls by
 name. An item counts as translated when all its copies are; one that nothing gives values is listed
-as never used, and counts neither way.
+as never used and is in no total; the program's own, and under `--all` every crate's, are named on a
+line of their own. One that a function with a gap names, or another never given values, is not unused:
+it is left, and its line says why; so is a method of a trait of std, which is called through the
+trait. One named only by functions translated whole, or by a static or constant, which is worked out
+while translating, is in no total and on no line, as is one the runtime stands in for
+(`Program.never_asked`).
 
 An `impl` of one of the program's traits for such a type is copied with the type. A length or argument
 that a declaration names by a constant of its own module takes that constant's value.
@@ -923,8 +928,8 @@ rustdoc does not list what it holds. A path that matches nothing stays as writte
 
 ### What of a dependency is translated
 
-Only what the program reaches (`emit/reach.blood`); `--all` translates the whole of every crate, except generic items that nothing uses with a
-type: a function that only copies are written of is counted as never used where none asks for one. A
+Only what the program reaches (`emit/reach.blood`); `--all` translates the whole of every crate. A function that only copies are written of,
+as Blood cannot say it generically, is counted as never used where none asks for one and nothing names it. A
 crate that no crate of the program depends on, directly or through others, as what only a build script
 uses, is not read at all and is reported as left out. A
 crate is a dependency where its root is in Cargo's registry or a repository; the crate asked for never
