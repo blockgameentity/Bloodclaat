@@ -295,6 +295,7 @@ pub fn World.for_loop(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, arm
     let .Match { arms: inner, .. } = b.exprs[strip(b, at)].kind else { return c.problem("for loop") }
     let some: view bloodclaat.thir.Arm = b.arms[inner[1]]
     let .Variant { subs, .. } = some.pat.kind else { return c.problem("for loop") }
+    if w.walk_mut_array(b, mut c, on, subs[0], some.body, b.exprs[lp].scope) is .Some(o) { return o }
     if w.walk_static(b, mut c, on, subs[0], some.body, b.exprs[lp].scope, b.exprs[lp].ty) is .Some(o) { return o }
     if w.walk_zipped(b, mut c, on, subs[0], some.body, b.exprs[lp].scope, b.exprs[lp].ty) is .Some(o) { return o }
     // Rust ends a receiver the loop took as soon as the loop does, and nothing here would if it
@@ -564,4 +565,82 @@ pub fn World.lent_payload(w: World, mut c: Cx, pat: bloodclaat.thir.Pat) -> Opti
         lines.push("let ${w.pat(mut c, inner[j])} = $held.${fields[j]}\n")
     }
     .Some((".$name($held)", lines))
+}
+
+/// `for p in [&mut a, &mut b]`, which kept in an array would be copies: the body written once for
+/// each, `p` another spelling of the place. An entry may be a tuple that starts with the `&mut`,
+/// and `.into_iter().flatten()` passes over the places that hold nothing.
+priv fn World.walk_mut_array(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, item: bloodclaat.thir.Pat, some: u64, scope: u64) -> Option<Out> {
+    let at = strip(b, on)
+    let flattened = false
+    loop {
+        let .Call { path, args, .. } = b.exprs[at].kind.clone() else { break }
+        if args.len() != 1 { return .None }
+        if short(path) == "core::iter::traits::iterator::Iterator::flatten" { flattened = true } else if short(path) != "core::iter::traits::collect::IntoIterator::into_iter" { return .None }
+        at = strip(b, args[0])
+    }
+    let .Array { items } = b.exprs[at].kind.clone() else { return .None }
+    let pats: Vec<bloodclaat.thir.Pat> = match item.kind.clone() { .Leaf { subs, .. } => subs, _ => [item.clone()] }
+    let targets: Vec<u64> = []
+    let values: Vec<u64> = []
+    for i in items {
+        let entry = strip(b, i)
+        let lent = match b.exprs[entry].kind.clone() {
+            .Tuple { items: parts } => {
+                if flattened || pats.len() != 2 || parts.len() != 2 { return .None }
+                values.push(parts[1])
+                strip(b, parts[0])
+            },
+            _ => {
+                if pats.len() != 1 { return .None }
+                entry
+            },
+        }
+        let .Borrow { unique: true, of } = b.exprs[lent].kind else { return .None }
+        if !is_place(b, of) || w.slot_of(b, c, place_of(b, of)) is .Some(_) || w.part_behind_pointer(b, place_of(b, of)) { return .None }
+        if flattened && !b.exprs[of].ty.peel().is_std("Option") { return .None }
+        targets.push(of)
+    }
+    let names: Vec<(u64, str, bloodclaat.thir.Ty)> = []
+    for p in pats {
+        let .Bind { name, id, sub, .. } = p.kind.clone() else { return .None }
+        if sub.len() > 0 { return .None }
+        names.push((id, name, p.ty.clone()))
+    }
+    for x in b.exprs {
+        if !x.loc.expanded && (x.kind is .Break { label, .. } && label == scope || x.kind is .Continue { label, .. } && label == scope) { return .None }
+    }
+    // The array is made before the first turn.
+    let pre = ""
+    let places: Vec<str> = []
+    let held: Vec<str> = []
+    for i in 0..targets.len() {
+        places.push(w.frozen(b, mut c, place_of(b, targets[i]), mut pre))
+        if values.len() > 0 {
+            let v = w.value(b, mut c, values[i], true)
+            let name = c.fresh("given")
+            pre.push("${v.pre}let $name = ${v.s}\n")
+            held.push(name)
+        }
+    }
+    let out = ""
+    for i in 0..places.len() {
+        let (id, name, ty) = names[0].clone()
+        if values.len() > 0 {
+            let (other, called, of) = names[1].clone()
+            c.alias(other, called, held[i].clone(), of)
+        }
+        if flattened {
+            let found = c.fresh("found")
+            let own = c.declare(id, name, ty.peel().to_owned())
+            let value = if w.copies(ty.peel()) { found.clone() } else { "$found.clone()" }
+            let text = w.tail(b, mut c, some, false)
+            out.push("if ${places[i]} is .Some($found) {\nlet $own = $value\ndefer { ${places[i]} = .Some($own) }\n$text\n}\n")
+        } else {
+            c.alias(id, name, places[i].clone(), ty)
+            let text = w.tail(b, mut c, some, false)
+            out.push("{\n$text\n}\n")
+        }
+    }
+    .Some(Out { pre, s: out.trim().clone(), p: 0 })
 }
