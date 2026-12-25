@@ -370,7 +370,8 @@ added to and that answers it. On a place, the call has to be the first thing its
 ## A struct that holds a `&mut`
 
 Blood has no `&mut` to keep in a field, and a copy would leave the owner unchanged, so the struct
-holds the value itself: it takes the value as it is made and hands it back to the owner. Methods then
+holds the value itself: it takes the value as it is made (by `move`, where it has no lent slice, so
+that a writer is not copied at each nested value) and hands it back to the owner. Methods then
 write the field as any other. That is right only if every such struct is handed back, so a struct with
 a `&mut` field may be made in two places only:
 

@@ -68,12 +68,15 @@ impl<W: Sink> Part<'_, W> {
 fn one(ser: &mut Ser<Vec<u8>>) -> Result<(), String> {
     let mut part = ser.map()?;
     part.key("a")?;
-    part.key("b")?;
+    for _ in 0..10000 {
+        part.key("b")?;
+    }
     Ok(())
 }
 
 fn main() {
     let mut ser = Ser { out: Vec::new() };
     println!("{:?}", one(&mut ser));
-    println!("{}", String::from_utf8_lossy(&ser.out));
+    println!("{}", ser.out.len());
+    println!("{}", String::from_utf8_lossy(&ser.out[..12]));
 }
