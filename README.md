@@ -8,29 +8,26 @@ The goal is whole codebases with all their external crates, as readable Blood wi
 One crate goes through completely: `victory-isa-ref` from Bloody (no dependencies, no `unsafe`), 199 of 199 items.
 The result type-checks and gives Rust's answers on every opcode, apart from the sign and payload of NaNs.
 
-The test build is the whole workspace of Bloody with what it reaches of its external crates: 186 crates with 155,659 items.
-Measured at 15cbee65 (2026-12-25):
+The test build is the whole workspace of Bloody with what it reaches of its external crates: 185 crates with 155,636 items.
+Measured at 4e9f661f (2026-12-25):
 
 | | Items without a reported gap | Left |
 |---|---|---|
-| Bloody's own 25 crates | 31,303 of 32,607 (96.0%) | 1,304 |
-| 161 external crates | 119,079 of 123,052 (96.8%) | 3,973 |
-| All | 150,382 of 155,659 (96.6%) | 5,277 |
+| Bloody's own 25 crates | 31,365 of 32,608 (96.2%) | 1,243 |
+| 160 external crates | 119,264 of 123,028 (96.9%) | 3,764 |
+| All | 150,629 of 155,636 (96.8%) | 5,007 |
 
 A generic function copied for a type counts as an item for each copy.
-Not in the count: 39,905 items that the program does not reach (`--all` translates them too, except
-generic ones that nothing uses, which are listed beside the count), 6,237 generic
-items that nothing uses, and the mapped crates below.
-Of Bloody's own 1,304 the runtime stands in for 143, so nothing of those is missing.
-Counted as translated although they are not done: 1,433 functions that C calls and that so far only stop the program there.
+Not in the count: 46,139 items that the program does not reach or that are generic and nothing uses (`--all`
+translates the first too), and the mapped crates below.
+Every function that C calls now runs its translated body; at 15cbee65, 1,433 of them only stopped the program.
 
-These figures are not to be compared directly with earlier ones. 15cbee65 counts a generic item as left when the
-program uses it and no copy of it was made, which the versions before passed over. 5f0c9000 gave 150,350 of
-155,213 (96.9%) for the same build.
+A generic item counts as left when the program uses it and no copy of it was made. Versions before 15cbee65 passed
+those over, so their figures are not to be compared directly with these.
 
-It is an upper bound for what works. `blood check` of the whole program has not completed yet, so there is no
-count of type errors beside these figures. A crate counts as finished only when it also behaves as in Rust.
-Thirty-four crates have no gap; eight of those hold no code.
+It is an upper bound for what works: the translated program does not build yet. The last `blood check` of all of it
+(e2fa8a5d, 2026-12-25) gave 1,853 errors, about a third of them in Bloody's own crates, and errors of one step can hide
+those of the next. A crate counts as finished only when it also behaves as in Rust. Thirty-five crates have no gap.
 
 Like `std`, these crates are not translated but mapped onto Blood's parallel loops, channels, cells, locks, maps and runtime:
 `rayon`, `rayon_core`, `crossbeam_channel`, `arc_swap`, `once_cell`'s `Lazy`, `lock_api`, `parking_lot`, `hashbrown`, `smallvec`, `sharded_slab`,
