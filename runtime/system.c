@@ -371,8 +371,12 @@ int32_t bc_socket_pair(uint8_t *out) {
     return 0;
 }
 
-/* -1000 less the code of getaddrinfo, when the name is not found. */
-int32_t bc_tcp_socket(const uint8_t *host, size_t len, uint16_t port, _Bool listens) {
+/* The address of one end as Rust prints it, and its port. */
+static int64_t printed_address(struct sockaddr_storage *s, socklen_t size, uint8_t *out, size_t room, uint8_t *port);
+
+/* -1000 less the code of getaddrinfo, when the name is not found. Given room, the name is only looked up:
+   each address as it prints and a newline. */
+int32_t bc_tcp_socket(const uint8_t *host, size_t len, uint16_t port, _Bool listens, uint8_t *out, size_t room) {
     char *name = terminated(host, len);
     if (!name) return -EINVAL;
     char service[8];
@@ -382,8 +386,16 @@ int32_t bc_tcp_socket(const uint8_t *host, size_t len, uint16_t port, _Bool list
     int code = getaddrinfo(name, service, &hints, &found);
     free(name);
     if (code) return -1000 - (code < 0 ? -code : code);
-    int got = -EINVAL;
+    int got = room ? 0 : -EINVAL;
     for (struct addrinfo *a = found; a; a = a->ai_next) {
+        if (room) {
+            struct sockaddr_storage s = {0};
+            memcpy(&s, a->ai_addr, a->ai_addrlen);
+            uint8_t number[2];
+            int64_t n = (size_t)got < room ? printed_address(&s, a->ai_addrlen, out + got, room - got - 1, number) : -1;
+            if (n >= 0) { got += n; out[got++] = '\n'; }
+            continue;
+        }
         int fd = new_socket(a->ai_family);
         if (fd < 0) { got = fd; continue; }
         int one = 1;
@@ -413,8 +425,6 @@ int32_t bc_socket_accept(int32_t fd) {
     return got < 0 ? -errno : got;
 }
 
-/* The address of one end as Rust prints it, and its port. */
-static int64_t printed_address(struct sockaddr_storage *s, socklen_t size, uint8_t *out, size_t room, uint8_t *port);
 
 int64_t bc_socket_name(int32_t fd, _Bool peer, uint8_t *out, size_t room, uint8_t *port) {
     struct sockaddr_storage s;
