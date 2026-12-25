@@ -446,3 +446,142 @@ priv fn release(mut b: bloodclaat.thir.Body, guard: u64, of: bloodclaat.thir.Ty,
     b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: gone }, loc: bloodclaat.thir.no_loc() })
     b.stmts.len() - 1
 }
+
+/// `(*p).field` of a resident struct, for a field kept in a slot: a borrow of that slot, which
+/// `lower_cells` writes as it does one of a `RefCell`.
+pub fn World.lower_slabs(w: World, mut b: bloodclaat.thir.Body) {
+    if b.exprs.len() == 0 { return }
+    let written: Set<u64> = Set.new()
+    for x in b.exprs {
+        let at = match x.kind {
+            .Borrow { unique: true, of } => of,
+            .RawBorrow { of } => of,
+            .Assign { lhs, .. } => lhs,
+            .OpAssign { lhs, .. } => lhs,
+            _ => continue,
+        }
+        // The places on the way to what is written are written too.
+        loop {
+            let _ = written.insert(at)
+            match b.exprs[at].kind {
+                .Wrap { of } => at = of,
+                .Field { of, .. } => at = of,
+                .Index { of, .. } => at = of,
+                .Block { id } => if b.blocks[id].tail == bloodclaat.thir.NONE { break } else { at = b.blocks[id].tail },
+                _ => break,
+            }
+        }
+    }
+    let n = b.exprs.len()
+    // A length or one element is read where the value lies, without a copy of it.
+    let peeked: Set<u64> = Set.new()
+    for e in 0..n {
+        let (field, at, name) = match b.exprs[e].kind.clone() {
+            .Call { path, args, .. } => {
+                if !(args.len() == 1 && short(path) == "alloc::vec::len") { continue }
+                (lent_field(b, args[0]), bloodclaat.thir.NONE, "slab::len")
+            }
+            .Deref { of } => {
+                let .Call { path, args, .. } = b.exprs[strip(b, of)].kind.clone() else { continue }
+                if !(args.len() == 2 && short(path) == "core::ops::index::Index::index") || b.exprs[e].ty.kind != .Prim { continue }
+                (lent_field(b, args[0]), args[1], "slab::item")
+            }
+            .Index { of, at } => {
+                if b.exprs[e].ty.kind != .Prim { continue }
+                (strip(b, of), at, "slab::item")
+            }
+            _ => continue,
+        }
+        if field == bloodclaat.thir.NONE || written.contains(field) { continue }
+        let .Some((owner, index, pointer)) = w.slab_field(b, field) else { continue }
+        let held: view bloodclaat.thir.Ty = b.exprs[field].ty
+        if !held.is_std("Vec") || at != bloodclaat.thir.NONE && b.exprs[at].ty.name != "usize" { continue }
+        let slot = w.slab_handle(mut b, field, owner, index, pointer)
+        let args: Vec<u64> = if at == bloodclaat.thir.NONE { [slot] } else { [slot, at] }
+        b.exprs[e].kind = .Call { path: name, targs: [], fun: bloodclaat.thir.NONE, args }
+        let _ = peeked.insert(field)
+        b.exprs[field].kind = .Tuple { items: [] }
+    }
+    for e in 0..n {
+        if peeked.contains(e) { continue }
+        let .Some((owner, index, pointer)) = w.slab_field(b, e) else { continue }
+        let i = w.type_def(owner.name)
+        let field: bloodclaat.thir.Ty = w.krate.types[i].variants[0].fields[index].ty.clone()
+        if w.nested(field) && w.owns_memory(field.name) {
+            // A nested struct is its address, so many bytes on.
+            let there = slab_node(mut b, e, .Call { path: "slab::at::+$index", targs: [owner], fun: bloodclaat.thir.NONE, args: [pointer] }, bloodclaat.thir.Ty { kind: .Ptr, name: "mut", args: [field] })
+            b.exprs[e].kind = .Deref { of: there }
+            continue
+        }
+        if w.slab_ty(field) is .None { continue }
+        let at = w.slab_handle(mut b, e, owner, index, pointer)
+        let slot: bloodclaat.thir.Ty = b.exprs[at].ty.args[0].clone()
+        let cell = slab_node(mut b, e, .Deref { of: at }, slot)
+        // As Rust has it for a `RefCell`: `*borrow(&slot)` through its guard, which `lower_cells` writes.
+        let writes = written.contains(e)
+        let lent = b.exprs[e].ty.clone()
+        let guard = bloodclaat.thir.Ty { kind: .Adt, name: if writes { "std::GuardMut" } else { "std::Guard" }, args: [lent.clone()] }
+        let held = slab_node(mut b, e, .Call { path: if writes { "slab::borrow_mut" } else { "slab::borrow" }, targs: [], fun: bloodclaat.thir.NONE, args: [cell] }, guard.clone())
+        let through = slab_node(mut b, e, .Borrow { unique: writes, of: held }, bloodclaat.thir.Ty { kind: if writes { .RefMut } else { .Ref }, args: [guard] })
+        let by = if writes { "core::ops::deref::DerefMut::deref_mut" } else { "core::ops::deref::Deref::deref" }
+        let reached = slab_node(mut b, e, .Call { path: by, targs: [], fun: bloodclaat.thir.NONE, args: [through] }, bloodclaat.thir.Ty { kind: if writes { .RefMut } else { .Ref }, args: [lent] })
+        b.exprs[e].kind = .Deref { of: reached }
+    }
+    // The body's value stays the last expression.
+    if b.exprs.len() > n {
+        let value = b.exprs[n - 1].clone()
+        b.exprs[n - 1].kind = .Tuple { items: [] }
+        b.exprs[n - 1].ty = bloodclaat.thir.Ty { kind: .Tuple }
+        b.exprs.push(value)
+    }
+}
+
+
+/// A node added to `b`, placed as `like` is.
+priv fn slab_node(mut b: bloodclaat.thir.Body, like: u64, kind: bloodclaat.thir.Kind, ty: bloodclaat.thir.Ty) -> u64 {
+    let x = b.exprs[like].clone()
+    x.kind = kind.clone()
+    x.ty = ty.clone()
+    b.exprs.push(move x)
+    b.exprs.len() - 1
+}
+
+/// The struct at its C address, the field's number and the pointer, where `e` is `(*p).field`.
+priv fn World.slab_field(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<(bloodclaat.thir.Ty, u64, u64)> {
+    let .Field { of, index, .. } = b.exprs[e].kind.clone() else { return .None }
+    let .Deref { of: pointer } = b.exprs[strip(b, of)].kind else { return .None }
+    if !w.kept_at_address(b.exprs[pointer].ty) { return .None }
+    let owner: bloodclaat.thir.Ty = b.exprs[pointer].ty.args[0].clone()
+    let i = w.type_def(owner.name)
+    if i == bloodclaat.thir.NONE || !w.owns_memory(owner.name) || index >= w.krate.types[i].variants[0].fields.len() { return .None }
+    .Some((owner, index, pointer))
+}
+
+/// The handle of the slot that the field at `e` is kept in, read from the field's place.
+priv fn World.slab_handle(w: World, mut b: bloodclaat.thir.Body, e: u64, owner: bloodclaat.thir.Ty, index: u64, pointer: u64) -> u64 {
+    let field: bloodclaat.thir.Ty = w.krate.types[w.type_def(owner.name)].variants[0].fields[index].ty.clone()
+    let slot = w.slab_ty(field) ?? bloodclaat.thir.Ty { kind: .Never }
+    // Behind a reference, so that the number read out owns nothing and frees nothing.
+    slab_node(mut b, e, .Call { path: "slab::at::$index", targs: [owner.clone()], fun: bloodclaat.thir.NONE, args: [pointer] }, bloodclaat.thir.Ty { kind: .Ref, args: [slot.clone()] })
+}
+
+/// The place a reference given to a method is of, or nothing.
+priv fn lent_field(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let .Borrow { of, .. } = b.exprs[strip(b, e)].kind else { return bloodclaat.thir.NONE }
+    strip(b, of)
+}
+
+/// `slab::len` and `slab::item`: a length or an element of a list in a slot, taken where it lies.
+pub fn World.slab_peek(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, args: Vec<u64>) -> Out {
+    let list: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.args[0].args[0]
+    let cell = w.expr(b, mut c, args[0], false)
+    let pre = cell.pre.clone()
+    let at = ""
+    if path == "slab::item" {
+        let i = w.value(b, mut c, args[1], true)
+        pre.push(i.pre)
+        at = ", ${i.s}"
+    }
+    let op = w.cell_op(mut c, list, if path == "slab::item" { "item" } else { "len" })
+    Out { pre, s: "$op(${cell.under(ATOM)}$at)", p: ATOM }
+}
