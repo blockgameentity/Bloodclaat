@@ -493,3 +493,116 @@ pub fn World.bound_hides(w: World, of_trait: str, t: bloodclaat.thir.Ty, depth: 
     let n = w.trait_at(of_trait) ?? return false
     depth < 8 && (w.krate.traits[n].supers.any { s => w.bound_hides(s.name, t, depth + 1) })
 }
+
+/// Whether a `&T` of the boxed struct at `name` may be a copy of what its slot holds: every field is
+/// one that nothing changes in place, or a cell, which the copy shares.
+priv fn World.copy_read(w: World, name: str) -> bool {
+    let i = w.type_def(name)
+    if i == bloodclaat.thir.NONE { return false }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    !d.is_enum && d.generics.len() == 0 && d.variants[0].fields.all { f => atomic_of(f.ty).len() > 0 || !w.holds_interior(f.ty, mut Set.new()) }
+}
+
+/// Where the body at `path` uses one of `names` through a pointer to it as no copy can stand for,
+/// or hands such a pointer to what may: the address of a boxed value is no memory of it.
+pub fn World.reads_through(w: World, path: str, names: Vec<str>, skipped: Set<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if skipped.contains(path) || !(names.any { n => w.dump.names_word(path, last_name(n)) }) { return out }
+    let b = w.read_body(path)
+    let written = written_derefs(b)
+    for e in 0..b.exprs.len() {
+        let used: Vec<str> = []
+        match b.exprs[e].kind.clone() {
+            .Deref { of } => if pointee(b.exprs[of].ty) is .Some(name) && (written.contains(e) || !w.copy_read(name)) { used.push(name) },
+            .Cast { of } => {
+                if pointee(b.exprs[of].ty) is .Some(name) && !opaque(b.exprs[e].ty, name) { used.push(name) }
+                // The address of a reference is the copy's, not the value's.
+                if b.exprs[e].ty.kind == .Ptr && referred_name(b.exprs[of].ty) is .Some(name) { used.push(name) }
+            }
+            .Coerce { of, .. } => if b.exprs[e].ty.kind == .Ptr && referred_name(b.exprs[of].ty) is .Some(name) { used.push(name) },
+            .Call { path: how, args, .. } => {
+                let f = short(how)
+                let moves = f is "alloc::boxed::from_raw" | "handle::get" | "core::ptr::eq" | "core::ptr::const_ptr::is_null" | "core::ptr::mut_ptr::is_null" || hands_on(how)
+                let casts = f is "core::ptr::const_ptr::cast" | "core::ptr::mut_ptr::cast" | "core::ptr::const_ptr::cast_mut" | "core::ptr::mut_ptr::cast_const"
+                for a in args {
+                    if f is "core::ptr::from_ref" | "core::ptr::from_mut" | "core::ptr::eq" && referred_name(b.exprs[a].ty) is .Some(name) { used.push(name) }
+                    let .Some(name) = pointee(b.exprs[a].ty) else { continue }
+                    if casts && opaque(b.exprs[e].ty, name) || moves || !casts && w.fn_at.contains(how) && w.foreign(how) is .None { continue }
+                    used.push(name)
+                }
+            }
+            _ => {}
+        }
+        for name in move used {
+            if names.contains(name) { out.push((name.clone(), "$path at ${b.exprs[e].loc.file}:${b.exprs[e].loc.line}")) }
+        }
+    }
+    out
+}
+
+/// The `*pointer`s of `b` that something is written into, or whose address or a `&mut` is taken.
+priv fn written_derefs(b: bloodclaat.thir.Body) -> Set<u64> {
+    let places: Vec<u64> = []
+    for e in 0..b.exprs.len() {
+        match b.exprs[e].kind.clone() {
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => places.push(lhs),
+            .Borrow { unique: true, of } => places.push(of),
+            .RawBorrow { of } => places.push(of),
+            .Coerce { of, .. } | .Cast { of } => if b.exprs[e].ty.kind == .Ptr && b.exprs[strip(b, of)].kind is .Borrow { of: place, .. } { places.push(place) },
+            // A pattern that binds by `ref mut` writes into what it matches.
+            .Match { on, arms, .. } => if (arms.any { a => !native(b.arms[a].pat) }) { places.push(on) },
+            .Is { value, pat } => if !native(pat) { places.push(value) },
+            _ => {}
+        }
+    }
+    for s in b.stmts { if s.kind is .Let { pat, init, .. } && init != bloodclaat.thir.NONE && !native(pat) { places.push(init) } }
+    let out: Set<u64> = Set.new()
+    for place in places {
+        let at: u64 = place
+        loop {
+            match b.exprs[at].kind {
+                .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Field { of, .. } | .Index { of, .. } => at = of,
+                .Deref { of } => {
+                    if b.exprs[of].ty.kind == .Ptr {
+                        let _ = out.insert(at)
+                        break
+                    }
+                    at = of
+                }
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
+/// The type a raw pointer of type `t` leads to, where it has a name.
+priv fn pointee(t: bloodclaat.thir.Ty) -> Option<str> {
+    if t.kind == .Ptr && t.args.len() == 1 && t.args[0].kind == .Adt { .Some(t.args[0].name.clone()) } else { .None }
+}
+
+/// The type a reference of type `t` leads to, where it has a name.
+priv fn referred_name(t: bloodclaat.thir.Ty) -> Option<str> {
+    if t.kind is .Ref | .RefMut && t.args.len() == 1 && t.args[0].kind == .Adt { .Some(t.args[0].name.clone()) } else { .None }
+}
+
+/// Whether a pointer cast to `to` still says nothing of what `name` holds: a number, `*mut c_void`,
+/// or the same pointer again.
+priv fn opaque(to: bloodclaat.thir.Ty, name: str) -> bool {
+    to.kind != .Ptr || to.args.len() == 1 && to.args[0].kind == .Adt && (to.args[0].name == name || last_name(to.args[0].name) == "c_void")
+}
+
+/// `*p` of a boxed value's pointer, where the whole program only reads through it: a copy of what
+/// its slot holds, as a struct behind a handle is read.
+pub fn World.lower_boxed(w: World, mut b: bloodclaat.thir.Body) {
+    // Empty while the crates are scanned, which must see the pointers as they are written.
+    if w.boxed_copy.len() == 0 { return }
+    // A crate scanned before the box was seen may write through one: that stays a gap.
+    let written = written_derefs(b)
+    for e in 0..b.exprs.len() {
+        let .Deref { of } = b.exprs[e].kind.clone() else { continue }
+        let .Some(name) = pointee(b.exprs[of].ty) else { continue }
+        if written.contains(e) || !w.boxed_copy.contains(name) || w.resident.contains(name) || w.given.contains(name) || !w.copy_read(name) { continue }
+        b.exprs[e].kind = .Call { path: "handle::get", targs: [b.exprs[e].ty.clone()], fun: bloodclaat.thir.NONE, args: [of] }
+    }
+}
