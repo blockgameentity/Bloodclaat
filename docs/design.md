@@ -417,6 +417,8 @@ Where the value holds a function, Blood keeps every copy of it lent, so the make
 its caller moves it in, as clap's `Parser::new` does a `Command`; a caller that itself only borrows it is
 a gap.
 
+A writer that is a handle, a `&mut BufWriter<File>`, put into a type-parameter field by a function that answers a `Result` (an archive encoder over the caller's file), is not moved: the field gets a second handle of the same open file (`rt.bufwriter_alias`), which closes nothing, so nothing comes back, whether the making fails, the struct is dropped or it is consumed. The caller's buffer is flushed first, so bytes keep their order, and the second handle holds none. One difference: bytes reach the file earlier than in Rust, so a write error shows at the write and not at the flush, and bytes that Rust would lose at `process::exit` are written. It costs one system call a write. Other writers there stay gaps.
+
 A struct made anywhere else, moved, or held while its owner is used is a gap, as is pointing
 the field at something else. A `&mut [T]` field is a view and hands nothing back. A field whose pointee is text has
 no value to hold, a struct C reads holds addresses, and one whose pointee is a type parameter is mostly an
