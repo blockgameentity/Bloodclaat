@@ -30,3 +30,16 @@ pub fn run() {
     }
     println!("{other:?}");
 }
+
+/// A value and a name compared with texts, either way round.
+pub fn compare() {
+    let value = HeaderValue::from_static("text/html");
+    let text = String::from("text/html");
+    println!("{} {} {}", value == "text/html", value != "a", "text/html" == value);
+    println!("{} {}", value == text, value == *"b");
+    let mut h = HeaderMap::new();
+    h.insert(header::ACCEPT, value);
+    println!("{}", h.get("accept").is_some_and(|v| v == "text/html"));
+    println!("{}", h.get("accept").unwrap().as_bytes() == b"text/html");
+    println!("{} {}", header::ACCEPT == "accept", header::HOST != "Host");
+}

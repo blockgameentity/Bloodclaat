@@ -894,8 +894,8 @@ names without case and in `http`'s order, and their `Display` and `Debug` are `h
 `new` or their builders (which keep the first wrong thing given and answer it at `body`); what they hold is a field of the
 runtime's struct, so `headers_mut` and its kin are that place (`lower_messages`). `into_parts` and `from_parts` go through `request::Parts` and
 `response::Parts` (`runtime/wirehead.blood`), and `Uri::from_static` makes a target. A map's `iter`, `keys`, `values` and the map
-itself, lent or taken apart, are walked as lists made at once. Reported: a `Uri` parsed or built, `iter_mut` and `values_mut`,
-`entry`, indexing, a value compared with a text, `version` and `Extensions`. A literal given as the body loses its type, which
+itself, lent or taken apart, are walked as lists made at once. `==` and `!=` of a value or a name with a text are the runtime's. Reported: a `Uri` parsed or built, `iter_mut` and `values_mut`,
+`entry`, indexing, `version` and `Extensions`. A literal given as the body loses its type, which
 `blood check` refuses.
 
 ### Matching bodies to items

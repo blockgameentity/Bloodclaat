@@ -51,4 +51,5 @@ fn main() {
     message::run();
     parts::run();
     iter::run();
+    iter::compare();
 }
