@@ -363,6 +363,10 @@ own for that type, which takes it as `mut` (`emit/holders.blood`): the caller na
 hands the value back as for any local. The copy must only use it as a local holder may be used:
 keeping it, dropping it or answering it is a gap, as is a trait's default method given one.
 
+Where the value holds a function, Blood keeps every copy of it lent, so the maker takes it by `move` and
+its caller moves it in, as clap's `Parser::new` does a `Command`; a caller that itself only borrows it is
+a gap.
+
 A struct made anywhere else, moved, or held while its owner is used is a gap, as is pointing
 the field at something else. A `&mut [T]` field is a view and hands nothing back. A field whose pointee is text has
 no value to hold, a struct C reads holds addresses, and one whose pointee is a type parameter is mostly an
