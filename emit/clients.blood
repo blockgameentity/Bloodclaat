@@ -533,32 +533,6 @@ priv fn kind_name(k: bloodclaat.thir.TyKind) -> str {
     }
 }
 
-/// Whether `t` is, or has among its parts, a `&dyn` that is held by value.
-fn World.holds_dyn(w: World, t: bloodclaat.thir.Ty) -> bool {
-    if t.kind == .Ref && w.held_dyn(t).kind == .Dyn { return true }
-    for a in t.args { if w.holds_dyn(a) { return true } }
-    false
-}
-
-/// `&dyn Tr` kept inside another type is the enum itself: it holds a copy of its value already, and
-/// a view there would tie the whole to what it was built from. One with a `Drop` stays a view.
-pub fn World.held_dyn(w: World, t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
-    if t.kind == .Ref && t.args.len() == 1 && t.args[0].kind == .Dyn && !is_any(t.args[0]) && !is_boxed_fn(t.args[0]) && !w.dyn_droppy(t.args[0].name, mut Set.new()) { return t.args[0].clone() }
-    t.clone()
-}
-
-/// `param_name`, told apart from a type where one would hide the parameter for `Self::Name`. No
-/// underscore: `undeclared` reads that as another parameter's associated type.
-pub fn World.param_of(w: World, name: str) -> str {
-    if name.starts_with("Self::") && w.hidden_assoc.contains(name[6..]) { return "${param_name(name)}Assoc" }
-    param_name(name)
-}
-
-/// The name Blood knows an object's struct by.
-pub fn object_name(t: bloodclaat.thir.Ty) -> str { t.name[OBJECT.len()..].clone() }
-
-pub fn is_object(t: bloodclaat.thir.Ty) -> bool { t.kind == .Adt && t.name.starts_with(OBJECT) }
-
 /// `s` as the inside of a C string literal.
 priv fn c_string(s: str) -> str {
     s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r")
@@ -588,4 +562,39 @@ priv fn halves(digits: str) -> (u64, u64) {
         hi = hi.wrapping_mul(10).wrapping_add(high >> 32)
     }
     (hi, lo)
+}
+
+/// The C that gives a spawned thread its own thread-locals. It runs on a thread of the pool, which
+/// may have run another before and may be in the middle of one: what is there is put aside, every
+/// value starts over, and at the end the thread's slots are let go and the old values come back.
+pub fn World.own_c(w: World, uses: Set<str>) -> str {
+    if !w.has_own_variables(uses) { return "" }
+    let fields = ""
+    let enter = ""
+    let leave = ""
+    let ending = w.ending_locals(uses)
+    if ending.len() > 0 {
+        let made = "bc_${w.krate.name}_made"
+        fields.push("    uint32_t made[${ending.len()}];\n    uint32_t made_len;\n")
+        enter.push("    memcpy(s->made, $made, sizeof $made);\n    s->made_len = ${made}_len;\n    ${made}_len = 0;\n")
+        leave.push("    memcpy($made, s->made, sizeof $made);\n    ${made}_len = s->made_len;\n")
+    }
+    let ends: Set<str> = Set.new()
+    for path in ending { let _ = ends.insert("bc_${w.krate.name}_${w.short_name(path)}") }
+    for (id, slot) in w.own_variables(uses) {
+        fields.push("    __typeof__($id) $id;\n")
+        enter.push("    memcpy(&s->$id, &$id, sizeof $id);\n")
+        if ends.contains(id) {
+            enter.push("    $id = 0;\n")
+            leave.push("    memcpy(&$id, &s->$id, sizeof $id);\n")
+        } else if slot {
+            enter.push("    $id = 0;\n    pthread_once(&${id}_once, ${id}_make);\n    pthread_setspecific(${id}_key, 0);\n")
+            leave.push("    if ($id) ${id}_end((void *)(uintptr_t)$id);\n    memcpy(&$id, &s->$id, sizeof $id);\n    pthread_setspecific(${id}_key, (void *)(uintptr_t)$id);\n")
+        } else {
+            enter.push("    memcpy(&$id, &${id}_start, sizeof $id);\n")
+            leave.push("    memcpy(&$id, &s->$id, sizeof $id);\n")
+        }
+    }
+    let k = w.krate.name
+    "\nstruct bc_${k}_own {\n$fields};\n\nuint64_t bc_${k}_enter_own(void) {\n    struct bc_${k}_own *s = malloc(sizeof *s);\n    if (!s) abort();\n$enter    return (uintptr_t)s;\n}\n\nvoid bc_${k}_leave_own(uint64_t saved) {\n    struct bc_${k}_own *s = (void *)(uintptr_t)saved;\n$leave    free(s);\n}\n"
 }
