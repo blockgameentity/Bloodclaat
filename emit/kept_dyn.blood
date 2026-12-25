@@ -431,3 +431,113 @@ pub fn World.reborrowed_field(w: World, t: bloodclaat.thir.Ty) -> Option<u64> {
 pub fn World.keeps_writer(w: World, x: bloodclaat.thir.Expr) -> bool {
     x.kind is .Call { path: "bc::keep_dyn", .. } && x.ty.args.len() == 1 && is_write_dyn(x.ty.args[0])
 }
+
+/// What names statement `s` of body `b` among those that have lines before them.
+pub fn statement_key(b: bloodclaat.thir.Body, s: u64) -> str { "${b.path}:$s" }
+
+/// The same for the last expression `e` of a block.
+pub fn last_key(b: bloodclaat.thir.Body, e: u64) -> str { "${b.path}!$e" }
+
+/// Where the block of the `let` of `init` next uses the owner of the place `of`, which is after
+/// `after` starts: the key of the statement or last expression to put lines before, and a span
+/// that starts no later than it does. A statement a macro made has the macro's span: the one that
+/// holds the mention is found by the numbers of the expressions, which THIR gives to what a
+/// statement is made of before the statement's own. It then starts, as far as the holder `id` goes,
+/// where the mention is, unless it names the holder too, and else where the one before it ends.
+pub fn used_again(b: bloodclaat.thir.Body, c: Cx, of: u64, id: u64, init: u64, after: bloodclaat.thir.Loc) -> Option<(str, bloodclaat.thir.Loc)> {
+    let root = root_name(b, c, of)
+    let .Some(use) = first_mention(b, c, root, after) else { return .None }
+    let mention: u64 = 0
+    while mention < b.exprs.len() && !(b.exprs[mention].kind is .Var { .. } && !starts_before(b.exprs[mention].loc, use) && !starts_before(use, b.exprs[mention].loc)) { mention += 1 }
+    for n in 0..b.blocks.len() {
+        let blk: view bloodclaat.thir.Block = b.blocks[n]
+        for k in 0..blk.stmts.len() {
+            if !(b.stmts[blk.stmts[k]].kind is .Let { init: from, .. } && from == init) { continue }
+            // The span from where the last statement read so far ends.
+            let from = after.clone()
+            // The first statement since then that says nothing of where it is.
+            let unplaced = bloodclaat.thir.NONE
+            // The highest expression of the statements walked so far.
+            let walked = init
+            for j in k + 1..blk.stmts.len() {
+                let s: view bloodclaat.thir.Stmt = b.stmts[blk.stmts[j]]
+                let loc = match s.kind {
+                    .Eval { expr } => b.exprs[strip(b, expr)].loc.clone(),
+                    _ => s.loc.clone(),
+                }
+                let whole = last_number(b, blk.stmts[j])
+                if !within(loc, after) && whole != bloodclaat.thir.NONE && walked < mention && mention <= whole {
+                    let shared = false
+                    for x in walked + 1..whole + 1 { if b.exprs[x].kind is .Var { id: v } && v == id { shared = true } }
+                    return .Some((statement_key(b, blk.stmts[j]), if shared { from } else { use }))
+                }
+                if whole != bloodclaat.thir.NONE && whole > walked { walked = whole }
+                if !within(loc, after) {
+                    if unplaced == bloodclaat.thir.NONE { unplaced = blk.stmts[j] }
+                    continue
+                }
+                if unplaced != bloodclaat.thir.NONE && starts_before(use, loc) { return .Some((statement_key(b, unplaced), from)) }
+                if starts_before(use, loc) || within(use, loc) { return .Some((statement_key(b, blk.stmts[j]), loc)) }
+                from.line = loc.end_line
+                from.col = loc.end_col
+                unplaced = bloodclaat.thir.NONE
+            }
+            // Not named in the rest of this block at all.
+            if walked < mention && (blk.tail == bloodclaat.thir.NONE || blk.tail < mention) { return .None }
+            if unplaced != bloodclaat.thir.NONE { return .Some((statement_key(b, unplaced), from)) }
+            if blk.tail == bloodclaat.thir.NONE { return .None }
+            return .Some((last_key(b, blk.tail), from))
+        }
+    }
+    .None
+}
+
+/// The highest expression of statement `s`. A block is read as far as its last statement: one made
+/// by a pass is numbered after everything.
+pub fn last_number(b: bloodclaat.thir.Body, s: u64) -> u64 {
+    let at = s
+    loop {
+        match b.stmts[at].kind {
+            .Let { init } => return init,
+            .Eval { expr } => {
+                let .Block { id } = b.exprs[expr].kind else { return expr }
+                if b.blocks[id].tail != bloodclaat.thir.NONE || b.blocks[id].stmts.len() == 0 { return expr }
+                at = b.blocks[id].stmts[b.blocks[id].stmts.len() - 1]
+            }
+        }
+    }
+    0
+}
+
+priv fn starts_before(a: bloodclaat.thir.Loc, other: bloodclaat.thir.Loc) -> bool {
+    a.line < other.line || a.line == other.line && a.col < other.col
+}
+
+/// The span of the first mention of the local spelled `root` within `arm`.
+priv fn first_mention(b: bloodclaat.thir.Body, c: Cx, root: str, arm: bloodclaat.thir.Loc) -> Option<bloodclaat.thir.Loc> {
+    let first: Option<bloodclaat.thir.Loc> = .None
+    for i in 0..b.exprs.len() {
+        if !(b.exprs[i].kind is .Var { id } && within(b.exprs[i].loc, arm) && c.names.lookup(id) is .Some(name) && first_word(name) == root) { continue }
+        let loc = b.exprs[i].loc.clone()
+        let earlier = if first is .Some(f) { starts_before(loc, f) } else { true }
+        if earlier { first = .Some(loc) }
+    }
+    first
+}
+
+/// Whether the holder `id` is last used before the point `at`, and nothing between `after`, the
+/// rest of its block, and that point leaves the block some other way.
+pub fn done_by(b: bloodclaat.thir.Body, id: u64, after: bloodclaat.thir.Loc, at: bloodclaat.thir.Loc) -> bool {
+    for i in 0..b.exprs.len() {
+        let x: view bloodclaat.thir.Expr = b.exprs[i]
+        if !within(x.loc, after) { continue }
+        let later = x.loc.line > at.line || x.loc.line == at.line && x.loc.col >= at.col
+        let bad = match x.kind {
+            .Var { id: read } => later && read == id,
+            .Return { .. } | .Break { .. } | .Continue { .. } => !later,
+            _ => false,
+        }
+        if bad { return false }
+    }
+    true
+}
