@@ -905,7 +905,7 @@ a call whose types are known goes to its own (`emit/generic_types.blood`). So ar
 with a parameter its type does not say (`impl<D> Dispatch<WlSurface, D> for CompositorState`), since
 Blood takes an impl's parameters from the type alone; only where no method of the trait takes a
 receiver. A trait's one impl for text, written for `&str`, is an `impl` for `str`, which a generic caller finds. Where one for `str` or `String` stands beside it, a generic caller would find that one, so the pair is a gap. rustix's `Arg` is the exception: its impls for the kinds of text read alike, and the first is the `impl` for `str` that stands for all of them.
-So is a trait's one impl for a slice, written for `&[T]`, an `impl` for `[T]`; of several, as
+So is a trait's one impl for a slice, written for `&[T]` over any `T`, an `impl` for `[T]`; of several, as
 `Offset for &[T]` beside `Offset<Checkpoint>`, the one whose arguments are the slice itself. The
 others stay gaps, since Blood has one impl of a trait for a slice, and so does every block where one
 is for `&mut [T]`.
