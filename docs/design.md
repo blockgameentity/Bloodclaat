@@ -387,8 +387,9 @@ write the field as any other. That is right only if every such struct is handed 
 a `&mut` field may be made in two places only:
 
 - in a `let` of a local that stays there, being read, written and lent to calls but never moved, or
-- as the last expression of a function whose `&mut` parameters are what it holds; a call of that
-  function is then itself one of these two.
+- as the last expression of a function whose `&mut` parameters are what it holds, in `Ok` or `Some` too; a call
+  of that function is then itself one of these two, past the `?` of a call that may refuse. Such a function is
+  lent the value and keeps a copy, so where it refuses, the owner has what was written before.
 
 One made in a call's first argument, `put(&mut Writer { log, .. }, v)`, is named first, in a block around the
 call, and is then such a local; only where the call's answer cannot borrow from it.
@@ -426,6 +427,9 @@ its caller moves it in, as clap's `Parser::new` does a `Command`; a caller that 
 a gap.
 
 A writer that is a handle, a `&mut BufWriter<File>`, put into a type-parameter field by a function that answers a `Result` (an archive encoder over the caller's file), is not moved: the field gets a second handle of the same open file (`rt.bufwriter_alias`), which closes nothing, so nothing comes back, whether the making fails, the struct is dropped or it is consumed. The caller's buffer is flushed first, so bytes keep their order, and the second handle holds none. One difference: bytes reach the file earlier than in Rust, so a write error shows at the write and not at the flush, and bytes that Rust would lose at `process::exit` are written. It costs one system call a write. Other writers there stay gaps.
+
+A method that takes such a struct by value and answers nothing of it is lent it, so the value still goes back, unless
+the struct has drop work of its own.
 
 A struct made anywhere else, moved, or held while its owner is used is a gap, as is pointing
 the field at something else. A `&mut [T]` field is a view and hands nothing back. A field whose pointee is text has
