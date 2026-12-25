@@ -250,6 +250,10 @@ pub fn Program.keep_defaults(mut p: Program, o: Open, from: u64, to: u64) {
                 let f: view bloodclaat.krate.FnDef = p.krate.fns[n]
                 if f.of_trait == block.of_trait && f.block == block.at.id && p.fn_body.lookup(n) is .Some(path) { wanted.insert(path.clone()) }
             }
+            // A block that is written as it stands for want of a copy writes its constants too.
+            for n in p.consts_in.lookup(block.module) ?? [] {
+                if p.krate.consts[n].block == block.at.id && p.krate.consts[n].owner.len() > 0 && p.const_body.lookup(n) is .Some(path) { wanted.insert(path.clone()) }
+            }
         }
     }
     for m in from..to {
@@ -389,187 +393,10 @@ pub fn World.answered_const(w: World, mut c: Cx, ty: bloodclaat.thir.Ty) -> str 
 // program has a value of, as `impl Value for DisplayValue<u64>`, as tracing's fields need. Blood
 // takes such impls beside each other, and `blood check` refuses a use of a type none is written for.
 
-/// Where `type_blocks` holds the blanket impls over what can be called, which have no type's name.
-const CALLED: str = "#fn"
-
-/// Whether `block` is for every type that can be called so, as `impl<F: Fn() -> W, W> Make for F`.
-priv fn World.over_callables(w: World, block: bloodclaat.krate.Impl) -> bool {
-    block.self_ty.kind == .Param && w.trait_at(block.of_trait).is_some()
-        && (block.generics.any { g => g.name == block.self_ty.name && (g.bounds.any { b => b.name is "std::Fn" | "std::FnMut" | "std::FnOnce" }) })
-}
-
-/// Asks for the impls of a trait over what can be called that `of`'s arguments are bounded by: each
-/// is written for the pointer type given, which is then a struct that the impl can name.
-priv fn World.ask_callable_blocks(w: World, mut c: Cx, of: bloodclaat.thir.Ty) {
-    if w.type_def(of.name) == bloodclaat.thir.NONE { return }
-    for n in 0..of.args.len() {
-        let given: bloodclaat.thir.Ty = without_refs(of.args[n])
-        if given.kind != .FnPtr || !closed(given) { continue }
-        for j in w.type_blocks.lookup(CALLED) ?? [] {
-            let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
-            if w.returned_of(block, given).is_none() || !w.bounds_argument(of.name, n, block.of_trait) { continue }
-            c.uses.insert("#I $j ${written(given)}")
-            w.pointer_as_struct(mut c, given)
-        }
-    }
-}
-
-/// Whether some impl for the type `name` bounds its `n`th argument by the trait `path`.
-priv fn World.bounds_argument(w: World, name: str, n: u64, path: str) -> bool {
-    for block in w.krate.trait_impls {
-        if block.self_ty.kind != .Adt || block.self_ty.name != name || n >= block.self_ty.args.len() || block.self_ty.args[n].kind != .Param { continue }
-        for g in block.generics {
-            if g.name == block.self_ty.args[n].name && (g.bounds.any { b => w.trait_at(b.name) == w.trait_at(path) }) { return true }
-        }
-    }
-    false
-}
-
-/// What stands for the parameters of `block`, one over what can be called, where that is the pointer
-/// type `given`. Nothing where it takes another number of arguments.
-priv fn World.returned_of(w: World, block: bloodclaat.krate.Impl, given: bloodclaat.thir.Ty) -> Option<Map<str, bloodclaat.thir.Ty>> {
-    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
-    with.insert(block.self_ty.name.clone(), given.clone())
-    for g in block.generics {
-        if g.name != block.self_ty.name { continue }
-        for bound in g.bounds {
-            if !(bound.name is "std::Fn" | "std::FnMut" | "std::FnOnce") { continue }
-            // What the bound lists is the arguments, then the result.
-            if bound.args.len() != given.args.len() { return .None }
-            let named: view bloodclaat.thir.Ty = bound.args[bound.args.len() - 1]
-            if named.kind == .Param { with.insert(named.name.clone(), given.args[given.args.len() - 1].clone()) }
-        }
-    }
-    for g in block.generics { if !with.contains(g.name) { return .None } }
-    .Some(with)
-}
-
 // An `impl<M: Bound> Trait for M` of the program's traits with methods of its own, as
 // tracing-subscriber's `FormatFields` over `MakeVisitor`. Blood has no blanket impl, so it is written
 // once for each struct without parameters that satisfies the bounds and that the program has a value
 // of, as the impls above are.
-
-/// Where `type_blocks` holds these, which have no type's name.
-pub const BOUND: str = "#for"
-
-/// The traits of the program that bound the `Self` of blanket `block`.
-pub fn World.self_bounds(w: World, block: bloodclaat.krate.Impl) -> Vec<str> {
-    let out: Vec<str> = []
-    for g in block.generics {
-        if g.name != block.self_ty.name { continue }
-        for b in g.bounds { if w.trait_at(b.name).is_some() { out.push(b.name.clone()) } }
-    }
-    out
-}
-
-/// Whether `block` is such an impl: `Self` is its only parameter, or fixes the others, and it writes
-/// a method.
-pub fn World.over_bound(w: World, block: bloodclaat.krate.Impl) -> bool {
-    if block.self_ty.kind != .Param || w.fixed_by_self(block.clone()).is_none() { return false }
-    let n = w.trait_at(block.of_trait) ?? return false
-    if w.renderer(block.of_trait).is_some() || w.is_extension(block, w.krate.traits[n]) { return false }
-    let bounds = w.self_bounds(block)
-    // One bounded by its own trait is for a `Box<M>` or an `Arc<M>`, which are read as `M`.
-    if bounds.len() == 0 || (bounds.any { b => w.trait_at(b) == .Some(n) }) { return false }
-    (w.fns_in.lookup(block.module) ?? []).any { k => w.krate.fns[k].of_trait == block.of_trait && w.krate.fns[k].block == block.at.id }
-}
-
-/// Asks for these impls of `of`: a struct, a primitive or text. One with arguments only takes those that
-/// fix a second parameter, or all where a `dyn` holds it (`held`), and only of a known associated type.
-pub fn World.ask_bound_blocks(w: World, mut c: Cx, of: bloodclaat.thir.Ty, held: bool) {
-    if !(of.kind is .Prim | .Str) && (of.kind != .Adt || !closed(of) || w.type_def(of.name) == bloodclaat.thir.NONE) { return }
-    // Every use of a type asks, and what answers does not change while a function is written.
-    if !c.bound_asked.insert("$held ${written(of)}") { return }
-    let bound: view Vec<u64> = w.type_blocks.get_view(BOUND) ?? w.none
-    for j in bound.view_of() {
-        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
-        if !w.self_bounds(block).all({ b => w.satisfies(of, b, 0) }) { continue }
-        let fixed = w.fixed_by_self(block.clone()) ?? continue
-        if of.args.len() > 0 && (fixed.len() == 0 && !held || !(fixed.all { f => closed(w.associated_in(f.1, f.2.clone(), of.clone())) })) { continue }
-        c.uses.insert("#I $j ${written(of.clone())}")
-    }
-}
-
-/// Finds these blocks among those of the modules `from..to`, while their dump is open.
-pub fn Program.find_type_blocks(mut p: Program, o: Open, from: u64, to: u64) {
-    let here: Set<str> = Set.new()
-    for m in from..to { here.insert(p.krate.modules[m].path.clone()) }
-    let found: Vec<u64> = []
-    let w = p.world(o)
-    for j in 0..w.krate.trait_impls.len() {
-        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
-        // One that nothing reaches has no copies either: what only it calls is left out.
-        if w.skipped_blocks.contains(j) { continue }
-        if here.contains(block.module) && (w.over_own_parameters(block) && w.shows_parameter(block) || w.over_callables(block) || w.over_bound(block.clone())) { found.push(j) }
-    }
-    for j in found {
-        let name: str = if p.krate.trait_impls[j].self_ty.kind != .Param { p.krate.trait_impls[j].self_ty.name.clone() } else if p.world(o).over_callables(p.krate.trait_impls[j].clone()) { CALLED } else { BOUND }
-        add(mut p.type_blocks, name, j)
-    }
-}
-
-/// Whether impl block `j` is only written as its copies for types.
-pub fn World.is_type_block(w: World, j: u64) -> bool {
-    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
-    let name: view str = if block.self_ty.kind != .Param { block.self_ty.name } else if w.over_callables(block.clone()) { CALLED } else { BOUND }
-    if w.type_blocks.get_view(name) is .Some(of) { of.contains(j) } else { false }
-}
-
-/// Asks for the blocks that a value of type `t` has.
-pub fn World.ask_type_blocks(w: World, mut c: Cx, t: bloodclaat.thir.Ty) {
-    let of: view bloodclaat.thir.Ty = t.peel()
-    if w.type_blocks.contains(BOUND) { w.ask_bound_blocks(mut c, of.to_owned(), false) }
-    if of.kind != .Adt || of.args.len() == 0 { return }
-    if w.type_blocks.contains(CALLED) { w.ask_callable_blocks(mut c, of.to_owned()) }
-    if !w.type_blocks.contains(of.name) { return }
-    let given = without_refs(of)
-    if !closed(given) { return }
-    for j in w.type_blocks.lookup(of.name) ?? [] { c.uses.insert("#I $j ${written(given)}") }
-}
-
-/// The copy of block `j` for the type `given`. None where one is written for what Blood spells the
-/// same, as `DisplayValue<String>` and `DisplayValue<str>`.
-pub fn Program.copy_type_block(mut p: Program, j: u64, given: bloodclaat.thir.Ty, mut seen: Set<str>) -> Option<OneCopy> {
-    let block = p.krate.trait_impls[j].clone()
-    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
-    let quiet = Cx.new(block.module, "")
-    let spelled = p.world(Open.none("")).ty(mut quiet, given)
-    if !seen.insert("#I= $j $spelled") { return .None }
-    if block.self_ty.kind == .Param && p.world(Open.none("")).over_bound(block.clone()) {
-        with.insert(block.self_ty.name.clone(), given.clone())
-        for f in p.world(Open.none("")).fixed_by_self(block.clone()) ?? [] { with.insert(f.0.clone(), p.world(Open.none("")).associated_in(f.1, f.2.clone(), given.clone())) }
-    } else if block.self_ty.kind == .Param {
-        with = p.world(Open.none("")).returned_of(block, given) ?? return .None
-    } else {
-        if given.args.len() != block.self_ty.args.len() { return .None }
-        for k in 0..given.args.len() { with.insert(block.self_ty.args[k].name.clone(), given.args[k].clone()) }
-    }
-    for g in block.generics {
-        if with.lookup(g.name) is .Some(ty) { for bound in g.bounds { p.world(Open.none("")).bind_associated(bound, g.name, ty.clone(), mut with, 0) } }
-    }
-    let copy = block.clone()
-    copy.generics = []
-    copy.self_ty = given.clone()
-    for k in 0..copy.trait_args.len() { copy.trait_args[k] = substituted(copy.trait_args[k].clone(), with) }
-    for name in copy.types.keys() {
-        let ty = copy.types.remove(name) ?? continue
-        copy.types.insert(name.clone(), substituted(ty.clone(), with))
-    }
-    if p.world(Open.none("")).written_for(copy.clone(), spelled) || p.world(Open.none("")).left_const.contains(j) { return .None }
-    let module = p.block_methods(block, mut copy, with)
-    let place = p.krate.trait_impls.len()
-    p.push_block(copy)
-    .Some(OneCopy { of: "I $j", module, job: .Impl { at: place }, with })
-}
-
-/// Whether a block outside `type_blocks` already is `copy`'s trait for what Blood spells `spelled`.
-priv fn World.written_for(w: World, copy: bloodclaat.krate.Impl, spelled: str) -> bool {
-    let quiet = Cx.new("", "")
-    w.blocks_of(copy.of_trait).any { j =>
-        let other: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
-        other.self_ty.kind != .Param && !w.is_type_block(j) && other.trait_args == copy.trait_args && w.ty(mut quiet, other.self_ty) == spelled
-    }
-}
 
 /// The other parameters of `block`, each with the bound of `Self` and the associated type of it
 /// that fix it, as the `T` of `P: TypedValueParser<Value = T>`. None where one is left open.

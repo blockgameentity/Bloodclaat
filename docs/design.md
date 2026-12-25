@@ -745,6 +745,12 @@ a value naming one as `dyn Debug` or `dyn Display` is written once for each type
 enum needs a variant per type. Any expression holding such a type asks for its copy, and types Blood spells alike share
 one. A use of a type no copy is written for, as one that only generic code ever holds, is refused by `blood check`.
 
+An `impl` with a method that needs one of the type's parameters, as a function that is copied does, is written once per
+type the same way, but only where the block translated as it is written fails for at least half its methods
+(`Program.block_needs`), so that
+what translates so stays, and its trait has no generic method, whose copies the block's copy would lose. Where no type
+given has a copy that can be written, or none is given, it is written as it stands.
+
 **A generic type with drop work** is ended by the drop made for its arguments, so a generic function that owns a
 value of one, as a parameter or a local, is copied for the parameters its arguments name, whether or not those
 have drop work themselves.

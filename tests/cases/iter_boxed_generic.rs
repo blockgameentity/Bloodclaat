@@ -1,5 +1,5 @@
-//@ gap: an iterator boxed as `dyn` that cannot be held as a value
-// A chain boxed inside a generic impl names its parameter, which the object's struct cannot.
+// A chain boxed inside a generic impl names its parameter, which the object's struct cannot: the impl
+// is written once per type, where the parameter is known.
 use std::marker::PhantomData;
 
 trait Listed: Sized {

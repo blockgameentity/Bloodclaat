@@ -270,7 +270,7 @@ priv fn World.calls_on(w: World, path: str, on: str, mut into: Vec<(str, Vec<blo
 
 /// The parameters function `n` calls a generic trait method on, and the functions it calls with
 /// their type arguments.
-priv fn Program.needs_of(p: Program, o: Open, n: u64) -> (Vec<str>, Vec<(u64, Vec<bloodclaat.thir.Ty>)>) {
+pub fn Program.needs_of(p: Program, o: Open, n: u64) -> (Vec<str>, Vec<(u64, Vec<bloodclaat.thir.Ty>)>) {
     let direct: Vec<str> = []
     let calls: Vec<(u64, Vec<bloodclaat.thir.Ty>)> = []
     let .Some(path) = p.fn_body.lookup(n) else { return (direct, calls) }
@@ -378,6 +378,7 @@ priv fn World.needs_in(w: World, path: str, f: bloodclaat.krate.FnDef, mut direc
                     for t in targs { params_in(t, f, mut direct) }
                     continue
                 }
+                if callee == "alloc::io::copy::copy" && targs.len() == 2 { w.io_copy_needs(targs.clone(), f.clone(), mut direct, mut calls) }
                 // A `Write` or `Read` of a generic type of the program may itself be copied per type.
                 if is_std_io(callee) && targs.len() > 0 && w.io_method(targs[0], last_name(callee)) is .Some(g) {
                     calls.push((g, w.block_args(g, targs[0])))
@@ -514,55 +515,6 @@ pub fn World.formats_by_cells(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) 
     false
 }
 
-/// Whether `t` is, or holds, a type of the program that was given a `char` and has an impl of
-/// another trait that may format it, which nothing copies per type: `Drop` and the program's
-/// own. Formatting impls are seen where they are used (`write_value`).
-pub fn World.char_in_impl(w: World, t: bloodclaat.thir.Ty, depth: u64) -> bool {
-    if t.kind == .Adt && w.type_def(t.name) != bloodclaat.thir.NONE && (t.args.any { a => holds_char(a) }) {
-        for block in w.krate.trait_impls {
-            if block.self_ty.kind != .Adt || block.self_ty.name != t.name || block.of_trait is "std::Display" | "std::Debug" { continue }
-            if (block.generics.any { g => w.formats_param(g) }) { return true }
-        }
-    }
-    depth < 8 && (t.args.any { a => w.char_in_impl(a, depth + 1) })
-}
-
-/// Whether a call that gives function `i` these types needs a copy of it because of drops: the
-/// generic function ends a value of a parameter, and what ends one depends on the type.
-pub fn World.ends_for(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> bool {
-    // A closure the function stores ends in its `dyn Fn`, whatever it captured.
-    let kept = w.kept_generics(i)
-    let ended = false
-    for k in 0..targs.len() {
-        if kept.len() > 0 && k < w.krate.fns[i].generics.len() && kept.contains(w.krate.fns[i].generics[k].name) { continue }
-        ended = ended || w.needs_drop(targs[k])
-    }
-    !w.keeps.contains(i) && ended || w.copies_handles(i, targs) || w.spells_char(i, targs) || w.formats_by_cells(i, targs) || w.given_cells(i, targs)
-}
-
-/// Whether that copy can be written: every type it is for has to be one the call can name.
-pub fn World.can_end_for(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> bool {
-    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
-    if f.foreign || targs.len() != f.generics.len() || !w.fn_body.contains(i) { return false }
-    for k in 0..targs.len() {
-        if f.generics[k].is_const { return false }
-        if w.needs_drop(targs[k]) && !closed(targs[k]) { return false }
-    }
-    true
-}
-
-/// Whether a call gives function `i` a type that its `std.Clone` bounds refuse, and a copy can be
-/// written for it. The body of one that stores its parameter is kept only as `stores_cell` says.
-fn World.given_cells(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> bool {
-    (targs.any { t => w.holds_cell(t, mut Set.new()) }) && (!w.keeps.contains(i) || w.stores_cell(i)) && w.can_end_for(i, targs)
-}
-
-/// Whether function `i` stores a parameter whose bound names a type with a `Cell` in place, as
-/// `P: Borrow<Parser>`: every body kept for a copy costs memory.
-pub fn World.stores_cell(w: World, i: u64) -> bool {
-    w.keeps.contains(i) && (w.krate.fns[i].generics.any { g => !g.is_const && (g.bounds.any { b => b.args.any { a => w.holds_cell(a, mut Set.new()) } }) })
-}
-
 /// The parameters of `f` named by what a counted handle within `t` leads to.
 priv fn counted_params(t: bloodclaat.thir.Ty, f: bloodclaat.krate.FnDef, mut into: Vec<str>) {
     // So is an `Arc` of a parameter a handle or a copy by what the parameter is.
@@ -570,28 +522,75 @@ priv fn counted_params(t: bloodclaat.thir.Ty, f: bloodclaat.krate.FnDef, mut int
     for a in t.args { counted_params(a, f, mut into) }
 }
 
-/// Whether `f` stands in a blanket over traits of the program, as `impl<D: Update> Digest for D`.
-pub fn World.of_blanket(w: World, f: bloodclaat.krate.FnDef) -> bool {
-    (w.blocks_of(f.of_trait).any { j => w.krate.trait_impls[j].module == f.module && w.krate.trait_impls[j].at.id == f.block && w.over_bound(w.krate.trait_impls[j].clone()) })
+/// Puts beside `io::copy(reader, writer)` at `e` the two calls its loop makes, on a buffer and on the
+/// part of it just read: they are translated, and their copies asked for, as the program's own are.
+pub fn World.lower_copy(w: World, mut b: bloodclaat.thir.Body, e: u64, reader: u64, writer: u64) {
+    let scope = b.exprs[e].scope
+    let loc = b.exprs[e].loc.clone()
+    let result: bloodclaat.thir.Ty = b.exprs[e].ty.clone()
+    if result.args.len() == 0 { return }
+    let bytes = bloodclaat.thir.Ty { kind: .Slice, args: [bloodclaat.thir.Ty.prim("u8")] }
+    let next = b.exprs.len()
+    // No local of rustc's has so high a number.
+    let ids = 1u64 << 52
+    b.exprs.push(bloodclaat.thir.Expr { kind: .Var { id: ids + 2 * e }, ty: bloodclaat.thir.Ty { kind: .RefMut, args: [bytes.clone()] }, scope, loc: loc.clone() })
+    b.exprs.push(bloodclaat.thir.Expr { kind: .Var { id: ids + 2 * e + 1 }, ty: bloodclaat.thir.Ty { kind: .Ref, args: [bytes] }, scope, loc: loc.clone() })
+    let sink: bloodclaat.thir.Ty = b.exprs[writer].ty.clone()
+    // A writer of the program without a `write_all` of its own has the trait's: a loop over `write`.
+    let by_write = w.local_type(sink.peel().to_owned()) != bloodclaat.thir.NONE && !w.writes_all(sink.peel().to_owned())
+    let into = if by_write { ("core::io::write::Write::write", bloodclaat.thir.Ty.prim("usize")) } else { ("core::io::write::Write::write_all", bloodclaat.thir.Ty { kind: .Tuple }) }
+    let sides = [(reader, "alloc::io::read::Read::read", bloodclaat.thir.Ty.prim("usize"), next), (writer, into.0, into.1.clone(), next + 1)]
+    for (side, path, answer, chunk) in sides {
+        let side_ty: bloodclaat.thir.Ty = b.exprs[side].ty.clone()
+        let of: bloodclaat.thir.Ty = side_ty.peel().to_owned()
+        let ty = result.clone()
+        ty.args[0] = answer.clone()
+        b.exprs.push(bloodclaat.thir.Expr { kind: .Call { path: path.clone(), targs: [of], fun: bloodclaat.thir.NONE, args: [side, chunk] }, ty, scope, loc: loc.clone() })
+    }
+    b.exprs[e].kind = bloodclaat.emit.plain_call("alloc::io::copy::copy", [reader, writer, next + 2, next + 3])
 }
 
-/// Whether method `name` of the blanket `block` is written per call, as a copy.
-pub fn World.copied_blanket(w: World, block: bloodclaat.krate.Impl, name: str) -> bool {
-    w.over_bound(block.clone()) && ((w.fns_in.lookup(block.module) ?? []).any { k => w.krate.fns[k].of_trait == block.of_trait && w.krate.fns[k].block == block.at.id && w.krate.fns[k].name == name && w.needs.contains(k) })
+/// `io::copy` between any two sides: 8 KiB at a time, `Interrupted` tried again, and no flush.
+pub fn World.io_copy(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Out {
+    // Each side is named in the loop, so it may not be a value made there.
+    for k in 0..2 {
+        let .Borrow { of, .. } = b.exprs[strip(b, args[k])].kind else { continue }
+        if !is_place(b, of) { return c.problem("`io::copy` from or into a value made for the call") }
+    }
+    let (buf, got, total, done) = (c.fresh("buffer"), c.fresh("got"), c.fresh("total"), c.fresh("copied"))
+    let .Call { args: read_on, .. } = b.exprs[args[2]].kind.clone() else { return c.problem("`io::copy`") }
+    let .Call { args: written_on, .. } = b.exprs[args[3]].kind.clone() else { return c.problem("`io::copy`") }
+    let .Var { id: whole } = b.exprs[read_on[1]].kind else { return c.problem("`io::copy`") }
+    let .Var { id: part } = b.exprs[written_on[1]].kind else { return c.problem("`io::copy`") }
+    let answered: bloodclaat.thir.Ty = b.exprs[args[2]].ty.clone()
+    let error = w.ty(mut c, answered.args[1].clone())
+    c.names.insert(whole, "$buf[..]")
+    let by_write = b.exprs[args[3]].kind is .Call { path, .. } && last_name(path) == "write"
+    let at = c.fresh("at")
+    c.names.insert(part, if by_write { "$buf[$at..$got]" } else { "$buf[..$got]" })
+    let read = w.value(b, mut c, args[2], true)
+    let write = w.value(b, mut c, args[3], true)
+    let written: str = if !by_write { "${write.pre}if ${write.flat()} is .Err(e) { break Result.Err(e) }\n" } else {
+        let none = "${c.rt(w, "io_error_new")}(.WriteZero, \"failed to write whole buffer\")"
+        let failed = c.fresh("failed")
+        "let $at: u64 = 0\nlet $failed: Result<(), $error> = loop {\nif $at == $got { break Result.Ok(()) }\n${write.pre}match ${write.flat()} {\n.Ok(n) => {\nif n == 0 { break Result.Err($none) }\n$at += n\n}\n.Err(e) => if e.kind != .Interrupted { break Result.Err(e) },\n}\n}\nif $failed is .Err(e) { break Result.Err(e) }\n"
+    }
+    let pre = "let $buf: Vec<u8> = Vec.new()\nfor _ in 0..8192 { $buf.push(0u8) }\nlet $total: u64 = 0\nlet $done: Result<u64, $error> = loop {\n${read.pre}let $got: u64 = match ${read.flat()} {\n.Ok(n) => n,\n.Err(e) => {\nif e.kind == .Interrupted { continue }\nbreak Result.Err(e)\n}\n}\nif $got == 0 { break Result.Ok($total) }\n$written$total += $got\n}\n"
+    // A block of its own, so that what it answers is a value and may be given away.
+    Out { pre: "", s: "{\n${pre}move $done\n}", p: ATOM }
 }
 
-/// Adds the parameters whose number `x` asks: a `typenum` constant of one, or the default of an
-/// array that is as long as one says.
-priv fn asked_length(x: bloodclaat.thir.Expr, f: bloodclaat.krate.FnDef, mut into: Vec<str>) {
-    match x.kind {
-        .Const { path, targs } => if number_of_type(path) { for t in targs { params_in(t, f, mut into) } },
-        .Call { path, targs, args, .. } => {
-            if number_of_type(path) { for t in targs { params_in(t, f, mut into) } }
-            if args.len() == 0 && x.ty.told == "array ? " && x.ty.args.len() == 2 { params_in(x.ty.args[1], f, mut into) }
-        }
-        _ => {}
+/// Whether the program's type `t` writes a `write_all` of its own.
+pub fn World.writes_all(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let i = w.local_type(t)
+    (w.trait_fns.lookup(w.krate.types[i].path) ?? []).any({ n => w.krate.fns[n].of_trait == "std::Write" && w.krate.fns[n].name == "write_all" })
+}
+
+/// What the copy of a generic function that calls `io::copy` needs for its two sides.
+pub fn World.io_copy_needs(w: World, targs: Vec<bloodclaat.thir.Ty>, f: bloodclaat.krate.FnDef, mut direct: Vec<str>, mut calls: Vec<(u64, Vec<bloodclaat.thir.Ty>)>) {
+    let sides = [(0u64, "read"), (1u64, "write_all"), (1u64, "write"), (1u64, "flush")]
+    for (k, name) in sides {
+        let of: bloodclaat.thir.Ty = targs[k].clone()
+        if w.io_method(of, name) is .Some(g) { calls.push((g, w.block_args(g, of.clone()))) } else if of.peel().kind == .Param { params_in(of, f, mut direct) }
     }
 }
-
-/// Whether `path` is one of `typenum`'s constants, or a method that answers one.
-priv fn number_of_type(path: str) -> bool { path.starts_with("typenum::") && path.contains("::Unsigned::") }
