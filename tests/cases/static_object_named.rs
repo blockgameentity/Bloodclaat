@@ -1,4 +1,5 @@
-//! COM objects that are statics with a name: a method table's address and a `&str` after it, handed
+//! COM objects that are statics with a name: a method table's address and a `&str` after it, listed
+//! in constants by reference, handed
 //! out as a pointer, called through, and the name read back through that pointer.
 use std::ffi::c_void;
 
@@ -39,6 +40,17 @@ fn store() -> *const c_void {
     &STORE as *const Object as *const c_void
 }
 
+type Interface = (u32, &'static Object);
+const USERS: &[Interface] = &[(7, &USER), (8, &USER)];
+const INTERFACES: &[&[Interface]] = &[USERS, &[(9, &STORE)]];
+
+fn query(id: u32) -> *const c_void {
+    match INTERFACES.iter().flat_map(|list| list.iter()).find(|(of, _)| *of == id) {
+        Some(&(_, object)) => (object as *const Object).cast(),
+        None => std::ptr::null(),
+    }
+}
+
 fn call(this: *const c_void, slot: usize) -> u32 {
     // The table is the first word, as title code reads it.
     let vtable = unsafe { this.cast::<*const *const ()>().read() };
@@ -51,4 +63,7 @@ fn main() {
         println!("{} {} {}", call(this, 0), call(this, 1), unsafe { (*this.cast::<Object>()).area });
     }
     println!("{} {}", user() == user(), user() == store());
+    // What the list hands out is the static's own address.
+    println!("{} {} {}", query(7) == user(), query(8) == query(7), query(9) == store());
+    println!("{} {}", query(1).is_null(), call(query(9), 1));
 }
