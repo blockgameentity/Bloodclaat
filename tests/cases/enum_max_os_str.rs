@@ -24,7 +24,8 @@ impl Matched {
     }
 
     fn holds(&self, wanted: &str) -> bool {
-        self.values.iter().any(|v| v == OsStr::new(wanted))
+        let kept = OsString::from(wanted);
+        self.values.iter().any(|v| OsString::as_os_str(v) == OsStr::new(&kept) && v == OsStr::new(wanted))
     }
 }
 
