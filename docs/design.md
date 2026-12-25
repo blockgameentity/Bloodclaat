@@ -1007,7 +1007,7 @@ the types `sqlx` uses, so a column read as another type is `sqlx`'s error. What 
 number, never freed: any use of any pool, and making one, closes what is past its idle limit or lifetime in all of them. Mapped so far:
 `PgPool::connect`, `PgPoolOptions` (`max_connections`, `min_connections`, `acquire_timeout`, `idle_timeout`, `max_lifetime`,
 `test_before_acquire`, `connect`, `connect_with`), `PgConnectOptions` read from a URL, the `PG*` variables and `.pgpass` as `sqlx`
-reads them, `query`, `query_scalar`, `bind` of `bool`, the integers, floats, text, bytes, `uuid::Uuid`, `Option`s and arrays of one dimension of these (of another crate's
+reads them, `query`, `query_scalar`, `query_as` into tuples (decoded at the call, column by column; a derived `FromRow` is not mapped), `bind` of `bool`, the integers, floats, text, bytes, `uuid::Uuid`, `Option`s and arrays of one dimension of these (of another crate's
 type the program's translated copy gets `sqlx`'s impl, over the functions `sqlx` itself calls), `execute` and the
 three fetches on a pool, also under `timeout`, `Row::get` and `try_get` by name or number, `rows_affected`, `close`, `is_closed`, `Error` and a database
 error's `code`, `constraint` and message; `begin`, `commit`, `rollback`, a transaction inside a transaction (a savepoint), `acquire`, and
