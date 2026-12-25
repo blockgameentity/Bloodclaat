@@ -1,4 +1,3 @@
-//@ gap: implementation of Find for a reference
 trait Find {
     fn first(&self) -> Option<u8>;
     fn at<P: Fn(u8) -> bool>(&self, p: P) -> Option<usize>;
