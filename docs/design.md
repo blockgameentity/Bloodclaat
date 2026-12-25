@@ -134,6 +134,7 @@ Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). O
 | `extern` blocks, C-ABI calls, variadics | a generated C shim per callee, declared in the `bc_native` service, which is `shareable` so that a thread may call C: that the function takes it is the claim the Rust program makes with its `unsafe` |
 | C function pointer | its address, `u64`; calls through it go to a C shim |
 | C function pointer to a Rust function | C definition in front of an `@c_fn`, which Blood keeps only while something names it |
+| a function C calls that reaches what `Globals` or `Cells` holds | `main` puts the state of each such service in a `std.hot` shared box and gives C the number, which the C definition passes on; the `@c_fn` provides the layer on it, so it sees the program's values on any thread. One that runs while `main` has not filled the box, or after it, stops the program. A library without a `main` publishes nothing |
 | a `bool` constant of a trait declared in a function, whose initialiser asserts its own value | `true`: rustc has evaluated it wherever it is used |
 | C function pointer to a copy made for const values | named for the function and the values; the copy is exported once made |
 | `repr(transparent)` struct, `Option` of a C function pointer at the boundary | what it holds, `None` as null; both `transmute` to and from an address |
@@ -455,8 +456,8 @@ function that makes its starting value.
 
 The `&'static` fields of these structs, and of whatever those references lead to, hold the value itself: Blood keeps
 no view in a constant, and nothing changes what they lead to. Two statics that name each other, as a callsite
-and its metadata do, meet at the variant. A C callback cannot provide a layer yet, so one that reaches such a
-static fails `blood check`, as one that reaches `Globals` does.
+and its metadata do, meet at the variant. A C callback reaches one held by `Globals` (above); one that needs
+`Sites`, the channels or the threads cannot provide them yet, and fails `blood check`.
 
 A struct with atomics of which a reference is kept (in a field for good, in an `AtomicPtr`, or answered by a function), as
 `tracing`'s `DefaultCallsite` is, is held another way. Its atomics are `rt.Atom` cells (see Atomic fields), which

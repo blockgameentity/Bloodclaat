@@ -477,7 +477,7 @@ pub fn held_at(at: u64, name: str) -> str { "state.p${at / STATE_PART + 1u64}.$n
 /// record it keeps of the layer grows with the handles times the functions and it refuses one over
 /// 16 MiB, and a function with hundreds of them overflows its stack. It is also a value that can be
 /// handed on.
-pub fn state_text(k: str, service: str, held: Vec<Handle>) -> str {
+pub fn state_text(k: str, service: str, held: Vec<Handle>, adopted: bool) -> str {
     let text = ""
     let parts = (held.len() + STATE_PART - 1u64) / STATE_PART
     let fields = ""
@@ -499,16 +499,81 @@ pub fn state_text(k: str, service: str, held: Vec<Handle>) -> str {
         }
         let record = "${service}_r${n}"
         text.push("\npub struct $record {\n$decls}\n\npriv fn $service.make_${n}() -> $record {\n$record {\n$inits}\n}\n\npriv fn $service.end_${n}(move part: $record) {\nlet $record { ${std.text.join(names, ", ")} } = part\n$releases}\n")
+        if adopted {
+            let shares = ""
+            for name in names { shares.push("$name: part.$name.share(),\n") }
+            text.push("\npriv fn $service.share_${n}(part: $record) -> $record {\n$record {\n$shares}\n}\n")
+        }
         fields.push("pub p$n: $record\n")
         made.push("p$n: $k.$service.make_${n}(),\n")
         taken.push("${if p > 0u64 { ", " } else { "" }}p$n")
         ends.push("$k.$service.end_${n}(move p$n)\n")
     }
     let state = "${service}State"
+    if adopted { text.push(published_text(k.clone(), service.clone(), parts)) }
     "$text\n/// What `$service.Store` holds.\npub struct $state {\n$fields}\n\npub fn $state.new() -> $state {\n$state {\n$made}\n}\n\npub fn $state.end(move state: $state) {\nlet $state { $taken } = state\n$ends}\n"
 }
 
 /// The layer's own lines: it makes its state and ends it.
-pub fn state_lines(k: str, service: str) -> str {
-    "let state: ${service}State = $k.${service}State.new();\ndefer $k.${service}State.end(move state);\n"
+pub fn state_lines(k: str, service: str, adopted: bool) -> str {
+    let made = if adopted { "taken(published)" } else { "new()" }
+    "let state: ${service}State = $k.${service}State.$made;\ndefer $k.${service}State.end(move state);\n"
+}
+
+/// Where a C callback reaches the program's state: the layer takes the number of a shared box that
+/// `main` puts its state in, and takes handles of its own out of it.
+pub fn adopting(uses: Set<str>, service: str) -> bool { uses.contains("adopt:$service") }
+
+/// The functions that put the state of `service` in a box, take handles of it, and take it down.
+priv fn published_text(k: str, service: str, parts: u64) -> str {
+    let state = "${service}State"
+    let fields = ""
+    for p in 0..parts { fields.push("p${p + 1u64}: $k.$service.share_${p + 1u64}(state.p${p + 1u64}),\n") }
+    "\npub fn $state.share(state: $state) -> $state {\n$state {\n$fields}\n}\n\npub fn $state.publish() -> u64 {\nmatch std.hot.try_box_new_shared<$k.$state>(move $k.$state.new()) {\n.Ok(id) => id,\n.Err(back) => {\n$k.$state.end(move back)\n$k.rt.panic<u64>(\"no room for the state C callbacks see\")\n},\n}\n}\n\n/// The box is claimed for the instant of copying the handles, so callbacks nest and run on any thread.\npub fn $state.taken(id: u64) -> $state {\nloop {\nmatch std.hot.try_box_claim<$k.$state>(id) {\n.Claimed { value } => {\nlet own = $k.$state.share(value)\nstd.hot.box_put<$k.$state>(id, move value)\nreturn own\n},\n.Busy => {},\n.Invalid => { let _ = $k.rt.panic<bool>(\"a callback from C ran after the program's state was taken down\") },\n}\n}\n}\n\npub fn $state.retire(id: u64) { $k.$state.end(move std.hot.box_take<$k.$state>(id)) }\n"
+}
+
+/// The name of the service of `needs` that holds values of the program's own, if it is one.
+pub fn World.state_service(w: World, needed: str) -> Option<str> {
+    let prefix = "${w.krate.name}."
+    if !needed.starts_with(prefix) { return .None }
+    let name = needed[prefix.len()..needed.len()].clone()
+    if name == CELLS || name.starts_with(globals_service(0u64)) { .Some(name) } else { .None }
+}
+
+/// Where C keeps the number of the box holding the state of `service`, and how C reads it. A
+/// callback that runs before `main` has filled it, or after it has ended, stops the program.
+pub fn World.published(w: World, service: str, mut machine: Machine) -> str {
+    let at = w.shim_name("state_$service")
+    let set = w.shim_name("state_set_$service")
+    machine.ops.push("fn $set(id: u64) = \"$set\"\n")
+    machine.c.push("#include <stdio.h>\n#include <stdlib.h>\nstatic uint64_t $at;\nvoid $set(uint64_t id) { __atomic_store_n(&$at, id, __ATOMIC_SEQ_CST); }\nstatic uint64_t ${at}_get(void) {\n  uint64_t id = __atomic_load_n(&$at, __ATOMIC_SEQ_CST);\n  if (!id) { fputs(\"a callback from C ran while the program's state was not up\\n\", stderr); abort(); }\n  return id;\n}\n")
+    "${at}_get()"
+}
+
+/// `run`, the body of `main`, inside the layers of the states C callbacks see, which are published
+/// for as long as it runs.
+pub fn World.publishing(w: World, states: Vec<str>, run: str) -> str {
+    if states.len() == 0 { return run.clone() }
+    let k: view str = w.krate.name
+    let before = ""
+    let layers: Vec<str> = []
+    let after = ""
+    for service in states {
+        let set = "${w.service()}.${w.shim_name("state_set_$service")}"
+        before.push("let from_$service: u64 = $k.${service}State.publish()\n$set(from_$service)\n")
+        layers.push("$k.$service.Store(from_$service)")
+        after.push("$set(0u64)\n$k.${service}State.retire(from_$service)\n")
+    }
+    "${before}let published: u8 = provide { ${std.text.join(layers, ", ")} } {\n$run\n}\n${after}published"
+}
+
+/// Every declaration naming the callback of function `key` to C says what it takes: `n` numbers first.
+pub fn take_states(mut machine: Machine, key: str, n: u64) {
+    let mark = "{st:$key}"
+    let numbers = ""
+    for i in 0..n { numbers.push("u64, ") }
+    for at in 0..machine.ops.len() {
+        if !machine.ops[at].contains(mark) { continue }
+        machine.ops[at] = machine.ops[at].replace(mark, numbers).replace(", )", ")")
+    }
 }
