@@ -153,7 +153,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | `&raw` of a whole local struct C can lay out, and `ptr::from_ref`, `from_mut` | the local is kept where it is to the end of its scope and its own address is given, so what C writes through it is read back; a struct that copies may be assigned again, as that writes it where it lies; a local bound by a tuple pattern is kept like any other; through a reference parameter it is a gap |
 | `&raw` of a reference parameter, or a field of it, that the body answers or stores (a builder linking its own nodes into a `p_next` chain), or holds in a struct it builds | the parameter lends, found in a pass over every crate before any is written (`emit/deref.blood`): callers keep what they pass where it is, and the address is that of their value. A function that hands its parameter on to one that keeps it, and has a pointer of its own that leaves, lends too. A caller that cannot keep it is a gap |
 | `&raw` of a number or pointer local, or parameter read only, passed to C | a list of one holding it, read back where C writes; C that keeps the pointer is not seen |
-| `size_of`, `align_of` | the number Rust gives, only where `repr` or the language fixes it |
+| `size_of`, `align_of` | the number Rust gives, only where `repr` or the language fixes it. A function that works out from another `size_of` only how much room to ask for, as serde's `size_hint::cautious`, is not called where its answer goes into `with_capacity` or `reserve` alone (`no_room`): what room a list has cannot be asked |
 | `asm!` | a C function of GNU extended `asm` per block; the translator picks the registers and writes their names into the template; blocks naming `rsp` or `rbp` are gaps. The address of a local number or field (`in(reg) &mut x87`) is that of a list of one the block is given, read back where it may write |
 | `global_asm!`, naked functions | generated `.S`; a naked function is called like a foreign one, and calls into the assembly pass the Rust functions it names, so Blood keeps them |
 | raw pointers across the C boundary | the address, as `u64` |
@@ -879,6 +879,13 @@ name), and one that calls a trait method needing effects on an element type is c
 function. The call is
 routed to the copy for the Rust types it names (`World.copied_run_method`), so two impls whose types Blood reads as
 one, as of `u64` and `NonZeroU64`, stay two functions; a request for a copy carries the NonZero mark for the same.
+
+A generic call whose type argument has two impls that are one type here is refused only where the callee can run one
+of them: not where no call or closure of its body is given the parameter and nothing is made a `dyn` there, as
+serde's `visit_none` (`World.runs_nothing_of`).
+
+A holder of views of bytes handed back to its owner field by field has its views assigned last (`back_by_field`):
+Blood refuses to overwrite one while the holder that carried it is still read.
 
 A copy binds the associated types of the types it is for, those of the program's traits by their impls and
 `IntoIterator::Item` of a list, slice or array, lent as it is, by the type itself. A parameter that a program trait
