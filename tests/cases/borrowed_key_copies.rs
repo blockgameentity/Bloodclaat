@@ -4,6 +4,12 @@ use std::borrow::Borrow;
 #[derive(Debug, PartialEq, Eq, Clone)]
 struct Id(String);
 
+impl AsRef<str> for Id {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 impl Borrow<str> for Id {
     fn borrow(&self) -> &str {
         &self.0
