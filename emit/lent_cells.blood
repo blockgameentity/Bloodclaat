@@ -1,0 +1,82 @@
+/// `&RefCell<T>` where some `Rc<RefCell<T>>` is held: the handle, so that what is written through
+/// it is seen by every holder, and an `Rc` or a struct's own field (a slot) can be lent. A
+/// `RefCell<T>` that is neither has no handle to give, and lending one is a gap.
+namespace bloodclaat.emit
+
+/// Collects the types of the cells that are held behind a handle and rewrites the declarations.
+pub fn Program.lend_cells(mut p: Program, name: str) {
+    let held: Set<str> = Set.new()
+    for i in 0..p.krate.types.len() {
+        for v in p.krate.types[i].variants { for f in v.fields { held_cells(f.ty, mut held) } }
+    }
+    for i in 0..p.krate.fns.len() {
+        for t in p.krate.fns[i].params { held_cells(t, mut held) }
+        held_cells(p.krate.fns[i].output, mut held)
+    }
+    if held.len() == 0 { return }
+    for i in 0..p.krate.fns.len() {
+        let params = p.krate.fns[i].params.clone()
+        let found = false
+        for n in 0..params.len() { if lend_ty(mut params[n], held) { found = true } }
+        if found { p.krate.fns[i].params = params.clone() }
+        let output = p.krate.fns[i].output.clone()
+        if lend_ty(mut output, held) { p.krate.fns[i].output = output.clone() }
+    }
+    for i in 0..p.krate.traits.len() {
+        for m in 0..p.krate.traits[i].methods.len() {
+            let params = p.krate.traits[i].methods[m].params.clone()
+            let found = false
+            for n in 0..params.len() { if lend_ty(mut params[n], held) { found = true } }
+            if found { p.krate.traits[i].methods[m].params = params.clone() }
+        }
+    }
+    for key in held.items_view() { let _ = p.lent_cells.insert(key.clone()) }
+    let _ = name
+}
+
+/// The `T` of each handle that `t` names.
+priv fn held_cells(t: bloodclaat.thir.Ty, mut found: Set<str>) {
+    if t.is_std("Handle") && t.args.len() == 1 && !is_generic(t.args[0]) { let _ = found.insert(cell_key(t.args[0])) }
+    for a in t.args { held_cells(a, mut found) }
+}
+
+priv fn is_lent_cell(t: bloodclaat.thir.Ty, held: Set<str>) -> bool { t.is_std("RefCell") && t.args.len() == 1 && held.contains(cell_key(t.args[0])) }
+
+/// Rewrites each `&RefCell<T>` in `t` whose `T` is in `held`, saying whether there was one.
+priv fn lend_ty(mut t: bloodclaat.thir.Ty, held: Set<str>) -> bool {
+    let found = false
+    for i in 0..t.args.len() { if lend_ty(mut t.args[i], held) { found = true } }
+    if (t.kind is .Ref | .RefMut) && t.args.len() == 1 && is_lent_cell(t.args[0], held) {
+        t.args[0] = bloodclaat.thir.Ty { kind: .Adt, name: "std::Handle", args: t.args[0].args.clone() }
+        found = true
+    }
+    found
+}
+
+/// The same for the types of a body, and a gap for a call that is lent a cell no handle holds.
+pub fn World.lend_body(w: World, mut b: bloodclaat.thir.Body) {
+    if w.lent_cells.len() == 0 { return }
+    let held: Set<str> = Set.new()
+    for key in w.lent_cells.items_view() { let _ = held.insert(key.clone()) }
+    for i in 0..b.params.len() { let _ = lend_ty(mut b.params[i].ty, held) }
+    // A part comes before what it is a part of, so what is reached through has its type already.
+    for i in 0..b.exprs.len() {
+        match b.exprs[i].kind.clone() {
+            // What is owned here keeps its type, and so does the borrow of it.
+            .Borrow { of, .. } => if !is_lent_cell(b.exprs[strip(b, of)].ty, held) { let _ = lend_ty(mut b.exprs[i].ty, held) },
+            .Deref { of } => if is_lent_cell(b.exprs[i].ty, held) && b.exprs[of].ty.peel().is_std("Handle") {
+                let through: bloodclaat.thir.Ty = b.exprs[of].ty.peel().to_owned()
+                b.exprs[i].ty = through
+            },
+            _ => { let _ = lend_ty(mut b.exprs[i].ty, held) },
+        }
+    }
+    for i in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[i].kind.clone() else { continue }
+        if path.starts_with("std::") || path.starts_with("core::") || path.starts_with("alloc::") { continue }
+        for a in args {
+            let .Borrow { of, .. } = b.exprs[strip(b, a)].kind.clone() else { continue }
+            if is_lent_cell(b.exprs[strip(b, of)].ty, held) { b.exprs[i].kind = .Unknown { name: "a `RefCell` that no handle holds, lent where other holders are one" } }
+        }
+    }
+}
