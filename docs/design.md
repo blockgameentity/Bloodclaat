@@ -1495,3 +1495,9 @@ repetition gives each turn the same ones, and a `macro_rules!` leaves what it wr
 call. `thir/reading.blood` gives such a body places that nest as its tree does, before anything reads them: lines stay where hand code
 stands and columns only count up. What reads the source (snippets, `Location`) goes by `src_line` and `src_col`, which stay. A new
 rule may go by places. One that compares places of two different bodies may not.
+
+## A list without a written type
+
+A list filled after it is made is written with its element type. Where that cannot be written (it is a parameter of the callee),
+it is `Vec.new()` and never `[]`: with Blood 0.0.22 a `loop` with a `break` whose last expression pushes to a `[]` without a type
+ends after one turn, and neither the check nor the run says so. `begun` (`emit/iter.blood`) writes the line.
