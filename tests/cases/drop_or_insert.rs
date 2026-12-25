@@ -28,6 +28,10 @@ fn hashed() {
     held.entry(2).or_insert(given);
     let spare = Noisy("spare".to_string());
     held.entry(2).or_insert(spare);
+    // A `HashMap` ends what it holds in no fixed order, so each is taken out first.
+    held.remove(&1);
+    log("three".to_string());
+    held.remove(&2);
 }
 
 pub fn run() -> String {
