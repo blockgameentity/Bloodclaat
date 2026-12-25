@@ -371,13 +371,63 @@ pub fn World.debug_std(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str, h
         let name = type_name(t.args[0])
         if name.len() > 0 { return .Some("$f.write_str(\"PhantomData<$name>\")") }
     }
+    if t.is_std("Iter") && t.args.len() == 1 && t.told.contains("slice::Iter ") && cursor_item(t).is_some() { return .Some(w.debug_slice_iter(mut c, t.args[0], value, f)) }
     .None
 }
 
-/// What `std::any::type_name` answers, for the types whose path does not depend on where they
-/// are declared; empty for the others.
+/// What `Debug` of a slice's `Iter` writes: what is still to come.
+priv fn World.debug_slice_iter(w: World, mut c: Cx, item: bloodclaat.thir.Ty, value: str, f: str) -> str {
+    let rest = c.fresh("rest")
+    let tuple = c.fresh("iter")
+    let done = c.fresh("done")
+    let list = bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [item.clone()] }
+    let written = w.write_value(mut c, list, rest, "debug", f)
+    "{\nlet $rest = $value.items[$value.at..].to_vec()\nlet $tuple = ${c.rt(w, "debug_tuple")}(mut $f, \"Iter\")\nif $tuple.entry(mut $f) {\nlet $done = $written\n$tuple.end(mut $f, $done)\n}\n$tuple.finish(mut $f)\n}"
+}
+
+/// Whether the derived `Debug` of `d` writes the name of a type argument, as that of a `PhantomData`
+/// of a parameter does: only a copy per type knows it.
+pub fn prints_type_name(d: bloodclaat.krate.TypeDef, t: bloodclaat.thir.Ty) -> bool { d.derives.contains("std::Debug") && t.is_std("PhantomData") && is_generic(t) }
+
+/// What `std::any::type_name` answers, for the types named the same however they are written; empty
+/// for the others.
 fn type_name(t: bloodclaat.thir.Ty) -> str {
+    if t.told.starts_with("box ") {
+        let held = t.clone()
+        held.told = t.told[4..].clone()
+        let inner = type_name(held)
+        return if inner.len() == 0 { "" } else { "alloc::boxed::Box<$inner>" }
+    }
+    // An `Arc` or a type Blood writes as another one is told apart, and not named here.
+    if t.told.len() > 0 { return "" }
     match t.kind {
+        .Adt => {
+            let path: str = match t.name {
+                "std::Option" => "core::option::Option",
+                "std::Vec" => "alloc::vec::Vec",
+                "std::String" => "alloc::string::String",
+                _ => {
+                    if t.name.starts_with("std::") { return "" }
+                    let cut = t.name.find("#") ?? t.name.len()
+                    // After `#` come the constants a type is for, or what a copy of it is named by.
+                    let rest: str = t.name[std.num.min(cut + 1, t.name.len())..].clone()
+                    if rest.len() > 0 && (rest.byte(0) >= '0' && rest.byte(0) <= '9' || rest.starts_with("true") || rest.starts_with("false")) { return "" }
+                    t.name[..cut].clone()
+                }
+            }
+            let parts: Vec<str> = []
+            for a in t.args {
+                if a.name == "std::Global" { continue }
+                let part = type_name(a)
+                if part.len() == 0 { return "" }
+                parts.push(part)
+            }
+            if parts.len() == 0 { path } else { "$path<${std.text.join(parts, ", ")}>" }
+        }
+        .Array => {
+            let inner = type_name(t.args[0])
+            if inner.len() == 0 || t.args.len() != 1 || t.name.len() == 0 { "" } else { "[$inner; ${t.name}]" }
+        }
         .Prim => t.name.clone(),
         .Str => "str",
         .Ref => wrapped("&", t),
@@ -405,37 +455,9 @@ fn wrapped(sign: str, t: bloodclaat.thir.Ty) -> str {
     if inner.len() == 0 { "" } else { "$sign$inner" }
 }
 
-/// Whether `t` is a generic struct of the program whose derived `Debug` cannot be called, because a
-/// type it is given here has no impl: an array, say.
-pub fn World.derived_by_parts(w: World, t: bloodclaat.thir.Ty) -> bool {
-    if t.kind != .Adt || has_trait(t) { return false }
-    let i = w.type_def(t.name)
-    if i == bloodclaat.thir.NONE { return false }
-    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
-    if d.is_enum || d.generics.len() != t.args.len() || !d.derives.contains("std::Debug") { return false }
-    // A type that holds itself would be written out without end.
-    for f in d.variants[0].fields { if f.ty.peel().name == d.path { return false } }
-    true
-}
-
-/// What that derived impl writes, spelled out for these type arguments.
-pub fn World.debug_parts(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str, f: str) -> str {
-    let i = w.type_def(t.name)
-    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
-    let names: Vec<str> = []
-    for g in d.generics { names.push(g.name.clone()) }
-    let v = d.variants[0].clone()
-    let values: Vec<str> = []
-    for n in 0..v.fields.len() {
-        v.fields[n].ty = bloodclaat.thir.substitute(v.fields[n].ty, names, t.args)
-        values.push(if w.omitted(i, n) { "()" } else { "$value.${field_name(d.variants[0], n)}" })
-    }
-    "{\n${w.derived_variant(mut c, d.name, v, values, f)}}"
-}
-
 /// Whether formatting a `t` may read a shared atomic's cell or a counted `Arc`'s slot.
 pub fn World.fmt_reaches(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) -> bool {
-    if t.is_std("SharedAtomic") || t.is_std("ArcAtomic") || t.is_std("SharedBytes") || t.is_std("ByteBuf") || is_counted(t) || is_slot(t) && t.told == "refcell " { return true }
+    if t.is_std("SharedAtomic") || t.is_std("ArcAtomic") || t.is_std("SharedBytes") || t.is_std("ByteBuf") || is_counted(t) || is_slot(t) && (t.told == "refcell " || is_lock(t)) { return true }
     if t.kind == .Dyn && w.dyn_writes(t.name, "debug") { return w.dyn_reaches(t.name, mut seen) }
     for a in t.args { if w.fmt_reaches(a, mut seen) { return true } }
     let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
@@ -446,7 +468,7 @@ pub fn World.fmt_reaches(w: World, t: bloodclaat.thir.Ty, mut seen: Set<u64>) ->
 
 /// Writes a value that [`World.fmt_reaches`], where it takes more than the usual way.
 pub fn World.write_shared(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str, how: str, f: str) -> Option<str> {
-    if how == "debug" && is_slot(t) && t.told == "refcell " && t.args.len() == 1 { return .Some(w.debug_cell(mut c, t.args[0], value, f)) }
+    if how == "debug" && is_slot(t) && (t.told == "refcell " || is_lock(t)) && t.args.len() == 1 { return .Some(w.debug_cell(mut c, t, value, f)) }
     if t.is_std("SharedBytes") { return if how == "debug" { .Some("$f.write_str(${c.rt(w, "bytes_debug")}(${c.rt(w, "sharedbytes_view")}($value)))") } else { .None } }
     if t.is_std("ByteBuf") { return if how == "debug" { .Some("$f.write_str(${c.rt(w, "bytes_debug")}(${c.rt(w, "bytebuf_view")}($value)))") } else { .None } }
     if t.is_std("SharedAtomic") || t.is_std("ArcAtomic") {
@@ -486,13 +508,26 @@ priv fn without_comments(text: str) -> str {
     std.text.join(kept, "\n")
 }
 
-/// What `Debug` of a `RefCell` writes, for one that a struct owns in a slot.
-priv fn World.debug_cell(w: World, mut c: Cx, held: bloodclaat.thir.Ty, value: str, f: str) -> str {
+/// Whether `t` is the slot of a `Mutex` or a `RwLock`, std's or `lock_api`'s.
+priv fn is_lock(t: bloodclaat.thir.Ty) -> bool { is_slot(t) && t.told.contains("lock ") }
+
+/// What `Debug` of a `RefCell` or a lock writes, for one in a slot. std's locks add that they are not
+/// poisoned, as nothing here unwinds.
+priv fn World.debug_cell(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str, f: str) -> str {
+    let held: view bloodclaat.thir.Ty = t.args[0]
+    let locked = is_lock(t)
+    let name = if !locked { "RefCell" } else if t.told.contains("RwLock ") { "RwLock" } else { "Mutex" }
+    let field = if locked { "data" } else { "value" }
+    // std writes this one as a string, with its quotes.
+    let taken = if t.told.contains("lock std::") { "\\\"<locked>\\\"" } else if locked { "<locked>" } else { "<borrowed>" }
     let copy = w.cell_op(mut c, held, "try_copy")
     let cell = c.fresh("cell")
     let done = c.fresh("done")
     let now = c.fresh("now")
-    "{\nlet $cell = ${c.rt(w, "debug_struct")}(mut $f, \"RefCell\")\nif $cell.field(mut $f, \"value\") {\nlet $done = match $copy($value) {\n.Some($now) => ${w.write_value(mut c, held, now, "debug", f)},\n.None => $f.write_str(\"<borrowed>\"),\n}\n$cell.end(mut $f, $done)\n}\n$cell.finish(mut $f)\n}"
+    let std_lock = t.told.contains("lock std::")
+    let poisoned = if std_lock { "if $cell.field(mut $f, \"poisoned\") {\nlet $done = $f.write_str(\"false\")\n$cell.end(mut $f, $done)\n}\n" } else { "" }
+    let finish = if std_lock { "finish_non_exhaustive" } else { "finish" }
+    "{\nlet $cell = ${c.rt(w, "debug_struct")}(mut $f, \"$name\")\nif $cell.field(mut $f, \"$field\") {\nlet $done = match $copy($value) {\n.Some($now) => ${w.write_value(mut c, held, now, "debug", f)},\n.None => $f.write_str(\"$taken\"),\n}\n$cell.end(mut $f, $done)\n}\n$poisoned$cell.$finish(mut $f)\n}"
 }
 
 /// Whether `t` is an `Option` of a `&T` whose `Debug` writes a copy of what is held: `T` can be
