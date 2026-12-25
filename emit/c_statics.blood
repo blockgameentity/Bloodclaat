@@ -445,3 +445,89 @@ pub fn World.table_copy(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>, mut re
     .Some("(const void *)&$label")
 }
 
+
+/// The pointer `p` where `of` is `*local` and the local was bound once to `&*p`, so that
+/// `&raw const *local` is `p` itself: `p` a binding that is never assigned, and nor is the local.
+pub fn pointer_behind(b: bloodclaat.thir.Body, of: u64) -> Option<u64> {
+    let .Deref { of: local } = b.exprs[strip(b, of)].kind else { return .None }
+    let .Var { id } = b.exprs[strip(b, local)].kind else { return .None }
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, .. } = b.stmts[s].kind.clone() else { continue }
+        if init == bloodclaat.thir.NONE { continue }
+        let bound: Option<u64> = match pat.kind {
+            .Bind { id: one, mutable, by_ref, .. } => if one == id && !mutable && !by_ref { .Some(init) } else { .None },
+            .Leaf { subs, fields } => {
+                let found: Option<u64> = .None
+                let at = strip(b, init)
+                while b.exprs[at].kind is .Block { id: block } && b.blocks[block].stmts.len() == 0 { at = strip(b, b.blocks[block].tail) }
+                if b.exprs[at].kind is .Tuple { items } {
+                    for k in 0..subs.len() {
+                        let .Bind { id: one, mutable, by_ref, .. } = subs[k].kind else { continue }
+                        if one == id && !mutable && !by_ref && fields[k] < items.len() { found = .Some(items[fields[k]]) }
+                    }
+                }
+                found
+            }
+            _ => .None,
+        }
+        let .Some(made) = bound else { continue }
+        let at = strip(b, made)
+        while b.exprs[at].kind is .Block { id: block } && b.blocks[block].stmts.len() == 0 { at = strip(b, b.blocks[block].tail) }
+        let .Borrow { unique, of: place } = b.exprs[at].kind else { return .None }
+        let .Deref { of: pointer } = b.exprs[strip(b, place)].kind else { return .None }
+        let p = strip(b, pointer)
+        let .Var { id: source } = b.exprs[p].kind else { return .None }
+        let named = b.params.any { q => q.pat.kind is .Bind { id: one, .. } && one == source }
+        let hidden = !named && b.stmts.any { q => q.kind is .Let { pat: made, .. } && made.kind is .Bind { id: one, name, .. } && one == source && shadowed(b, name, source) }
+        return if !unique && !hidden && b.exprs[p].ty.kind == .Ptr && !assigned(b, source) { .Some(p) } else { .None }
+    }
+    .None
+}
+
+/// Whether the binding `id` is assigned, or borrowed so that it could be.
+priv fn assigned(b: bloodclaat.thir.Body, id: u64) -> bool {
+    for x in b.exprs {
+        let to = match x.kind {
+            .Assign { lhs, .. } => lhs,
+            .OpAssign { lhs, .. } => lhs,
+            .Borrow { unique, of } => if unique { of } else { continue },
+            _ => continue,
+        }
+        if b.exprs[strip(b, to)].kind is .Var { id: one } && one == id { return true }
+    }
+    false
+}
+
+/// Whether some binding of `b` other than `id` is called `name`, so that the name may not mean `id`.
+priv fn shadowed(b: bloodclaat.thir.Body, name: str, id: u64) -> bool {
+    for p in b.params { if called_so(p.pat, name, id) { return true } }
+    for s in 0..b.stmts.len() { if b.stmts[s].kind is .Let { pat, .. } && called_so(pat, name, id) { return true } }
+    for a in b.arms { if called_so(a.pat, name, id) { return true } }
+    false
+}
+
+priv fn called_so(p: bloodclaat.thir.Pat, name: str, id: u64) -> bool {
+    match p.kind {
+        .Bind { name: other, id: one, sub, .. } => other == name && one != id || sub.any { s => called_so(s, name, id) },
+        .Variant { subs, .. } => subs.any { s => called_so(s, name, id) },
+        .Leaf { subs, .. } => subs.any { s => called_so(s, name, id) },
+        .Or { pats } => pats.any { s => called_so(s, name, id) },
+        .Deref { sub } => sub.any { s => called_so(s, name, id) },
+        .Slice { prefix, rest, suffix } => prefix.any { s => called_so(s, name, id) } || rest.any { s => called_so(s, name, id) } || suffix.any { s => called_so(s, name, id) },
+        _ => false,
+    }
+}
+
+/// Gives a parameter whose address a later binding of the same name hides another name, as in
+/// `let (n, iid) = unsafe { (.., &*iid) }` followed by `&raw const *iid`.
+pub fn keep_pointer_names(mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        let .RawBorrow { of } = b.exprs[e].kind else { continue }
+        let .Some(p) = pointer_behind(b, of) else { continue }
+        let .Var { id } = b.exprs[p].kind else { continue }
+        for i in 0..b.params.len() {
+            let .Bind { name, id: one, by_ref, mutable, sub } = b.params[i].pat.kind.clone() else { continue }
+            if one == id && shadowed(b, name, id) { b.params[i].pat.kind = .Bind { name: "${name}_address", id, by_ref, mutable, sub: sub.clone() } }
+        }
+    }
+}
