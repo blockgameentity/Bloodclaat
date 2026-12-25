@@ -459,18 +459,23 @@ pub fn is_read_list(t: bloodclaat.thir.Ty) -> bool {
 pub fn World.sqlx_rows(w: World, mut c: Cx, made: bloodclaat.thir.Ty, name: str, pre: str, call: str) -> Out {
     if !made.is_std("Result") || made.args.len() == 0 { return c.problem("`$name` of `query_as`") }
     let row = if name == "fetch_one" { made.args[0].clone() } else { made.args[0].args[0].clone() }
-    if row.kind != .Tuple { return c.problem("`query_as` into ${row.name}, which is no tuple") }
+    let derived = row.kind == .Adt && (w.krate.trait_impls.any { t => t.of_trait == FROM_ROW && t.self_ty.name == row.name })
+    if row.kind != .Tuple && !derived { return c.problem("`query_as` into ${row.name}, which is no tuple and has no `FromRow`") }
     let (fetched, out, one) = (c.fresh("fetched"), c.fresh("decoded"), c.fresh("row"))
     let (ok, err, all) = (c.rt(w, "pg_ok"), c.rt(w, "pg_err"), w.ty(mut c, made.args[0]))
     let each = w.ty(mut c, row)
-    let values: Vec<str> = []
-    for _k in row.args { values.push(c.fresh("column")) }
-    let tuple = "(${std.text.join(values.map({ v => "move $v" }), ", ")}${if values.len() == 1 { "," } else { "" }})"
-    let decode = "$ok($tuple)"
-    for i in 0..row.args.len() {
-        let k = row.args.len() - 1 - i
-        let at = w.ty(mut c, row.args[k])
-        decode = "match ${c.rt(w, "pg_try_get_at")}<$at>($one, ${k}u64) {\n.Ok(${values[k]}) => $decode,\n.Err(failed) => $err<$each>(move failed),\n}"
+    // A struct decodes itself; a tuple column by column, here.
+    let decode = "$each.from_row($one)"
+    if !derived {
+        let values: Vec<str> = []
+        for _k in row.args { values.push(c.fresh("column")) }
+        let tuple = "(${std.text.join(values.map({ v => "move $v" }), ", ")}${if values.len() == 1 { "," } else { "" }})"
+        decode = "$ok($tuple)"
+        for i in 0..row.args.len() {
+            let k = row.args.len() - 1 - i
+            let at = w.ty(mut c, row.args[k])
+            decode = "match ${c.rt(w, "pg_try_get_at")}<$at>($one, ${k}u64) {\n.Ok(${values[k]}) => $decode,\n.Err(failed) => $err<$each>(move failed),\n}"
+        }
     }
     let answer = match name {
         "fetch_one" => ".Ok($one) => $decode,",
@@ -478,4 +483,23 @@ pub fn World.sqlx_rows(w: World, mut c: Cx, made: bloodclaat.thir.Ty, name: str,
         _ => ".Ok(rows) => {\nlet list: ${w.ty(mut c, made.args[0])} = []\nlet refused: Option<${c.rt(w, "PgError")}> = .None\nfor at in 0..rows.len() {\nif refused.is_some() { break }\nlet $one = rows[at].clone()\nmatch $decode {\n.Ok(value) => list.push(move value),\n.Err(failed) => { refused = .Some(move failed) }\n}\n}\nmatch move refused {\n.Some(failed) => $err<$all>(move failed),\n.None => $ok(move list),\n}\n}",
     }
     Out { pre: "${pre}let $fetched = $call\nlet $out: ${w.ty(mut c, made)} = match move $fetched {\n$answer\n.Err(failed) => $err<$all>(move failed),\n}\n", s: out, p: ATOM }
+}
+
+pub const FROM_ROW: str = "sqlx_core::from_row::FromRow"
+
+/// A derived `FromRow` is over every row type: the one there is is put for its parameters, in the
+/// signature and the body, and what is left is a method of the struct over `PgRow`.
+pub fn on_pg_row(f: bloodclaat.krate.FnDef, mut b: bloodclaat.thir.Body) -> bloodclaat.krate.FnDef {
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    for g in f.generics { with.insert(g.name.clone(), bloodclaat.thir.Ty { kind: .Adt, name: "sqlx_postgres::row::PgRow" }) }
+    for i in 0..b.exprs.len() { b.exprs[i].ty = substituted(b.exprs[i].ty.clone(), with) }
+    for i in 0..b.params.len() {
+        b.params[i].ty = substituted(b.params[i].ty.clone(), with)
+        b.params[i].pat.ty = substituted(b.params[i].pat.ty.clone(), with)
+    }
+    let over = f.clone()
+    for i in 0..over.params.len() { over.params[i] = substituted(over.params[i].clone(), with) }
+    over.generics = []
+    over.outer = 0
+    over
 }
