@@ -1,0 +1,423 @@
+/// The mapped `axum` 0.8: its `Router` and `MethodRouter`, what a request is dispatched to, the answers
+/// a handler's value becomes, and the plain extractors with the rejections `axum` answers where they
+/// fail. A handler is a number: the translated program calls the one a number stands for.
+namespace bloodclaat.rt
+
+/// The methods a `MethodRouter` answers, each with its handler, and the `allow` header as `axum`
+/// builds it: in the order the methods were added, `GET` bringing `HEAD`.
+pub struct AxumMethods { pub names: Vec<str>, pub handlers: Vec<u64>, pub allow: str }
+
+/// The routes, each a `MethodRouter` at the place its path has in the tree.
+pub struct AxumRouter { tree: RouteTree, paths: Vec<str>, methods: Vec<AxumMethods> }
+
+/// What a request is for: a handler, and what its path captured.
+pub struct AxumCall { pub handler: u64, pub params: AxumParams }
+
+/// The captures of a path, percent-decoded. `broken` names the first that is no UTF-8 after that,
+/// which only an extractor that reads them answers.
+pub struct AxumParams { pub names: Vec<str>, pub values: Vec<str>, pub broken: Option<str> }
+
+pub fn axum_router() -> AxumRouter { AxumRouter { tree: route_tree(), paths: [], methods: [] } }
+
+fn axum_no_methods() -> AxumMethods { AxumMethods { names: [], handlers: [], allow: "" } }
+
+fn axum_allow(mut m: AxumMethods, method: str) {
+    if m.allow.len() == 0 { m.allow.push(method) } else if !m.allow.contains(method) {
+        m.allow.push(",")
+        m.allow.push(method)
+    }
+}
+
+/// `get(h)`, `post(h)` and the like after `m`, as `m.post(h)`.
+pub fn axum_also(move m: AxumMethods, method: str, handler: u64) -> AxumMethods {
+    for i in 0..m.names.len() {
+        if m.names[i] == method {
+            panic<()>("Overlapping method route. Cannot add two method routes that both handle `$method`")
+        }
+    }
+    let out = m
+    out.names.push(method.clone())
+    out.handlers.push(handler)
+    axum_allow(mut out, method)
+    if method == "GET" { axum_allow(mut out, "HEAD") }
+    out
+}
+
+/// `get(h)`, `post(h)` and the like.
+pub fn axum_on(method: str, handler: u64) -> AxumMethods { axum_also(axum_no_methods(), method, handler) }
+
+/// `MethodRouter::merge`, and what a second `route` at one path does.
+fn axum_merged(move first: AxumMethods, second: AxumMethods, path: str) -> AxumMethods {
+    let out = first
+    for i in 0..second.names.len() {
+        let name: str = second.names[i].clone()
+        for k in 0..out.names.len() {
+            if out.names[k] == name {
+                panic<()>("Overlapping method route. Handler for `$name $path` already exists")
+            }
+        }
+        out.names.push(name.clone())
+        out.handlers.push(second.handlers[i])
+        axum_allow(mut out, name)
+        if name == "GET" { axum_allow(mut out, "HEAD") }
+    }
+    out
+}
+
+/// What `axum` 0.8 says of a path it refuses before the matcher sees it.
+fn axum_path_refusal(path: str) -> Option<str> {
+    if path.len() == 0 { return .Some("Paths must start with a `/`. Use \"/\" for root routes") }
+    if path.byte(0) != '/' { return .Some("Paths must start with a `/`") }
+    for i in 1..path.len() {
+        if path.byte(i - 1) != '/' { continue }
+        if path.byte(i) == ':' {
+            return .Some("Path segments must not start with `:`. For capture groups, use `{capture}`. If you meant to literally match a segment starting with a colon, call `without_v07_checks` on the router.")
+        }
+        if path.byte(i) == '*' {
+            return .Some("Path segments must not start with `*`. For wildcard capture, use `{*wildcard}`. If you meant to literally match a segment starting with an asterisk, call `without_v07_checks` on the router.")
+        }
+    }
+    .None
+}
+
+/// `Router::route`, which panics where `axum` does.
+pub fn axum_route(move r: AxumRouter, path: str, move m: AxumMethods) -> AxumRouter {
+    if axum_path_refusal(path) is .Some(why) { panic<()>(why) }
+    let out = r
+    for i in 0..out.paths.len() {
+        if out.paths[i] == path {
+            let before = std.mem.replace(mut out.methods[i], axum_no_methods())
+            out.methods[i] = axum_merged(move before, m, path)
+            return out
+        }
+    }
+    if route_insert(mut out.tree, path, out.paths.len()) is .Err(e) {
+        let quoted = debug(path.clone(), Spec {})
+        let why = route_error_text(e)
+        panic<()>("Invalid route $quoted: $why")
+    }
+    out.paths.push(path.clone())
+    out.methods.push(move m)
+    out
+}
+
+fn axum_hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// `percent_decode`: an escape that is none stays as it is.
+fn axum_decoded(v: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] == '%' && i + 2 < v.len() {
+            if axum_hex(v[i + 1]) is .Some(high) && axum_hex(v[i + 2]) is .Some(low) {
+                out.push(high * 16u8 + low)
+                i += 3
+                continue
+            }
+        }
+        out.push(v[i])
+        i += 1
+    }
+    out
+}
+
+/// `Uri::path` of a request's target: without the query, and of an absolute one without scheme and
+/// authority.
+fn axum_path(target: str) -> Vec<u8> {
+    let all: Vec<u8> = std.bytes.of_str(target)
+    let end: u64 = 0
+    while end < all.len() && all[end] != '?' { end += 1 }
+    let from: u64 = 0
+    if end > 0 && all[0] != '/' && all[0] != '*' {
+        // The first `/` after the two of the scheme.
+        let slashes: u64 = 0
+        while from < end {
+            if all[from] == '/' {
+                slashes += 1
+                if slashes == 3 { break }
+            }
+            from += 1
+        }
+    }
+    let out: Vec<u8> = []
+    for i in from..end { out.push(all[i]) }
+    out
+}
+
+fn axum_answer(status: u16, move names: Vec<str>, move values: Vec<Vec<u8>>, move body: Vec<u8>) -> WireAnswer {
+    WireAnswer { status, names, values, body }
+}
+
+fn axum_typed(status: u16, content: str, move body: Vec<u8>) -> WireAnswer {
+    axum_answer(status, ["content-type"], [std.bytes.of_str(content)], move body)
+}
+
+/// `&str` and `String` as answers.
+pub fn axum_text(s: str) -> WireAnswer { axum_typed(200u16, "text/plain; charset=utf-8", std.bytes.of_str(s)) }
+
+/// `Vec<u8>` and `Bytes` as answers.
+pub fn axum_bytes(move body: Vec<u8>) -> WireAnswer { axum_typed(200u16, "application/octet-stream", move body) }
+
+/// `()` and a `StatusCode` as answers.
+pub fn axum_status(status: u16) -> WireAnswer { axum_answer(status, [], [], []) }
+
+/// `(StatusCode, T)` as an answer.
+pub fn axum_with_status(status: u16, move answer: WireAnswer) -> WireAnswer {
+    let out = answer
+    out.status = status
+    out
+}
+
+fn axum_refusal(status: u16, text: str) -> WireAnswer { axum_with_status(status, axum_text(text)) }
+
+/// The handler a request is for, or what `axum` answers where there is none: 404, or 405 with
+/// the `allow` header. `HEAD` goes to `GET`'s handler where it has none of its own.
+pub fn axum_find(r: AxumRouter, method: str, target: str) -> Result<AxumCall, WireAnswer> {
+    let path = axum_path(target)
+    let .Some(found) = route_at(r.tree, path[0..path.len()]) else { return .Err(axum_status(404u16)) }
+    let m: view AxumMethods = r.methods[found.value]
+    let at: Option<u64> = .None
+    for i in 0..m.names.len() { if m.names[i] == method { at = .Some(i) } }
+    if at is .None && method == "HEAD" {
+        for i in 0..m.names.len() { if m.names[i] == "GET" { at = .Some(i) } }
+    }
+    let .Some(i) = at else {
+        let allow: str = m.allow.clone()
+        return .Err(axum_answer(405u16, ["allow"], [std.bytes.of_str(allow)], []))
+    }
+    let params = AxumParams { names: [], values: [], broken: .None }
+    for k in 0..found.names.len() {
+        let decoded = axum_decoded(path[found.from[k]..found.to[k]])
+        params.names.push(found.names[k].clone())
+        match from_utf8(decoded[0..decoded.len()]) {
+            .Ok(s) => params.values.push(s),
+            .Err(_) => {
+                params.values.push("")
+                if params.broken is .None { params.broken = .Some(found.names[k].clone()) }
+            }
+        }
+    }
+    .Ok(AxumCall { handler: m.handlers[i], params })
+}
+
+/// What `Path` asks before it reads a value: that the captures are text and as many as it takes.
+pub fn axum_captured(p: AxumParams, expected: u64) -> Result<(), WireAnswer> {
+    if p.broken is .Some(key) { return .Err(axum_refusal(400u16, "Invalid URL: Invalid UTF-8 in `$key`")) }
+    let got = p.values.len()
+    if got != expected {
+        let note = if expected == 1 { ". Note that multiple parameters must be extracted with a tuple `Path<(_, _)>` or a struct `Path<YourParams>`" } else { "" }
+        return .Err(axum_refusal(500u16, "Wrong number of path arguments for `Path`. Expected $expected but got $got$note"))
+    }
+    .Ok(())
+}
+
+/// The rejection of the capture at `index` of `count` that is no `kind`.
+pub fn axum_unread(p: AxumParams, index: u64, count: u64, kind: str) -> WireAnswer {
+    let value: str = p.values[index].clone()
+    let text = if count == 1 {
+        "Invalid URL: Cannot parse `$value` to a `$kind`"
+    } else {
+        "Invalid URL: Cannot parse value at index $index with value `$value` to a `$kind`"
+    }
+    axum_refusal(400u16, text)
+}
+
+/// The digits of `v` from `from` on as a number no larger than `max`.
+fn axum_number(v: str, from: u64, max: u64) -> Option<u64> {
+    if from >= v.len() { return .None }
+    let n: u64 = 0
+    for i in from..v.len() {
+        let b = v.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if d > max || n > (max - d) / 10 { return .None }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
+
+/// `str::parse` of an unsigned integer with that largest value.
+pub fn axum_unsigned(v: str, max: u64) -> Option<u64> {
+    axum_number(v, if v.len() > 0 && v.byte(0) == '+' { 1u64 } else { 0u64 }, max)
+}
+
+/// `str::parse` of a signed integer whose largest value is `max`.
+pub fn axum_signed(v: str, max: u64) -> Option<i64> {
+    let minus = v.len() > 0 && v.byte(0) == '-'
+    let from: u64 = if v.len() > 0 && (minus || v.byte(0) == '+') { 1u64 } else { 0u64 }
+    let .Some(n) = axum_number(v, from, if minus { max + 1 } else { max }) else { return .None }
+    if !minus { return .Some(n.to_i64()) }
+    if n == 0 { .Some(0i64) } else { .Some(0i64 - (n - 1).to_i64() - 1i64) }
+}
+
+/// The body as the `Bytes` extractor reads it, or its rejection.
+pub fn axum_body(failed: Option<WireBodyError>, body: [u8]) -> Result<Vec<u8>, WireAnswer> {
+    match failed {
+        .Some(.TooLarge) => .Err(axum_refusal(413u16, "Failed to buffer the request body: length limit exceeded")),
+        .Some(.Broken) => .Err(axum_refusal(400u16, "Failed to buffer the request body: error reading a body from connection")),
+        .None => {
+            let out: Vec<u8> = []
+            for i in 0..body.len() { out.push(body[i]) }
+            .Ok(out)
+        }
+    }
+}
+
+/// The body as the `String` extractor reads it, or its rejection.
+pub fn axum_string(failed: Option<WireBodyError>, body: [u8]) -> Result<str, WireAnswer> {
+    let bytes = axum_body(failed, body)?
+    match from_utf8(bytes[0..bytes.len()]) {
+        .Ok(s) => .Ok(s),
+        .Err(e) => {
+            let why = utf8_error_text(e)
+            .Err(axum_refusal(400u16, "Request body didn't contain valid UTF-8: $why"))
+        }
+    }
+}
+
+/// The status, the `allow` header and the body of an answer on one line.
+fn axum_shown(a: WireAnswer) -> str {
+    let out = "${a.status}"
+    for i in 0..a.names.len() {
+        let value: view Vec<u8> = a.values[i]
+        if a.names[i] == "allow" { out.push(" allow ${from_utf8_lossy(value[0..value.len()])}") }
+    }
+    if a.body.len() > 0 { out.push(" ${from_utf8_lossy(a.body[0..a.body.len()])}") }
+    out
+}
+
+/// What a request gets of the routes of the tests: the handler and each `name=value`, or the answer.
+fn axum_asked(method: str, target: str) -> str {
+    let r = axum_route(axum_router(), "/", axum_on("GET", 1u64))
+    let r = axum_route(move r, "/users/{id}", axum_also(axum_on("POST", 2u64), "GET", 3u64))
+    let r = axum_route(move r, "/users/{id}", axum_on("DELETE", 4u64))
+    match axum_find(r, method, target) {
+        .Ok(call) => {
+            let out = "${call.handler}"
+            for i in 0..call.params.names.len() { out.push(" ${call.params.names[i]}=${call.params.values[i]}") }
+            if call.params.broken is .Some(key) { out.push(" broken $key") }
+            out
+        }
+        .Err(answer) => axum_shown(answer),
+    }
+}
+
+test "axum: methods, captures, 404 and 405" {
+    assert axum_asked("GET", "/") == "1"
+    assert axum_asked("HEAD", "/?a=1") == "1"
+    assert axum_asked("GET", "http://h:1/users/7?x=/") == "3 id=7"
+    assert axum_asked("GET", "/users/a%2Fb%20%zz%4") == "3 id=a/b %zz%4"
+    assert axum_asked("GET", "/users/%ff") == "3 id= broken id"
+    assert axum_asked("DELETE", "/users/7") == "4 id=7"
+    assert axum_asked("PUT", "/users/7") == "405 allow POST,GET,HEAD,DELETE"
+    assert axum_asked("POST", "/") == "405 allow GET,HEAD"
+    assert axum_asked("GET", "/users/") == "404"
+}
+
+fn axum_read(values: str, expected: u64, kind: str) -> str {
+    let p = AxumParams { names: [], values: [], broken: .None }
+    let each = std.text.split_views(values, " ")
+    for i in 0..each.len() { p.values.push("${each[i]}") }
+    match axum_captured(p, expected) {
+        .Ok(_) => axum_shown(axum_unread(p, 0u64, expected, kind)),
+        .Err(answer) => axum_shown(answer),
+    }
+}
+
+test "axum: what Path refuses, in axum's words" {
+    assert axum_read("x", 1u64, "u64") == "400 Invalid URL: Cannot parse `x` to a `u64`"
+    assert axum_read("x y", 2u64, "u8") == "400 Invalid URL: Cannot parse value at index 0 with value `x` to a `u8`"
+    assert axum_read("x y", 3u64, "u8") == "500 Wrong number of path arguments for `Path`. Expected 3 but got 2"
+    assert axum_unsigned("+255", 255u64) == .Some(255u64)
+    assert axum_unsigned("256", 255u64) == .None && axum_unsigned("", 9u64) == .None && axum_unsigned("-0", 9u64) == .None
+    assert axum_signed("-128", 127u64) == .Some(-128i64) && axum_signed("128", 127u64) == .None
+    assert axum_signed("-9223372036854775808", 9223372036854775807u64) == .Some(-9223372036854775807i64 - 1i64)
+}
+
+fn axum_read_body(failed: Option<WireBodyError>, body: Vec<u8>) -> str {
+    match axum_string(failed, body[0..body.len()]) {
+        .Ok(s) => s,
+        .Err(answer) => axum_shown(answer),
+    }
+}
+
+test "axum: a body as text" {
+    assert axum_read_body(.None, std.bytes.of_str("abc")) == "abc"
+    assert axum_read_body(.None, [97u8, 255u8]) == "400 Request body didn't contain valid UTF-8: invalid utf-8 sequence of 1 bytes from index 1"
+    assert axum_read_body(.Some(.TooLarge), []) == "413 Failed to buffer the request body: length limit exceeded"
+}
+
+/// `Html(s)` as an answer.
+pub fn axum_html(s: str) -> WireAnswer { axum_typed(200u16, "text/html; charset=utf-8", std.bytes.of_str(s)) }
+
+/// What `Json(v)` answers, `v` already written.
+pub fn axum_json(move body: Vec<u8>) -> WireAnswer { axum_typed(200u16, "application/json", move body) }
+
+/// Whether a header's name is one `HeaderName` takes, and its value one `HeaderValue` takes.
+fn axum_header_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        let mark = b == '!' || (b >= '#' && b <= '\'') || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+        if !word && !mark { return false }
+    }
+    name.len() > 0 && name.len() < 65536
+}
+
+fn axum_header_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < ' ' && b != 9u8) || b == 127u8 { return false }
+    }
+    true
+}
+
+/// `([(name, value)], answer)`: each header put into the answer's, in place of one of its name.
+pub fn axum_with_header(name: str, value: str, move answer: WireAnswer) -> WireAnswer {
+    if !axum_header_name(name) { return axum_refusal(500u16, "invalid HTTP header name") }
+    if !axum_header_value(value) { return axum_refusal(500u16, "failed to parse header value") }
+    let lower = std.text.lower(name)
+    let out = answer
+    for i in 0..out.names.len() {
+        if out.names[i] == lower {
+            out.values[i] = std.bytes.of_str(value)
+            return out
+        }
+    }
+    out.names.push(move lower)
+    out.values.push(std.bytes.of_str(value))
+    out
+}
+
+/// `Redirect::to` (303), `temporary` (307) and `permanent` (308).
+pub fn axum_redirect(status: u16, location: str) -> WireAnswer {
+    if !axum_header_value(location) { return axum_refusal(500u16, "failed to parse header value") }
+    axum_with_header("location", location, axum_status(status))
+}
+
+/// Whether `Json` takes a request of this `content-type`: `application/json`, or a subtype that
+/// ends in `+json`.
+pub fn axum_is_json(value: str) -> bool {
+    let end: u64 = 0
+    while end < value.len() && value.byte(end) != ';' { end += 1 }
+    let essence = std.text.lower(value[0..end].clone().trim().clone())
+    essence == "application/json" || essence.starts_with("application/") && essence.ends_with("+json")
+}
+
+test "axum: headers of an answer" {
+    let a = axum_with_header("Content-Type", "text/csv", axum_text("a"))
+    let b = axum_with_header("x-a", "1", move a)
+    assert b.names.len() == 2 && b.names[0] == "content-type" && b.names[1] == "x-a"
+    let kept: view Vec<u8> = b.values[0]
+    assert from_utf8_lossy(kept[0..kept.len()]) == "text/csv"
+    assert axum_shown(axum_with_header("x y", "1", axum_text("a"))) == "500 invalid HTTP header name"
+    assert axum_shown(axum_redirect(303u16, "/a\nb")) == "500 failed to parse header value"
+    assert axum_shown(axum_redirect(308u16, "/a")) == "308"
+    assert axum_is_json("Application/JSON; charset=utf-8") && axum_is_json("application/a+json")
+    assert !axum_is_json("text/json") && !axum_is_json("application/jsonp")
+}
