@@ -3,6 +3,7 @@
 use http::header::{self, HeaderName};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 
+mod iter;
 mod message;
 mod parts;
 
@@ -49,4 +50,5 @@ fn main() {
     println!("{:?}", StatusCode::IM_A_TEAPOT.canonical_reason());
     message::run();
     parts::run();
+    iter::run();
 }
