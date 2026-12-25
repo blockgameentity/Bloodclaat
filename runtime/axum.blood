@@ -4,22 +4,25 @@
 namespace bloodclaat.rt
 
 /// The methods a `MethodRouter` answers, each with its handler, and the `allow` header as `axum`
-/// builds it: in the order the methods were added, `GET` bringing `HEAD`.
-pub struct AxumMethods { pub names: Vec<str>, pub handlers: Vec<u64>, pub allow: str }
+/// builds it: in the order the methods were added, `GET` bringing `HEAD`. `other` is the handler of
+/// every other method, or 0 where those get 405; `skip` says that no `allow` header is added.
+pub struct AxumMethods { pub names: Vec<str>, pub handlers: Vec<u64>, pub allow: str, other: u64, skip: bool }
 
-/// The routes, each a `MethodRouter` at the place its path has in the tree.
-pub struct AxumRouter { tree: RouteTree, paths: Vec<str>, methods: Vec<AxumMethods> }
+/// The routes, each a `MethodRouter` at the place its path has in the tree. A custom fallback is in a
+/// tree of its own, which is asked where no route matches; `rest` is the one for what that tree does
+/// not match either, or 0 where the router has no fallback of its own.
+pub struct AxumRouter { tree: RouteTree, paths: Vec<str>, methods: Vec<AxumMethods>, falls: RouteTree, fall_paths: Vec<str>, fall_to: Vec<u64>, rest: u64 }
 
-/// What a request is for: a handler, and what its path captured.
-pub struct AxumCall { pub handler: u64, pub params: AxumParams }
+/// What a request is for: a handler, what its path captured, and the `allow` header its answer gets.
+pub struct AxumCall { pub handler: u64, pub params: AxumParams, pub allow: str }
 
 /// The captures of a path, percent-decoded. `broken` names the first that is no UTF-8 after that,
 /// which only an extractor that reads them answers.
 pub struct AxumParams { pub names: Vec<str>, pub values: Vec<str>, pub broken: Option<str> }
 
-pub fn axum_router() -> AxumRouter { AxumRouter { tree: route_tree(), paths: [], methods: [] } }
+pub fn axum_router() -> AxumRouter { AxumRouter { tree: route_tree(), paths: [], methods: [], falls: route_tree(), fall_paths: [], fall_to: [], rest: 0u64 } }
 
-fn axum_no_methods() -> AxumMethods { AxumMethods { names: [], handlers: [], allow: "" } }
+fn axum_no_methods() -> AxumMethods { AxumMethods { names: [], handlers: [], allow: "", other: 0u64, skip: false } }
 
 fn axum_allow(mut m: AxumMethods, method: str) {
     if m.allow.len() == 0 { m.allow.push(method) } else if !m.allow.contains(method) {
@@ -46,9 +49,22 @@ pub fn axum_also(move m: AxumMethods, method: str, handler: u64) -> AxumMethods 
 /// `get(h)`, `post(h)` and the like.
 pub fn axum_on(method: str, handler: u64) -> AxumMethods { axum_also(axum_no_methods(), method, handler) }
 
+/// `any(h)`.
+pub fn axum_any(handler: u64) -> AxumMethods { AxumMethods { names: [], handlers: [], allow: "", other: handler, skip: true } }
+
+/// `MethodRouter::fallback`.
+pub fn axum_otherwise(move m: AxumMethods, handler: u64) -> AxumMethods {
+    if m.other != 0 { panic<()>("Cannot merge two `MethodRouter`s that both have a fallback") }
+    let out = m
+    out.other = handler
+    out
+}
+
 /// `MethodRouter::merge`, and what a second `route` at one path does.
 fn axum_merged(move first: AxumMethods, second: AxumMethods, path: str) -> AxumMethods {
     let out = first
+    if second.other != 0 { out = axum_otherwise(move out, second.other) }
+    out.skip = out.skip || second.skip
     for i in 0..second.names.len() {
         let name: str = second.names[i].clone()
         for k in 0..out.names.len() {
@@ -98,6 +114,90 @@ pub fn axum_route(move r: AxumRouter, path: str, move m: AxumMethods) -> AxumRou
     }
     out.paths.push(path.clone())
     out.methods.push(move m)
+    out
+}
+
+/// `MethodRouter::merge`.
+pub fn axum_methods_merge(move first: AxumMethods, second: AxumMethods) -> AxumMethods { axum_merged(move first, second, "") }
+
+const AXUM_REST: str = "/{*__private__axum_fallback}";
+
+/// Puts `handler` at `path` of the fallback tree.
+fn axum_fall(mut r: AxumRouter, path: str, handler: u64) {
+    for i in 0..r.fall_paths.len() {
+        if r.fall_paths[i] == path {
+            if path != "/" && path != AXUM_REST { panic<()>("Cannot merge two `MethodRouter`s that both have a fallback") }
+            r.fall_to[i] = handler
+            return
+        }
+    }
+    if route_insert(mut r.falls, path, r.fall_paths.len()) is .Err(e) {
+        let quoted = debug(path.clone(), Spec {})
+        let why = route_error_text(e)
+        panic<()>("Invalid route $quoted: $why")
+    }
+    r.fall_paths.push(path.clone())
+    r.fall_to.push(handler)
+}
+
+/// `Router::fallback`.
+pub fn axum_fallback(move r: AxumRouter, handler: u64) -> AxumRouter {
+    let out = r
+    axum_fall(mut out, "/", handler)
+    axum_fall(mut out, AXUM_REST, handler)
+    out.rest = handler
+    out
+}
+
+/// `Router::merge`.
+pub fn axum_merge(move first: AxumRouter, move second: AxumRouter) -> AxumRouter {
+    if first.rest != 0 && second.rest != 0 { panic<()>("Cannot merge two `Router`s that both have a fallback") }
+    let out = first
+    for i in 0..second.paths.len() {
+        let path: str = second.paths[i].clone()
+        let m = std.mem.replace(mut second.methods[i], axum_no_methods())
+        out = axum_route(move out, path, move m)
+    }
+    for i in 0..second.fall_paths.len() {
+        let path: str = second.fall_paths[i].clone()
+        axum_fall(mut out, path, second.fall_to[i])
+    }
+    if second.rest != 0 { out.rest = second.rest }
+    out
+}
+
+fn axum_nested(prefix: str, path: str) -> str {
+    if prefix.ends_with("/") {
+        let rest: str = path[1..path.len()].clone()
+        "$prefix$rest"
+    } else if path == "/" {
+        prefix.clone()
+    } else {
+        "$prefix$path"
+    }
+}
+
+/// `Router::nest`: the routes under `prefix`, and the fallback of a router that has its own.
+pub fn axum_nest(move outer: AxumRouter, prefix: str, move inner: AxumRouter) -> AxumRouter {
+    if prefix.len() == 0 || prefix == "/" { panic<()>("Nesting at the root is no longer supported. Use merge instead.") }
+    if prefix.byte(0) != '/' { panic<()>("assertion failed: path.starts_with('/')") }
+    let parts = std.text.split_views(prefix, "/")
+    for i in 0..parts.len() {
+        if parts[i].starts_with("{*") && parts[i].ends_with("}") && !parts[i].ends_with("}}") { panic<()>("Invalid route: nested routes cannot contain wildcards (*)") }
+    }
+    if axum_path_refusal(prefix) is .Some(why) { panic<()>(why) }
+    let out = outer
+    for i in 0..inner.paths.len() {
+        let path = axum_nested(prefix, inner.paths[i])
+        let m = std.mem.replace(mut inner.methods[i], axum_no_methods())
+        out = axum_route(move out, path, move m)
+    }
+    if inner.rest != 0 {
+        for i in 0..inner.fall_paths.len() {
+            let path = axum_nested(prefix, inner.fall_paths[i])
+            axum_fall(mut out, path, inner.fall_to[i])
+        }
+    }
     out
 }
 
@@ -175,23 +275,11 @@ pub fn axum_with_status(status: u16, move answer: WireAnswer) -> WireAnswer {
 
 fn axum_refusal(status: u16, text: str) -> WireAnswer { axum_with_status(status, axum_text(text)) }
 
-/// The handler a request is for, or what `axum` answers where there is none: 404, or 405 with
-/// the `allow` header. `HEAD` goes to `GET`'s handler where it has none of its own.
-pub fn axum_find(r: AxumRouter, method: str, target: str) -> Result<AxumCall, WireAnswer> {
-    let path = axum_path(target)
-    let .Some(found) = route_at(r.tree, path[0..path.len()]) else { return .Err(axum_status(404u16)) }
-    let m: view AxumMethods = r.methods[found.value]
-    let at: Option<u64> = .None
-    for i in 0..m.names.len() { if m.names[i] == method { at = .Some(i) } }
-    if at is .None && method == "HEAD" {
-        for i in 0..m.names.len() { if m.names[i] == "GET" { at = .Some(i) } }
-    }
-    let .Some(i) = at else {
-        let allow: str = m.allow.clone()
-        return .Err(axum_answer(405u16, ["allow"], [std.bytes.of_str(allow)], []))
-    }
+/// What `found` captured of `path`, percent-decoded, but what `axum` keeps to itself.
+fn axum_params(found: RouteFound, path: [u8]) -> AxumParams {
     let params = AxumParams { names: [], values: [], broken: .None }
     for k in 0..found.names.len() {
+        if found.names[k].starts_with("__private__axum") { continue }
         let decoded = axum_decoded(path[found.from[k]..found.to[k]])
         params.names.push(found.names[k].clone())
         match from_utf8(decoded[0..decoded.len()]) {
@@ -202,7 +290,42 @@ pub fn axum_find(r: AxumRouter, method: str, target: str) -> Result<AxumCall, Wi
             }
         }
     }
-    .Ok(AxumCall { handler: m.handlers[i], params })
+    params
+}
+
+fn axum_nothing() -> AxumParams { AxumParams { names: [], values: [], broken: .None } }
+
+/// The handler a request is for, or what `axum` answers where there is none: 404, or 405 with
+/// the `allow` header. `HEAD` goes to `GET`'s handler where it has none of its own.
+pub fn axum_find(r: AxumRouter, method: str, target: str) -> Result<AxumCall, WireAnswer> {
+    let path = axum_path(target)
+    let .Some(found) = route_at(r.tree, path[0..path.len()]) else {
+        if route_at(r.falls, path[0..path.len()]) is .Some(fall) {
+            return .Ok(AxumCall { handler: r.fall_to[fall.value], params: axum_params(fall, path[0..path.len()]), allow: "" })
+        }
+        if r.rest != 0 { return .Ok(AxumCall { handler: r.rest, params: axum_nothing(), allow: "" }) }
+        return .Err(axum_status(404u16))
+    }
+    let m: view AxumMethods = r.methods[found.value]
+    let at: Option<u64> = .None
+    for i in 0..m.names.len() { if m.names[i] == method { at = .Some(i) } }
+    if at is .None && method == "HEAD" {
+        for i in 0..m.names.len() { if m.names[i] == "GET" { at = .Some(i) } }
+    }
+    if at is .Some(i) { return .Ok(AxumCall { handler: m.handlers[i], params: axum_params(found, path[0..path.len()]), allow: "" }) }
+    let allow: str = if m.skip { "" } else { m.allow.clone() }
+    if m.other != 0 { return .Ok(AxumCall { handler: m.other, params: axum_params(found, path[0..path.len()]), allow: move allow }) }
+    .Err(axum_answer(405u16, ["allow"], [std.bytes.of_str(allow)], []))
+}
+
+/// The `allow` header of a `MethodRouter`'s fallback, where its answer has none.
+pub fn axum_allowed(move answer: WireAnswer, allow: str) -> WireAnswer {
+    if allow.len() == 0 { return answer }
+    for i in 0..answer.names.len() { if answer.names[i] == "allow" { return answer } }
+    let out = answer
+    out.names.push("allow")
+    out.values.push(std.bytes.of_str(allow))
+    out
 }
 
 /// What `Path` asks before it reads a value: that the captures are text and as many as it takes.
@@ -317,6 +440,25 @@ test "axum: methods, captures, 404 and 405" {
     assert axum_asked("PUT", "/users/7") == "405 allow POST,GET,HEAD,DELETE"
     assert axum_asked("POST", "/") == "405 allow GET,HEAD"
     assert axum_asked("GET", "/users/") == "404"
+}
+
+test "axum: nest, merge and fallbacks" {
+    let inner = axum_fallback(axum_route(axum_route(axum_router(), "/", axum_on("GET", 1u64)), "/{id}", axum_on("GET", 2u64)), 3u64)
+    let other = axum_route(axum_router(), "/m", axum_otherwise(axum_on("GET", 4u64), 5u64))
+    let r = axum_merge(axum_nest(axum_router(), "/api", move inner), move other)
+    let r = axum_fallback(move r, 9u64)
+    let got = ""
+    for target in ["/api", "/api/", "/api/7", "/api/7/8", "/m", "/", "/x", "*"] {
+        match axum_find(r, "GET", target) {
+            .Ok(call) => got.push("${call.handler}/${call.params.names.len()} "),
+            .Err(answer) => got.push("${axum_shown(answer)} "),
+        }
+    }
+    assert got == "1/0 9/0 2/1 3/0 4/0 9/0 9/0 9/0 "
+    match axum_find(r, "PUT", "/m") {
+        .Ok(call) => assert call.handler == 5 && call.allow == "GET,HEAD",
+        .Err(_) => assert false,
+    }
 }
 
 fn axum_read(values: str, expected: u64, kind: str) -> str {
