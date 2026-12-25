@@ -29,7 +29,17 @@ impl Matched {
     }
 }
 
+struct Wrapped(OsString);
+
+impl AsRef<OsStr> for Wrapped {
+    fn as_ref(&self) -> &OsStr {
+        &self.0
+    }
+}
+
 fn main() {
+    let w = Wrapped(OsString::from("inner"));
+    println!("{}", OsStr::new(&w) == OsStr::new("inner"));
     let mut m = Matched { source: None, values: vec![OsString::from("world")] };
     for s in [Source::Env, Source::Default, Source::Line(2), Source::Line(1)] {
         m.set_source(s);
