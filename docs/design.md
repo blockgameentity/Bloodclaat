@@ -789,6 +789,8 @@ What a reference reaches that Blood cannot lend. `as_bytes` kept in a `&[u8]` fi
 `StrippedStr`) is copied to memory that is never freed (`lasting_bytes`): Blood has no view of a
 `str`'s bytes. Gaps: a `&mut` parameter a trait method answers back (`AsLockedWrite`), and a
 reference to a type parameter answered by a method of a pattern binding (`AutoStream::as_inner`).
+A bound Blood cannot solve for `PhantomData`, which is `()` (`DeserializeSeed`, whose methods are all
+generic), is left off the functions that ask it.
 
 A map asked by what its keys borrow as. `impl<Q: Eq, K: Borrow<Q>> Tr<K> for Q` whose one method
 compares `self` with `key.borrow()` (indexmap's `Equivalent`) is written as concrete impls, Blood taking
