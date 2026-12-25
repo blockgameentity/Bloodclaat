@@ -42,6 +42,11 @@ fn main() {
     let mut kept = Vec::new();
     all.update(&mut kept);
     println!("{} {} {}", kept[0].0, kept[1].0, all.here.len() + all.parent.len());
+    let mut pairs = paired::All { here: vec![(5, paired::Seen("p".to_string(), 1))] };
+    let mut out = Vec::new();
+    pairs.copy_into(&mut out);
+    pairs.copy_into(&mut out);
+    println!("{} {} {} {}", out[0].1, out[1].1, out[1].0, pairs.here[0].1 .1);
 }
 
 // One that holds a function is left as `clone` alone has it: Blood lends what is copied of it.
@@ -101,5 +106,24 @@ mod picked {
 
     fn keep(into: &mut Vec<Seen>, seen: Seen) {
         into.push(seen);
+    }
+}
+
+// And one bound out of a pair that is lent to be written, as clap's propagated values.
+mod paired {
+    #[derive(Clone, Default)]
+    pub struct Seen(pub String, pub u64);
+
+    pub struct All {
+        pub here: Vec<(u64, Seen)>,
+    }
+
+    impl All {
+        pub fn copy_into(&mut self, into: &mut Vec<Seen>) {
+            for (count, seen) in self.here.iter_mut().map(|p| (&p.0, &mut p.1)) {
+                let _ = count;
+                into.push(seen.clone());
+            }
+        }
     }
 }
