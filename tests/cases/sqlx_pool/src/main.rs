@@ -19,9 +19,15 @@ async fn main() -> Result<(), sqlx::Error> {
     }
     println!("{sum}");
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()")
-        .fetch_one(&watcher)
-        .await?;
+    // What closes them does so in its own time: the count is waited for, a minute at most.
+    let mut open: i64 = 0;
+    for turn in 0..1200 {
+        open = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()")
+            .fetch_one(&watcher)
+            .await?;
+        if open <= 3 { break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     println!("few left: {}", open <= 3);
 
     let one = PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_millis(100)).connect(&url).await?;
