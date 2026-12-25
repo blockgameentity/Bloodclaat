@@ -10,6 +10,8 @@ trait Typed: Clone {
 
 trait Erased {
     fn show(&self, name: &str) -> String;
+    /// The name `Typed` has too, asked of it from the blanket.
+    fn make(&self) -> String;
 }
 
 impl<T, P> Erased for P
@@ -18,8 +20,12 @@ where
     P: Typed<Value = T>,
 {
     fn show(&self, name: &str) -> String {
-        let value: T = self.make();
+        let value: T = Typed::make(self);
         format!("{name}={value};")
+    }
+
+    fn make(&self) -> String {
+        format!("<{}>", Typed::make(self))
     }
 }
 
@@ -47,5 +53,7 @@ pub fn run() -> String {
     let mut out = Text.show("t");
     out += &Ranged(5u8).show("a");
     out += &Ranged(700u16).show("b");
+    out += &Erased::make(&Text);
+    out += &Typed::make(&Ranged(9u8)).to_string();
     out
 }
