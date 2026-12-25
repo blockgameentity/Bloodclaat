@@ -13,6 +13,24 @@ trait Form {
     fn one<W: ?Sized + Write>(&mut self, out: &mut W) -> std::io::Result<()>;
 }
 
+struct Key<'a, W> {
+    ser: &'a mut Ser<W, Plain>,
+}
+
+trait Take {
+    fn take(self, n: u8) -> std::io::Result<()>;
+}
+
+fn send<K: Take>(key: K, n: u8) -> std::io::Result<()> {
+    key.take(n)
+}
+
+impl<W: Write> Take for Key<'_, W> {
+    fn take(self, n: u8) -> std::io::Result<()> {
+        self.ser.out.write_all(&[n])
+    }
+}
+
 enum Part<'a, W> {
     Map { ser: &'a mut Ser<W, Plain> },
 }
@@ -20,7 +38,10 @@ enum Part<'a, W> {
 impl<W: Write> Part<'_, W> {
     fn entry(&mut self, n: u8) -> std::io::Result<()> {
         match self {
-            Part::Map { ser } => ser.out.write_all(&[n]),
+            Part::Map { ser } => {
+                send(Key { ser: *ser }, n)?;
+                ser.out.write_all(b".")
+            }
         }
     }
 }
