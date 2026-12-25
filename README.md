@@ -31,7 +31,7 @@ those of the next. A crate counts as finished only when it also behaves as in Ru
 
 Like `std`, these crates are not translated but mapped onto Blood's parallel loops, channels, cells, locks, maps and runtime:
 `rayon`, `rayon_core`, `crossbeam_channel`, `arc_swap`, `once_cell`'s `Lazy`, `lock_api`, `parking_lot`, `hashbrown`, `smallvec`, `sharded_slab`,
-`thread_local`, `dashmap`, `anyhow`, `zerocopy`, `bitvec`, `ahash`, `bytemuck`, `slotmap`, `ringbuf`,
+`thread_local`, `dashmap`, `anyhow`, `zerocopy`, `bitvec`, `ahash`, `bytemuck`, `slotmap`, `ringbuf`, `itoa`, `zmij`,
 `cpp_demangle`, `cpufeatures` (no feature of the processor is answered), `getrandom` (the kernel's, nothing else), the text of `uuid`'s `Uuid` (mapped onto the runtime), commands and pipelines of `redis`, `generic_array`, `hybrid_array` and `typenum` (so far only `GenericArray` and the numbers asked of a type), and `rkyv` with its helper crates. Of `tokio` and `futures`, `block_on`, `#[tokio::main]`,
 `tokio::spawn`, its handles, `sleep`, `mpsc`, `oneshot`, `broadcast`, `watch`, `Mutex`, `RwLock`, `timeout` of a receive or a handle, `interval`, `Semaphore`, `Notify`, the runtime `Builder` and `block_on`, `signal` and `ctrl_c`, `select!` of receives, handles, sleeps and ticks are mapped so far, as is the client of `reqwest` over libcurl, and of `sqlx` the PostgreSQL pool, its queries and transactions, over libpq. Of `axum`, a `Router` whose handlers take a `Path` or a `String` body is served by a server of our own; there a panic in a request ends the whole program, unlike in Rust.
 
