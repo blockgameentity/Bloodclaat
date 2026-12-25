@@ -558,3 +558,112 @@ pub fn World.apart_str_ref(w: World, n: u64) -> bool {
     if !w.set_apart_blocks.contains(n) || on.kind != .Ref || on.args[0].kind != .Str { return false }
     !(w.blocks_of(w.krate.trait_impls[n].of_trait).any { j => w.krate.trait_impls[j].self_ty.kind == .Str })
 }
+
+/// Whether `m` takes `&self` and the formatter it writes to, as `Display::fmt` does.
+priv fn writes(m: bloodclaat.krate.FnDef) -> bool {
+    m.has_self && m.generics.len() == 0 && m.params.len() == 2 && m.params[0].kind == .Ref && m.params[1].kind == .RefMut && m.params[1].args[0].name == "std::Formatter"
+}
+
+/// Whether all a trait does is write, so that what a value of it writes stands for the value.
+priv fn only_writes(t: bloodclaat.krate.Trait) -> bool {
+    t.supers.len() == 0 && t.generics.len() == 0 && t.types.len() == 0 && t.consts.len() == 0 && t.methods.len() == 1 && writes(t.methods[0])
+}
+
+/// The blanket implementation behind `dyn path`, when all the trait does is write and the
+/// implementation hands that to a method of the trait it is over: that trait and method.
+pub fn World.renderer(w: World, path: str) -> Option<(u64, str)> {
+    let n = w.trait_at(path) ?? return .None
+    if !only_writes(w.krate.traits[n]) { return .None }
+    for j in w.blocks_of(path) {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if block.self_ty.kind != .Param { continue }
+        for k in w.fns_in.lookup(block.module) ?? [] {
+            let f: view bloodclaat.krate.FnDef = w.krate.fns[k]
+            if !(f.of_trait == path && f.block == block.at.id) { continue }
+            let body = w.fn_body.lookup(k) ?? continue
+            if !w.has_body(body) { continue }
+            let b = w.body(body)
+            let e = place_of(b, b.exprs.len() - 1)
+            while b.exprs[e].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { e = place_of(b, b.blocks[id].tail) }
+            let .Call { path: to, args, .. } = b.exprs[e].kind.clone() else { continue }
+            if args.len() != 2 { continue }
+            let cut = to.rfind("::") ?? continue
+            let over = w.trait_at(to[..cut]) ?? continue
+            let called: str = to[cut + 2..].clone()
+            for m in w.krate.traits[over].methods { if m.name == called && writes(m) { return .Some((over, called)) } }
+        }
+    }
+    .None
+}
+
+/// Notes each `impl Display` or `Debug for dyn Trait` of the open crate whose one call hands the
+/// formatter to a method of the trait. The JSON lists no impl of a `dyn`, so it is found by its body,
+/// and which of the two it is by the head above it.
+pub fn Program.note_shown_dyns(mut p: Program, o: Open) needs { std.tasks.Tasks } {
+    let asked: Vec<u64> = []
+    for i in 0..o.dump.order.len() {
+        let path: view str = o.dump.order[i]
+        if !(path.ends_with("::fmt") && path.contains("{impl#")) { continue }
+        if o.dump.has_dyn(path) { asked.push(i) }
+    }
+    let shown = std.tasks.par_map_dynamic(asked, 8) { i => p.world(o).shown_dyn(o.dump.order[i]) }
+    for one in shown { if one is .Some((how, of, method)) { p.shown_dyns.insert("$how $of", method.clone()) } }
+}
+
+priv fn World.shown_dyn(w: World, path: str) -> Option<(str, str, str)> {
+    let b = w.read_body(path)
+    if b.params.len() != 2 { return .None }
+    let on: view bloodclaat.thir.Ty = b.params[0].ty.peel()
+    if on.kind != .Dyn { return .None }
+    let n = w.trait_at(on.name) ?? return .None
+    let t: view bloodclaat.krate.Trait = w.krate.traits[n]
+    let e = place_of(b, b.exprs.len() - 1)
+    while b.exprs[e].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { e = place_of(b, b.blocks[id].tail) }
+    let .Call { path: to, args, .. } = b.exprs[e].kind.clone() else { return .None }
+    if args.len() != 2 { return .None }
+    let loc = b.exprs[e].loc.clone()
+    for m in t.methods {
+        if to != "${on.name}::${m.name}" || !writes(m) { continue }
+        for back in 0..std.num.min(loc.line, 12) {
+            let line = w.line(loc.file, loc.line - back)
+            if !line.contains("impl") || !line.contains("for dyn ") { continue }
+            if line.contains("Debug") { return .Some(("debug", on.name.clone(), m.name.clone())) }
+            if line.contains("Display") { return .Some(("display", on.name.clone(), m.name.clone())) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Writes the `dyn` value `value` into `f`, where its `Display` or `Debug` is its trait's method.
+pub fn World.write_dyn(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str, how: str, f: str) -> Option<str> {
+    if t.kind == .Dyn && how is "debug" | "display" && w.trait_at(t.name).is_some() && w.dyn_writes(t.name, how) {
+        w.shown_needs(mut c, t.name, how)
+        return .Some("$value.fmt_$how(mut $f)")
+    }
+    if t.kind != .Dyn { return .None }
+    let method: str = w.shown_dyns.lookup("$how ${t.name}") ?? return .None
+    let n = w.trait_at(t.name) ?? return .None
+    let of: view bloodclaat.krate.Trait = w.krate.traits[n]
+    .Some("${w.spell(mut c, of.module, of.name)}.${ident(method)}($value, mut $f)")
+}
+
+/// Whether a block of `path` is written for the type at `of` itself.
+pub fn World.implements(w: World, path: str, of: str) -> bool {
+    for n in w.blocks_of(path) {
+        let on: view bloodclaat.thir.Ty = w.krate.trait_impls[n].self_ty
+        if on.kind == .Adt && on.name == of { return true }
+    }
+    false
+}
+
+/// Whether `bodies` of `f` are what [`World.renderer`] reads, in this crate or a later one.
+pub fn World.renders_for_all(w: World, f: bloodclaat.krate.FnDef) -> bool {
+    let n = w.trait_at(f.of_trait) ?? return false
+    if !only_writes(w.krate.traits[n]) { return false }
+    for j in w.blocks_of(f.of_trait) {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if block.at.id == f.block && block.module == f.module { return block.self_ty.kind == .Param }
+    }
+    false
+}
