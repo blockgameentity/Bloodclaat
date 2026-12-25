@@ -810,6 +810,8 @@ What a reference reaches that Blood cannot lend. `as_bytes` kept in a `&[u8]` fi
 reference to a type parameter answered by a method of a pattern binding (`AutoStream::as_inner`).
 A bound Blood cannot solve for `PhantomData`, which is `()` (`DeserializeSeed`, whose methods are all
 generic), is left off the functions that ask it.
+Where a function's answer borrows, `as_bytes` of a parameter's text is the text itself, which Blood
+lends as bytes (winnow's `AsBytes`), and a parameter's part handed on to such an answer is not copied.
 
 A map asked by what its keys borrow as. `impl<Q: Eq, K: Borrow<Q>> Tr<K> for Q` whose one method
 compares `self` with `key.borrow()` (indexmap's `Equivalent`) is written as concrete impls, Blood taking
