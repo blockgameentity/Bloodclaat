@@ -524,8 +524,8 @@ and its metadata do, meet at the variant. A C callback reaches one held by `Glob
 whose values `main` publishes the same way, shared and without a lock, since only their atomics change; other
 programs keep them in the layer itself. The locks and atomic cells among them are made as `main` publishes, after
 the states they are made with. The layers of channels, threads and rings take such a box too (`ChansState`,
-`ThreadsState`, `RingsState`), and `main` puts theirs up first. A callback that spawns needs the spawner, which
-cannot be given to it yet, and is a gap.
+`ThreadsState`, `RingsState`), and `main` puts theirs up first; the spawner's channels go up so too, so that what a
+callback spawns reaches the starter.
 
 A struct with atomics of which a reference is kept (in a field for good, in an `AtomicPtr`, or answered by a function), as
 `tracing`'s `DefaultCallsite` is, is held another way. Its atomics are `rt.Atom` cells (see Atomic fields), which
