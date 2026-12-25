@@ -143,6 +143,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | `Box::into_raw` of a boxed closure, `&*p` and `drop(Box::from_raw(p))` of that pointer | the `dyn Fn` enum in a slot, the pointer the address of its cell, as a struct behind a handle; reading through it copies the closure, so a call may end the box it was reached by |
 | a `bool` constant of a trait declared in a function, whose initialiser asserts its own value | `true`: rustc has evaluated it wherever it is used |
 | `Option<(&str, &S)>` or `(.., &S)` answered from a field of a `match` or closure binding, as clap's `ArgMatches::subcommand` | every borrowed part is a copy and so is the answer's type, since Blood lends no field of a binding inside a pair; a struct with cells or a function value is left borrowed, and Blood refuses it |
+| a function that answers `Option<&S>` with what `next`, `find`, `last` or `nth` finds through `flatten` or `flat_map`, as clap's `MatchedArg::first` | `Option<S>`, the found element copied: a local of the loop lends it, and Blood lets no view outlive that |
 | C function pointer to a copy made for const values | named for the function and the values; the copy is exported once made |
 | `repr(transparent)` struct, `Option` of a C function pointer at the boundary | what it holds, `None` as null; both `transmute` to and from an address |
 | enum without fields with an integer or C `repr`, between Rust and C, callbacks too | that integer; a value from C that no variant has panics |
