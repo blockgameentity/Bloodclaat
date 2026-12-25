@@ -586,8 +586,15 @@ reference handed to what takes the atomic itself, as a closure's parameter, a ge
 A `fmt` or `Default` impl that needs effects, as one that reads or makes such a cell does, leaves its trait like a
 method of the program's traits: it is a plain `T.fmt_debug` or `T.default`, derived `Debug` included, and calls that
 know the type reach it. Formatting what holds a shared atomic or a counted `Arc` therefore calls methods of the
-type and no helper with a `Debug` bound, and reads the slot or the cell as it goes. A generic type keeps the gap,
-and a call through `T: Debug` or `dyn Debug` of a moved impl is refused by `blood check`.
+type and no helper with a `Debug` bound, and reads the slot or the cell as it goes. A generic type has the function too,
+with its parameters as the function's own.
+A call through `T: Debug` or `dyn Debug` of a moved impl stops the program or is refused by `blood check`.
+
+Blood keeps its traits pure: neither a trait method nor an impl of one can declare `needs`, and no body of a pure method
+reaches a service (0.0.22 refuses a `provide` of an extern service in it, a default layer, and a forward to a function
+with `needs`). So what leaves its trait is every method whose body needs one: a program trait's to `Type.method`,
+`Debug`, `Display` and `Pointer` to a function of the type, `Default` likewise. What stays a gap: such a call on a type
+parameter that no copy was made for, and `Eq`, `Ord` and `Hash` with effects.
 
 ## Where a call was made
 
