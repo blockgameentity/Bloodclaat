@@ -1,0 +1,529 @@
+/// The route matcher of `axum`: `matchit` 0.8.4's radix tree, ported with its insert, its search and
+/// its conflict texts. `{name}` takes a segment, `{*name}` what is left, `{{` and `}}` are braces.
+/// Removing a route is not here: `axum` never does.
+///
+/// A route is held as its bytes with the braces unescaped; a brace that was written doubled carries
+/// `ROUTE_ESCAPED`, so that it is never taken for the start of a parameter.
+namespace bloodclaat.rt
+
+const ROUTE_ESCAPED: u16 = 256u16;
+const ROUTE_STATIC: u8 = 0u8;
+const ROUTE_PARAM: u8 = 1u8;
+const ROUTE_CATCHALL: u8 = 2u8;
+
+struct RouteNode {
+    prefix: Vec<u16>,
+    priority: u64,
+    wild_child: bool,
+    /// The first byte of each static child, in the children's order.
+    indices: Vec<u8>,
+    kind: u8,
+    /// Positions in the tree's nodes. A wildcard child is the last.
+    children: Vec<u64>,
+    value: Option<u64>,
+    /// The names of the parameters of the route that ends here.
+    names: Vec<str>,
+}
+
+/// The routes, each with the number it was inserted under. The first node is the root.
+pub struct RouteTree { nodes: Vec<RouteNode> }
+
+@derive(Eq)
+pub enum RouteError {
+    /// With the route that is there already.
+    Conflict(str)
+    /// Only one parameter per segment, and nothing but `/` after it.
+    Segment
+    Param
+    CatchAll
+}
+
+/// A route that a path matched: its number, and each parameter's name and bytes of the path.
+pub struct RouteFound { pub value: u64, pub names: Vec<str>, pub from: Vec<u64>, pub to: Vec<u64> }
+
+fn route_node(move prefix: Vec<u16>, kind: u8, priority: u64) -> RouteNode {
+    RouteNode { prefix, priority, wild_child: false, indices: [], kind, children: [], value: .None, names: [] }
+}
+
+pub fn route_tree() -> RouteTree { RouteTree { nodes: [route_node([], ROUTE_STATIC, 0u64)] } }
+
+fn route_byte(c: u16) -> u8 { (c & 255u16).to_u8() }
+fn route_is(c: u16, b: u8) -> bool { route_byte(c) == b }
+fn route_escaped(c: u16) -> bool { c >= ROUTE_ESCAPED }
+
+fn route_slice(from: [u16], start: u64, end: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in start..end { out.push(from[i]) }
+    out
+}
+
+fn route_append(mut to: Vec<u16>, from: [u16]) {
+    for i in 0..from.len() { to.push(from[i]) }
+}
+
+/// The same bytes, escaped or not.
+fn route_same(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if route_byte(a[i]) != route_byte(b[i]) { return false } }
+    true
+}
+
+fn route_unescape(route: str) -> Vec<u16> {
+    let bytes: Vec<u8> = std.bytes.of_str(route)
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if (c == '{' || c == '}') && i + 1 < bytes.len() && bytes[i + 1] == c {
+            out.push(c.to_u16() | ROUTE_ESCAPED)
+            i += 2
+        } else {
+            out.push(c.to_u16())
+            i += 1
+        }
+    }
+    out
+}
+
+fn route_text(route: [u16]) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..route.len() { bytes.push(route_byte(route[i])) }
+    std.text.from_utf8_lossy(bytes[0..bytes.len()])
+}
+
+/// Where the first parameter of `path` from `at` on begins and ends.
+enum RouteWildcard {
+    Absent
+    At { start: u64, end: u64 }
+    Bad(RouteError)
+}
+
+fn route_wildcard(path: [u16], at: u64) -> RouteWildcard {
+    for start in at..path.len() {
+        let c = path[start]
+        if route_is(c, '}') && !route_escaped(c) { return .Bad(.Param) }
+        if !route_is(c, '{') || route_escaped(c) { continue }
+        if start + 1 < path.len() && route_is(path[start + 1], '}') { return .Bad(.Param) }
+        for i in std.num.min(start + 2, path.len())..path.len() {
+            let d = path[i]
+            if route_is(d, '}') {
+                if route_escaped(d) { continue }
+                if route_is(path[i - 1], '*') { return .Bad(.Param) }
+                if i + 1 < path.len() && !route_is(path[i + 1], '/') { return .Bad(.Segment) }
+                return .At { start, end: i + 1 }
+            }
+            if route_is(d, '*') || route_is(d, '/') { return .Bad(.Param) }
+        }
+        return .Bad(.Param)
+    }
+    .Absent
+}
+
+/// The route with its parameters called `a`, `b` and so on, so that routes that differ only in the
+/// names meet in the tree; the names go to `names`.
+fn route_normalize(route: [u16], mut names: Vec<str>) -> Result<Vec<u16>, RouteError> {
+    let out = route_slice(route, 0u64, route.len())
+    let at: u64 = 0
+    let next: u8 = 'a'
+    loop {
+        match route_wildcard(out[0..out.len()], at) {
+            .Absent => break,
+            .Bad(e) => return .Err(e),
+            .At { start, end } => {
+                if route_is(out[start + 1], '*') {
+                    at = end
+                    continue
+                }
+                names.push(route_text(out[start + 1..end - 1]))
+                let made = route_slice(out[0..out.len()], 0u64, start + 1)
+                made.push(next.to_u16())
+                route_append(mut made, out[end - 1..out.len()])
+                out = move made
+                if next == 'z' { panic<()>("Too many route parameters.") }
+                next += 1u8
+                at = start + 3
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// The route with the parameters' own names back.
+fn route_denormalize(move route: Vec<u16>, names: Vec<str>) -> Vec<u16> {
+    let out = move route
+    let at: u64 = 0
+    let i: u64 = 0
+    loop {
+        match route_wildcard(out[0..out.len()], at) {
+            .At { start, end } => {
+                if i >= names.len() { break }
+                let made = route_slice(out[0..out.len()], 0u64, start + 1)
+                let name: Vec<u8> = std.bytes.of_str(names[i])
+                for k in 0..name.len() { made.push(name[k].to_u16()) }
+                route_append(mut made, out[end - 1..out.len()])
+                out = move made
+                at = start + name.len() + 2
+                i += 1
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// The conflict of `route`, of which `rest` was left when it met `current`.
+fn route_conflict(t: RouteTree, route: [u16], rest: [u16], current: u64) -> RouteError {
+    let node: view RouteNode = t.nodes[current]
+    let out = route_slice(route, 0u64, route.len())
+    if route_same(rest, node.prefix[0..node.prefix.len()]) {
+        let full = route_denormalize(move out, node.names)
+        return .Conflict(route_text(full[0..full.len()]))
+    }
+    out = route_slice(route, 0u64, route.len() - rest.len())
+    let n = node.prefix.len()
+    if !(out.len() >= n && route_same(out[out.len() - n..out.len()], node.prefix[0..n])) { route_append(mut out, node.prefix[0..n]) }
+    let last = current
+    while t.nodes[last].children.len() > 0 {
+        last = t.nodes[last].children[0]
+        route_append(mut out, t.nodes[last].prefix[0..t.nodes[last].prefix.len()])
+    }
+    let full = route_denormalize(move out, t.nodes[last].names)
+    .Conflict(route_text(full[0..full.len()]))
+}
+
+/// Puts a node under `parent`, ahead of its wildcard child, and answers where among the children.
+fn route_add(mut t: RouteTree, parent: u64, move child: RouteNode) -> u64 {
+    let made = t.nodes.len()
+    t.nodes.push(move child)
+    let n = t.nodes[parent].children.len()
+    t.nodes[parent].children.push(made)
+    if !t.nodes[parent].wild_child || n == 0 { return n }
+    t.nodes[parent].children.swap(n - 1, n)
+    n - 1
+}
+
+/// Counts one more route below the child at `i`, and moves it ahead of those with fewer.
+fn route_promote(mut t: RouteTree, parent: u64, i: u64) -> u64 {
+    let child = t.nodes[parent].children[i]
+    t.nodes[child].priority += 1
+    let priority = t.nodes[child].priority
+    let at = i
+    while at > 0 && t.nodes[t.nodes[parent].children[at - 1]].priority < priority {
+        t.nodes[parent].children.swap(at - 1, at)
+        t.nodes[parent].indices.swap(at - 1, at)
+        at -= 1
+    }
+    at
+}
+
+/// Puts `rest` of a route, with no node of its own yet, at and below the node `current`.
+fn route_grow(mut t: RouteTree, current: u64, move rest: Vec<u16>, value: u64) -> Result<u64, RouteError> {
+    let at = current
+    let prefix = move rest
+    loop {
+        match route_wildcard(prefix[0..prefix.len()], 0u64) {
+            .Absent => {
+                t.nodes[at].value = .Some(value)
+                t.nodes[at].prefix = move prefix
+                return .Ok(at)
+            }
+            .Bad(e) => return .Err(e),
+            .At { start, end } => {
+                let catch_all = route_is(prefix[start + 1], '*')
+                if catch_all && end != prefix.len() { return .Err(.CatchAll) }
+                if start > 0 {
+                    t.nodes[at].prefix = route_slice(prefix[0..prefix.len()], 0u64, start)
+                    prefix = route_slice(prefix[0..prefix.len()], start, prefix.len())
+                }
+                let length = end - start
+                let child = route_node(route_slice(prefix[0..prefix.len()], 0u64, length), if catch_all { ROUTE_CATCHALL } else { ROUTE_PARAM }, 1u64)
+                let i = route_add(mut t, at, move child)
+                t.nodes[at].wild_child = true
+                at = t.nodes[at].children[i]
+                if length == prefix.len() {
+                    t.nodes[at].value = .Some(value)
+                    return .Ok(at)
+                }
+                prefix = route_slice(prefix[0..prefix.len()], length, prefix.len())
+                let j = route_add(mut t, at, route_node([], ROUTE_STATIC, 1u64))
+                at = t.nodes[at].children[j]
+            }
+        }
+    }
+    .Ok(at)
+}
+
+/// Splits the node `at` after `common` bytes of its prefix: what it held moves into one child.
+fn route_split(mut t: RouteTree, at: u64, common: u64) {
+    let n = t.nodes[at].prefix.len()
+    let child = route_node(route_slice(t.nodes[at].prefix[0..n], common, n), ROUTE_STATIC, t.nodes[at].priority - 1)
+    child.value = std.mem.replace(mut t.nodes[at].value, .None)
+    child.indices = std.mem.replace(mut t.nodes[at].indices, [])
+    child.children = std.mem.replace(mut t.nodes[at].children, [])
+    child.names = std.mem.replace(mut t.nodes[at].names, [])
+    child.wild_child = t.nodes[at].wild_child
+    let first = route_byte(t.nodes[at].prefix[common])
+    t.nodes[at].prefix = route_slice(t.nodes[at].prefix[0..n], 0u64, common)
+    t.nodes[at].wild_child = false
+    let made = t.nodes.len()
+    t.nodes.push(move child)
+    t.nodes[at].children.push(made)
+    t.nodes[at].indices.push(first)
+}
+
+/// Adds `route` under the number `value`. After a refusal the tree is not to be used: `axum` panics.
+pub fn route_insert(mut t: RouteTree, route: str, value: u64) -> Result<(), RouteError> {
+    let names: Vec<str> = []
+    let whole = route_normalize(route_unescape(route)[..], mut names)?
+    t.nodes[0].priority += 1
+    if t.nodes[0].prefix.len() == 0 && t.nodes[0].children.len() == 0 {
+        let last = route_grow(mut t, 0u64, route_slice(whole[0..whole.len()], 0u64, whole.len()), value)?
+        t.nodes[last].names = move names
+        return .Ok(())
+    }
+    let current: u64 = 0
+    let from: u64 = 0
+    loop {
+        let rest = route_slice(whole[0..whole.len()], from, whole.len())
+        let length = std.num.min(rest.len(), t.nodes[current].prefix.len())
+        let common: u64 = 0
+        while common < length && rest[common] == t.nodes[current].prefix[common] { common += 1 }
+        if t.nodes[current].prefix.len() > common {
+            route_split(mut t, current, common)
+            continue
+        }
+        if rest.len() == common {
+            if t.nodes[current].value is .Some(_) { return .Err(route_conflict(t, whole[0..whole.len()], rest[0..rest.len()], current)) }
+            t.nodes[current].value = .Some(value)
+            t.nodes[current].names = move names
+            return .Ok(())
+        }
+        from += common
+        let left = route_slice(rest[0..rest.len()], common, rest.len())
+        let next = route_byte(left[0])
+        // After a parameter comes `/`.
+        if t.nodes[current].kind == ROUTE_PARAM && t.nodes[current].children.len() == 1 {
+            current = t.nodes[current].children[0]
+            t.nodes[current].priority += 1
+            continue
+        }
+        let brace = next == '{' && !route_escaped(left[0])
+        let found: Option<u64> = .None
+        for i in 0..t.nodes[current].indices.len() {
+            if next != t.nodes[current].indices[i] { continue }
+            if (next == '{' || next == '}') && !route_escaped(left[0]) { continue }
+            found = .Some(i)
+            break
+        }
+        if found is .Some(i) {
+            let moved = route_promote(mut t, current, i)
+            current = t.nodes[current].children[moved]
+            continue
+        }
+        if !brace && t.nodes[current].kind != ROUTE_CATCHALL {
+            // The index goes where the child does: ahead of a wildcard, at the end of the static ones.
+            t.nodes[current].indices.push(next)
+            let added = route_add(mut t, current, route_node([], ROUTE_STATIC, 0u64))
+            let moved = route_promote(mut t, current, added)
+            let child = t.nodes[current].children[moved]
+            let last = route_grow(mut t, child, move left, value)?
+            t.nodes[last].names = move names
+            return .Ok(())
+        }
+        if t.nodes[current].wild_child {
+            current = t.nodes[current].children[t.nodes[current].children.len() - 1]
+            t.nodes[current].priority += 1
+            let n = t.nodes[current].prefix.len()
+            let differs = left.len() >= n && !route_same(left[0..n], t.nodes[current].prefix[0..n])
+            if differs || t.nodes[current].kind == ROUTE_CATCHALL { return .Err(route_conflict(t, whole[0..whole.len()], left[0..left.len()], current)) }
+            continue
+        }
+        let last = route_grow(mut t, current, move left, value)?
+        t.nodes[last].names = move names
+        return .Ok(())
+    }
+    .Ok(())
+}
+
+/// A wildcard passed over on the way down, to come back to.
+@derive(Copy)
+struct RouteSkipped { node: u64, at: u64, params: u64 }
+
+fn route_starts(path: [u8], at: u64, prefix: Vec<u16>) -> bool {
+    for i in 0..prefix.len() { if path[at + i] != route_byte(prefix[i]) { return false } }
+    true
+}
+
+/// The route that `path` matches, by `matchit`'s order: what is written out before a parameter, a
+/// parameter before a catch-all, going back where the first choice leads nowhere.
+pub fn route_at(t: RouteTree, path: [u8]) -> Option<RouteFound> {
+    let current: u64 = 0
+    let at: u64 = 0
+    let back = false
+    let from: Vec<u64> = []
+    let to: Vec<u64> = []
+    let skipped: Vec<RouteSkipped> = []
+    loop {
+        let node: view RouteNode = t.nodes[current]
+        let n = node.prefix.len()
+        let lost = false
+        if path.len() - at <= n {
+            if path.len() - at == n && route_starts(path, at, node.prefix) && node.value is .Some(v) {
+                return .Some(RouteFound { value: v, names: node.names.clone(), from: move from, to: move to })
+            }
+            lost = true
+        } else if !route_starts(path, at, node.prefix) {
+            lost = true
+        } else {
+            let previous = at
+            at += n
+            let child: Option<u64> = .None
+            if !back {
+                for i in 0..node.indices.len() {
+                    if node.indices[i] == path[at] {
+                        child = .Some(node.children[i])
+                        break
+                    }
+                }
+            }
+            if child is .Some(c) {
+                if node.wild_child { skipped.push(RouteSkipped { node: current, at: previous, params: from.len() }) }
+                current = c
+                continue
+            }
+            if !node.wild_child {
+                lost = true
+            } else {
+                current = node.children[node.children.len() - 1]
+                let wild: view RouteNode = t.nodes[current]
+                if wild.kind == ROUTE_CATCHALL {
+                    let .Some(v) = wild.value else { return .None }
+                    let names = wild.names.clone()
+                    names.push(route_text(wild.prefix[2..wild.prefix.len() - 1]))
+                    from.push(at)
+                    to.push(path.len())
+                    return .Some(RouteFound { value: v, names: move names, from: move from, to: move to })
+                }
+                let end = at
+                while end < path.len() && path[end] != '/' { end += 1 }
+                if end == path.len() {
+                    if wild.value is .Some(v) {
+                        from.push(at)
+                        to.push(end)
+                        return .Some(RouteFound { value: v, names: wild.names.clone(), from: move from, to: move to })
+                    }
+                    lost = true
+                } else if wild.children.len() == 1 {
+                    from.push(at)
+                    to.push(end)
+                    at = end
+                    current = wild.children[0]
+                    back = false
+                    continue
+                } else {
+                    lost = true
+                }
+            }
+        }
+        if lost {
+            // Back to a wildcard that was passed over, if one lies before where the search stands.
+            let resumed = false
+            loop {
+                let taken = try skipped.pop()
+                let .Ok(s) = move taken else { break }
+                if s.at > at { continue }
+                at = s.at
+                current = s.node
+                while from.len() > s.params {
+                    let _ = try from.pop()
+                    let _ = try to.pop()
+                }
+                back = true
+                resumed = true
+                break
+            }
+            if !resumed { return .None }
+        }
+    }
+    .None
+}
+
+/// What `matchit::InsertError` prints.
+pub fn route_error_text(e: RouteError) -> str {
+    match e {
+        .Conflict(with) => "Insertion failed due to conflict with previously registered route: $with",
+        .Segment => "Only one parameter is allowed per path segment",
+        .Param => "Parameters must be registered with a valid name",
+        .CatchAll => "Catch-all parameters are only allowed at the end of a route",
+    }
+}
+
+/// Inserts `routes`, apart by spaces, in order, and tells what each insert answered.
+fn route_inserted(mut t: RouteTree, routes: str) -> str {
+    let each = std.text.split_views(routes, " ")
+    let out = ""
+    for i in 0..each.len() {
+        match route_insert(mut t, "${each[i]}", i) {
+            .Ok(_) => out.push("."),
+            .Err(e) => match e {
+                .Conflict(with) => out.push("<$with>"),
+                .Segment => out.push("S"),
+                .Param => out.push("P"),
+                .CatchAll => out.push("C"),
+            },
+        }
+    }
+    out
+}
+
+/// What `path` matches among `routes`: the route's position and each `name=value`.
+fn route_matched(routes: str, path: str) -> str {
+    let t = route_tree()
+    let _ = route_inserted(mut t, routes)
+    let each = std.text.split_views(routes, " ")
+    let bytes: Vec<u8> = std.bytes.of_str(path)
+    let .Some(found) = route_at(t, bytes[0..bytes.len()]) else { return "-" }
+    let out = "${each[found.value]}"
+    for i in 0..found.names.len() {
+        out.push(" ${found.names[i]}=${std.text.from_utf8_lossy(bytes[found.from[i]..found.to[i]])}")
+    }
+    out
+}
+
+test "matchit: conflicts, and the route each names" {
+    let t = route_tree()
+    assert route_inserted(mut t, "/cmd/{tool}/{sub} /cmd/vet /foo/bar /foo/{name} /foo/{names} /cmd/{*path} /cmd/{xxx}/names") == "....</foo/{name}></cmd/{tool}/{sub}>."
+    let s = route_tree()
+    assert route_inserted(mut s, "/src/{*filepath} /src/{file} /src/static.json /src/ /src1/{*filepath} /src2{*filepath} /src2/") == ".</src/{*filepath}>....."
+    let c = route_tree()
+    assert route_inserted(mut c, "/x/{foo}/bar /x/{bar}/bar /{y}/bar/baz /{y}/baz/baz /{z}/bar/bat /{z}/bar/baz") == ".</x/{foo}/bar>...</{y}/bar/baz>"
+    let d = route_tree()
+    assert route_inserted(mut d, "/ / /user_{name} /user_{name} /con{tact} /con{nection}") == ".</>.</user_{name}>.</con{tact}>"
+    let a = route_tree()
+    assert route_inserted(mut a, "/{*bar} /{*bar} /{*zzz} /{xxx}") == ".</{*bar}></{*bar}></{*bar}>"
+}
+
+test "matchit: what is no route" {
+    let t = route_tree()
+    assert route_inserted(mut t, "/{} /user{}/ /src/{*} x{y x}") == "PPPPP"
+    let s = route_tree()
+    assert route_inserted(mut s, "/{foo}{bar} /{foo}s /{foo}{{*bar}/") == "SSS"
+    let c = route_tree()
+    assert route_inserted(mut c, "/src/{*filepath}/x /non-leading-{*catchall}") == "C."
+    let e = route_tree()
+    assert route_inserted(mut e, "{{ }} xx}} }}yy /{{yy /{yy} /foo/{ba{{r} /xxx/{x{{}}y}") == "........"
+}
+
+test "matchit: what a path matches" {
+    assert route_matched("/foo_bar /foo/bar", "/foo/") == "-"
+    assert route_matched("/path/foo /path/{*rest}", "/path/foo") == "/path/foo"
+    assert route_matched("/path/foo /path/{*rest}", "/path/foo/") == "/path/{*rest} rest=foo/"
+    assert route_matched("/path/foo/{arg} /path/{*rest}", "/path/foo/myarg/bar") == "/path/{*rest} rest=foo/myarg/bar"
+    assert route_matched("/{object}/{id} /secret/{id}/path", "/secret/978/path") == "/secret/{id}/path id=978"
+    assert route_matched("/{object}/{id} /secret/{id}/path", "/secret/978") == "/{object}/{id} object=secret id=978"
+    assert route_matched("/users/{id} /users/me /users/{id}/posts/{post}", "/users/me") == "/users/me"
+    assert route_matched("/users/{id} /users/me /users/{id}/posts/{post}", "/users/me/posts/1") == "/users/{id}/posts/{post} id=me post=1"
+    assert route_matched("/users/{id}", "/users/") == "-"
+    assert route_matched("/img-{name} /{*all}", "/img-a.png") == "/img-{name} name=a.png"
+    assert route_matched("/img-{name} /{*all}", "/imx") == "/{*all} all=imx"
+}
