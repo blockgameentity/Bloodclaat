@@ -893,8 +893,9 @@ receiver. A trait's one impl for text, written for `&str`, is an `impl` for `str
 
 A blanket `impl<M: Bound> Trait for M` of the program with a method of its own is written once for each
 struct without parameters that satisfies the bounds, as an `impl` of its own (`emit/trait_calls.blood`,
-tracing-subscriber's `FormatFields`). A generic method of it is reached through a bound, not by a direct
-call. A primitive or text that satisfies them is asked the same way, as toml_write's `ToTomlValue` over
+tracing-subscriber's `FormatFields`). A method of it with type parameters of its own (digest's
+`Digest::digest`) is copied for each type it is called on and what it is given (`World.of_blanket`).
+A primitive or text that satisfies them is asked the same way, as toml_write's `ToTomlValue` over
 `WriteTomlValue`. One bounded by its own trait is for a `Box<M>` or an `Arc<M>` and is not written.
 A second parameter that a bound fixes by an associated type (`P: Typed<Value = T>`, clap's
 `AnyValueParser`) is filled in per struct, one with arguments included.
