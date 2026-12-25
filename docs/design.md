@@ -1501,3 +1501,6 @@ rule may go by places. One that compares places of two different bodies may not.
 A list filled after it is made is written with its element type. Where that cannot be written (it is a parameter of the callee),
 it is `Vec.new()` and never `[]`: with Blood 0.0.22 a `loop` with a `break` whose last expression pushes to a `[]` without a type
 ends after one turn, and neither the check nor the run says so. `begun` (`emit/iter.blood`) writes the line.
+
+A parameter that a copied one takes its items to be (`I` of `impl<I> Set<I>` for `new<T: IntoIterator<Item = I>>`, where `T`
+is given an iterator) is copied with it: the copy reads the items as what that iterator yields (`copy_items`).
