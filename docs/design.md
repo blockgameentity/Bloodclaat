@@ -1075,7 +1075,7 @@ out. A scoped thread that changes a local it borrows, a scope passed on to anoth
 
 ## axum
 
-`axum` is a mapped crate (`emit/web.blood`): `hyper` and `tower` under it are hand-written futures, which have no
+`axum` is a mapped crate (`emit/web.blood`, `emit/axum_extract.blood`): `hyper` and `tower` under it are hand-written futures, which have no
 form here. `runtime/route.blood` matches paths by `matchit`'s rules, `runtime/axum.blood` is the `Router`, and
 `runtime/serve.blood` speaks HTTP/1 as `hyper` does, one task polling all connections and a worker running each
 handler. A handler is a number. Where a function is made one, its answering function is written (each extractor
@@ -1084,13 +1084,23 @@ in turn, then the answer as `IntoResponse` makes it), and `axum_dispatch` in the
 `nest`, `fallback`, `with_state`, `layer` of `from_fn` and `from_fn_with_state`; `get` and the other methods, `any`,
 `MethodRouter::merge`, `fallback` and `layer`; `serve`, with
 `tokio`'s `TcpListener::bind` and `local_addr`; handlers that are `async fn`s of the program, not generic,
-taking `Path` of numbers, `bool`, texts or a tuple of them, `State`, `HeaderMap`, `Method`, `Uri`, and the body as a `String`; answers of `()`, texts,
+taking `Path` of numbers, `bool`, texts or a tuple of them, `State`, `HeaderMap`, `Method`, `Uri`, `Extension`, an extractor of the
+program, and last the body as a `String` or the `Request`; answers of `()`, texts,
 bytes, `StatusCode`, `(StatusCode, T)`, `Result`, `Html`, `Response` and the program's own `IntoResponse`. A
 router given anything else is a gap with its whole function: no route is served without what was asked for it.
 
 A router keeps each state it is given once, and a handler's number says which one its route has. All states are
 variants of the root's `AxumState`, so there is one kind of router. `State<T>` is a copy of the state per request,
 counting up the handles in it, or what the program's `FromRef` takes of it. `MethodRouter::with_state` is a gap.
+
+`Extensions` are a list in the request, the answer and their parts, of one enum the translator writes into the runtime, with a
+variant for each type of the program that is inserted or asked for: `get` answers a copy, `insert` what stood there. A type
+of a mapped crate is a gap (`axum` puts `MatchedPath` there itself, so `None` would be wrong), and so is one with drop work
+or counted handles, which nothing would end. `Extension<T>` with no `T` there answers the 500 of `axum` and its text.
+An extractor of the program is its `from_request_parts`, or for a handler's last argument its `from_request`, called in turn
+with the head; what it changes there is seen after it, and its rejection is answered as `IntoResponse` makes it. The state of
+an `impl<S>` is the route's. An extractor that cannot be called stops the whole function that makes the route; a layer or
+extractor with a gap in its body panics when it is reached, so no request passes it.
 
 A route holds a chain of numbers: its handler, then each layer round it. `nest` adds a mark that strips its prefix, so what
 is inside sees the path below it. The function `from_fn` is given takes extractors, the `Request` and `Next`; `Next` is a
