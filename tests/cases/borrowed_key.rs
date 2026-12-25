@@ -22,14 +22,14 @@ mod look {
         }
     }
 
-    pub struct Index<K, V> {
+    pub struct IndexMap<K, V> {
         entries: Vec<(u64, K, V)>,
         state: RandomState,
     }
 
-    impl<K: Hash + Eq, V> Index<K, V> {
+    impl<K: Hash + Eq, V> IndexMap<K, V> {
         pub fn new() -> Self {
-            Index { entries: Vec::new(), state: RandomState::new() }
+            IndexMap { entries: Vec::new(), state: RandomState::new() }
         }
 
         pub fn insert(&mut self, key: K, value: V) {
@@ -52,6 +52,25 @@ mod look {
         }
     }
 }
+
+// Borrows as text too, declared first, and keys no map.
+struct Label {
+    text: String,
+}
+
+impl Borrow<str> for Label {
+    fn borrow(&self) -> &str {
+        &self.text
+    }
+}
+
+impl PartialEq for Label {
+    fn eq(&self, other: &Label) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for Label {}
 
 struct Key {
     name: String,
@@ -78,12 +97,18 @@ impl PartialEq for Key {
 
 impl Eq for Key {}
 
+// As `toml_edit`'s tables hold theirs.
+struct Table {
+    items: look::IndexMap<Key, String>,
+}
+
 fn key(name: &str, decor: u32) -> Key {
     Key { name: name.to_string(), decor }
 }
 
 fn main() {
-    let mut map: look::Index<Key, String> = look::Index::new();
+    let mut table = Table { items: look::IndexMap::new() };
+    let map = &mut table.items;
     map.insert(key("alpha", 1), "first".to_string());
     map.insert(key("beta", 2), "second".to_string());
     for name in ["beta", "alpha", "gamma"] {
@@ -97,7 +122,7 @@ fn main() {
         Some(value) => println!("decor {}: {value}", asked.decor),
         None => println!("not found by key"),
     }
-    let mut numbers: look::Index<u32, u32> = look::Index::new();
+    let mut numbers: look::IndexMap<u32, u32> = look::IndexMap::new();
     numbers.insert(4, 40);
     numbers.insert(5, 50);
     for number in [5, 6] {
@@ -107,4 +132,7 @@ fn main() {
         }
     }
     println!("{} and {}", numbers.len(), map.len());
+    let label = Label { text: "label".to_string() };
+    let other: &str = label.borrow();
+    println!("{other} {}", label == label);
 }

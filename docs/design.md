@@ -918,7 +918,8 @@ lends as bytes (winnow's `AsBytes`), and a parameter's part handed on to such an
 A map asked by what its keys borrow as. `impl<Q: Eq, K: Borrow<Q>> Tr<K> for Q` whose one method
 compares `self` with `key.borrow()` (indexmap's `Equivalent`) is written as concrete impls, Blood taking
 one impl of a trait for a type: `Tr<T> for str` and `Tr<T> for T` for the program's type `T` that is
-`Borrow<str>`, or `Tr<str> for str` where there is none (a second such type is a gap), and each integer
+`Borrow<str>`, one that a field keys a map by first, or `Tr<str> for str` where there is none (a second such
+type is a gap, unless only the first keys a map), and each integer
 and `bool` for itself. `T`'s `Hash` is the borrowed text's, as `Borrow` promises, or a lookup would miss.
 A method's `where String: Borrow<Q>` makes `Q` a `String`, converted by its callers. Not handled: a key
 of a program's own type that borrows as nothing else, `Comparable`.
