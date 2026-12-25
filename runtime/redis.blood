@@ -157,7 +157,7 @@ fn resp_header(mut out: Vec<u8>, kind: u8, n: u64) {
 }
 
 /// `redis::RedisError`: its text, as the crate prints it.
-pub struct RedisError { pub text: str }
+pub struct RedisError { pub text: str, kind: u8 }
 
 impl bloodclaat.rt.Display for RedisError {
     fn fmt_display(this: RedisError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { f.write_str(this.text.clone()) }
@@ -166,7 +166,26 @@ impl bloodclaat.rt.Debug for RedisError {
     fn fmt_debug(this: RedisError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { f.write_str(this.text.clone()) }
 }
 
-fn redis_failed(text: str) -> RedisError { RedisError { text: "$text" } }
+/// `kind`: 1 a reply or a connect that took too long, 2 a connection lost, 3 none to be made.
+fn redis_broken(text: str, kind: u8) -> RedisError { RedisError { text: "$text", kind } }
+fn redis_failed(text: str) -> RedisError { redis_broken(text, 0u8) }
+pub fn redis_is_timeout(e: RedisError) -> bool { e.kind == 1u8 }
+pub fn redis_is_connection_dropped(e: RedisError) -> bool { e.kind >= 2u8 }
+pub fn redis_is_connection_refusal(e: RedisError) -> bool { e.kind == 3u8 }
+
+/// `ConnectionManagerConfig`: how long a connect and a reply may take, in milliseconds, 0 without
+/// limit.
+@derive(Copy)
+pub struct RedisConfig { connect: u64, reply: u64 }
+pub fn redis_config() -> RedisConfig { RedisConfig { connect: 1000u64, reply: 500u64 } }
+pub fn redis_config_set_connection_timeout(c: RedisConfig, d: Option<Duration>) -> RedisConfig { RedisConfig { connect: redis_millis(d), reply: c.reply } }
+pub fn redis_config_set_response_timeout(c: RedisConfig, d: Option<Duration>) -> RedisConfig { RedisConfig { connect: c.connect, reply: redis_millis(d) } }
+/// A connect that fails is answered at once: it is not tried again here.
+pub fn redis_config_set_number_of_retries(c: RedisConfig, _n: u64) -> RedisConfig { c }
+fn redis_millis(d: Option<Duration>) -> u64 {
+    if d is .Some(t) { std.num.min(t.secs, 2000000u64) * 1000u64 + ((t.nanos + 999999u32) / 1000000u32).to_u64() } else { 0u64 }
+}
+fn redis_deadline(ms: u64) -> u64 needs { std.sys.Clock } { if ms == 0u64 { 0u64 } else { std.sys.Clock.now() + ms * 1000000u64 } }
 
 /// What a URL says of where the server is and how one is let in.
 pub struct RedisAt { unix: bool, address: str, user: str, password: str, database: str }
@@ -214,18 +233,19 @@ pub fn client_open(url: str) -> Result<RedisClient, RedisError> {
 }
 
 /// One connection: its socket and what has arrived of a reply.
-pub struct RedisLink { fd: i32, reader: RespReader }
+pub struct RedisLink { fd: i32, reader: RespReader, owed: u64 }
 
 /// A `ConnectionManager`: its number.
 @derive(Copy)
 pub struct RedisConn { n: u64 }
 
 /// The connections of one manager that no request is on, and the URL to make more from.
-pub struct RedisPool { url: str, idle: Vec<RedisLink> }
+pub struct RedisPool { url: str, config: RedisConfig, idle: Vec<RedisLink> }
 
 /// Every manager the program makes, by number. A manager lasts as long as the program.
 pub shareable service Redises {
-    fn add(url: str, move link: RedisLink) -> u64
+    fn add(url: str, config: RedisConfig, move link: RedisLink) -> u64
+    fn config(n: u64) -> RedisConfig
     fn url(n: u64) -> str
     fn take(n: u64) -> Option<RedisLink>
     fn give(n: u64, move link: RedisLink)
@@ -235,15 +255,16 @@ pub layer Redises.Store: Redises {
     let pools: std.sync.Shared<std.sync.Mutex<Vec<RedisPool>>> = std.sync.Shared.new_mutex<Vec<RedisPool>>([]);
     defer end_redises(move pools)
 
-    fn add(url: str, move link: RedisLink) -> u64 {
+    fn add(url: str, config: RedisConfig, move link: RedisLink) -> u64 {
         pools.with_mutex { mut all =>
-            all.push(RedisPool { url: url.clone(), idle: [] })
+            all.push(RedisPool { url: url.clone(), config, idle: [] })
             let n = all.len() - 1
             all[n].idle.push(move link)
             n
         }
     }
     fn url(n: u64) -> str { pools.with_mutex { mut all => all[n].url.clone() } }
+    fn config(n: u64) -> RedisConfig { pools.with_mutex { mut all => all[n].config } }
     fn take(n: u64) -> Option<RedisLink> {
         pools.with_mutex { mut all => match try all[n].idle.pop() { .Ok(link) => .Some(move link), .Err(_) => .None } }
     }
@@ -255,22 +276,27 @@ fn end_redises(move pools: std.sync.Shared<std.sync.Mutex<Vec<RedisPool>>>) {
 }
 
 
-fn redis_dial(url: str) -> Result<RedisLink, RedisError> needs { bloodclaat.rt.Mem, std.os.Libc } {
+fn redis_dial(url: str, limit: u64) -> Result<RedisLink, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Procs, std.os.Libc, std.sys.Clock } {
     let at = match redis_url(url) { .Ok(a) => a, .Err(e) => return .Err(move e) }
+    let until = redis_deadline(limit)
     let fd = if at.unix {
-        match unixstream_connect(at.address.clone()) { .Ok(s) => s.fd, .Err(e) => return .Err(redis_failed("${e}")) }
+        match unixstream_connect(at.address.clone()) { .Ok(s) => s.fd, .Err(e) => return .Err(redis_broken("${e}", 3u8)) }
     } else {
-        match tcpstream_connect(at.address.clone()) { .Ok(s) => s.fd, .Err(e) => return .Err(redis_failed("${e}")) }
+        let made = if limit == 0u64 { tcpstream_connect(at.address.clone()) } else { tcpstream_connect_timeout(SocketAddr { text: at.address.clone(), port: 0u16 }, duration_from_millis(limit)) }
+        match made {
+            .Ok(s) => s.fd,
+            .Err(e) => return .Err(redis_broken("${e}", if io_error_kind(e) is .TimedOut { 1u8 } else { 3u8 })),
+        }
     }
-    let link = RedisLink { fd, reader: resp_reader() }
+    let link = RedisLink { fd, reader: resp_reader(), owed: 0u64 }
     if at.password.len() > 0 {
         let words: Vec<str> = ["AUTH"]
         if at.user.len() > 0 { words.push(at.user.clone()) }
         words.push(at.password.clone())
-        match redis_hello(mut link, words) { .Ok(_) => {}, .Err(e) => return redis_hang_up(move link, move e) }
+        match redis_hello(mut link, words, until) { .Ok(_) => {}, .Err(e) => return redis_hang_up(move link, move e) }
     }
     if at.database.len() > 0 {
-        match redis_hello(mut link, ["SELECT", at.database.clone()]) { .Ok(_) => {}, .Err(e) => return redis_hang_up(move link, move e) }
+        match redis_hello(mut link, ["SELECT", at.database.clone()], until) { .Ok(_) => {}, .Err(e) => return redis_hang_up(move link, move e) }
     }
     .Ok(move link)
 }
@@ -282,7 +308,7 @@ fn redis_hang_up<T>(move link: RedisLink, move why: RedisError) -> Result<T, Red
 }
 
 /// A command of the handshake, whose answer has to be no error.
-fn redis_hello(mut link: RedisLink, words: Vec<str>) -> Result<(), RedisError> needs { std.os.Libc } {
+fn redis_hello(mut link: RedisLink, words: Vec<str>, until: u64) -> Result<(), RedisError> needs { bloodclaat.rt.Procs, std.os.Libc, std.sys.Clock } {
     let args: Vec<Vec<u8>> = []
     for w in words {
         let bytes: Vec<u8> = []
@@ -291,48 +317,67 @@ fn redis_hello(mut link: RedisLink, words: Vec<str>) -> Result<(), RedisError> n
     }
     let out: Vec<u8> = []
     resp_command(mut out, args)
-    match write_fd(link.fd, out.view_of()) { .Ok(_) => {}, .Err(e) => return .Err(redis_failed("${e}")) }
-    match redis_reply(mut link) {
+    match write_fd(link.fd, out.view_of()) { .Ok(_) => {}, .Err(e) => return .Err(redis_broken("${e}", 2u8)) }
+    match redis_reply(mut link, until) {
         .Ok(.ServerError(text)) => .Err(redis_failed(text.clone())),
         .Ok(_) => .Ok(()),
         .Err(e) => .Err(move e),
     }
 }
 
-/// The next reply of `link`, read as far as it takes.
-fn redis_reply(mut link: RedisLink) -> Result<RedisValue, RedisError> needs { std.os.Libc } {
+/// The next reply of `link`, read as far as it takes, `until` that time of the clock if it is not 0.
+fn redis_reply(mut link: RedisLink, until: u64) -> Result<RedisValue, RedisError> needs { bloodclaat.rt.Procs, std.os.Libc, std.sys.Clock } {
     loop {
         match resp_next(mut link.reader) {
             .Ok(.Some(value)) => return .Ok(move value),
             .Ok(.None) => {}
-            .Err(e) => return .Err(redis_failed(e.clone())),
+            .Err(e) => return .Err(redis_broken(e.clone(), 2u8)),
+        }
+        if until != 0u64 {
+            let now = std.sys.Clock.now()
+            let left = if now >= until { 0u64 } else { (until - now + 999999u64) / 1000000u64 }
+            if bloodclaat.rt.Procs.wait_fd(link.fd, 0i32, left.to_i32()) == 1i32 { return .Err(redis_broken("timed out", 1u8)) }
         }
         let chunk: [u8; 4096] = [0; 4096]
-        let got = match read_fd(link.fd, mut chunk) { .Ok(n) => n, .Err(e) => return .Err(redis_failed("${e}")) }
-        if got == 0 { return .Err(redis_failed("unexpected end of file")) }
+        let got = match read_fd(link.fd, mut chunk) { .Ok(n) => n, .Err(e) => return .Err(redis_broken("${e}", 2u8)) }
+        if got == 0 { return .Err(redis_broken("unexpected end of file", 2u8)) }
         resp_feed(mut link.reader, chunk[..got])
     }
 }
 
 /// `ConnectionManager::new`: one connection is made at once, so that a server not there is told.
-pub fn connectionmanager_new(client: RedisClient) -> Result<RedisConn, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
-    let link = match redis_dial(client.url.clone()) { .Ok(l) => l, .Err(e) => return .Err(move e) }
-    .Ok(RedisConn { n: bloodclaat.rt.Redises.add(client.url.clone(), move link) })
+pub fn connectionmanager_new(client: RedisClient) -> Result<RedisConn, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, bloodclaat.rt.Procs, std.os.Libc, std.sys.Clock } {
+    connectionmanager_new_with_config(client, redis_config())
+}
+pub fn connectionmanager_new_with_config(client: RedisClient, config: RedisConfig) -> Result<RedisConn, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, bloodclaat.rt.Procs, std.os.Libc, std.sys.Clock } {
+    let link = match redis_dial(client.url.clone(), config.connect) { .Ok(l) => l, .Err(e) => return .Err(move e) }
+    .Ok(RedisConn { n: bloodclaat.rt.Redises.add(client.url.clone(), config, move link) })
 }
 
-
-/// Sends `commands` on one connection and answers a reply for each.
-pub fn redis_request(conn: RedisConn, commands: Vec<Vec<Vec<u8>>>) -> Result<Vec<RedisValue>, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
+/// Sends `commands` on one connection and answers a reply for each. A connection whose reply is too
+/// long in coming is kept, as `redis` keeps its own: what it still owes is read and left first.
+pub fn redis_request(conn: RedisConn, commands: Vec<Vec<Vec<u8>>>) -> Result<Vec<RedisValue>, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, bloodclaat.rt.Procs, std.os.Libc, std.sys.Clock } {
+    let config = bloodclaat.rt.Redises.config(conn.n)
     let kept = bloodclaat.rt.Redises.take(conn.n)
     let link = if kept is .Some(found) { found } else {
-        match redis_dial(bloodclaat.rt.Redises.url(conn.n)) { .Ok(l) => l, .Err(e) => return .Err(move e) }
+        match redis_dial(bloodclaat.rt.Redises.url(conn.n), config.connect) { .Ok(l) => l, .Err(e) => return .Err(move e) }
     }
+    let until = redis_deadline(config.reply)
     let out: Vec<u8> = []
     for c in commands { resp_command(mut out, c) }
-    match write_fd(link.fd, out.view_of()) { .Ok(_) => {}, .Err(e) => return redis_hang_up(move link, redis_failed("${e}")) }
+    match write_fd(link.fd, out.view_of()) { .Ok(_) => {}, .Err(e) => return redis_hang_up(move link, redis_broken("${e}", 2u8)) }
+    link.owed += commands.len()
     let replies: Vec<RedisValue> = []
-    for _k in 0..commands.len() {
-        match redis_reply(mut link) { .Ok(v) => replies.push(move v), .Err(e) => return redis_hang_up(move link, move e) }
+    while link.owed > 0u64 {
+        match redis_reply(mut link, until) {
+            .Ok(v) => if link.owed <= commands.len() { replies.push(move v) },
+            .Err(e) => {
+                if e.kind != 1u8 { return redis_hang_up(move link, move e) }
+                bloodclaat.rt.Redises.give(conn.n, move link)
+                return .Err(move e)
+            }
+        }
+        link.owed -= 1u64
     }
     bloodclaat.rt.Redises.give(conn.n, move link)
     .Ok(move replies)
@@ -383,7 +428,7 @@ pub fn redis_ignore(mut c: RedisCmd) {
 
 /// The reply to a command, or of a pipeline the replies not ignored, as one value. The first error
 /// of the server is the answer.
-fn redis_answer(c: RedisCmd, conn: RedisConn) -> Result<RedisValue, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
+fn redis_answer(c: RedisCmd, conn: RedisConn) -> Result<RedisValue, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, bloodclaat.rt.Procs, std.os.Libc, std.sys.Clock } {
     let sent: Vec<Vec<Vec<u8>>> = []
     if c.atomic { sent.push(redis_alone("MULTI")) }
     for one in c.commands { sent.push(one.clone()) }
@@ -422,16 +467,16 @@ pub trait FromRedis {
 }
 
 /// `query_async`.
-pub fn redis_query<T: FromRedis>(c: RedisCmd, conn: RedisConn) -> Result<T, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
+pub fn redis_query<T: FromRedis>(c: RedisCmd, conn: RedisConn) -> Result<T, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, bloodclaat.rt.Procs, std.os.Libc, std.sys.Clock } {
     let v = match redis_answer(c, conn) { .Ok(v) => v, .Err(e) => return .Err(move e) }
     T.from_redis(move v)
 }
 /// `query_async::<()>`, which takes whatever is answered.
-pub fn redis_run(c: RedisCmd, conn: RedisConn) -> Result<(), RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
+pub fn redis_run(c: RedisCmd, conn: RedisConn) -> Result<(), RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, bloodclaat.rt.Procs, std.os.Libc, std.sys.Clock } {
     match redis_answer(c, conn) { .Ok(_) => .Ok(()), .Err(e) => .Err(move e) }
 }
 /// A pipeline read as a pair.
-pub fn redis_query_pair<A: FromRedis, B: FromRedis>(c: RedisCmd, conn: RedisConn) -> Result<(A, B), RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
+pub fn redis_query_pair<A: FromRedis, B: FromRedis>(c: RedisCmd, conn: RedisConn) -> Result<(A, B), RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, bloodclaat.rt.Procs, std.os.Libc, std.sys.Clock } {
     let items = match redis_answer(c, conn) {
         .Ok(.Array(items)) if items.len() == 2 => items,
         .Ok(_) => return .Err(redis_wrong("Array response of wrong dimension")),
@@ -528,12 +573,12 @@ fn redis_eval(c: RedisCall) -> RedisCmd {
     cmd
 }
 
-pub fn redis_invoke_query<T: FromRedis>(c: RedisCall, conn: RedisConn) -> Result<T, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
+pub fn redis_invoke_query<T: FromRedis>(c: RedisCall, conn: RedisConn) -> Result<T, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, bloodclaat.rt.Procs, std.os.Libc, std.sys.Clock } {
     redis_query<T>(redis_eval(c), conn)
 }
-pub fn redis_invoke_run(c: RedisCall, conn: RedisConn) -> Result<(), RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
+pub fn redis_invoke_run(c: RedisCall, conn: RedisConn) -> Result<(), RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, bloodclaat.rt.Procs, std.os.Libc, std.sys.Clock } {
     redis_run(redis_eval(c), conn)
 }
-pub fn redis_invoke_query_pair<A: FromRedis, B: FromRedis>(c: RedisCall, conn: RedisConn) -> Result<(A, B), RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
+pub fn redis_invoke_query_pair<A: FromRedis, B: FromRedis>(c: RedisCall, conn: RedisConn) -> Result<(A, B), RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, bloodclaat.rt.Procs, std.os.Libc, std.sys.Clock } {
     redis_query_pair<A, B>(redis_eval(c), conn)
 }

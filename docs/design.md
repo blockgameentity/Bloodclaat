@@ -1140,7 +1140,10 @@ on is closed, and no request is sent again. Mapped so far: `Client::open` of `re
 `Vec` and pairs, the `get`, `set`, `set_ex`, `del`, `sadd`, `srem`, `smembers`, `scard`, `sismember`, `expire`, `exists`, `ttl`, `publish`
 and `incr` of `AsyncCommands` and of a pipeline, a list of texts as an argument, `Script` with `key`, `arg` and `invoke_async` (sent as
 `EVAL` with its source, where `redis` sends `EVALSHA` and loads it on a miss), and `RedisError`'s `Display` and `Debug`; anything else is reported. Differences: the errors' texts are not all
-`redis`'s; TLS and RESP3 are not mapped; a `ConnectionManager` lasts as long as the program.
+`redis`'s; TLS and RESP3 are not mapped; a `ConnectionManager` lasts as long as the program. `ConnectionManagerConfig`'s timeouts are
+honoured, `redis`'s defaults (1 s to connect, 500 ms for a reply) included, and a connection whose reply timed out is kept, its late
+reply read and left; a connect that fails is not tried again. `RedisError`'s `is_timeout`, `is_connection_dropped` and
+`is_connection_refusal` answer.
 
 ## HTTP
 
