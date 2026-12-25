@@ -8,25 +8,29 @@ The goal is whole codebases with all their external crates, as readable Blood wi
 One crate goes through completely: `victory-isa-ref` from Bloody (no dependencies, no `unsafe`), 199 of 199 items.
 The result type-checks and gives Rust's answers on every opcode, apart from the sign and payload of NaNs.
 
-The test build is the whole workspace of Bloody with what it reaches of its external crates: 186 crates with 156,452 items.
-Measured at aa687b01 (2026-12-24):
+The test build is the whole workspace of Bloody with what it reaches of its external crates: 186 crates with 153,536 items.
+Measured at bb03ca60 (2026-12-25):
 
 | | Items without a reported gap | Left |
 |---|---|---|
-| Bloody's own 26 crates | 31,182 of 32,860 (94.9%) | 1,678 |
-| 160 external crates | 119,632 of 123,592 (96.8%) | 3,960 |
-| All | 150,814 of 156,452 (96.4%) | 5,638 |
+| Bloody's own 25 crates | 31,212 of 32,477 (96.1%) | 1,265 |
+| 161 external crates | 117,794 of 121,059 (97.3%) | 3,265 |
+| All | 149,006 of 153,536 (97.0%) | 4,530 |
 
-Not in the count: 39,849 items of external crates that the program does not reach (`--all` translates them too, except
-generic ones that nothing then uses with a type: those are only counted as never used), generic
-items of external crates that nothing uses (7,087), and the mapped crates below. So the figures are not to be compared with those of before 2026-12-24,
-which counted those too: 222,798 of 247,218 (90.1%) at 2241558.
-The figures at ded91872 (95.2% of Bloody's own) left out the impls that derive macros other than std's write (`serde`, `clap`, `thiserror`), and the items of Bloody's own
-that the translator leaves out as unused or not reached. Both are counted here, the latter (265) as not done.
+A generic function copied for a type counts as an item for each copy.
+Not in the count: 40,160 items that the program does not reach (`--all` translates them too, except
+generic ones that nothing then uses with a type: those are only counted as never used), 7,443 generic
+items that nothing uses, and the mapped crates below.
 
-It is an upper bound for what works. The type check of the build as one package has not run to its end yet, and
-crates checked with only their own dependencies still have type errors. A crate counts as finished only when it also behaves as in Rust.
-Thirty-three crates have no gap; eight of those hold no code.
+These figures are not to be compared directly with earlier ones. Since 0e3d55fc they are measured on release
+builds (no `debug_assertions`, no overflow checks), and the total is smaller than at 6ccef1be (156,188): constants of
+functions that nothing reaches left it, and are not yet counted as not reached. Thirteen calls of copies of
+functions of dependencies (`serde_json`, `toml`, `toml_writer`, `rustix`), reading the program's configuration among
+them, have been gaps since c033b748 and are being repaired.
+
+It is an upper bound for what works. `blood check` of the whole program has not completed yet, so there is no
+count of type errors beside these figures. A crate counts as finished only when it also behaves as in Rust.
+Thirty-six crates have no gap; eight of those hold no code.
 
 Like `std`, these crates are not translated but mapped onto Blood's parallel loops, channels, cells, locks, maps and runtime:
 `rayon`, `rayon_core`, `crossbeam_channel`, `arc_swap`, `once_cell`'s `Lazy`, `lock_api`, `parking_lot`, `hashbrown`, `smallvec`, `sharded_slab`,
