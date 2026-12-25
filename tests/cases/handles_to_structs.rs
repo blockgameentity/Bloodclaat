@@ -42,6 +42,7 @@ fn submit(handle: usize, known: &[usize]) -> usize {
 
 fn main() {
     provided();
+    got();
     let first = make(7);
     let second = make(9);
     let known = vec![first as usize, second as usize];
@@ -99,4 +100,40 @@ fn provided() {
     take(p);
     take(q);
     take(r);
+}
+
+// A generic function answers a reference to what a handle names: the place itself, so what is
+// counted through one handle is seen through another.
+struct Counted {
+    name: String,
+    sizes: Vec<u32>,
+    opens: AtomicU32,
+}
+
+fn get<'a, T>(handle: *const T) -> Option<&'a T> {
+    // SAFETY: each handle is a box that is not yet taken back.
+    unsafe { handle.as_ref() }
+}
+
+impl Counted {
+    fn open(&self, n: u32) -> String {
+        self.opens.fetch_add(n, Ordering::Relaxed);
+        format!("{} {} {}", self.name, n, self.sizes.len())
+    }
+
+    fn opened(&self) -> u32 {
+        self.opens.load(Ordering::Relaxed)
+    }
+}
+
+fn got() {
+    let p = give(Counted { name: "c".to_string(), sizes: vec![1], opens: AtomicU32::new(0) });
+    let q = p;
+    println!("{}", get(p).map_or(String::new(), |found| found.open(1)));
+    if let Some(found) = get(q) {
+        println!("{}", found.open(2));
+    }
+    let Some(one) = get(p) else { return };
+    println!("{} {} {}", one.sizes[0], one.opened(), get::<Counted>(std::ptr::null()).is_none());
+    take(p);
 }
