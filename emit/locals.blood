@@ -16,31 +16,6 @@ pub struct ThreadValue {
     pub maker: u64
 }
 
-/// The thread-local at `path`, whose initialiser is `body`, if a slot can hold its value.
-pub fn Program.find_local(mut p: Program, o: Open, i: u64, path: str, body: bloodclaat.thir.Body) {
-    let module: str = p.krate.consts[i].module.clone()
-    let e = body.exprs.len() - 1
-    let value: bloodclaat.thir.Ty = body.exprs[e].ty.clone()
-    let maker = bloodclaat.thir.NONE
-    let cell = value.is_std("Cell") || value.is_std("RefCell")
-    if cell {
-        if value.args.len() != 1 { return }
-        value = value.args[0].clone()
-        let .Call { path: how, args, .. } = body.exprs[sole(body, e)].kind.clone() else { return }
-        // `RefCell::default()` is told by the call itself being the maker.
-        let defaulted = args.len() == 0 && last_name(how) == "default"
-        if !defaulted && args.len() != 1 { return }
-        maker = if defaulted { sole(body, e) } else { args[0] }
-    }
-    let w = p.world(o)
-    // A raw pointer is an address, whatever what it points at does.
-    // So is a slot or a handle, which the copies only name.
-    // `changes` gives up on a deep type; what a handle leads to is no part of the value.
-    if value.kind != .Ptr && !is_slot(value) && w.changes(value, 0) && w.holds_interior(value, mut Set.new()) { return }
-    let ends = w.needs_drop(value)
-    p.locals.insert(path.clone(), ThreadValue { value, module, cell, ends, body: body.path.clone(), maker })
-}
-
 /// What the C variable of a thread-local holds once its value has ended.
 const ENDED: str = "18446744073709551615u64"
 
@@ -59,7 +34,7 @@ pub fn World.ends_call(w: World, mut c: Cx) -> str {
 }
 
 /// The thread-locals the program touches whose values end, in the order of their numbers in C.
-priv fn World.ending_locals(w: World, uses: Set<str>) -> Vec<str> {
+pub fn World.ending_locals(w: World, uses: Set<str>) -> Vec<str> {
     let out: Vec<str> = []
     for path in w.used_locals(uses) {
         if w.locals.lookup(path) is .Some(l) { if l.ends { out.push(path.clone()) } }
@@ -93,7 +68,7 @@ pub fn World.locals_end(w: World, mut out: Output) -> str {
 }
 
 /// The function of the `Statics` service doing `op` for the thread-local at `path`.
-priv fn World.local_op(w: World, mut c: Cx, path: str, op: str) -> str {
+pub fn World.local_op(w: World, mut c: Cx, path: str, op: str) -> str {
     let service = "${w.krate.name}.$SERVICE"
     c.need(service)
     c.uses.insert("$path#local")
@@ -136,13 +111,6 @@ pub fn World.local_text(w: World, mut c: Cx, path: str, l: ThreadValue) -> str {
     }
     let name = force_name(l.module, path)
     "fn $name() -> $handle ${slot("${l.module}::$name")} {\nlet held = $get()\n${before}let given: $ty = {\n${value.trim()}\n}\nlet made = $put(given)\n$set(made.at + 1u64)\nmade\n}\n"
-}
-
-/// `try_with` on a thread-local whose value ends: `Err` once it has, and `done` otherwise.
-pub fn World.try_ending(w: World, mut c: Cx, path: str, done: Out, ty: bloodclaat.thir.Ty) -> Out {
-    let get = w.local_op(mut c, path, "get")
-    let result = c.fresh("tried")
-    atom("{\nlet $result: ${w.ty(mut c, ty)} = if $get() == $ENDED { .Err(()) } else {\n${done.pre}.Ok(${done.s})\n}\n$result\n}")
 }
 
 /// A copy of the value in the slot `held`.
@@ -364,14 +332,8 @@ uint64_t ID_reap(void) {
 }
 "#
 
-/// The expression `e` amounts to, inside blocks that do nothing else.
-priv fn sole(b: bloodclaat.thir.Body, e: u64) -> u64 {
-    let at = place_of(b, e)
-    if b.exprs[at].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { sole(b, b.blocks[id].tail) } else { at }
-}
-
 /// The C variables that are each thread's own, and whether each holds the number of a slot.
-priv fn World.own_variables(w: World, uses: Set<str>) -> Vec<(str, bool)> {
+pub fn World.own_variables(w: World, uses: Set<str>) -> Vec<(str, bool)> {
     let out: Vec<(str, bool)> = []
     for path in w.native_paths() {
         let .Some(n) = w.natives.lookup(path) else { continue }
@@ -383,47 +345,6 @@ priv fn World.own_variables(w: World, uses: Set<str>) -> Vec<(str, bool)> {
 
 /// Whether a spawned thread has thread-locals to start afresh.
 pub fn World.has_own_variables(w: World, uses: Set<str>) -> bool { threaded(uses) && w.own_variables(uses).len() > 0 }
-
-/// The C that gives a spawned thread its own thread-locals. It runs on a thread of the pool, which
-/// may have run another before and may be in the middle of one: what is there is put aside, every
-/// value starts over, and at the end the thread's slots are let go and the old values come back.
-pub fn World.own_c(w: World, uses: Set<str>) -> str {
-    if !w.has_own_variables(uses) { return "" }
-    let fields = ""
-    let enter = ""
-    let leave = ""
-    let ending = w.ending_locals(uses)
-    if ending.len() > 0 {
-        let made = "bc_${w.krate.name}_made"
-        fields.push("    uint32_t made[${ending.len()}];\n    uint32_t made_len;\n")
-        enter.push("    memcpy(s->made, $made, sizeof $made);\n    s->made_len = ${made}_len;\n    ${made}_len = 0;\n")
-        leave.push("    memcpy($made, s->made, sizeof $made);\n    ${made}_len = s->made_len;\n")
-    }
-    let ends: Set<str> = Set.new()
-    for path in ending { let _ = ends.insert("bc_${w.krate.name}_${w.short_name(path)}") }
-    for (id, slot) in w.own_variables(uses) {
-        fields.push("    __typeof__($id) $id;\n")
-        enter.push("    memcpy(&s->$id, &$id, sizeof $id);\n")
-        if ends.contains(id) {
-            enter.push("    $id = 0;\n")
-            leave.push("    memcpy(&$id, &s->$id, sizeof $id);\n")
-        } else if slot {
-            enter.push("    $id = 0;\n    pthread_once(&${id}_once, ${id}_make);\n    pthread_setspecific(${id}_key, 0);\n")
-            leave.push("    if ($id) ${id}_end((void *)(uintptr_t)$id);\n    memcpy(&$id, &s->$id, sizeof $id);\n    pthread_setspecific(${id}_key, (void *)(uintptr_t)$id);\n")
-        } else {
-            enter.push("    memcpy(&$id, &${id}_start, sizeof $id);\n")
-            leave.push("    memcpy(&$id, &s->$id, sizeof $id);\n")
-        }
-    }
-    let k = w.krate.name
-    "\nstruct bc_${k}_own {\n$fields};\n\nuint64_t bc_${k}_enter_own(void) {\n    struct bc_${k}_own *s = malloc(sizeof *s);\n    if (!s) abort();\n$enter    return (uintptr_t)s;\n}\n\nvoid bc_${k}_leave_own(uint64_t saved) {\n    struct bc_${k}_own *s = (void *)(uintptr_t)saved;\n$leave    free(s);\n}\n"
-}
-
-/// Whether `f` is the function `Cell::get` itself.
-pub fn passes_cell_get(b: bloodclaat.thir.Body, f: u64) -> bool {
-    let t: view bloodclaat.thir.Ty = b.exprs[place_of(b, f)].ty.peel()
-    t.kind == .FnDef && t.name.contains("cell::") && t.name.ends_with("::get")
-}
 
 /// Whether `t` is a struct whose fields are all cells of their own, as [`Program.share_thread_cells`]
 /// leaves one.
