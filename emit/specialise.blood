@@ -398,7 +398,43 @@ pub fn Program.find_unlinkable(mut p: Program) {
     p.choose_copied(holds, marked)
 }
 
-/// Of the marked types, chooses those to be copied per type argument: the generic ones, without const
+/// The generic types that keep a `Weak` of a parameter, and those that hold such a type with their
+/// own parameters. The slab behind a `Weak` holds one type, so these are written per argument.
+fn Program.needing_copies(p: Program) -> Vec<bool> {
+    let want: Vec<bool> = Vec.filled<bool>(p.krate.types.len(), false)
+    loop {
+        let grew = false
+        for i in 0..p.krate.types.len() {
+            let d: view bloodclaat.krate.TypeDef = p.krate.types[i]
+            if want[i] || d.generics.len() == 0 || (d.generics.any { g => g.is_const }) { continue }
+            if (d.variants.any { v => v.fields.any { f => holds_weak(f.ty) || p.names_marked(f.ty, want) } }) {
+                want[i] = true
+                grew = true
+            }
+        }
+        if !grew { break }
+    }
+    want
+}
+
+priv fn holds_weak(t: bloodclaat.thir.Ty) -> bool {
+    t.is_std("Weak") && t.args.len() > 0 && t.args[0].kind == .Param || t.args.any { a => holds_weak(a) }
+}
+
+/// Whether `t` names, however deeply, one of the types marked in `which` with a parameter.
+priv fn Program.names_marked(p: Program, t: bloodclaat.thir.Ty, which: Vec<bool>) -> bool {
+    if t.kind == .Adt && (t.args.any { a => mentions_parameter(a) }) && p.krate.type_at.lookup(t.name) is .Some(i) && which[i] { return true }
+    t.args.any { a => p.names_marked(a, which) }
+}
+
+priv fn mentions_parameter(t: bloodclaat.thir.Ty) -> bool { t.kind == .Param || t.args.any { a => mentions_parameter(a) } }
+
+priv fn names_path(t: bloodclaat.thir.Ty, path: str) -> bool {
+    t.kind == .Adt && t.name == path && (t.args.any { a => mentions_parameter(a) }) || t.args.any { a => names_path(a, path) }
+}
+
+/// Of the marked types, and of the generic ones that keep a `Weak` of a parameter or hold one that does
+/// (the slab behind a `Weak` is of one type), chooses those to be copied per type argument: the generic ones, without const
 /// generics, that no `impl` of a trait is written for but one of the program's traits on the type
 /// itself, which each copy gets. A copy is named where the type is written with arguments, and no
 /// generic form is left beside it, so a type is chosen only when nothing that stays unlinkable holds
@@ -407,12 +443,15 @@ fn Program.choose_copied(mut p: Program, holds: Vec<Vec<u64>>, marked: Vec<bool>
     let types = p.krate.types.len()
     let with_impls: Set<str> = Set.new()
     for block in p.krate.trait_impls {
-        if block.self_ty.kind != .Adt || !p.trait_places.contains(block.of_trait) && !copied_std(block.of_trait) { let _ = with_impls.insert(block.self_ty.peel().name.clone()) }
+        if block.self_ty.kind != .Adt || !p.trait_places.contains(block.of_trait) && !copied_std(block.of_trait) {
+            let _ = with_impls.insert(block.self_ty.peel().name.clone())
+        }
     }
+    let want = p.needing_copies()
     let chosen: Vec<bool> = Vec.filled<bool>(holds.len(), false)
     for i in 0..types {
         let d: view bloodclaat.krate.TypeDef = p.krate.types[i]
-        chosen[i] = marked[i] && d.generics.len() > 0 && !(d.generics.any { g => g.is_const }) && !with_impls.contains(d.path)
+        chosen[i] = (marked[i] || want[i]) && d.generics.len() > 0 && !(d.generics.any { g => g.is_const }) && !with_impls.contains(d.path)
     }
     let bad: Vec<bool> = Vec.filled<bool>(holds.len(), false)
     loop {
@@ -432,6 +471,15 @@ fn Program.choose_copied(mut p: Program, holds: Vec<Vec<u64>>, marked: Vec<bool>
             if chosen[i] && bad[i] {
                 chosen[i] = false
                 dropped = true
+            }
+            // Nor can one that stays generic keep a `Weak` of a copied one through what `holds` passes by.
+            if !chosen[i] && p.krate.types[i].generics.len() > 0 && (p.krate.types[i].variants.any { v => v.fields.any { f => p.names_marked(f.ty, chosen) } }) {
+                for n in 0..types {
+                    if chosen[n] && want[n] && (p.krate.types[i].variants.any { v => v.fields.any { f => names_path(f.ty, p.krate.types[n].path) } }) {
+                        chosen[n] = false
+                        dropped = true
+                    }
+                }
             }
             // A generic one left as it is would name a chosen one with its own parameters.
             if !chosen[i] && marked[i] && p.krate.types[i].generics.len() > 0 {
@@ -507,7 +555,12 @@ pub fn Program.copy_chosen(mut p: Program, path: str, request: str, mut out: Out
     copy.name = p.world(none).type_name(i, path)
     copy.generics = []
     for v in 0..copy.variants.len() {
-        for f in 0..copy.variants[v].fields.len() { copy.variants[v].fields[f].ty = p.named_copy(substituted(copy.variants[v].fields[f].ty.clone(), with)) }
+        for f in 0..copy.variants[v].fields.len() {
+            let ty = p.named_copy(substituted(copy.variants[v].fields[f].ty.clone(), with))
+            // Declared after the shared handles were counted: what its parameters now name is counted here.
+            let _ = p.world(none).count_ty(mut ty)
+            copy.variants[v].fields[f].ty = ty
+        }
     }
     let at = p.krate.types.len()
     p.krate.type_at.insert(path.clone(), at)
