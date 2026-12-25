@@ -47,6 +47,8 @@ fn main() -> io::Result<()> {
     write!(writer, "e{}", 1)?;
     writer.flush()?;
     println!("{}", std::fs::read_to_string(&path)?);
+    encode(&mut io::stdout().lock(), &[b"f", b"g"])?;
+    println!();
     std::fs::remove_file(&path)?;
     Ok(())
 }
