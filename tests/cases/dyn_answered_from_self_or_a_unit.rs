@@ -11,7 +11,7 @@ struct Length;
 struct Words;
 
 #[derive(Clone)]
-struct Times(usize);
+struct Times(Vec<usize>);
 
 impl Parse for Length {
     fn parse(&self, text: &str) -> usize {
@@ -27,7 +27,7 @@ impl Parse for Words {
 
 impl Parse for Times {
     fn parse(&self, text: &str) -> usize {
-        text.len() * self.0
+        text.len() * self.0.len()
     }
 }
 
@@ -48,7 +48,7 @@ impl Parser {
 }
 
 fn main() {
-    let all = [Parser::Length, Parser::Words, Parser::Other(Box::new(Times(3)))];
+    let all = [Parser::Length, Parser::Words, Parser::Other(Box::new(Times(vec![1, 2, 3])))];
     for p in &all {
         println!("{}", p.parser().parse("one two three"));
     }
