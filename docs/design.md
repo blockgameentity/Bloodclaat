@@ -1561,3 +1561,10 @@ ends after one turn, and neither the check nor the run says so. `begun` (`emit/i
 
 A parameter that a copied one takes its items to be (`I` of `impl<I> Set<I>` for `new<T: IntoIterator<Item = I>>`, where `T`
 is given an iterator) is copied with it: the copy reads the items as what that iterator yields (`copy_items`).
+
+## One value as a list
+
+A function that answers a slice with `slice::from_ref` in one arm (regex's `HirKind::subs`)
+answers every arm with a list of its own: Blood lends neither one value as a list nor an empty
+one. The caller reads it like the slice. The other arms copy what they would have lent, so a call
+costs as much as the list is large.
