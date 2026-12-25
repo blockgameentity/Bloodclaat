@@ -94,6 +94,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | a hand-written `Debug`, `Display` or `Hash` of a generic type whose `impl` bounds no parameter by them, as of a struct that only names them in `PhantomData` | holds for any arguments, so a call on it asks nothing of them |
 | `Range`, `RangeFrom`, `RangeTo`, `RangeFull`, `..=` held as values | structs of `rt` with Rust's fields, sliced by their ends |
 | `Drop` | explicit `T.dispose` calls at every scope exit, `return`, `?`, `break` and reassignment; a value that moves on only some paths is copied out there and guarded by a flag; what cannot be placed exactly is a gap . A `Drop` that only takes its own value apart (no references, cells, statics, raw pointers or calls that could be seen) is not run |
+| a field with drop work moved out of a local struct that is only named for its fields; `..base` in a struct update | the local is bound field by field, listed last first, so that what stays ends in the order of the fields (`World.split_moved`); a loop's or arm's binding is not split. A struct update moves everything with drop work out of its base where no given field has any and the type has no `Drop`, and is a gap elsewhere |
 | atomics, `Cell<T: Copy>` | `std.sync.Atomic`, `std.cell.Cell`: both change through a read borrow, so `&self` stays as it is |
 | an atomic field of a struct | `rt.Atom`, the address of a cell of its own; see Atomic fields |
 | `&AtomicX` as a parameter, a field or an answer | `rt.Atom`, wherever the atomic is; see Atomic fields |
