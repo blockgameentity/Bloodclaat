@@ -321,6 +321,7 @@ void bc_abort(void) { signal(SIGABRT, SIG_DFL); abort(); }
 int32_t bc_flock(int32_t fd, int32_t operation) { return flock(fd, operation) ? errno : 0; }
 
 int32_t bc_set_len(int32_t fd, uint64_t len) { return ftruncate(fd, (off_t)len) ? errno : 0; }
+int32_t bc_fchmod(int32_t fd, uint32_t mode) { return fchmod(fd, (mode_t)mode) ? errno : 0; }
 
 int32_t bc_sync(int32_t fd, _Bool data) { return (data ? fdatasync(fd) : fsync(fd)) ? errno : 0; }
 
