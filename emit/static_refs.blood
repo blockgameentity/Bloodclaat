@@ -1,0 +1,404 @@
+/// A reference to an atomic static that is kept as a value, as in `[("hits", &HITS), ..]`, is the
+/// address of the static's cell in C (`rt.Atom`): in a tuple, a list, a variant, and as what an `if`
+/// or a `match` answers. Here too: which bodies and statics the atomics' pass reads, and the calls of
+/// http's types.
+namespace bloodclaat.emit
+
+/// The values of `b` that are such references.
+priv fn World.static_values(w: World, b: bloodclaat.thir.Body) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for x in b.exprs {
+        match x.kind.clone() {
+            .Tuple { items } | .Array { items } => for i in items { kept.push(i) },
+            .Adt { fields, .. } => for f in fields { kept.push(f.value) },
+            .If { yes, no, .. } => {
+                kept.push(yes)
+                if no != bloodclaat.thir.NONE { kept.push(no) }
+            }
+            .Match { arms, .. } => for a in arms { kept.push(b.arms[a].body) },
+            .Block { id } => if b.blocks[id].tail != bloodclaat.thir.NONE { kept.push(b.blocks[id].tail) },
+            _ => (),
+        }
+    }
+    for s in b.stmts { if s.kind is .Let { init, .. } && init != bloodclaat.thir.NONE { kept.push(init) } }
+    // Beside a static, the other values of its kind are addresses too, as the field in `if f { &s.hits } else { &PLAIN }`.
+    let found: Vec<u64> = []
+    let statics = false
+    for e in kept {
+        if lent_atomic(b.exprs[e].ty).len() == 0 { continue }
+        found.push(e)
+        if w.atom_static(b, place_of(b, e)).is_some() { statics = true }
+    }
+    if !statics { found.clear() }
+    found
+}
+
+/// Whether the function a closure is written in keeps such references, which it may hand the closure.
+priv fn World.outer_keeps(w: World, path: str) -> bool {
+    let at = path.find("::{closure") ?? return false
+    let outer = path[..at].clone()
+    if !w.has_body(outer) { return false }
+    let b = w.split_body(outer)
+    w.static_values(b).len() > 0
+}
+
+/// Types `b` for the addresses it keeps, and answers where one has to be made.
+pub fn World.keep_static_atoms(w: World, mut b: bloodclaat.thir.Body) -> Vec<u64> {
+    let kept = w.static_values(b)
+    let closure = b.params.any({ p => p.ty.peel().kind == .Closure }) && b.params.any({ p => lent_atomic(p.ty).len() > 0 })
+    if kept.len() == 0 && !(closure && w.outer_keeps(b.path)) { return kept }
+    for e in 0..b.exprs.len() {
+        // What borrows an atomic only to call on it stays as it is.
+        if b.exprs[strip(b, e)].kind is .Borrow { .. } || b.exprs[strip(b, e)].kind is .Static { .. } { continue }
+        let t = b.exprs[e].ty.clone()
+        if address_ty(mut t) { b.exprs[e].ty = t.clone() }
+    }
+    for i in 0..b.params.len() {
+        let t = b.params[i].ty.clone()
+        if address_ty(mut t) { b.params[i].ty = t.clone() }
+        address_pat(mut b.params[i].pat)
+    }
+    for i in 0..b.stmts.len() {
+        if !(b.stmts[i].kind is .Let { .. }) { continue }
+        let .Let { pat, init, otherwise } = b.stmts[i].kind.clone() else { continue }
+        let typed = pat.clone()
+        address_pat(mut typed)
+        b.stmts[i].kind = .Let { pat: typed, init, otherwise }
+    }
+    for i in 0..b.arms.len() { address_pat(mut b.arms[i].pat) }
+    kept
+}
+
+priv fn address_ty(mut t: bloodclaat.thir.Ty) -> bool {
+    let inner = lent_atomic(t)
+    if inner.len() > 0 {
+        t = atom_cell(inner)
+        return true
+    }
+    let found = false
+    for i in 0..t.args.len() { if address_ty(mut t.args[i]) { found = true } }
+    found
+}
+
+priv fn address_pat(mut p: bloodclaat.thir.Pat) {
+    let _ = address_ty(mut p.ty)
+    let subs: Vec<bloodclaat.thir.Pat> = match p.kind {
+        .Bind { sub, .. } => sub.clone(),
+        .Variant { subs, .. } => subs.clone(),
+        .Leaf { subs, .. } => subs.clone(),
+        .Or { pats } => pats.clone(),
+        .Deref { sub } => sub.clone(),
+        _ => return,
+    }
+    for i in 0..subs.len() { address_pat(mut subs[i]) }
+    p.kind = match p.kind.clone() {
+        .Bind { name, id, by_ref, mutable, .. } => .Bind { name, id, by_ref, mutable, sub: subs },
+        .Variant { path, index, fields, .. } => .Variant { path, index, subs, fields },
+        .Leaf { fields, .. } => .Leaf { subs, fields },
+        .Or { .. } => .Or { pats: subs },
+        _ => .Deref { sub: subs },
+    }
+}
+
+/// Whether a list or a variant of this type is one that holds addresses.
+pub fn holds_address(t: bloodclaat.thir.Ty) -> bool { t.is_std("SharedAtomic") || t.args.any({ a => holds_address(a) }) }
+
+/// The expression under the borrows and derefs of `e` that is an address already.
+pub fn lent_cell(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let at = e
+    loop {
+        if is_cell(b.exprs[at].ty) && !(b.exprs[at].kind is .Field { .. }) { return .Some(at) }
+        match b.exprs[at].kind {
+            .Wrap { of } => at = of,
+            .Borrow { of, .. } => at = of,
+            .Deref { of } => at = of,
+            _ => return .None,
+        }
+    }
+}
+
+/// The path of the atomic static that C holds whose address the place `at` has.
+pub fn World.atom_static(w: World, b: bloodclaat.thir.Body, at: u64) -> Option<str> {
+    let under = match b.exprs[at].kind {
+        .Index { of, .. } => place_of(b, of),
+        _ => at,
+    }
+    let .Deref { of } = b.exprs[under].kind else { return .None }
+    let .Static { path } = b.exprs[strip(b, of)].kind else { return .None }
+    let native = w.natives.lookup(path) ?? return .None
+    if native.atomic && !native.thread && native.row == 0 { .Some(path.clone()) } else { .None }
+}
+
+/// Whether the atomic `e` borrows is one that lasts: a field with a cell, a static, or memory.
+pub fn World.addressed_atom(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    if !(b.exprs[strip(b, e)].kind is .Borrow { .. }) { return false }
+    let at = place_of(b, e)
+    if b.exprs[at].kind is .Field { .. } && is_cell(b.exprs[at].ty) { return true }
+    reached(b, at) || w.atom_static(b, at).is_some()
+}
+
+/// The variables that hold an address in the function around the closure at `path`, which the
+/// closure may capture. The function is read as its dump has it: its own passes may be reading this
+/// closure.
+pub fn World.captured_atoms(w: World, path: str, mut cells: Set<u64>) {
+    let at = path.find("::{closure") ?? return
+    let outer = path[..at].clone()
+    if !w.has_body(outer) { return }
+    let b = w.split_body(outer)
+    if w.fn_at.lookup(outer) is .Some(f) {
+        for k in 0..std.num.min(b.params.len(), w.krate.fns[f].params.len()) { if is_cell(w.krate.fns[f].params[k]) { bound_atoms(b.params[k].pat, mut cells) } }
+    }
+    let names: Vec<(u64, u64)> = []
+    let given: Set<u64> = Set.new()
+    let _ = w.given_locals(b, mut names, mut given)
+    for id in given.items() { let _ = cells.insert(id) }
+}
+
+/// A second name for a local that is given away, as `let done = &done`, is that local: the name
+/// holds the same address, and a copy of it would end with the block that names it, before the
+/// threads that hold it.
+pub fn World.rename_atoms(w: World, mut b: bloodclaat.thir.Body) {
+    let closure = b.params.any({ p => p.ty.peel().kind == .Closure })
+    let names: Vec<(u64, u64)> = []
+    let given: Set<u64> = Set.new()
+    if closure {
+        let end = b.path.find("::{closure") ?? return
+        let outer = b.path[..end].clone()
+        if !w.has_body(outer) { return }
+        let _ = w.given_locals(w.split_body(outer), mut names, mut given)
+    } else {
+        let _ = w.given_locals(b, mut names, mut given)
+    }
+    if given.len() == 0 { return }
+    for e in 0..b.exprs.len() {
+        let .Var { id } = b.exprs[e].kind else { continue }
+        let of = id
+        for n in names { if n.0 == of && given.contains(n.1) { of = n.1 } }
+        if of != id { b.exprs[e].kind = .Var { id: of } }
+    }
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, .. } = b.stmts[s].kind.clone() else { continue }
+        let .Bind { id, .. } = pat.kind else { continue }
+        if names.any({ n => n.0 == id && given.contains(n.1) }) { b.stmts[s].kind = .Eval { expr: init } }
+    }
+}
+
+/// Writes `let (done, last) = (AtomicUsize::new(0), ..)`, a tuple of values made by calls, as a `let`
+/// for each name, so that an atomic among them is a local like any other.
+pub fn split_atom_lets(mut b: bloodclaat.thir.Body) {
+    for k in 0..b.blocks.len() {
+        let stmts: Vec<u64> = []
+        let split = false
+        for s in b.blocks[k].stmts.clone() {
+            stmts.push(s)
+            let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+            let .Leaf { subs, .. } = pat.kind.clone() else { continue }
+            if init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE { continue }
+            let .Tuple { items } = b.exprs[strip(b, init)].kind.clone() else { continue }
+            if items.len() != subs.len() || !(subs.any({ p => p.kind is .Bind { .. } && atomic_of(p.ty).len() > 0 })) { continue }
+            if !(subs.all({ p => p.kind is .Bind { .. } })) || !(items.all({ i => b.exprs[strip(b, i)].kind is .Call { .. } })) { continue }
+            b.stmts[s].kind = .Let { pat: subs[0].clone(), init: items[0], otherwise }
+            for n in 1..subs.len() {
+                let next = b.stmts[s].clone()
+                next.kind = .Let { pat: subs[n].clone(), init: items[n], otherwise }
+                stmts.push(b.stmts.len())
+                b.stmts.push(next)
+            }
+            split = true
+        }
+        if split { b.blocks[k].stmts = stmts }
+    }
+}
+
+/// The body at `path` as its dump has it, with its `let`s split.
+pub fn World.split_body(w: World, path: str) -> bloodclaat.thir.Body {
+    let b = w.thir(path)
+    split_atom_lets(mut b)
+    b
+}
+
+/// Whether the place `e` is in a `static`.
+pub fn rooted_static(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[strip(b, e)].kind {
+        .Static { .. } => true,
+        .Deref { of } => rooted_static(b, of),
+        .Borrow { of, .. } => rooted_static(b, of),
+        .Field { of, .. } => rooted_static(b, of),
+        .Index { of, .. } => rooted_static(b, of),
+        _ => false,
+    }
+}
+
+/// The structs declared here one of whose atomic fields a function is handed by address, from a
+/// static of them: `count(&C.waits)`. Their atomics are cells, though the static's initializer lays
+/// them out, so that each has an address. A struct that a constant or a `const fn` also makes is
+/// not one, since no cell can be made there, and neither is one lent only by another crate.
+pub fn Program.share_lent_statics(mut p: Program, o: Open, from: u64, to: u64) {
+    for i in p.lent_statics(o, from, to).items() {
+        for f in 0..p.krate.types[i].variants[0].fields.len() {
+            let inner = atomic_of(p.krate.types[i].variants[0].fields[f].ty)
+            if inner.len() > 0 { p.krate.types[i].variants[0].fields[f].ty = atom_cell(inner) }
+        }
+    }
+}
+
+priv fn Program.lent_statics(p: Program, o: Open, from: u64, to: u64) -> Set<u64> {
+    let w = p.world(o)
+    let here: Set<str> = Set.new()
+    let lent: Set<u64> = Set.new()
+    for m in from..to { here.insert(p.krate.modules[m].path.clone()) }
+    // Bodies are only read where a struct static with atomics of its own is declared.
+    let held = p.krate.consts.any { k => k.is_static && !k.mutable && here.contains(k.module) && w.atomic_struct(k.ty) }
+    if !held { return lent }
+    for m in from..to {
+        for n in p.fns_in.lookup(p.krate.modules[m].path) ?? [] {
+            let .Some(path) = p.fn_body.lookup(n) else { continue }
+            let b = w.thir(path)
+            for x in b.exprs {
+                let .Call { path: callee, args, .. } = x.kind.clone() else { continue }
+                // A method of the atomic is called where the static is.
+                if short(callee).contains("sync::atomic::") { continue }
+                for a in args {
+                    let .Some(i) = w.static_of_field(b, a) else { continue }
+                    if here.contains(p.krate.types[i].module) && p.krate.types[i].repr.kind == "rust" { let _ = lent.insert(i) }
+                }
+            }
+        }
+    }
+    if lent.len() == 0 { return lent }
+    let constant: Set<u64> = Set.new()
+    for k in p.krate.consts { if !k.is_static { w.find_static(k.ty, mut constant) } }
+    for f in p.krate.fns { if f.is_const { w.find_static(if f.output.is_std("Self") { f.on } else { f.output }, mut constant) } }
+    for i in constant.items() { let _ = lent.remove(i) }
+    lent
+}
+
+/// Whether `t` is a struct with an atomic for a field.
+priv fn World.atomic_struct(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && w.krate.types[i].variants[0].fields.any { f => atomic_of(f.ty).len() > 0 }
+}
+
+/// The runtime type standing for the type of `reqwest` named `name`, or an empty string.
+pub fn http_type(name: str) -> str {
+    match name {
+        "http::request::Request" | "http::Request" | "axum::http::Request" => return "MsgRequest",
+        "axum::extract::Request" | "axum_core::extract::Request" => return "MsgRequest",
+        "axum::response::Response" | "axum_core::response::Response" => return "MsgResponse",
+        "http::response::Response" | "http::Response" | "axum::http::Response" => return "MsgResponse",
+        "http::request::Builder" => return "MsgRequestBuilder",
+        "http::response::Builder" => return "MsgResponseBuilder",
+        "http::error::Error" | "http::Error" => return "MsgError",
+        "http::request::Parts" | "axum::http::request::Parts" => return "MsgRequestParts",
+        "http::response::Parts" | "axum::http::response::Parts" => return "MsgResponseParts",
+        "http::Extensions" | "http::extensions::Extensions" | "axum::http::Extensions" => return "Extensions",
+        _ => {}
+    }
+    // `reqwest` re-exports them, and rustc may name one by that path.
+    if name.starts_with("http::") || name.starts_with("axum::http::") || name.starts_with("reqwest::") {
+        let own = last_name(name)
+        if own is "Method" | "HeaderName" | "HeaderValue" | "HeaderMap" | "StatusCode" | "Uri" | "InvalidMethod" | "InvalidHeaderName" | "InvalidHeaderValue" | "ToStrError" | "InvalidStatusCode" | "Extensions" { return own.clone() }
+    }
+    if !name.starts_with("reqwest::") { return "" }
+    match last_name(name) {
+        "Client" => "HttpClient",
+        "ClientBuilder" => "HttpClientBuilder",
+        "RequestBuilder" => "HttpRequest",
+        "Response" => "HttpResponse",
+        "Error" => "HttpError",
+        "StatusCode" => "StatusCode",
+        "Policy" => "HttpPolicy",
+        "Certificate" => "HttpCertificate",
+        "Identity" => "HttpIdentity",
+        _ => "",
+    }
+}
+
+/// A constant of the mapped `http`: a method, a status or a standard header's name.
+pub fn World.http_const(w: World, mut c: Cx, path: str) -> Option<Out> {
+    if !path.starts_with("http::") || w.fn_at.contains(path) { return .None }
+    let name = last_name(path)
+    if path.starts_with("http::method::") { return .Some(atom("${c.rt(w, "method_named")}(\"$name\")")) }
+    if path.starts_with("http::status::") { return .Some(atom("${c.rt(w, "statuscode_named")}(\"$name\")")) }
+    if !path.starts_with("http::header::") { return .None }
+    let text = std.text.replace(std.text.lower(name), "_", "-")
+    .Some(atom("${c.rt(w, "HeaderName")} { text: \"$text\" }"))
+}
+
+/// A call into `reqwest` or `http`.
+pub fn World.call_http(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
+    let reqwest = path.starts_with("reqwest::")
+    if !reqwest && !(path.starts_with("http::") && !w.fn_at.contains(path)) { return .None }
+    // The method's type is the receiver's, or for `Client::new` and its kin the one that is answered.
+    let of: view bloodclaat.thir.Ty = if args.len() > 0 && http_type(b.exprs[args[0]].ty.peel().name).len() > 0 { b.exprs[args[0]].ty.peel() } else { made_type(b.exprs[e].ty) }
+    if http_type(of.name) == "Extensions" { return .Some(w.axum_extensions_call(b, mut c, e, path, args)) }
+    let kind = std.text.lower(http_type(of.name))
+    let name = last_name(path)
+    // The three calls that `lower_json` wrote.
+    let helper = if name is "json_bytes" { "httprequest_json" } else if name is "json_body" { "httpresponse_json_body" } else if name == "json_decoded" { "httpresponse_json_decoded" } else { "${kind}_$name" }
+    // A header given as `http`'s types keeps them.
+    if name == "header" && args.len() == 3 && kind == "httprequest" && http_type(b.exprs[args[2]].ty.peel().name) == "HeaderValue" { helper = "httprequest_header_named" }
+    if kind == "httprequest" && name == "body" && args.len() == 2 && b.exprs[args[1]].ty.peel().is_std("Vec") { helper = "${helper}_bytes" }
+    // A builder takes a text where it takes a value of `http`'s.
+    if (kind is "msgrequestbuilder" | "msgresponsebuilder") && args.len() > 1 {
+        let last: view bloodclaat.thir.Ty = b.exprs[args[args.len() - 1]].ty.peel()
+        if name is "method" | "uri" | "header" && (last.kind == .Str || last.is_std("String")) { helper = "${helper}_text" }
+        if name == "status" && last.is_int() { helper = "${helper}_number" }
+    }
+    if kind.len() == 0 && !name.starts_with("json_") || !w.helpers.contains(helper) { return .Some(c.problem("call to $path")) }
+    // A header is a name and a value given as text.
+    if helper != "httprequest_header_named" && kind.starts_with("http") && name is "header" | "bearer_auth" | "user_agent" {
+        for i in 1..args.len() {
+            let given: view bloodclaat.thir.Ty = b.exprs[args[i]].ty.peel()
+            if !(given.kind == .Str || given.is_std("String")) { return .Some(c.problem("`$name` given ${given.name}")) }
+        }
+    }
+    // `query` and `form` take what serde writes: pairs of texts in a list are what is covered.
+    if name is "query" | "form" && args.len() == 2 && !text_pairs(b.exprs[args[1]].ty.peel()) { return .Some(c.problem("`$name` of what is no list of pairs of texts")) }
+    let pre = ""
+    let parts: Vec<str> = []
+    // What takes `&mut self` is given the value's own place, not a copy of it.
+    let changes = name is "chunk" | "insert" | "append" | "remove" | "clear" | "reserve" | "set_sensitive"
+    // A map is asked by a name or by a text.
+    let keyed = kind == "headermap" && name is "insert" | "append" | "get" | "get_all" | "remove" | "contains_key" || (kind is "msgrequestbuilder" | "msgresponsebuilder") && name == "header"
+    for i in 0..args.len() {
+        let lent = changes && i == 0
+        let value = if lent { w.expr(b, mut c, args[i], true) } else { w.value(b, mut c, args[i], true) }
+        pre.push(value.pre.clone())
+        let named = (keyed || helper == "httprequest_header_named") && i == 1 && http_type(b.exprs[args[i]].ty.peel().name) == "HeaderName"
+        parts.push(if lent { "mut ${value.flat()}" } else if named { "${value.under(ATOM)}.text" } else { value.flat() })
+    }
+    // Under a composite a request is run in steps that ask its watch.
+    let asked = helper == "httprequest_send" && w.asks(mut c, e)
+    if asked { helper = "${helper}_watched" }
+    let answered = if asked { "?" } else { "" }
+    .Some(Out { pre, s: "${c.rt(w, helper)}(${std.text.join(parts, ", ")})$answered", p: ATOM })
+}
+
+/// The type a call that takes none of `reqwest`'s makes: what it answers, or what its `Result` holds.
+priv fn made_type(t: bloodclaat.thir.Ty) -> view bloodclaat.thir.Ty {
+    if t.is_std("Result") && t.args.len() == 2 { t.args[0].peel() } else { t.peel() }
+}
+
+priv fn text_pairs(t: bloodclaat.thir.Ty) -> bool {
+    if !(t.kind == .Array || t.kind == .Slice || t.is_std("Vec")) || t.args.len() == 0 { return false }
+    let pair: view bloodclaat.thir.Ty = t.args[0].peel()
+    pair.kind == .Tuple && pair.args.len() == 2 && (pair.args.all { a => a.peel().kind == .Str || a.peel().is_std("String") })
+}
+
+/// A header's value or name compared with a text, either way round: `==` of the two types, which
+/// Blood has for one type only.
+pub fn World.header_compared(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Option<Out> {
+    if !(name is "eq" | "ne") || args.len() != 2 { return .None }
+    let first = http_type(b.exprs[args[0]].ty.peel().name)
+    let second = http_type(b.exprs[args[1]].ty.peel().name)
+    let held = if first is "HeaderValue" | "HeaderName" { 0u64 } else if second is "HeaderValue" | "HeaderName" { 1u64 } else { return .None }
+    let text: view bloodclaat.thir.Ty = b.exprs[args[1 - held]].ty.peel()
+    if !(text.kind == .Str || text.is_std("String")) { return .None }
+    let kind = std.text.lower(if held == 0 { first } else { second })
+    let helper = if held == 0 { "${kind}_is" } else { "text_is_$kind" }
+    let l = w.expr(b, mut c, args[0], false)
+    let r = w.expr(b, mut c, args[1], false)
+    let not = if name == "ne" { "!" } else { "" }
+    .Some(Out { pre: "${l.pre}${r.pre}", s: "$not${c.rt(w, helper)}(${l.flat()}, ${r.flat()})", p: if name == "ne" { 12 } else { ATOM } })
+}

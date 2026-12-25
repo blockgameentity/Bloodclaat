@@ -49,14 +49,12 @@ pub fn Program.lend_declared(mut p: Program, fixed: Set<u64>) {
     }
 }
 
-priv fn is_cell(t: bloodclaat.thir.Ty) -> bool { t.is_std("SharedAtomic") && t.args.len() == 1 }
+pub fn is_cell(t: bloodclaat.thir.Ty) -> bool { t.is_std("SharedAtomic") && t.args.len() == 1 }
 
 /// The atomic `t` is or leads to.
 priv fn width(t: bloodclaat.thir.Ty) -> str { if is_cell(t) { t.args[0].name.clone() } else { atomic_of(t.peel()) } }
 
-priv fn bound_atoms(p: bloodclaat.thir.Pat, mut cells: Set<u64>) {
-    if p.kind is .Bind { id, .. } { let _ = cells.insert(id) }
-}
+pub fn bound_atoms(p: bloodclaat.thir.Pat, mut cells: Set<u64>) { if p.kind is .Bind { id, .. } { let _ = cells.insert(id) } }
 
 pub fn World.lend_atoms(w: World, mut b: bloodclaat.thir.Body) {
     if b.is_const || b.exprs.len() == 0 { return }
@@ -74,6 +72,7 @@ pub fn World.lend_atoms(w: World, mut b: bloodclaat.thir.Body) {
             bound_atoms(b.params[k].pat, mut cells)
         }
     }
+    let kept = w.keep_static_atoms(mut b)
     w.spread_atoms(mut b, mut cells)
     // Where an address is needed: a parameter, a field or an answer that is declared one.
     let needed: Vec<u64> = []
@@ -104,6 +103,7 @@ pub fn World.lend_atoms(w: World, mut b: bloodclaat.thir.Body) {
     if !closure && declared is .Some(f) && is_cell(w.krate.fns[f].output) && width(b.exprs[exprs - 1].ty).len() > 0 { needed.push(exprs - 1) }
     // A local atomic that is given away has a cell of its own, which its scope frees.
     let owned: Set<u64> = Set.new()
+    for e in kept { needed.push(e) }
     for e in needed { w.give_atom(mut b, e, mut owned) }
     let names: Vec<(u64, u64)> = []
     let _ = w.given_locals(b, mut names, mut owned_by_tree)
@@ -162,40 +162,6 @@ priv fn World.spread_atoms(w: World, mut b: bloodclaat.thir.Body, mut cells: Set
         }
         if !changed { return }
     }
-}
-
-/// The expression under the borrows and derefs of `e` that is an address already.
-priv fn lent_cell(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
-    let at = e
-    loop {
-        if is_cell(b.exprs[at].ty) && !(b.exprs[at].kind is .Field { .. }) { return .Some(at) }
-        match b.exprs[at].kind {
-            .Wrap { of } => at = of,
-            .Borrow { of, .. } => at = of,
-            .Deref { of } => at = of,
-            _ => return .None,
-        }
-    }
-}
-
-/// The path of the atomic static that C holds whose address the place `at` has.
-priv fn World.atom_static(w: World, b: bloodclaat.thir.Body, at: u64) -> Option<str> {
-    let under = match b.exprs[at].kind {
-        .Index { of, .. } => place_of(b, of),
-        _ => at,
-    }
-    let .Deref { of } = b.exprs[under].kind else { return .None }
-    let .Static { path } = b.exprs[strip(b, of)].kind else { return .None }
-    let native = w.natives.lookup(path) ?? return .None
-    if native.atomic && !native.thread && native.row == 0 { .Some(path.clone()) } else { .None }
-}
-
-/// Whether the atomic `e` borrows is one that lasts: a field with a cell, a static, or memory.
-priv fn World.addressed_atom(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
-    if !(b.exprs[strip(b, e)].kind is .Borrow { .. }) { return false }
-    let at = place_of(b, e)
-    if b.exprs[at].kind is .Field { .. } && is_cell(b.exprs[at].ty) { return true }
-    reached(b, at) || w.atom_static(b, at).is_some()
 }
 
 /// Makes `e` the address of the atomic it lends.
@@ -300,12 +266,12 @@ priv fn stray_atoms(w: World, mut b: bloodclaat.thir.Body) {
     let stray: Vec<u64> = []
     for x in b.exprs {
         match x.kind.clone() {
-            .Tuple { items } | .Array { items } => for i in items { if is_cell(b.exprs[i].ty) && !(b.exprs[i].kind is .Field { .. }) { stray.push(i) } },
+            .Tuple { items } | .Array { items } => for i in items { if !holds_address(x.ty) && is_cell(b.exprs[i].ty) && !(b.exprs[i].kind is .Field { .. }) { stray.push(i) } },
             .Adt { variant, fields, .. } => {
                 let t: view bloodclaat.thir.Ty = x.ty
                 let d = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
                 for field in fields {
-                    if !is_cell(b.exprs[field.value].ty) || b.exprs[field.value].kind is .Field { .. } { continue }
+                    if holds_address(t) || !is_cell(b.exprs[field.value].ty) || b.exprs[field.value].kind is .Field { .. } { continue }
                     if d != bloodclaat.thir.NONE && variant < w.krate.types[d].variants.len() && field.field < w.krate.types[d].variants[variant].fields.len() && is_cell(w.krate.types[d].variants[variant].fields[field.field].ty) { continue }
                     stray.push(field.value)
                 }
@@ -326,7 +292,7 @@ priv fn stray_atoms(w: World, mut b: bloodclaat.thir.Body) {
 }
 
 /// The atomic locals that `b` or a closure in it gives away, and the other names they go by.
-priv fn World.given_locals(w: World, b: bloodclaat.thir.Body, mut names: Vec<(u64, u64)>, mut out: Set<u64>) -> bool {
+pub fn World.given_locals(w: World, b: bloodclaat.thir.Body, mut names: Vec<(u64, u64)>, mut out: Set<u64>) -> bool {
     let locals: Set<u64> = Set.new()
     // `let flag = &flag` names the local again.
     atom_lets(b, mut locals, mut names)
@@ -382,148 +348,6 @@ priv fn World.given_in(w: World, b: bloodclaat.thir.Body, locals: Set<u64>, name
             if locals.contains(of) { let _ = out.insert(of) }
         }
     }
-}
-
-/// The variables that hold an address in the function around the closure at `path`, which the
-/// closure may capture. The function is read as its dump has it: its own passes may be reading this
-/// closure.
-priv fn World.captured_atoms(w: World, path: str, mut cells: Set<u64>) {
-    let at = path.find("::{closure") ?? return
-    let outer = path[..at].clone()
-    if !w.has_body(outer) { return }
-    let b = w.split_body(outer)
-    if w.fn_at.lookup(outer) is .Some(f) {
-        for k in 0..std.num.min(b.params.len(), w.krate.fns[f].params.len()) { if is_cell(w.krate.fns[f].params[k]) { bound_atoms(b.params[k].pat, mut cells) } }
-    }
-    let names: Vec<(u64, u64)> = []
-    let given: Set<u64> = Set.new()
-    let _ = w.given_locals(b, mut names, mut given)
-    for id in given.items() { let _ = cells.insert(id) }
-}
-
-/// A second name for a local that is given away, as `let done = &done`, is that local: the name
-/// holds the same address, and a copy of it would end with the block that names it, before the
-/// threads that hold it.
-priv fn World.rename_atoms(w: World, mut b: bloodclaat.thir.Body) {
-    let closure = b.params.any({ p => p.ty.peel().kind == .Closure })
-    let names: Vec<(u64, u64)> = []
-    let given: Set<u64> = Set.new()
-    if closure {
-        let end = b.path.find("::{closure") ?? return
-        let outer = b.path[..end].clone()
-        if !w.has_body(outer) { return }
-        let _ = w.given_locals(w.split_body(outer), mut names, mut given)
-    } else {
-        let _ = w.given_locals(b, mut names, mut given)
-    }
-    if given.len() == 0 { return }
-    for e in 0..b.exprs.len() {
-        let .Var { id } = b.exprs[e].kind else { continue }
-        let of = id
-        for n in names { if n.0 == of && given.contains(n.1) { of = n.1 } }
-        if of != id { b.exprs[e].kind = .Var { id: of } }
-    }
-    for s in 0..b.stmts.len() {
-        let .Let { pat, init, .. } = b.stmts[s].kind.clone() else { continue }
-        let .Bind { id, .. } = pat.kind else { continue }
-        if names.any({ n => n.0 == id && given.contains(n.1) }) { b.stmts[s].kind = .Eval { expr: init } }
-    }
-}
-
-/// Writes `let (done, last) = (AtomicUsize::new(0), ..)`, a tuple of values made by calls, as a `let`
-/// for each name, so that an atomic among them is a local like any other.
-priv fn split_atom_lets(mut b: bloodclaat.thir.Body) {
-    for k in 0..b.blocks.len() {
-        let stmts: Vec<u64> = []
-        let split = false
-        for s in b.blocks[k].stmts.clone() {
-            stmts.push(s)
-            let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
-            let .Leaf { subs, .. } = pat.kind.clone() else { continue }
-            if init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE { continue }
-            let .Tuple { items } = b.exprs[strip(b, init)].kind.clone() else { continue }
-            if items.len() != subs.len() || !(subs.any({ p => p.kind is .Bind { .. } && atomic_of(p.ty).len() > 0 })) { continue }
-            if !(subs.all({ p => p.kind is .Bind { .. } })) || !(items.all({ i => b.exprs[strip(b, i)].kind is .Call { .. } })) { continue }
-            b.stmts[s].kind = .Let { pat: subs[0].clone(), init: items[0], otherwise }
-            for n in 1..subs.len() {
-                let next = b.stmts[s].clone()
-                next.kind = .Let { pat: subs[n].clone(), init: items[n], otherwise }
-                stmts.push(b.stmts.len())
-                b.stmts.push(next)
-            }
-            split = true
-        }
-        if split { b.blocks[k].stmts = stmts }
-    }
-}
-
-/// The body at `path` as its dump has it, with its `let`s split.
-priv fn World.split_body(w: World, path: str) -> bloodclaat.thir.Body {
-    let b = w.thir(path)
-    split_atom_lets(mut b)
-    b
-}
-
-/// Whether the place `e` is in a `static`.
-priv fn rooted_static(b: bloodclaat.thir.Body, e: u64) -> bool {
-    match b.exprs[strip(b, e)].kind {
-        .Static { .. } => true,
-        .Deref { of } => rooted_static(b, of),
-        .Borrow { of, .. } => rooted_static(b, of),
-        .Field { of, .. } => rooted_static(b, of),
-        .Index { of, .. } => rooted_static(b, of),
-        _ => false,
-    }
-}
-
-/// The structs declared here one of whose atomic fields a function is handed by address, from a
-/// static of them: `count(&C.waits)`. Their atomics are cells, though the static's initializer lays
-/// them out, so that each has an address. A struct that a constant or a `const fn` also makes is
-/// not one, since no cell can be made there, and neither is one lent only by another crate.
-pub fn Program.share_lent_statics(mut p: Program, o: Open, from: u64, to: u64) {
-    for i in p.lent_statics(o, from, to).items() {
-        for f in 0..p.krate.types[i].variants[0].fields.len() {
-            let inner = atomic_of(p.krate.types[i].variants[0].fields[f].ty)
-            if inner.len() > 0 { p.krate.types[i].variants[0].fields[f].ty = atom_cell(inner) }
-        }
-    }
-}
-
-priv fn Program.lent_statics(p: Program, o: Open, from: u64, to: u64) -> Set<u64> {
-    let w = p.world(o)
-    let here: Set<str> = Set.new()
-    let lent: Set<u64> = Set.new()
-    for m in from..to { here.insert(p.krate.modules[m].path.clone()) }
-    // Bodies are only read where a struct static with atomics of its own is declared.
-    let held = p.krate.consts.any { k => k.is_static && !k.mutable && here.contains(k.module) && w.atomic_struct(k.ty) }
-    if !held { return lent }
-    for m in from..to {
-        for n in p.fns_in.lookup(p.krate.modules[m].path) ?? [] {
-            let .Some(path) = p.fn_body.lookup(n) else { continue }
-            let b = w.thir(path)
-            for x in b.exprs {
-                let .Call { path: callee, args, .. } = x.kind.clone() else { continue }
-                // A method of the atomic is called where the static is.
-                if short(callee).contains("sync::atomic::") { continue }
-                for a in args {
-                    let .Some(i) = w.static_of_field(b, a) else { continue }
-                    if here.contains(p.krate.types[i].module) && p.krate.types[i].repr.kind == "rust" { let _ = lent.insert(i) }
-                }
-            }
-        }
-    }
-    if lent.len() == 0 { return lent }
-    let constant: Set<u64> = Set.new()
-    for k in p.krate.consts { if !k.is_static { w.find_static(k.ty, mut constant) } }
-    for f in p.krate.fns { if f.is_const { w.find_static(if f.output.is_std("Self") { f.on } else { f.output }, mut constant) } }
-    for i in constant.items() { let _ = lent.remove(i) }
-    lent
-}
-
-/// Whether `t` is a struct with an atomic for a field.
-priv fn World.atomic_struct(w: World, t: bloodclaat.thir.Ty) -> bool {
-    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
-    i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && w.krate.types[i].variants[0].fields.any { f => atomic_of(f.ty).len() > 0 }
 }
 
 /// A number of `typenum`'s asked of a closed type, as `U32::USIZE`, is that literal.

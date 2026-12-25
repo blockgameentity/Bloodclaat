@@ -588,7 +588,12 @@ a raw pointer or `from_ptr`; and, for a local, a cell made with it and freed whe
 borrows keep every holder within. A method on a borrowed atomic that is not given away stays on the atomic
 itself, so a list of atomics is walked as before. Gaps: an element of a `Vec` or a local array given away (they
 have no address), a field of a struct that keeps `std.sync.Atomic`, an atomic made where it is lent, a local that is also moved or changed through `&mut`, and a
-reference handed to what takes the atomic itself, as a closure's parameter, a generic one, a tuple or a `Some`.
+reference handed to what takes the atomic itself, as a generic parameter.
+
+A `&STATIC` of an atomic that is kept as a value (in a tuple, a list or an array literal, in `Some`, `Ok` or `Err`, or
+as what an `if`, a `match` or a `let` answers) is that address too, and every `&AtomicX` in the body that keeps it, and
+in the closures written there, is then typed `rt.Atom`. A call on the static itself stays as it is. A list element or
+a field without a cell that would need the same type there is a named gap.
 
 A `fmt` or `Default` impl that needs effects, as one that reads or makes such a cell does, leaves its trait like a
 method of the program's traits: it is a plain `T.fmt_debug` or `T.default`, derived `Debug` included, and calls that
