@@ -585,3 +585,137 @@ pub fn World.answered_by_call(w: World, mut c: Cx, b: bloodclaat.thir.Body, e: u
     let answer = w.return_ty(mut quiet, inner, inner.exprs.len() - 1, f)
     if answer.starts_with(" -> ") { answer[4..].clone() } else { "" }
 }
+
+// `let (a, b) = (&mut x, &mut y)`, kept here for room.
+/// Writes `let (a, b) = (&mut x, &mut y)` as one `let` for each name, which then stands for its
+/// place, and where an `if` or `match` chooses the tuple, the rest of the block in each branch.
+/// Built as a value the `&mut` of the tuple would be copies.
+pub fn split_kept_tuples(mut b: bloodclaat.thir.Body) {
+    let nodes = b.exprs.len()
+    // Blocks made here come after the one they are made from, and are looked at in turn.
+    let n: u64 = 0
+    while n < b.blocks.len() {
+        // From the last: what a chosen tuple copies into its branches is rewritten by then, and the
+        // copies share their statements.
+        let k = b.blocks[n].stmts.len()
+        while k > 0 {
+            k -= 1
+            let s = b.blocks[n].stmts[k]
+            let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+            if otherwise != bloodclaat.thir.NONE || init == bloodclaat.thir.NONE || !(pat.kind is .Leaf { .. }) { continue }
+            let leaves: Vec<u64> = []
+            let path: Vec<u64> = []
+            if !tuple_leaves(b, init, mut leaves, mut path) || !(leaves.any { e => lends_one(b, e) }) { continue }
+            if path.len() == 0 {
+                split_let(mut b, n, k, pat, leaves[0])
+                continue
+            }
+            push_into_branches(mut b, n, k, pat, init, leaves, path)
+        }
+        n += 1
+    }
+    // The body is its last node: the nodes made here must not take its place.
+    if b.exprs.len() > nodes { let _ = push_node(mut b, nodes - 1, .Wrap { of: nodes - 1 }, b.exprs[nodes - 1].ty.clone()) }
+}
+
+/// The tuples `e` can answer and the nodes that lead to them. A branch that answers nothing, as one
+/// that returns, is left as it is.
+priv fn tuple_leaves(b: bloodclaat.thir.Body, e: u64, mut leaves: Vec<u64>, mut path: Vec<u64>) -> bool {
+    let at = strip(b, e)
+    if never_back(b, e) { return true }
+    match b.exprs[at].kind.clone() {
+        .Tuple { .. } => {
+            leaves.push(at)
+            true
+        }
+        .If { yes, no, .. } => {
+            path.push(at)
+            no != bloodclaat.thir.NONE && tuple_leaves(b, yes, mut leaves, mut path) && tuple_leaves(b, no, mut leaves, mut path)
+        }
+        .Match { arms, .. } => {
+            path.push(at)
+            for a in arms { if !tuple_leaves(b, b.arms[a].body, mut leaves, mut path) { return false } }
+            true
+        }
+        .Block { id } => {
+            if b.blocks[id].tail == bloodclaat.thir.NONE { return false }
+            path.push(at)
+            tuple_leaves(b, b.blocks[id].tail, mut leaves, mut path)
+        }
+        _ => false,
+    }
+}
+
+priv fn lends_one(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let .Tuple { items } = b.exprs[e].kind.clone() else { return false }
+    items.any { i => b.exprs[strip(b, i)].kind is .Borrow { unique: true, of } && !(b.exprs[of].ty.peel().kind is .Slice | .Str | .Dyn | .Closure) }
+}
+
+/// Statement `k` of block `n` as one `let` for each name of the tuple.
+priv fn split_let(mut b: bloodclaat.thir.Body, n: u64, k: u64, pat: bloodclaat.thir.Pat, tuple: u64) {
+    let .Leaf { subs, fields } = pat.kind.clone() else { return }
+    let .Tuple { items } = b.exprs[tuple].kind.clone() else { return }
+    if subs.len() != items.len() || (subs.any { p => !(p.kind is .Bind { .. } | .Wild) }) { return }
+    // No statement is left that no block holds: what is looked up over all of them would find it.
+    let old = b.blocks[n].stmts[k]
+    let loc = b.stmts[old].loc.clone()
+    let made: Vec<u64> = []
+    // In the order the tuple is made in, each part given to the name of its place.
+    for i in 0..items.len() {
+        let part: Option<bloodclaat.thir.Pat> = .None
+        for j in 0..subs.len() { if fields[j] == i { part = .Some(subs[j].clone()) } }
+        let .Some(p) = part else { return }
+        let part = bloodclaat.thir.Stmt { kind: .Let { pat: p, init: items[i], otherwise: bloodclaat.thir.NONE }, loc: loc.clone() }
+        if made.len() == 0 {
+            b.stmts[old] = part
+            made.push(old)
+        } else {
+            b.stmts.push(part)
+            made.push(b.stmts.len() - 1)
+        }
+    }
+    let stmts: Vec<u64> = []
+    for j in 0..b.blocks[n].stmts.len() {
+        if j == k { for s in made { stmts.push(s) } } else { stmts.push(b.blocks[n].stmts[j]) }
+    }
+    b.blocks[n].stmts = stmts
+}
+
+priv fn push_into_branches(mut b: bloodclaat.thir.Body, n: u64, k: u64, pat: bloodclaat.thir.Pat, init: u64, leaves: Vec<u64>, path: Vec<u64>) {
+    for x in path { rename_bound(mut b, x) }
+    let kept: Vec<u64> = []
+    for j in 0..k { kept.push(b.blocks[n].stmts[j]) }
+    let rest: Vec<u64> = []
+    for j in k + 1..b.blocks[n].stmts.len() { rest.push(b.blocks[n].stmts[j]) }
+    let tail = b.blocks[n].tail
+    let ty = if tail == bloodclaat.thir.NONE { bloodclaat.thir.Ty { kind: .Tuple } } else { b.exprs[tail].ty.clone() }
+    let old = b.blocks[n].stmts[k]
+    let loc = b.stmts[old].loc.clone()
+    let first = true
+    for leaf in leaves {
+        let tuple = push_node(mut b, leaf, b.exprs[leaf].kind.clone(), b.exprs[leaf].ty.clone())
+        let made = bloodclaat.thir.Stmt { kind: .Let { pat: pat.clone(), init: tuple, otherwise: bloodclaat.thir.NONE }, loc: loc.clone() }
+        let stmts: Vec<u64> = []
+        if first {
+            first = false
+            b.stmts[old] = made
+            stmts.push(old)
+        } else {
+            b.stmts.push(made)
+            stmts.push(b.stmts.len() - 1)
+        }
+        for s in rest { stmts.push(s) }
+        b.blocks.push(bloodclaat.thir.Block { stmts, tail, labelled: false, scope: bloodclaat.thir.NONE, loc: loc.clone() })
+        b.exprs[leaf].kind = .Block { id: b.blocks.len() - 1 }
+        b.exprs[leaf].ty = ty.clone()
+    }
+    for x in path { b.exprs[x].ty = ty.clone() }
+    // The wrappers around the branch answer what it answers.
+    let at = init
+    while b.exprs[at].kind.clone() is .Wrap { of } {
+        b.exprs[at].ty = ty.clone()
+        at = of
+    }
+    b.blocks[n].stmts = kept
+    b.blocks[n].tail = init
+}
