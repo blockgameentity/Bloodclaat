@@ -1,4 +1,5 @@
-//@ gap: a reader over lent bytes or text that cannot be read apart from its lender
+// A generic reader over a `Vec` of the function that makes it: `count` is copied for `SliceRead`, and
+// `next`, which takes `&mut self`, is called as the plain function.
 trait Read {
     fn next(&mut self) -> Option<u8>;
 }

@@ -442,6 +442,12 @@ A struct that holds a `&mut` is treated the same way where such a method answers
 `MapKeySerializer`: nothing is then moved out of `self`. A generic function that takes by value what such a struct may be keeps
 its body for the copy that lends it.
 
+Blood refuses a call of a trait method with `mut` on a value that holds a slice view, as serde_json's readers hold their input,
+while it takes the same call of a plain function. So each `&mut self` method such a type implements has a plain function beside the
+`impl` (`lend_view_selves`), with the same body, and calls whose types are known go there: also from a generic function, which is
+copied for such a type. The `impl` stays. Not handled: a call Blood sees on such a value without a copy (through `dyn`, or from a
+generic function that cannot be copied), a generic `Self` whose view is in its argument, and `str` fields, which are no views.
+
 ## Iterators as objects
 
 A chain that is held, passed or stepped, and whose closures run the program's code, is a struct the translator writes for that chain:
