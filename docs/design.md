@@ -899,7 +899,7 @@ An `impl` Blood cannot hold beside another (a second one of a trait for what it 
 a call whose types are known goes to its own (`emit/generic_types.blood`). So are the methods of an `impl`
 with a parameter its type does not say (`impl<D> Dispatch<WlSurface, D> for CompositorState`), since
 Blood takes an impl's parameters from the type alone; only where no method of the trait takes a
-receiver. A trait's one impl for text, written for `&str`, is an `impl` for `str`, which a generic caller finds. Where one for `str` or `String` stands beside it, a generic caller would find that one, so the pair is a gap.
+receiver. A trait's one impl for text, written for `&str`, is an `impl` for `str`, which a generic caller finds. Where one for `str` or `String` stands beside it, a generic caller would find that one, so the pair is a gap. rustix's `Arg` is the exception: its impls for the kinds of text read alike, and the first is the `impl` for `str` that stands for all of them.
 
 A blanket `impl<M: Bound> Trait for M` of the program with a method of its own is written once for each
 struct without parameters that satisfies the bounds, as an `impl` of its own (`emit/trait_calls.blood`,
