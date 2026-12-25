@@ -140,3 +140,23 @@ fn once() {
     drop(queue);
     log("done".to_string());
 }
+
+type Job = Box<dyn FnOnce(u8, u8, u8) -> u32>;
+
+// Variants that hold several values with nothing to drop, beside one that holds a value with drop work.
+fn several() {
+    let (a, b, c) = (1u32, 2u32, 3u32);
+    let owned = Noisy("several");
+    let jobs: Vec<Job> = vec![
+        Box::new(move |x, _, _| a + b + x as u32),
+        Box::new(move |_, y, _| a + b + c + y as u32),
+        Box::new(move |_, _, z| { let own = owned; own.0.len() as u32 + z as u32 }),
+    ];
+    for job in jobs {
+        log(format!("{}", job(1, 2, 3)));
+    }
+    let (a, b) = (4u32, 5u32);
+    let never: Job = Box::new(move |_, _, _| a * b);
+    drop(never);
+    log("done".to_string());
+}
