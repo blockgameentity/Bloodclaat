@@ -31,9 +31,13 @@ impl<T: Flat> FromOne<*mut List> for T {
     }
 }
 
+fn same<V>(v: V) -> V {
+    v
+}
+
 impl<T: Flat> FromOne<*const List> for T {
     fn give(v: T) -> u32 {
-        <T as FromOne<*mut List>>::give(v)
+        <T as FromOne<*mut List>>::give(same(v))
     }
     fn keep(_v: T) -> u32 {
         unimplemented!()

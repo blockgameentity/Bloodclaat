@@ -469,33 +469,55 @@ pub fn uncarried(t: bloodclaat.thir.Ty, with: Map<str, bloodclaat.thir.Ty>) -> b
     t.kind == .Param && t.name.contains("::") && !t.name.starts_with("Self::") && !t.name.starts_with("impl ") && !with.contains(t.name) || t.args.any({ a => uncarried(a, with) })
 }
 
+/// Notes, while their bodies are at hand, the blanket blocks `left_const_block` leaves out.
+pub fn Program.note_left_const(mut p: Program, o: Open) {
+    for j in 0..p.krate.trait_impls.len() {
+        if p.left_const.contains(j) { continue }
+        if p.world(o).left_const_block(j) is .Some(panicking) { p.left_const.insert(j, panicking) }
+    }
+}
+
 /// Whether blanket block `j` is one for `*const` pointers beside one for `*mut` that Blood has as the
 /// same impl, as glib's containers from slices, and each of its methods only calls that one's or
-/// panics. It is then not written, and `method` is one of those that panic, or "" for the whole block.
-pub fn World.left_const_block(w: World, j: u64, method: str) -> bool {
+/// panics. It is then not written. Answers the methods that panic.
+priv fn World.left_const_block(w: World, j: u64) -> Option<Set<str>> {
     let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
-    if block.self_ty.kind != .Param || !(block.trait_args.any { a => a.kind == .Ptr && a.name != "mut" }) { return false }
-    if !(w.blocks_of(block.of_trait).any { k => k != j && w.written_over(j, k) }) { return false }
-    let panics = false
+    if block.self_ty.kind != .Param || !(block.trait_args.any { a => a.kind == .Ptr && a.name != "mut" }) { return .None }
+    if !(w.blocks_of(block.of_trait).any { k => k != j && w.written_over(j, k) }) { return .None }
+    let panicking: Set<str> = Set.new()
     for k in w.fns_in.lookup(block.module) ?? [] {
         let f: view bloodclaat.krate.FnDef = w.krate.fns[k]
         if f.of_trait != block.of_trait || f.block != block.at.id { continue }
-        let path = w.fn_body.lookup(k) ?? return false
-        if !w.has_body(path) { return false }
+        let path = w.fn_body.lookup(k) ?? return .None
+        if !w.has_body(path) { return .None }
         let b = w.thir(path)
         let calls = 0u64
         let onward = false
         let stops = false
+        let others = false
         for x in 0..b.exprs.len() {
-            let .Call { path: to, .. } = b.exprs[x].kind.clone() else { continue }
+            let .Call { path: to, targs, .. } = b.exprs[x].kind.clone() else { continue }
             calls += 1
-            if to.ends_with("::${f.name}") && to.contains(block.of_trait) { onward = true }
-            if to.starts_with("core::panicking::") { stops = true }
+            if to.ends_with("::${f.name}") && to.contains(block.of_trait) && (targs.any { a => a.kind == .Ptr && a.name == "mut" }) {
+                onward = true
+            } else {
+                if to.starts_with("core::panicking::") { stops = true }
+                if !(w.only_casts(to)) { others = true }
+            }
         }
-        if !onward && !(stops && calls == 1) { return false }
-        if !onward && f.name == method { panics = true }
+        if onward && !others { continue }
+        if !(stops && !onward && calls == 1) { return .None }
+        panicking.insert(f.name.clone())
     }
-    method == "" || panics
+    .Some(panicking)
+}
+
+/// Whether the function at `path` only gives back what it is given as another pointer, as glib's
+/// `mut_override`.
+priv fn World.only_casts(w: World, path: str) -> bool {
+    if !w.has_body(path) { return false }
+    let b = w.thir(path)
+    b.params.len() == 1 && !(b.exprs.any { x => x.kind is .Call | .Assign })
 }
 
 /// Whether blanket `k` is for `*mut` pointers where `j` is for `*const` ones, and both are one impl in
@@ -514,21 +536,31 @@ priv fn World.written_over(w: World, j: u64, k: u64) -> bool {
     true
 }
 
-/// Whether `path`, called for `targs`, is a method that panics of a block left out so.
-pub fn World.calls_left_const(w: World, path: str, targs: Vec<bloodclaat.thir.Ty>) -> bool {
-    if targs.len() < 2 || !(targs.any { a => a.kind == .Ptr && a.name != "mut" }) { return false }
+/// The gap of a call of `path` for `targs` where it is a method that panics of a block left out so.
+pub fn World.calls_left_const(w: World, path: str, targs: Vec<bloodclaat.thir.Ty>) -> Option<str> {
+    if targs.len() < 2 || !(targs.any { a => a.kind == .Ptr && a.name != "mut" }) { return .None }
     let name = short(path)
     let cut = name.len()
     while cut > 1 && !name[..cut].ends_with("::") { cut -= 1 }
-    if cut <= 1 { return false }
-    let i = w.trait_at(name[..cut - 2]) ?? return false
+    if cut <= 1 { return .None }
+    let i = w.trait_at(name[..cut - 2]) ?? return .None
     let method: str = name[cut..].clone()
     for j in w.blocks_of(w.krate.traits[i].path) {
         let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
-        if block.trait_args.len() + 1 != targs.len() { continue }
+        if block.trait_args.len() + 1 != targs.len() || !w.left_const.contains(j) { continue }
         let these = true
         for n in 0..block.trait_args.len() { if block.trait_args[n] != targs[n + 1] { these = false } }
-        if these && w.left_const_block(j, method.clone()) { return true }
+        if !these { continue }
+        if (w.left_const.lookup(j) ?? Set.new()).contains(method) { return .Some("call of `$method`, which panics in the blanket for `*const` pointers that Blood has as one with that for `*mut`") }
     }
-    false
+    .None
+}
+
+/// `text` without the empty `impl` it starts with where `heads` has it: two blankets whose methods
+/// all moved out of their blocks may leave the same one.
+pub fn headed_once(move text: str, mut heads: Set<str>) -> str {
+    if !text.starts_with("impl") { return text }
+    let at = text.find("{\n}\n") ?? return text
+    if text[..at].contains("\n") || heads.insert(text[..at].clone()) { return text }
+    text[at + 4..].clone()
 }

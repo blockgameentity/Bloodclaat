@@ -1,6 +1,6 @@
 //! The method of the `*const` blanket that only panics is not there to be called: the block that
 //! Blood has is that of `*mut`.
-//@ gap: call of a method that panics of a blanket for `*const` pointers
+//@ gap: call of `keep`, which panics in the blanket for `*const` pointers
 struct List;
 
 trait FromOne<P> {
