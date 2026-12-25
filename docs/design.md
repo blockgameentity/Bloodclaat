@@ -1125,6 +1125,16 @@ of an `Error` whose cause is another crate's stops the program; TLS is the syste
 ends has its connection closed, where `sqlx` gives it back and reads the answer away; a connection dropped with an answer still unread
 is closed, where `sqlx` would keep it.
 
+## Redis
+
+`redis` is a mapped crate over the program's own reader and writer of RESP2 (`runtime/redis.blood`, no C library), which goes only into a
+package that calls it. A `ConnectionManager` is a number, never freed: its URL and the connections no request is on. A request takes one,
+or makes one, and gives it back only once every reply has been read, so no reply is read as another's; a connection something went wrong
+on is closed, and no request is sent again. Mapped so far: `Client::open` of `redis://` and `redis+unix://`, `ConnectionManager::new`,
+`cmd`, `pipe`, `atomic`, `ignore`, `arg` of text, the integers and `bool`, `query_async` into `()`, text, `i64`, `u64`, `bool`, `Option`,
+`Vec` and pairs, and `RedisError`'s `Display` and `Debug`; anything else is reported. Differences: the errors' texts are not all
+`redis`'s; TLS and RESP3 are not mapped; a `ConnectionManager` lasts as long as the program.
+
 ## HTTP
 
 `reqwest` is a mapped crate over the system's libcurl (`runtime/http.blood`, `runtime/clients.c`), which go only into a package that calls it;

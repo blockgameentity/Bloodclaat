@@ -1,0 +1,505 @@
+/// `redis` without a C library: RESP2 over the runtime's sockets.
+namespace bloodclaat.rt
+
+/// `redis::Value`, its variants in the order the crate declares them; RESP2 sends the first six and
+/// the server's errors.
+pub enum RedisValue {
+    Nil,
+    Int(i64),
+    BulkString(Vec<u8>),
+    Array(Vec<RedisValue>),
+    SimpleString(str),
+    Okay,
+    Map(Vec<(RedisValue, RedisValue)>),
+    Attribute,
+    Set(Vec<RedisValue>),
+    Double(f64),
+    Boolean(bool),
+    VerbatimString,
+    BigNumber(Vec<u8>),
+    Push,
+    ServerError(str),
+}
+
+/// An array still being read: what has arrived of it and how many are to come.
+struct RespOpen { items: Vec<RedisValue>, left: u64 }
+
+/// What has arrived of one reply. Bytes are read once: what is taken leaves `buffer`, and an array
+/// half read waits in `open`. Nothing is sized by a length the server announces.
+pub struct RespReader { buffer: Vec<u8>, at: u64, open: Vec<RespOpen> }
+
+/// How deep arrays may lie in one another.
+pub const RESP_DEPTH: u64 = 128
+
+pub fn resp_reader() -> RespReader { RespReader { buffer: [], at: 0, open: [] } }
+
+pub fn resp_feed(mut r: RespReader, bytes: [u8]) {
+    if r.at > 0 && r.at >= r.buffer.len() / 2 {
+        let rest: Vec<u8> = []
+        for i in r.at..r.buffer.len() { rest.push(r.buffer[i]) }
+        r.buffer = rest
+        r.at = 0
+    }
+    for b in bytes { r.buffer.push(b) }
+}
+
+/// Where the line from `r.at` ends, at its `\r`; nothing while it has not all arrived.
+fn resp_line_end(r: RespReader) -> Option<u64> {
+    let i = r.at
+    while i + 1 < r.buffer.len() {
+        if r.buffer[i] == 13u8 && r.buffer[i + 1] == 10u8 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn resp_text(r: RespReader, from: u64, to: u64) -> Result<str, str> {
+    let bytes: Vec<u8> = []
+    for i in from..to { bytes.push(r.buffer[i]) }
+    try { .Ok(std.text.from_utf8(bytes)?) } catch { std.Malformed { .. } => .Err("the reply is not UTF-8") }
+}
+
+/// The number of a `:`, `$` or `*` line.
+fn resp_number(r: RespReader, from: u64, to: u64) -> Result<i64, str> {
+    let text = match resp_text(r, from, to) { .Ok(t) => t, .Err(e) => return .Err(move e) }
+    try { .Ok(std.num.parse_i64(text)?) } catch {
+        std.Malformed { .. } => .Err("a number of the reply cannot be read"),
+        std.Overflow { .. } => .Err("a number of the reply is out of range"),
+    }
+}
+
+/// The next value that is whole by itself, or an array's beginning in `open`: `.Ok(.None)` to go on
+/// reading, whether more has to arrive (`r.at` unmoved) or not.
+fn resp_step(mut r: RespReader) -> Result<(Option<RedisValue>, bool), str> {
+    if r.at >= r.buffer.len() { return .Ok((.None, false)) }
+    let .Some(end) = resp_line_end(r) else { return .Ok((.None, false)) }
+    let kind = r.buffer[r.at]
+    let from = r.at + 1
+    if from > end { return .Err("an empty line where a reply begins") }
+    if kind == 43u8 || kind == 45u8 {
+        let text = match resp_text(r, from, end) { .Ok(t) => t, .Err(e) => return .Err(move e) }
+        r.at = end + 2
+        let value: RedisValue = if kind == 45u8 { .ServerError(move text) } else if text == "OK" { .Okay } else { .SimpleString(move text) }
+        return .Ok((.Some(move value), true))
+    }
+    if kind != 58u8 && kind != 36u8 && kind != 42u8 { return .Err("a reply of no kind RESP2 has") }
+    let n = match resp_number(r, from, end) { .Ok(n) => n, .Err(e) => return .Err(move e) }
+    if kind == 58u8 {
+        r.at = end + 2
+        return .Ok((.Some(.Int(n)), true))
+    }
+    if n == -1i64 {
+        r.at = end + 2
+        return .Ok((.Some(.Nil), true))
+    }
+    if n < 0i64 { return .Err("a length below zero") }
+    let length = n.to_u64()
+    if kind == 42u8 {
+        r.at = end + 2
+        if length == 0 { return .Ok((.Some(.Array([])), true)) }
+        if r.open.len() >= RESP_DEPTH { return .Err("the reply is nested too deep") }
+        r.open.push(RespOpen { items: [], left: length })
+        return .Ok((.None, true))
+    }
+    // A bulk string is taken when all of it, and the line's end after it, is here.
+    let start = end + 2
+    let here = r.buffer.len() - start
+    if here < 2 || length > here - 2 { return .Ok((.None, false)) }
+    let after = start + length
+    if r.buffer[after] != 13u8 || r.buffer[after + 1] != 10u8 { return .Err("a string is longer than announced") }
+    let bytes: Vec<u8> = []
+    for i in start..after { bytes.push(r.buffer[i]) }
+    r.at = after + 2
+    .Ok((.Some(.BulkString(move bytes)), true))
+}
+
+/// The next whole reply, `.Ok(.None)` where more has to arrive. An error leaves the reader unfit:
+/// its connection is closed.
+pub fn resp_next(mut r: RespReader) -> Result<Option<RedisValue>, str> {
+    loop {
+        let (got, moved) = match resp_step(mut r) { .Ok(s) => s, .Err(e) => return .Err(move e) }
+        if got.is_none() {
+            if !moved { return .Ok(.None) }
+            continue
+        }
+        let value = got.unwrap_or(.Nil)
+        // Into the array it is part of, which may with it be whole.
+        loop {
+            let .Ok(open) = try r.open.pop() else { return .Ok(.Some(move value)) }
+            let array = open
+            array.items.push(move value)
+            array.left -= 1
+            if array.left > 0 {
+                r.open.push(move array)
+                break
+            }
+            value = .Array(array.items)
+        }
+    }
+}
+
+/// A command in the form the server reads it: an array of bulk strings.
+pub fn resp_command(mut out: Vec<u8>, args: [Vec<u8>]) {
+    resp_header(mut out, 42u8, args.len())
+    for a in args {
+        resp_header(mut out, 36u8, a.len())
+        for b in a { out.push(b) }
+        out.push(13u8)
+        out.push(10u8)
+    }
+}
+
+fn resp_header(mut out: Vec<u8>, kind: u8, n: u64) {
+    out.push(kind)
+    for b in std.bytes.of_str("$n") { out.push(b) }
+    out.push(13u8)
+    out.push(10u8)
+}
+
+/// `redis::RedisError`: its text, as the crate prints it.
+pub struct RedisError { pub text: str }
+
+impl bloodclaat.rt.Display for RedisError {
+    fn fmt_display(this: RedisError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { f.write_str(this.text.clone()) }
+}
+impl bloodclaat.rt.Debug for RedisError {
+    fn fmt_debug(this: RedisError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { f.write_str(this.text.clone()) }
+}
+
+fn redis_failed(text: str) -> RedisError { RedisError { text: "$text" } }
+
+/// What a URL says of where the server is and how one is let in.
+pub struct RedisAt { unix: bool, address: str, user: str, password: str, database: str }
+
+/// `redis://[user][:password@]host[:port][/database]` and `redis+unix:///path`.
+fn redis_url(url: str) -> Result<RedisAt, RedisError> {
+    let at = RedisAt { unix: false, address: "", user: "", password: "", database: "" }
+    if url.starts_with("redis+unix://") || url.starts_with("unix://") {
+        let from = (url.find("://") ?? 0) + 3
+        at.unix = true
+        at.address = url[from..].clone()
+        return .Ok(move at)
+    }
+    if !url.starts_with("redis://") { return .Err(redis_failed("Redis URL did not parse - InvalidClientConfig")) }
+    let rest: str = url[8..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    if slash < rest.len() {
+        at.database = rest[slash + 1..].clone()
+        rest = rest[..slash].clone()
+    }
+    let mark = rest.find("@") ?? rest.len()
+    if mark < rest.len() {
+        let who: str = rest[..mark].clone()
+        rest = rest[mark + 1..].clone()
+        let colon = who.find(":") ?? who.len()
+        if colon < who.len() {
+            at.user = who[..colon].clone()
+            at.password = who[colon + 1..].clone()
+        } else {
+            at.user = who
+        }
+    }
+    at.address = if (rest.find(":") ?? rest.len()) < rest.len() { rest } else { "$rest:6379" }
+    .Ok(move at)
+}
+
+/// `redis::Client`.
+pub struct RedisClient { url: str }
+
+pub fn client_open(url: str) -> Result<RedisClient, RedisError> {
+    match redis_url(url) {
+        .Ok(_) => .Ok(RedisClient { url: url.clone() }),
+        .Err(e) => .Err(move e),
+    }
+}
+
+/// One connection: its socket and what has arrived of a reply.
+pub struct RedisLink { fd: i32, reader: RespReader }
+
+/// A `ConnectionManager`: its number.
+@derive(Copy)
+pub struct RedisConn { n: u64 }
+
+/// The connections of one manager that no request is on, and the URL to make more from.
+pub struct RedisPool { url: str, idle: Vec<RedisLink> }
+
+/// Every manager the program makes, by number. A manager lasts as long as the program.
+pub shareable service Redises {
+    fn add(url: str, move link: RedisLink) -> u64
+    fn url(n: u64) -> str
+    fn take(n: u64) -> Option<RedisLink>
+    fn give(n: u64, move link: RedisLink)
+}
+
+pub layer Redises.Store: Redises {
+    let pools: std.sync.Shared<std.sync.Mutex<Vec<RedisPool>>> = std.sync.Shared.new_mutex<Vec<RedisPool>>([]);
+    defer end_redises(move pools)
+
+    fn add(url: str, move link: RedisLink) -> u64 {
+        pools.with_mutex { mut all =>
+            all.push(RedisPool { url: url.clone(), idle: [] })
+            let n = all.len() - 1
+            all[n].idle.push(move link)
+            n
+        }
+    }
+    fn url(n: u64) -> str { pools.with_mutex { mut all => all[n].url.clone() } }
+    fn take(n: u64) -> Option<RedisLink> {
+        pools.with_mutex { mut all => match try all[n].idle.pop() { .Ok(link) => .Some(move link), .Err(_) => .None } }
+    }
+    fn give(n: u64, move link: RedisLink) { pools.with_mutex { mut all => all[n].idle.push(move link) } }
+}
+
+fn end_redises(move pools: std.sync.Shared<std.sync.Mutex<Vec<RedisPool>>>) {
+    std.sync.Shared.release_mutex_with(move pools) { move all => let _ = all }
+}
+
+
+fn redis_dial(url: str) -> Result<RedisLink, RedisError> needs { bloodclaat.rt.Mem, std.os.Libc } {
+    let at = match redis_url(url) { .Ok(a) => a, .Err(e) => return .Err(move e) }
+    let fd = if at.unix {
+        match unixstream_connect(at.address.clone()) { .Ok(s) => s.fd, .Err(e) => return .Err(redis_failed("${e}")) }
+    } else {
+        match tcpstream_connect(at.address.clone()) { .Ok(s) => s.fd, .Err(e) => return .Err(redis_failed("${e}")) }
+    }
+    let link = RedisLink { fd, reader: resp_reader() }
+    if at.password.len() > 0 {
+        let words: Vec<str> = ["AUTH"]
+        if at.user.len() > 0 { words.push(at.user.clone()) }
+        words.push(at.password.clone())
+        match redis_hello(mut link, words) { .Ok(_) => {}, .Err(e) => return redis_hang_up(move link, move e) }
+    }
+    if at.database.len() > 0 {
+        match redis_hello(mut link, ["SELECT", at.database.clone()]) { .Ok(_) => {}, .Err(e) => return redis_hang_up(move link, move e) }
+    }
+    .Ok(move link)
+}
+
+/// A connection something went wrong on is closed: what it still sends is never read.
+fn redis_hang_up<T>(move link: RedisLink, move why: RedisError) -> Result<T, RedisError> needs { std.os.Libc } {
+    close_fd(link.fd)
+    .Err(move why)
+}
+
+/// A command of the handshake, whose answer has to be no error.
+fn redis_hello(mut link: RedisLink, words: Vec<str>) -> Result<(), RedisError> needs { std.os.Libc } {
+    let args: Vec<Vec<u8>> = []
+    for w in words {
+        let bytes: Vec<u8> = []
+        for b in std.bytes.of_str(w) { bytes.push(b) }
+        args.push(bytes)
+    }
+    let out: Vec<u8> = []
+    resp_command(mut out, args)
+    match write_fd(link.fd, out.view_of()) { .Ok(_) => {}, .Err(e) => return .Err(redis_failed("${e}")) }
+    match redis_reply(mut link) {
+        .Ok(.ServerError(text)) => .Err(redis_failed(text.clone())),
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(move e),
+    }
+}
+
+/// The next reply of `link`, read as far as it takes.
+fn redis_reply(mut link: RedisLink) -> Result<RedisValue, RedisError> needs { std.os.Libc } {
+    loop {
+        match resp_next(mut link.reader) {
+            .Ok(.Some(value)) => return .Ok(move value),
+            .Ok(.None) => {}
+            .Err(e) => return .Err(redis_failed(e.clone())),
+        }
+        let chunk: [u8; 4096] = [0; 4096]
+        let got = match read_fd(link.fd, mut chunk) { .Ok(n) => n, .Err(e) => return .Err(redis_failed("${e}")) }
+        if got == 0 { return .Err(redis_failed("unexpected end of file")) }
+        resp_feed(mut link.reader, chunk[..got])
+    }
+}
+
+/// `ConnectionManager::new`: one connection is made at once, so that a server not there is told.
+pub fn connectionmanager_new(client: RedisClient) -> Result<RedisConn, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
+    let link = match redis_dial(client.url.clone()) { .Ok(l) => l, .Err(e) => return .Err(move e) }
+    .Ok(RedisConn { n: bloodclaat.rt.Redises.add(client.url.clone(), move link) })
+}
+
+
+/// Sends `commands` on one connection and answers a reply for each.
+pub fn redis_request(conn: RedisConn, commands: Vec<Vec<Vec<u8>>>) -> Result<Vec<RedisValue>, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
+    let kept = bloodclaat.rt.Redises.take(conn.n)
+    let link = if kept is .Some(found) { found } else {
+        match redis_dial(bloodclaat.rt.Redises.url(conn.n)) { .Ok(l) => l, .Err(e) => return .Err(move e) }
+    }
+    let out: Vec<u8> = []
+    for c in commands { resp_command(mut out, c) }
+    match write_fd(link.fd, out.view_of()) { .Ok(_) => {}, .Err(e) => return redis_hang_up(move link, redis_failed("${e}")) }
+    let replies: Vec<RedisValue> = []
+    for _k in 0..commands.len() {
+        match redis_reply(mut link) { .Ok(v) => replies.push(move v), .Err(e) => return redis_hang_up(move link, move e) }
+    }
+    bloodclaat.rt.Redises.give(conn.n, move link)
+    .Ok(move replies)
+}
+
+/// What can be an argument of a command.
+pub trait RedisArg {
+    fn redis_put(x: Self, mut out: Vec<Vec<u8>>);
+}
+
+fn redis_word(mut out: Vec<Vec<u8>>, text: str) {
+    let bytes: Vec<u8> = []
+    for b in std.bytes.of_str(text) { bytes.push(b) }
+    out.push(bytes)
+}
+
+impl RedisArg for str { fn redis_put(x: str, mut out: Vec<Vec<u8>>) { redis_word(mut out, x) } }
+impl RedisArg for i32 { fn redis_put(x: i32, mut out: Vec<Vec<u8>>) { redis_word(mut out, "$x") } }
+impl RedisArg for i64 { fn redis_put(x: i64, mut out: Vec<Vec<u8>>) { redis_word(mut out, "$x") } }
+impl RedisArg for u32 { fn redis_put(x: u32, mut out: Vec<Vec<u8>>) { redis_word(mut out, "$x") } }
+impl RedisArg for u64 { fn redis_put(x: u64, mut out: Vec<Vec<u8>>) { redis_word(mut out, "$x") } }
+impl RedisArg for bool { fn redis_put(x: bool, mut out: Vec<Vec<u8>>) { redis_word(mut out, if x { "1" } else { "0" }) } }
+
+/// `redis::Cmd` and, with more than one command, `redis::Pipeline`.
+pub struct RedisCmd { commands: Vec<Vec<Vec<u8>>>, ignored: Vec<bool>, atomic: bool, piped: bool }
+
+pub fn redis_cmd(name: str) -> RedisCmd {
+    let c = RedisCmd { commands: [], ignored: [], atomic: false, piped: false }
+    redis_next(mut c, name)
+    c
+}
+pub fn redis_pipe() -> RedisCmd { RedisCmd { commands: [], ignored: [], atomic: false, piped: true } }
+pub fn redis_atomic(mut c: RedisCmd) { c.atomic = true }
+pub fn redis_next(mut c: RedisCmd, name: str) {
+    let words: Vec<Vec<u8>> = []
+    redis_word(mut words, name)
+    c.commands.push(words)
+    c.ignored.push(false)
+}
+pub fn redis_arg<T: RedisArg>(mut c: RedisCmd, x: T) {
+    let at = c.commands.len() - 1
+    T.redis_put(x, mut c.commands[at])
+}
+pub fn redis_ignore(mut c: RedisCmd) {
+    let at = c.ignored.len() - 1
+    c.ignored[at] = true
+}
+
+/// The reply to a command, or of a pipeline the replies not ignored, as one value. The first error
+/// of the server is the answer.
+fn redis_answer(c: RedisCmd, conn: RedisConn) -> Result<RedisValue, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
+    let sent: Vec<Vec<Vec<u8>>> = []
+    if c.atomic { sent.push(redis_alone("MULTI")) }
+    for one in c.commands { sent.push(one.clone()) }
+    if c.atomic { sent.push(redis_alone("EXEC")) }
+    let replies = match redis_request(conn, sent) { .Ok(r) => r, .Err(e) => return .Err(move e) }
+    for r in replies {
+        if r is .ServerError(text) { return .Err(redis_failed(text.clone())) }
+    }
+    if !c.piped { return .Ok(replies.pop() ?? .Nil) }
+    // Of a transaction the replies are those `EXEC` answers.
+    let all: Vec<RedisValue> = if c.atomic {
+        match replies.pop() ?? .Nil {
+            .Array(items) => items,
+            _ => return .Err(redis_failed("the transaction was not carried out")),
+        }
+    } else { replies }
+    let kept: Vec<RedisValue> = []
+    let n: u64 = 0
+    for r in move all {
+        if r is .ServerError(text) { return .Err(redis_failed(text.clone())) }
+        if n < c.ignored.len() && !c.ignored[n] { kept.push(move r) }
+        n += 1
+    }
+    .Ok(.Array(move kept))
+}
+
+fn redis_alone(name: str) -> Vec<Vec<u8>> {
+    let words: Vec<Vec<u8>> = []
+    redis_word(mut words, name)
+    words
+}
+
+/// What a reply can be read as.
+pub trait FromRedis {
+    fn from_redis(move v: RedisValue) -> Result<Self, RedisError>;
+}
+
+/// `query_async`.
+pub fn redis_query<T: FromRedis>(c: RedisCmd, conn: RedisConn) -> Result<T, RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
+    let v = match redis_answer(c, conn) { .Ok(v) => v, .Err(e) => return .Err(move e) }
+    T.from_redis(move v)
+}
+/// `query_async::<()>`, which takes whatever is answered.
+pub fn redis_run(c: RedisCmd, conn: RedisConn) -> Result<(), RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
+    match redis_answer(c, conn) { .Ok(_) => .Ok(()), .Err(e) => .Err(move e) }
+}
+/// A pipeline read as a pair.
+pub fn redis_query_pair<A: FromRedis, B: FromRedis>(c: RedisCmd, conn: RedisConn) -> Result<(A, B), RedisError> needs { bloodclaat.rt.Mem, bloodclaat.rt.Redises, std.os.Libc } {
+    let items = match redis_answer(c, conn) {
+        .Ok(.Array(items)) if items.len() == 2 => items,
+        .Ok(_) => return .Err(redis_wrong("Array response of wrong dimension")),
+        .Err(e) => return .Err(move e),
+    }
+    let second = match B.from_redis(items.pop() ?? .Nil) { .Ok(v) => v, .Err(e) => return .Err(move e) }
+    let first = match A.from_redis(items.pop() ?? .Nil) { .Ok(v) => v, .Err(e) => return .Err(move e) }
+    .Ok((move first, move second))
+}
+
+fn redis_wrong(what: str) -> RedisError { redis_failed("$what - TypeError") }
+
+/// The text of a string reply.
+fn redis_text(v: RedisValue) -> Result<str, RedisError> {
+    match v {
+        .BulkString(bytes) => .Ok(std.text.from_utf8_lossy(bytes.view_of())),
+        .SimpleString(text) => .Ok(text.clone()),
+        .Okay => .Ok("OK"),
+        _ => .Err(redis_wrong("Response type not string compatible")),
+    }
+}
+
+impl FromRedis for str { fn from_redis(move v: RedisValue) -> Result<str, RedisError> { redis_text(v) } }
+fn redis_integer(move v: RedisValue) -> Result<i64, RedisError> {
+    if v is .Int(n) { return .Ok(n) }
+    let text = match redis_text(v) { .Ok(t) => t, .Err(e) => return .Err(move e) }
+    try { .Ok(std.num.parse_i64(text)?) } catch {
+        std.Malformed { .. } => .Err(redis_wrong("Could not convert from string.")),
+        std.Overflow { .. } => .Err(redis_wrong("Could not convert from string.")),
+    }
+}
+impl FromRedis for i64 {
+    fn from_redis(move v: RedisValue) -> Result<i64, RedisError> { redis_integer(move v) }
+}
+impl FromRedis for u64 {
+    fn from_redis(move v: RedisValue) -> Result<u64, RedisError> {
+        let n = match redis_integer(move v) { .Ok(n) => n, .Err(e) => return .Err(move e) }
+        if n >= 0i64 { .Ok(n.to_u64()) } else { .Err(redis_wrong("Could not convert from integer.")) }
+    }
+}
+impl FromRedis for bool {
+    fn from_redis(move v: RedisValue) -> Result<bool, RedisError> {
+        match v {
+            .Nil => .Ok(false),
+            .Okay => .Ok(true),
+            .Int(n) => .Ok(n != 0i64),
+            _ => .Err(redis_wrong("Response type not bool compatible")),
+        }
+    }
+}
+impl<T: FromRedis> FromRedis for Option<T> {
+    fn from_redis(move v: RedisValue) -> Result<Option<T>, RedisError> {
+        if v is .Nil { return .Ok(.None) }
+        let x = match T.from_redis(move v) { .Ok(x) => x, .Err(e) => return .Err(move e) }
+        .Ok(.Some(move x))
+    }
+}
+impl<T: FromRedis> FromRedis for Vec<T> {
+    fn from_redis(move v: RedisValue) -> Result<Vec<T>, RedisError> {
+        let items: Vec<RedisValue> = match v {
+            .Nil => [],
+            .Array(items) => items.clone(),
+            _ => return .Err(redis_wrong("Response type not vector compatible")),
+        }
+        let out: Vec<T> = []
+        for item in move items {
+            match T.from_redis(item) { .Ok(x) => out.push(move x), .Err(e) => return .Err(move e) }
+        }
+        .Ok(move out)
+    }
+}
