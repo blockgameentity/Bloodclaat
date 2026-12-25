@@ -580,3 +580,95 @@ pub fn from_parameter(b: bloodclaat.thir.Body, e: u64) -> bool {
         _ => false,
     }
 }
+
+pub const MUT_KEPT: str = "a `&mut` kept as a value, which would be a copy"
+
+/// Whether one of `items` is a `&mut` written where the value is kept: it is written as a copy, which
+/// would take the writes made through it.
+pub fn keeps_mut(b: bloodclaat.thir.Body, items: Vec<u64>) -> bool {
+    items.any { i => b.exprs[strip(b, i)].kind is .Borrow { unique: true, of } && !(b.exprs[of].ty.peel().kind is .Slice | .Str | .Dyn | .Closure) }
+}
+
+/// The same of `Some`, `Ok` and `Err`.
+pub fn keeps_mut_in(b: bloodclaat.thir.Body, path: str, fields: Vec<bloodclaat.thir.FieldInit>) -> bool {
+    (path is "std::Option" | "std::Result") && keeps_mut(b, fields.map({ f => f.value }))
+}
+
+/// Whether `e` is handed straight to a function of the program, which writes through what it is
+/// lent (`lend_options`) and otherwise only reads.
+pub fn World.handed_to_program(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    b.exprs.any { x => x.kind is .Call { path, args, .. } && w.fn_at.lookup(path).is_some() && (args.any { a => strip(b, a) == e }) }
+}
+
+/// Whether a closure written in `b` answers a `&mut` of a part of a value, which would be a copy.
+pub fn World.answers_mut_copy(w: World, b: bloodclaat.thir.Body) -> bool {
+    b.exprs.any { x => x.kind is .Closure { path, .. } && w.has_body(path) && (w.answers_part(w.body(path)) || w.answers_mut_copy(w.body(path))) }
+}
+
+priv fn World.answers_part(w: World, b: bloodclaat.thir.Body) -> bool {
+    if b.exprs.len() == 0 { return false }
+    let at = strip(b, b.exprs.len() - 1)
+    while b.exprs[at].kind is .Block { id } && b.blocks[id].tail != bloodclaat.thir.NONE { at = strip(b, b.blocks[id].tail) }
+    let .Borrow { unique: true, of } = b.exprs[at].kind else { return false }
+    b.exprs[strip(b, of)].kind is .Field { .. } | .Index { .. } && !(b.exprs[of].ty.peel().kind is .Slice | .Str | .Dyn | .Closure)
+}
+
+/// Whether `t` is a `&mut`, or holds one.
+priv fn holds_mut(t: bloodclaat.thir.Ty) -> bool { t.kind == .RefMut || (t.args.any { a => holds_mut(a) }) }
+
+/// The variable the place `e` is a part of.
+priv fn root_of(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let at = e
+    loop {
+        match b.exprs[at].kind {
+            .Var { id } => return .Some(id),
+            .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } | .Field { of, .. } | .Index { of, .. } => at = of,
+            .Call { path, args, .. } => {
+                if args.len() == 0 || !(is_deref(short(path)) || short(path) == "core::ops::index::IndexMut::index_mut") { return .None }
+                at = args[0]
+            }
+            _ => return .None,
+        }
+    }
+}
+
+/// Whether the function of body `b`, answering `output`, may write through a `&mut` it keeps, so
+/// that a copy would not do: it answers one, hands a value holding one to a call, stores one in what
+/// its caller has, or writes through a name that holds one. Names are not told apart further.
+pub fn World.writes_kept(w: World, b: bloodclaat.thir.Body, output: bloodclaat.thir.Ty) -> bool {
+    holds_mut(output) || w.writes_named(b, b)
+}
+
+priv fn World.writes_named(w: World, top: bloodclaat.thir.Body, b: bloodclaat.thir.Body) -> bool {
+    // The `&mut` borrows that are only put somewhere: a part of a tuple, list or variant, or an answer.
+    let kept: Set<u64> = Set.new()
+    for x in b.exprs {
+        match x.kind {
+            .Tuple { items } | .Array { items } => for i in items { let _ = kept.insert(strip(b, i)) },
+            .Adt { fields, .. } => for f in fields { let _ = kept.insert(strip(b, f.value)) },
+            _ => {}
+        }
+    }
+    if b.exprs.len() > 0 {
+        let at = strip(b, b.exprs.len() - 1)
+        while b.exprs[at].kind is .Block { id } && b.blocks[id].tail != bloodclaat.thir.NONE { at = strip(b, b.blocks[id].tail) }
+        let _ = kept.insert(at)
+    }
+    for e in 0..b.exprs.len() {
+        let written = match b.exprs[e].kind {
+            .Assign { lhs, rhs } => if holds_mut(b.exprs[rhs].ty) && root_of(b, lhs) is .Some(to) && argument(top, to).is_some() { return true } else { lhs },
+            .OpAssign { lhs, .. } => lhs,
+            .Borrow { unique: true, of } => if kept.contains(e) { continue } else { of },
+            .Call { args, .. } => {
+                // A value that holds one, other than the `&mut` itself, goes where it is not followed.
+                if (args.any { a => b.exprs[a].ty.kind is .Tuple | .Array && holds_mut(b.exprs[a].ty) }) { return true }
+                continue
+            }
+            _ => continue,
+        }
+        let .Some(id) = root_of(b, written) else { continue }
+        if argument(top, id).is_some() { continue }
+        if (b.exprs.any { x => x.kind is .Var { id: own } && own == id && holds_mut(x.ty) }) { return true }
+    }
+    b.exprs.any { x => x.kind is .Closure { path, .. } && w.has_body(path) && w.writes_named(top, w.body(path)) }
+}

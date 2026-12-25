@@ -264,6 +264,11 @@ them in an `if let` without `else`, `.filter(f)`, and in a `let else` `.and_then
 it lies, never a copy of it: where there is no such place, a gap.
 A `let` that reaches on past `get_or_insert_with` or its kin (`x.get_or_insert_default().entry(k).or_default()`)
 is read as two: what is filled gets a name of its own, held as such a `let` holds it.
+A `&mut` of a part of a value written where it is kept (a tuple, list, `Some`, `Ok`, `Err`, or what a closure
+answers) would be a copy that takes the writes made through it: a gap where the function can write through what
+it keeps (it answers a `&mut`, hands a value holding one to a call, or writes through a name that holds one),
+and a copy where all of that is only read.
+
 A `&mut` local that is only ever read through is a shared borrow by another name, and is translated as one. Pointing a `&mut` local again at the place it already names does nothing.
 
 A function whose body only looks an element up in a list or map of its `&mut` first argument and hands
