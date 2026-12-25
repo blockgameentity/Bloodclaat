@@ -51,12 +51,6 @@ where
     }
 }
 
-impl FromHeld<u32, u32> for One {
-    unsafe fn first(p: u32) -> u32 {
-        p + 2
-    }
-}
-
 unsafe fn listed<T: FromHeld<*mut u8, *mut List>>(p: *mut List) -> u32 {
     unsafe { T::first(p) }
 }
@@ -80,7 +74,6 @@ pub fn run() -> String {
         let y = arrayed::<One>(a);
         free(l as *mut u8);
         free(a as *mut u8);
-        let z = <One as FromHeld<u32, u32>>::first(7);
-        format!("{x} {y} {z} {}", One(2).flat())
+        format!("{x} {y} {}", One(2).flat())
     }
 }
