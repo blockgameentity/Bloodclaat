@@ -8,14 +8,14 @@ The goal is whole codebases with all their external crates, as readable Blood wi
 One crate goes through completely: `victory-isa-ref` from Bloody (no dependencies, no `unsafe`), 199 of 199 items.
 The result type-checks and gives Rust's answers on every opcode, apart from the sign and payload of NaNs.
 
-The test build is the whole workspace of Bloody with what it reaches of its external crates: 185 crates with 155,636 items.
-Measured at 4e9f661f (2026-12-25):
+The test build is the whole workspace of Bloody with what it reaches of its external crates: 185 crates with 155,378 items.
+Measured at 26cc994b (2026-12-25):
 
 | | Items without a reported gap | Left |
 |---|---|---|
-| Bloody's own 25 crates | 31,365 of 32,608 (96.2%) | 1,243 |
-| 160 external crates | 119,264 of 123,028 (96.9%) | 3,764 |
-| All | 150,629 of 155,636 (96.8%) | 5,007 |
+| Bloody's own 25 crates | 31,428 of 32,647 (96.3%) | 1,219 |
+| 160 external crates | 119,022 of 122,731 (97.0%) | 3,709 |
+| All | 150,450 of 155,378 (96.8%) | 4,928 |
 
 A generic function copied for a type counts as an item for each copy.
 Not in the count: 46,139 items that the program does not reach or that are generic and nothing uses (`--all`
