@@ -1049,7 +1049,7 @@ in turn, then the answer as `IntoResponse` makes it), and `axum_dispatch` in the
 `nest`, `fallback`, `with_state`, `layer` of `from_fn` and `from_fn_with_state`; `get` and the other methods, `any`,
 `MethodRouter::merge`, `fallback` and `layer`; `serve`, with
 `tokio`'s `TcpListener::bind` and `local_addr`; handlers that are `async fn`s of the program, not generic,
-taking `Path` of numbers, `bool`, texts or a tuple of them, `State`, and the body as a `String`; answers of `()`, texts,
+taking `Path` of numbers, `bool`, texts or a tuple of them, `State`, `HeaderMap`, `Method`, `Uri`, and the body as a `String`; answers of `()`, texts,
 bytes, `StatusCode`, `(StatusCode, T)`, `Result`, `Html`, `Response` and the program's own `IntoResponse`. A
 router given anything else is a gap with its whole function: no route is served without what was asked for it.
 
