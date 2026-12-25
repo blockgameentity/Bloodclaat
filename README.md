@@ -8,29 +8,29 @@ The goal is whole codebases with all their external crates, as readable Blood wi
 One crate goes through completely: `victory-isa-ref` from Bloody (no dependencies, no `unsafe`), 199 of 199 items.
 The result type-checks and gives Rust's answers on every opcode, apart from the sign and payload of NaNs.
 
-The test build is the whole workspace of Bloody with what it reaches of its external crates: 186 crates with 153,536 items.
-Measured at bb03ca60 (2026-12-25):
+The test build is the whole workspace of Bloody with what it reaches of its external crates: 186 crates with 155,659 items.
+Measured at 15cbee65 (2026-12-25):
 
 | | Items without a reported gap | Left |
 |---|---|---|
-| Bloody's own 25 crates | 31,212 of 32,477 (96.1%) | 1,265 |
-| 161 external crates | 117,794 of 121,059 (97.3%) | 3,265 |
-| All | 149,006 of 153,536 (97.0%) | 4,530 |
+| Bloody's own 25 crates | 31,303 of 32,607 (96.0%) | 1,304 |
+| 161 external crates | 119,079 of 123,052 (96.8%) | 3,973 |
+| All | 150,382 of 155,659 (96.6%) | 5,277 |
 
 A generic function copied for a type counts as an item for each copy.
-Not in the count: 40,160 items that the program does not reach (`--all` translates them too, except
-generic ones that nothing uses, which are listed beside the count), 7,443 generic
+Not in the count: 39,905 items that the program does not reach (`--all` translates them too, except
+generic ones that nothing uses, which are listed beside the count), 6,237 generic
 items that nothing uses, and the mapped crates below.
+Of Bloody's own 1,304 the runtime stands in for 143, so nothing of those is missing.
+Counted as translated although they are not done: 1,433 functions that C calls and that so far only stop the program there.
 
-These figures are not to be compared directly with earlier ones. Since 0e3d55fc they are measured on release
-builds (no `debug_assertions`, no overflow checks), and the total is smaller than at 6ccef1be (156,188): constants of
-functions that nothing reaches left it, and are not yet counted as not reached. Thirteen calls of copies of
-functions of dependencies (`serde_json`, `toml`, `toml_writer`, `rustix`), reading the program's configuration among
-them, have been gaps since c033b748 and are being repaired.
+These figures are not to be compared directly with earlier ones. 15cbee65 counts a generic item as left when the
+program uses it and no copy of it was made, which the versions before passed over. 5f0c9000 gave 150,350 of
+155,213 (96.9%) for the same build.
 
 It is an upper bound for what works. `blood check` of the whole program has not completed yet, so there is no
 count of type errors beside these figures. A crate counts as finished only when it also behaves as in Rust.
-Thirty-six crates have no gap; eight of those hold no code.
+Thirty-four crates have no gap; eight of those hold no code.
 
 Like `std`, these crates are not translated but mapped onto Blood's parallel loops, channels, cells, locks, maps and runtime:
 `rayon`, `rayon_core`, `crossbeam_channel`, `arc_swap`, `once_cell`'s `Lazy`, `lock_api`, `parking_lot`, `hashbrown`, `smallvec`, `sharded_slab`,
