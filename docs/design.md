@@ -1571,3 +1571,10 @@ costs as much as the list is large.
 
 The same holds where one answer is `&[]` and the elements are plain values (regex's
 `SimpleCaseFolder::mapping`): Blood returns no empty list, not even a constant's.
+
+## A chain with closures passed on as a list
+
+A function that takes any iterator is given a list, made before the call. Where the chain has
+closures, that runs them early, which nothing tells only if they change nothing, cannot panic and
+run none of the program's code (regex's `Hir::alternation`, which maps characters to ranges);
+any other chain is reported.
