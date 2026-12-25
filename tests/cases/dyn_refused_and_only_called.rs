@@ -7,13 +7,19 @@ trait Sized_ {
     fn size(&self) -> u32;
 }
 
-impl<T: Named> Sized_ for T {
+impl<T: std::fmt::Display> Sized_ for T {
     fn size(&self) -> u32 {
-        self.id()
+        self.to_string().len() as u32
     }
 }
 
 struct Seven;
+
+impl std::fmt::Display for Seven {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("seven")
+    }
+}
 
 impl Named for Seven {
     fn id(&self) -> u32 {
