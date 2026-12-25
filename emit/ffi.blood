@@ -402,3 +402,196 @@ pub fn World.declared_number(w: World, mut c: Cx, path: str, ty: bloodclaat.thir
 
 /// A number whose type the surroundings may or may not fix.
 priv fn number_of(n: u64, typed: bool) -> Out { atom(if typed { "$n" } else { "${n}u64" }) }
+
+// `self: Arc<Self>` on a trait whose `Arc<dyn>` is counted. The receiver is the allocation the call
+// came through, so the method takes `&self` and then the handle of the `dyn`: what reads a field or
+// borrows the value goes to the first, and every other use of `self` is the second.
+
+/// The `dyn` of trait `path` as the handle that holds it.
+priv fn counted_dyn(path: str) -> bloodclaat.thir.Ty {
+    let dyn = bloodclaat.thir.Ty { kind: .Dyn, name: path.clone() }
+    bloodclaat.thir.Ty { kind: .Adt, name: "std::Counted", args: [dyn] }
+}
+
+/// Whether `params` are those of such a method of `path`, as `take_arc_receivers` left them.
+priv fn arc_signature(params: Vec<bloodclaat.thir.Ty>, path: str) -> bool {
+    params.len() > 1 && params[0].kind == .Ref && is_counted(params[1]) && params[1].args[0].kind == .Dyn && params[1].args[0].name == path
+}
+
+/// Gives each such method and its implementations the two parameters in place of the receiver.
+/// Comes after `count_shared`, which says whose `Arc<dyn>` is counted.
+pub fn Program.take_arc_receivers(mut p: Program, name: str) {
+    let declared: Vec<(u64, u64)> = []
+    let implemented: Vec<u64> = []
+    // Where no `Arc` of the trait needs a count, such a receiver is the value itself.
+    let copied: Vec<(u64, u64)> = []
+    let copies: Vec<u64> = []
+    {
+        let w = p.world(Open.none(name))
+        for i in 0..p.krate.traits.len() {
+            let path: view str = p.krate.traits[i].path
+            let split = w.splits(bloodclaat.thir.Ty { kind: .Dyn, name: path.to_owned() })
+            for m in 0..p.krate.traits[i].methods.len() {
+                let method: view bloodclaat.krate.FnDef = p.krate.traits[i].methods[m]
+                if method.params.len() == 0 || !(method.params[0].shared || is_counted(method.params[0])) { continue }
+                if split {
+                    // The `dyn` splits only where no implementation shares or has a `Drop`.
+                    if method.params[0].shared {
+                        copied.push((i, m))
+                        for f in 0..p.krate.fns.len() {
+                            let made: view bloodclaat.krate.FnDef = p.krate.fns[f]
+                            if made.of_trait == path && made.name == method.name && made.params.len() == method.params.len() && made.params[0].shared { copies.push(f) }
+                        }
+                    }
+                    continue
+                }
+                declared.push((i, m))
+                for f in 0..p.krate.fns.len() {
+                    let made: view bloodclaat.krate.FnDef = p.krate.fns[f]
+                    if made.of_trait == path && made.name == method.name && made.params.len() == method.params.len() { implemented.push(f) }
+                }
+            }
+        }
+    }
+    for (i, m) in copied {
+        let params = p.krate.traits[i].methods[m].params.clone()
+        p.krate.traits[i].methods[m].params = receiver_by_value(params)
+    }
+    for f in copies {
+        let params = p.krate.fns[f].params.clone()
+        p.krate.fns[f].params = receiver_by_value(params)
+    }
+    for (i, m) in declared {
+        let handle = counted_dyn(p.krate.traits[i].path)
+        let params = p.krate.traits[i].methods[m].params.clone()
+        p.krate.traits[i].methods[m].params = two_receivers(params, handle)
+        let names = p.krate.traits[i].methods[m].param_names.clone()
+        p.krate.traits[i].methods[m].param_names = with_handle(names)
+    }
+    for f in implemented {
+        let handle = counted_dyn(p.krate.fns[f].of_trait)
+        let params = p.krate.fns[f].params.clone()
+        p.krate.fns[f].params = two_receivers(params, handle)
+        let names = p.krate.fns[f].param_names.clone()
+        p.krate.fns[f].param_names = with_handle(names)
+    }
+}
+
+/// `value` as the `Arc` no longer holds it.
+priv fn unshared(value: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    let t = if is_counted(value) { value.args[0].clone() } else { value.clone() }
+    t.shared = false
+    t
+}
+
+priv fn lent_to(move t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Ref, name: "", args: [t] } }
+
+priv fn two_receivers(params: Vec<bloodclaat.thir.Ty>, handle: bloodclaat.thir.Ty) -> Vec<bloodclaat.thir.Ty> {
+    let all: Vec<bloodclaat.thir.Ty> = [lent_to(unshared(params[0])), handle.clone()]
+    for k in 1..params.len() { all.push(params[k].clone()) }
+    all
+}
+
+priv fn receiver_by_value(params: Vec<bloodclaat.thir.Ty>) -> Vec<bloodclaat.thir.Ty> {
+    let all: Vec<bloodclaat.thir.Ty> = [unshared(params[0])]
+    for k in 1..params.len() { all.push(params[k].clone()) }
+    all
+}
+
+priv fn with_handle(names: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = [names[0].clone(), "this_handle"]
+    for k in 1..names.len() { all.push(names[k].clone()) }
+    all
+}
+
+/// Writes the body of such a method, and each call of one in any body, for the two parameters.
+pub fn World.arc_receivers(w: World, path: str, mut b: bloodclaat.thir.Body) {
+    let whole = b.exprs.len()
+    if whole == 0 { return }
+    w.arc_calls(mut b)
+    w.arc_body(path, mut b)
+    // The body's value stays the last expression.
+    if b.exprs.len() > whole {
+        let value = b.exprs[whole - 1].clone()
+        b.exprs.push(value)
+    }
+}
+
+priv fn World.arc_body(w: World, path: str, mut b: bloodclaat.thir.Body) {
+    let i = w.fn_at.lookup(path) ?? return
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if f.of_trait.len() == 0 || !arc_signature(f.params, f.of_trait) || f.params.len() != b.params.len() + 1 { return }
+    let .Bind { id, .. } = b.params[0].pat.kind else { return }
+    let handle = (7u64 << 44) + id
+    let value = unshared(b.params[0].ty)
+    let held = counted_dyn(f.of_trait)
+    b.params[0].ty = lent_to(value.clone())
+    b.params[0].pat.ty = lent_to(value.clone())
+    let pat = bloodclaat.thir.Pat { kind: .Bind { name: "this_handle", id: handle, by_ref: false, mutable: false, sub: [] }, ty: held.clone(), loc: bloodclaat.thir.no_loc() }
+    let rest: Vec<bloodclaat.thir.Param> = [b.params[0].clone(), bloodclaat.thir.Param { pat, ty: held.clone() }]
+    for k in 1..b.params.len() { rest.push(b.params[k].clone()) }
+    b.params = rest
+    // The uses that read the value: what is behind `*self`, and what `deref` of `&self` answers.
+    let read: Set<u64> = Set.new()
+    for e in 0..b.exprs.len() {
+        if b.exprs[e].kind is .Deref { of } { let _ = read.insert(strip(b, of)) }
+        let .Call { path: called, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if called != "core::ops::deref::Deref::deref" || args.len() != 1 { continue }
+        let at = strip(b, args[0])
+        let .Borrow { of, .. } = b.exprs[at].kind.clone() else { continue }
+        let own = strip(b, of)
+        if !(b.exprs[own].kind is .Var { id: used } && used == id) { continue }
+        let _ = read.insert(own)
+        b.exprs[e].kind = .Wrap { of: own }
+        b.exprs[e].ty = lent_to(value.clone())
+    }
+    let given: Set<u64> = Set.new()
+    for e in 0..b.exprs.len() {
+        if !(b.exprs[e].kind is .Var { id: used } && used == id) { continue }
+        if read.contains(e) { b.exprs[e].ty = lent_to(value.clone()) } else {
+            b.exprs[e].kind = .Var { id: handle }
+            b.exprs[e].ty = held.clone()
+            let _ = given.insert(e)
+        }
+    }
+    // `self.clone()`: a clone of the handle.
+    for e in 0..b.exprs.len() {
+        let .Call { path: called, args, fun, .. } = b.exprs[e].kind.clone() else { continue }
+        if called != "core::clone::Clone::clone" || args.len() != 1 { continue }
+        let at = strip(b, args[0])
+        if b.exprs[at].kind is .Borrow { of, .. } && given.contains(strip(b, of)) {
+            b.exprs[at].ty = lent_to(held.clone())
+            b.exprs[e].ty = held.clone()
+            b.exprs[e].kind = .Call { path: called, targs: [held.clone()], fun, args }
+        }
+    }
+}
+
+priv fn World.arc_calls(w: World, mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { continue }
+        if args.len() == 0 { continue }
+        let cut = (try path.rfind("::")).ok() ?? continue
+        let i = w.trait_at(path[..cut]) ?? continue
+        let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+        let takes = t.methods.any { m => m.name == path[cut + 2..] && arc_signature(m.params, t.path) && m.params.len() == args.len() + 1 }
+        if !takes { continue }
+        let given: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+        if !(is_counted(given) && given.args[0].kind == .Dyn) {
+            b.exprs[e].kind = .Unknown { name: "a method that takes `self: Arc<Self>`, called on an `Arc` that is no `dyn`" }
+            continue
+        }
+        let held = given.to_owned()
+        let dyn = held.args[0].clone()
+        let id = (7u64 << 44) + (1u64 << 40) + e
+        let first = push_let(mut b, args[0], "receiver", id, held.clone())
+        let lent = push_node(mut b, e, .Var { id }, held.clone())
+        let borrowed = push_node(mut b, e, .Borrow { unique: false, of: lent }, lent_to(held.clone()))
+        let value = push_node(mut b, e, .Call { path: "core::ops::deref::Deref::deref", targs: [], fun: bloodclaat.thir.NONE, args: [borrowed] }, lent_to(dyn))
+        let moved = push_node(mut b, e, .Var { id }, held)
+        let all: Vec<u64> = [value, moved]
+        for k in 1..args.len() { all.push(args[k]) }
+        let call = push_node(mut b, e, .Call { path, targs, fun, args: all }, b.exprs[e].ty.clone())
+        make_block(mut b, e, [first], call)
+    }
+}
