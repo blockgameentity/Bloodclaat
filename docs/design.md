@@ -644,6 +644,12 @@ and on associated types included, `impl Trait` arguments become named parameters
 type aliases are expanded, `PhantomData` is `()`, and a call spells its type arguments only when no
 parameter's type settles them.
 
+An `impl` whose type does not name a parameter its trait does, as `impl<T> Visit<T> for Total`, is
+written at the trait's default for it, since Blood has nothing that binds one. Where an associated
+type names it, as `impl<E> IntoDeserializer<E> for String` has `type Deserializer =
+StringDeserializer<E>`, no default stands for every caller: the methods are generic functions, which
+a call whose types are known reaches.
+
 ### Const generics
 
 Blood has none, so an item that takes them is written once for each set of values: `Name<4>` is
