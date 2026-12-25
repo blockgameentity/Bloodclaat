@@ -1005,7 +1005,7 @@ out. A scoped thread that changes a local it borrows, a scope passed on to anoth
 - `park`, `unpark` and `park_timeout` look and sleep in turns. `catch_unwind` answers `Ok` of what its closure returns, or the program ends.
 - Gaps: a closure over a value that changes in place without a shared handle, and a thread whose result has drop work.
 
-## PostgreSQL
+## axum
 
 `axum` is a mapped crate (`emit/web.blood`): `hyper` and `tower` under it are hand-written futures, which have no
 form here. `runtime/route.blood` matches paths by `matchit`'s rules, `runtime/axum.blood` is the `Router`, and
@@ -1022,6 +1022,19 @@ router given anything else is a gap with its whole function: no route is served 
 A router keeps each state it is given once, and a handler's number says which one its route has. All states are
 variants of the root's `AxumState`, so there is one kind of router. `State<T>` is a copy of the state per request,
 counting up the handles in it, or what the program's `FromRef` takes of it. `MethodRouter::with_state` is a gap.
+
+The server reads requests strictly (`runtime/wirehead.blood`), so some that `axum::serve` takes are refused. It refuses
+each of these with `400`, `content-length: 0` and `connection: close`, save the last:
+
+| Request | `axum` answers | Ours answers |
+| --- | --- | --- |
+| `POST` with `Content-Length: 3`, then `Transfer-Encoding: chunked` and a chunked `abc` | `200`, `[abc]` | `400` |
+| the same with `Transfer-Encoding` first | `200`, `[abc]` | `400` |
+| lines ended by `\n` alone: `GET / HTTP/1.1\nhost: x\nconnection: close\n\n` | `200`, `root` | `400` |
+| `CONNECT x:1 HTTP/1.1` | `404` | `400` |
+| `POST` announcing `Content-Length: 3000000` and sending no body | nothing: it waits for the bytes | `413` at once, from a handler that reads the body |
+
+## PostgreSQL
 
 `sqlx` is a mapped crate over the system's libpq, 17 or later (`runtime/pg*.blood` and `sqlx`'s part of
 `runtime/clients.c`), which go only into a package that calls it; the C declares what it uses of libpq, so building needs the library and no
