@@ -21,6 +21,7 @@
 #include <string.h>
 #include <time.h>
 #include <math.h>
+#include <netdb.h>
 
 /* Rust's global allocator: `align` is a power of two, `size` not zero. */
 uint64_t bc_alloc(uint64_t size, uint64_t align) {
@@ -557,4 +558,42 @@ int64_t bc_birth_ns(int32_t fd) {
     struct statx got;
     if (statx(fd, "", AT_EMPTY_PATH, STATX_BTIME, &got) != 0 || !(got.stx_mask & STATX_BTIME)) return INT64_MIN;
     return (int64_t)got.stx_btime.tv_sec * 1000000000 + got.stx_btime.tv_nsec;
+}
+
+/* `connect` to a numeric address that waits no longer than `millis`. */
+int32_t bc_tcp_connect_within(const uint8_t *host, size_t len, uint16_t port, int32_t millis) {
+    char name[64], service[8];
+    if (len >= sizeof name) return -EINVAL;
+    memcpy(name, host, len);
+    name[len] = 0;
+    snprintf(service, sizeof service, "%u", port);
+    struct addrinfo hints = {0}, *found = 0;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICHOST;
+    if (getaddrinfo(name, service, &hints, &found)) return -EINVAL;
+    int fd = socket(found->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int got = fd < 0 ? -errno : fd;
+    if (fd >= 0 && connect(fd, found->ai_addr, found->ai_addrlen)) {
+        int failed = errno;
+        if (failed == EINPROGRESS) {
+            struct pollfd wait = {fd, POLLOUT, 0};
+            struct timespec now, end;
+            clock_gettime(CLOCK_MONOTONIC, &end);
+            int64_t until = (int64_t)end.tv_sec * 1000 + end.tv_nsec / 1000000 + millis, left = millis;
+            int ready;
+            while ((ready = poll(&wait, 1, left)) < 0 && errno == EINTR) {
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                left = until - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+                if (left < 0) left = 0;
+            }
+            socklen_t size = sizeof failed;
+            if (ready == 0) failed = ETIMEDOUT;
+            else if (ready < 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &failed, &size)) failed = errno;
+        }
+        if (failed) got = -failed;
+    }
+    if (got >= 0) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+    else if (fd >= 0) close(fd);
+    freeaddrinfo(found);
+    return got;
 }
