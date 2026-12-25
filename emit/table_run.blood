@@ -185,7 +185,6 @@ pub fn World.table_place(w: World, b: bloodclaat.thir.Body, e: u64, mut reached:
     }
 }
 
-
 // Running the initialiser of a table through, as `missing_table::<KIND, N>()` and the slots set
 // after it: the result is static C data. Only what is known exactly is followed; anything else
 // ends the run with the construct named.
@@ -501,5 +500,80 @@ priv fn World.held_address(w: World, b: bloodclaat.thir.Body, e: u64, m: Run) ->
         .Coerce { of, .. } => w.held_address(b, of, m),
         .Field { of, index, .. } => if index == 0 && w.one_field(b.exprs[of].ty.peel()) { w.held_address(b, of, m) } else { .None },
         _ => .None,
+    }
+}
+
+/// `bits` cut to the width of `t`.
+priv fn truncated(bits: u64, t: bloodclaat.thir.Ty) -> u64 {
+    if t.is_prim("bool") { return bits & 1 }
+    if t.bits() >= 64 { bits } else { bits & (1u64 << t.bits().to_u32()) - 1 }
+}
+
+/// The path a static is named by: its body's, or for a thread-local, whose body rustdoc's item
+/// does not claim, its own.
+pub fn World.native_path(w: World, i: u64) -> str {
+    let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+    // One declared inside a function has its body.
+    w.const_body.lookup(i) ?? if k.ty.is_std("LocalKey") { "${k.module}::${k.name}" } else { "" }
+}
+
+/// `bits` of type `t` widened to 64, keeping the sign.
+@overflow(wrap)
+priv fn extended(bits: u64, t: bloodclaat.thir.Ty) -> u64 {
+    if !t.is_signed() || t.bits() >= 64 { return bits }
+    let top = 1u64 << (t.bits() - 1).to_u32()
+    (bits ^ top) - top
+}
+
+/// Decides which statics of the open crate, whose modules are `here`, need C storage.
+pub fn Program.find_natives(mut p: Program, o: Open, here: Set<str>) {
+    for i in 0..p.krate.consts.len() {
+        let k: view bloodclaat.krate.ConstDef = p.krate.consts[i]
+        let thread = k.ty.is_std("LocalKey")
+        let mutable = k.mutable
+        if !thread && !k.is_static || !here.contains(k.module) { continue }
+        let w = p.world(o)
+        let path = w.native_path(i)
+        let body = if thread {
+            let plain = "$path::__RUST_STD_INTERNAL_INIT"
+            w.body(if w.dump.has(plain) { plain } else { "$path::__rust_std_internal_init_fn" })
+        } else {
+            w.body(path)
+        }
+        if body.exprs.len() == 0 { continue }
+        if !thread { p.find_global(o, i, path, body) }
+        let e = body.exprs.len() - 1
+        let whole = body.exprs[e].ty.clone()
+        let count: u64 = 0
+        let elem = whole.clone()
+        // A thread-local array of `Cell`s is held as the numbers themselves, one array a thread.
+        if whole.kind == .Array && whole.args.len() == 1 && (!thread || whole.args[0].is_std("Cell")) {
+            count = std.num.parse_u64(whole.name) ?? continue
+            elem = whole.args[0].clone()
+        }
+        let memory = thread && whole.is_std("UnsafeCell") && whole.args.len() == 1 && whole.args[0].kind == .Array && whole.args[0].args.len() == 1 && whole.args[0].args[0].is_int()
+        if memory {
+            count = std.num.parse_u64(whole.args[0].name) ?? continue
+            elem = whole.args[0].args[0].clone()
+        }
+        let row: u64 = 0
+        if count > 0 && elem.kind == .Array && elem.args.len() == 1 {
+            row = std.num.parse_u64(elem.name) ?? continue
+            count *= row
+            elem = elem.args[0].clone()
+        }
+        if thread && !memory && !(elem.is_std("Cell") && elem.args.len() == 1 && (is_scalar(elem.args[0]) || atomic_of(elem.args[0]).len() > 0)) {
+            p.find_local(o, i, path, body)
+            continue
+        }
+        if thread && !memory { elem = elem.args[0].clone() }
+        let atomic = atomic_of(elem)
+        if atomic.len() == 0 && !((thread || mutable) && is_scalar(elem)) { continue }
+        let spelled = if atomic.len() > 0 { atomic } else {
+            match elem.name { "usize" => "u64", "isize" => "i64", _ => elem.name.clone() }
+        }
+        let init: Vec<u64> = []
+        if !p.world(o).evaluate(body, e, mut init, 0) || init.len() != std.num.max(count, 1) { continue }
+        p.natives.insert(path, Native { at: i, elem: spelled, count, row, atomic: atomic.len() > 0, thread, init, memory })
     }
 }

@@ -25,82 +25,7 @@ pub const STATICS_C: str = "statics.c"
 
 const SERVICE: str = "Statics"
 
-/// The path a static is named by: its body's, or for a thread-local, whose body rustdoc's item
-/// does not claim, its own.
-pub fn World.native_path(w: World, i: u64) -> str {
-    let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
-    // One declared inside a function has its body.
-    w.const_body.lookup(i) ?? if k.ty.is_std("LocalKey") { "${k.module}::${k.name}" } else { "" }
-}
-
-/// Decides which statics of the open crate, whose modules are `here`, need C storage.
-pub fn Program.find_natives(mut p: Program, o: Open, here: Set<str>) {
-    for i in 0..p.krate.consts.len() {
-        let k: view bloodclaat.krate.ConstDef = p.krate.consts[i]
-        let thread = k.ty.is_std("LocalKey")
-        let mutable = k.mutable
-        if !thread && !k.is_static || !here.contains(k.module) { continue }
-        let w = p.world(o)
-        let path = w.native_path(i)
-        let body = if thread {
-            let plain = "$path::__RUST_STD_INTERNAL_INIT"
-            w.body(if w.dump.has(plain) { plain } else { "$path::__rust_std_internal_init_fn" })
-        } else {
-            w.body(path)
-        }
-        if body.exprs.len() == 0 { continue }
-        if !thread { p.find_global(o, i, path, body) }
-        let e = body.exprs.len() - 1
-        let whole = body.exprs[e].ty.clone()
-        let count: u64 = 0
-        let elem = whole.clone()
-        // A thread-local array of `Cell`s is held as the numbers themselves, one array a thread.
-        if whole.kind == .Array && whole.args.len() == 1 && (!thread || whole.args[0].is_std("Cell")) {
-            count = std.num.parse_u64(whole.name) ?? continue
-            elem = whole.args[0].clone()
-        }
-        let memory = thread && whole.is_std("UnsafeCell") && whole.args.len() == 1 && whole.args[0].kind == .Array && whole.args[0].args.len() == 1 && whole.args[0].args[0].is_int()
-        if memory {
-            count = std.num.parse_u64(whole.args[0].name) ?? continue
-            elem = whole.args[0].args[0].clone()
-        }
-        let row: u64 = 0
-        if count > 0 && elem.kind == .Array && elem.args.len() == 1 {
-            row = std.num.parse_u64(elem.name) ?? continue
-            count *= row
-            elem = elem.args[0].clone()
-        }
-        if thread && !memory && !(elem.is_std("Cell") && elem.args.len() == 1 && (is_scalar(elem.args[0]) || atomic_of(elem.args[0]).len() > 0)) {
-            p.find_local(o, i, path, body)
-            continue
-        }
-        if thread && !memory { elem = elem.args[0].clone() }
-        let atomic = atomic_of(elem)
-        if atomic.len() == 0 && !((thread || mutable) && is_scalar(elem)) { continue }
-        let spelled = if atomic.len() > 0 { atomic } else {
-            match elem.name { "usize" => "u64", "isize" => "i64", _ => elem.name.clone() }
-        }
-        let init: Vec<u64> = []
-        if !p.world(o).evaluate(body, e, mut init, 0) || init.len() != std.num.max(count, 1) { continue }
-        p.natives.insert(path, Native { at: i, elem: spelled, count, row, atomic: atomic.len() > 0, thread, init, memory })
-    }
-}
-
 priv fn is_scalar(t: bloodclaat.thir.Ty) -> bool { t.is_prim("bool") || t.is_int() && t.bits() <= 64 }
-
-/// `bits` cut to the width of `t`.
-priv fn truncated(bits: u64, t: bloodclaat.thir.Ty) -> u64 {
-    if t.is_prim("bool") { return bits & 1 }
-    if t.bits() >= 64 { bits } else { bits & (1u64 << t.bits().to_u32()) - 1 }
-}
-
-/// `bits` of type `t` widened to 64, keeping the sign.
-@overflow(wrap)
-priv fn extended(bits: u64, t: bloodclaat.thir.Ty) -> u64 {
-    if !t.is_signed() || t.bits() >= 64 { return bits }
-    let top = 1u64 << (t.bits() - 1).to_u32()
-    (bits ^ top) - top
-}
 
 /// Whether a `t` can change through a shared reference, looking into the crate's own types.
 pub fn World.changes(w: World, t: bloodclaat.thir.Ty, depth: u64) -> bool {
@@ -147,42 +72,6 @@ pub struct Slot {
     pub within: u64
     /// The index as written already, of an element being walked.
     pub walked: str = ""
-}
-
-/// The C storage `e` names, if it does.
-pub fn World.slot_of(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> Option<Slot> {
-    let at = place_of(b, e)
-    if at >= b.exprs.len() { return .None }
-    let index = bloodclaat.thir.NONE
-    let within = bloodclaat.thir.NONE
-    if b.exprs[at].kind is .Index { of, at: i } {
-        index = i
-        at = place_of(b, of)
-        if b.exprs[at].kind is .Index { of: rows, at: row } {
-            within = index
-            index = row
-            at = place_of(b, rows)
-        }
-    }
-    let walked = ""
-    let path = match b.exprs[at].kind {
-        .Deref { of } => match b.exprs[strip(b, of)].kind {
-            .Static { path } => path.clone(),
-            _ => return .None,
-        },
-        .Var { id } => {
-            if c.element_at.lookup(id) is .Some(at) { walked = at.clone() }
-            c.statics.lookup(id) ?? return .None
-        }
-        _ => return .None,
-    }
-    let native = w.natives.lookup(path) ?? return .None
-    if walked.len() > 0 {
-        if index != bloodclaat.thir.NONE { return .None }
-        return .Some(Slot { path, native, index, within, walked })
-    }
-    if (native.count > 0) != (index != bloodclaat.thir.NONE) || (native.row > 0) != (within != bloodclaat.thir.NONE) { return .None }
-    .Some(Slot { path, native, index, within })
 }
 
 /// `&raw` of a whole atomic static that C holds, or of an array of them: its address there, which
