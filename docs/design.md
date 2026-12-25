@@ -630,6 +630,10 @@ parameter (`find_cloners`) is copied per type when the type holds a handle; a cl
 where it is written; and `cloned` on an iterator over handles, and a default method of a trait that clones for
 an `impl` over one, are gaps.
 
+Blood takes no type with a `Cell` or an atomic in place where a parameter is bounded by `std.Clone`, so a
+generic function given one is copied per type. Of those that store their parameter, only the ones whose bound
+names such a type, as `P: Borrow<Parser>`, keep a body for that.
+
 ## Generics
 
 Type parameters stay type parameters. Each is bound by `std.Clone`, which every Blood type has, so a
