@@ -403,6 +403,9 @@ would write a copy. Its body is a plain function with `mut this` (`take_by_mut`)
 generic function given the `&mut T` is copied for it. The trait and its signatures stay as they are: owned implementers move out
 of `self`, which Blood refuses to do from a `mut` parameter, so the mode cannot change for them all. In the `impl` the method only
 stops, for a caller that was not copied.
+A struct that holds a `&mut` is treated the same way where such a method answers only `()`, as `serialize_str` of serde_json's
+`MapKeySerializer`: nothing is then moved out of `self`. A generic function that takes by value what such a struct may be keeps
+its body for the copy that lends it.
 
 ## Iterators as objects
 
