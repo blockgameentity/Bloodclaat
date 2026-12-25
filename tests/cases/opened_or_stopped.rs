@@ -15,7 +15,9 @@ impl Restorer {
         let parent = self
             .directories
             .last_mut()
-            .unwrap_or_else(|| unreachable!("children only come inside directories"));
+            .unwrap_or_else(|| {
+                unreachable!("children only come inside directories, which this message is long enough to say")
+            });
         parent.count += 1;
         parent.entries.push(name.to_string());
         parent.entries.len()
