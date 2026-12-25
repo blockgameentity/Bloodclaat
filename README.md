@@ -8,17 +8,17 @@ The goal is whole codebases with all their external crates, as readable Blood wi
 One crate goes through completely: `victory-isa-ref` from Bloody (no dependencies, no `unsafe`), 199 of 199 items.
 The result type-checks and gives Rust's answers on every opcode, apart from the sign and payload of NaNs.
 
-The test build is the whole workspace of Bloody with what it reaches of its external crates: 185 crates with 155,431 items.
-Measured at 93b57101 (2026-12-25):
+The test build is the whole workspace of Bloody with what it reaches of its external crates: 183 crates with 155,276 items.
+Measured at aadc1d24 (2026-12-25):
 
 | | Items without a reported gap | Left |
 |---|---|---|
-| Bloody's own 25 crates | 31,439 of 32,648 (96.3%) | 1,209 |
-| 160 external crates | 119,091 of 122,783 (97.0%) | 3,692 |
-| All | 150,530 of 155,431 (96.8%) | 4,901 |
+| Bloody's own 25 crates | 31,483 of 32,647 (96.4%) | 1,164 |
+| 158 external crates | 119,022 of 122,629 (97.1%) | 3,607 |
+| All | 150,505 of 155,276 (96.9%) | 4,771 |
 
 A generic function copied for a type counts as an item for each copy.
-Not in the count: 46,168 items that the program does not reach or that are generic and nothing uses (`--all`
+Not in the count: 46,162 items that the program does not reach or that are generic and nothing uses (`--all`
 translates the first too), and the mapped crates below.
 Every function that C calls now runs its translated body; at 15cbee65, 1,433 of them only stopped the program.
 
@@ -26,8 +26,8 @@ A generic item counts as left when the program uses it and no copy of it was mad
 those over, so their figures are not to be compared directly with these.
 
 It is an upper bound for what works: the translated program does not build yet. The last `blood check` of all of it
-(4b899ef8, 2026-12-25) refused 1,827 definitions, about three in ten of them in Bloody's own crates, and errors of one step can hide
-those of the next. A crate counts as finished only when it also behaves as in Rust. Thirty-five crates have no gap.
+(58ef6397, 2026-12-25) refused 1,235 definitions (1,827 at 4b899ef8), about a third of them in Bloody's own crates, and errors of one step can
+hide those of the next. A crate counts as finished only when it also behaves as in Rust. Thirty-six crates have no gap.
 
 Like `std`, these crates are not translated but mapped onto Blood's parallel loops, channels, cells, locks, maps and runtime:
 `rayon`, `rayon_core`, `crossbeam_channel`, `arc_swap`, `once_cell`'s `Lazy`, `lock_api`, `parking_lot`, `hashbrown`, `smallvec`, `sharded_slab`,
