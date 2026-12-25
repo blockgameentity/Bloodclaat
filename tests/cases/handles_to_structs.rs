@@ -41,6 +41,7 @@ fn submit(handle: usize, known: &[usize]) -> usize {
 }
 
 fn main() {
+    provided();
     let first = make(7);
     let second = make(9);
     let known = vec![first as usize, second as usize];
@@ -56,4 +57,46 @@ fn main() {
         drop(Box::from_raw(first.cast::<Work>()));
         drop(Box::from_raw(second.cast::<Work>()));
     }
+}
+
+// A value that is only handed on, through an answer and a closure, ends in its box as one made there.
+struct Provider {
+    root: String,
+    opens: u32,
+}
+
+fn give<T>(value: T) -> *mut T {
+    Box::into_raw(Box::new(value))
+}
+
+fn take<T>(handle: *mut T) {
+    if !handle.is_null() {
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+impl Provider {
+    fn open(name: &str) -> Result<Provider, u32> {
+        if name.is_empty() {
+            return Err(3);
+        }
+        Ok(Provider { root: name.to_string(), opens: 1 })
+    }
+
+    fn child(&self) -> Provider {
+        Provider { root: format!("{}/c", self.root), opens: self.opens + 1 }
+    }
+}
+
+fn provided() {
+    let p = match Provider::open("a") {
+        Ok(p) => give(p),
+        Err(e) => return println!("{e}"),
+    };
+    let q = give(unsafe { &*p }.child());
+    let r = Provider::open("z").map(|p| give(p)).unwrap();
+    unsafe { println!("{} {} {} {} {}", (*p).root, (*p).opens, (*q).root, (*q).opens, (*r).root) };
+    take(p);
+    take(q);
+    take(r);
 }
