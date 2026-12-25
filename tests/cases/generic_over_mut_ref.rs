@@ -5,6 +5,7 @@ use std::io::Write;
 struct Ser<W, F> {
     out: W,
     form: F,
+    sent: u32,
 }
 
 struct Plain;
@@ -25,9 +26,10 @@ fn send<K: Take>(key: K, n: u8) -> std::io::Result<()> {
     key.take(n)
 }
 
-impl<W: Write> Take for Key<'_, W> {
+impl<W> Take for Key<'_, W> {
     fn take(self, n: u8) -> std::io::Result<()> {
-        self.ser.out.write_all(&[n])
+        self.ser.sent += n as u32;
+        Ok(())
     }
 }
 
@@ -54,7 +56,7 @@ impl Form for Plain {
 
 impl<W: Write> Ser<W, Plain> {
     fn new(out: W) -> Self {
-        Ser { out, form: Plain }
+        Ser { out, form: Plain, sent: 0 }
     }
 
     fn map(&mut self) -> std::io::Result<Part<'_, W>> {
@@ -76,6 +78,7 @@ fn to_writer<W: Write>(out: W) -> std::io::Result<()> {
 fn plus<W: Write>(ser: &mut Ser<W, Plain>) -> std::io::Result<()> {
     let mut part = ser.map()?;
     part.entry(b'+')?;
+    println!("{}", ser.sent);
     Ok(())
 }
 
