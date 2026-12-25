@@ -35,20 +35,30 @@ impl Names for Fixed {
     fn remember(&mut self, _at: usize, _name: &[u8]) {}
 }
 
-fn walk<N: Names>(names: &mut N, entries: &[&[u8]]) {
+struct Walk<N> {
+    names: N,
+}
+
+fn check(entry: &[u8], previous: Option<&[u8]>) -> bool {
+    previous.is_none_or(|before| entry > before)
+}
+
+impl<N: Names> Walk<N> {
+    fn visit(&mut self, at: usize, entry: &[u8]) {
+        println!("{at}: {}", check(entry, self.names.previous(at)));
+        self.names.remember(at, entry);
+    }
+}
+
+fn walk<N: Names>(names: N, entries: &[&[u8]]) {
+    let mut walk = Walk { names };
     for (i, entry) in entries.iter().enumerate() {
-        let at = i % 2;
-        match names.previous(at) {
-            Some(before) if *entry <= before => println!("{at}: out of order after {before:?}"),
-            Some(before) => println!("{at}: after {before:?}"),
-            None => println!("{at}: first"),
-        }
-        names.remember(at, entry);
+        walk.visit(i % 2, entry);
     }
 }
 
 fn main() {
     let entries: [&[u8]; 5] = [b"a", b"b", b"c", b"a", b"e"];
-    walk(&mut Owned { previous: [Vec::new(), Vec::new(), Vec::new(), Vec::new()] }, &entries);
-    walk(&mut Fixed { name: b"b".to_vec() }, &entries);
+    walk(Owned { previous: [Vec::new(), Vec::new(), Vec::new(), Vec::new()] }, &entries);
+    walk(Fixed { name: b"b".to_vec() }, &entries);
 }
