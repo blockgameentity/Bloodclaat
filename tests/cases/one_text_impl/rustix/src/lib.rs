@@ -27,6 +27,26 @@ pub mod path {
 
         text!(&str, &String, String);
 
+        impl Arg for &std::ffi::OsStr {
+            fn length(&self) -> usize {
+                self.len()
+            }
+
+            fn into_length<T, F: FnOnce(usize) -> T>(self, then: F) -> T {
+                then(self.len())
+            }
+        }
+
+        impl Arg for std::ffi::OsString {
+            fn length(&self) -> usize {
+                self.len()
+            }
+
+            fn into_length<T, F: FnOnce(usize) -> T>(self, then: F) -> T {
+                then(self.len())
+            }
+        }
+
         pub struct Component(pub String);
 
         impl Arg for Component {
@@ -35,7 +55,7 @@ pub mod path {
             }
 
             fn into_length<T, F: FnOnce(usize) -> T>(self, then: F) -> T {
-                then(self.0.as_str().length())
+                std::ffi::OsStr::new(&self.0).into_length(then)
             }
         }
     }
@@ -43,4 +63,8 @@ pub mod path {
 
 pub fn measured<P: path::arg::Arg>(path: P) -> usize {
     path.length()
+}
+
+pub fn asked<P: path::arg::Arg>(path: P, more: usize) -> usize {
+    path.into_length(|n| n + more)
 }
