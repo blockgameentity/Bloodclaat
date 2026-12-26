@@ -32,6 +32,7 @@ where
 {
     type Value = T;
     fn parse_ref(&self, text: &str) -> Result<T, String> {
+        println!("a function reads {text}");
         (self)(text).map_err(|e| {
             let e: Failure = e.into();
             format!("invalid value '{text}': {e}")
