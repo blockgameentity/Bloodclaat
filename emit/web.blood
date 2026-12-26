@@ -588,3 +588,111 @@ pub fn shape(t: bloodclaat.thir.Ty) -> str {
     if p.is_std("VecDeque") { return "deque" }
     ""
 }
+
+const TREE_SET: str = "alloc::collections::btree::set::"
+
+/// The first or last entry, key or value of a `BTreeMap`, and the first or last of a `BTreeSet`, where a
+/// chain of nothing else asks for it: `iter().next()`, `keys().next_back()`, `first_key_value()`. Only
+/// that one is copied, and the answer owns its parts, since Blood lends none of a tree's keys. So the
+/// `Option` holds the values themselves, and with it the local it is bound to.
+pub fn World.lower_tree_ends(w: World, mut b: bloodclaat.thir.Body) {
+    let owned: Set<u64> = Set.new()
+    for e in 0..b.exprs.len() {
+        let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { continue }
+        if args.len() != 1 { continue }
+        let name = short(path)
+        let end: str = if name.ends_with("::next_back") || name.ends_with("::last_key_value") { "last" } else { "first" }
+        let what = "entry"
+        let of = args[0]
+        if name is "core::iter::traits::iterator::Iterator::next" | "core::iter::traits::double_ended::DoubleEndedIterator::next_back" {
+            while b.exprs[of].kind is .Wrap { of: under } | .Borrow { of: under, .. } { of = under }
+            let .Call { path: walk, args: walked, .. } = b.exprs[of].kind.clone() else { continue }
+            let from = short(walk)
+            if walked.len() != 1 { continue }
+            if from == "${TREE_SET}iter" {
+                what = "member"
+            } else if from is "alloc::collections::btree::map::iter" | "alloc::collections::btree::map::keys" | "alloc::collections::btree::map::values" {
+                what = match last_name(from) { "keys" => "key", "values" => "value", _ => "entry" }
+            } else {
+                continue
+            }
+            of = walked[0]
+        } else if !(name is "alloc::collections::btree::map::first_key_value" | "alloc::collections::btree::map::last_key_value") {
+            continue
+        }
+        let on: bloodclaat.thir.Ty = b.exprs[of].ty.peel().to_owned()
+        // A copy of what can change while shared, or has an end to run, would be another value.
+        if !(shape(on) is "tree" | "treeset") || (on.args.any { t => w.shares(t, mut Set.new()) || w.needs_drop(t) }) { continue }
+        if what == "member" {
+            b.exprs[e].kind = .Call { path: "$TREE_SET$end", targs, fun, args: [of] }
+            continue
+        }
+        b.exprs[e].kind = .Call { path: "bc::tree_${end}_$what", targs: [], fun, args: [of] }
+        b.exprs[e].ty = unlent_within(b.exprs[e].ty.clone())
+        owned.insert(e)
+    }
+    if owned.len() > 0 { hold_owned(mut b, owned) }
+}
+
+/// `Option<&T>` or `Option<(&K, &V)>` as it holds the values themselves.
+pub fn unlent_within(o: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    let out = o.clone()
+    if out.args.len() == 1 { out.args[0] = unlent(out.args[0].clone()) }
+    out
+}
+
+/// `t`, or each part of a tuple `t`, without the reference around it.
+priv fn unlent(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    if t.kind == .Ref { return t.args[0].clone() }
+    let out = t.clone()
+    if t.kind == .Tuple { for i in 0..out.args.len() { out.args[i] = unlent(out.args[i].clone()) } }
+    out
+}
+
+/// Gives the locals bound to one of `owned`, and what only names or borrows one, its type.
+priv fn hold_owned(mut b: bloodclaat.thir.Body, owned: Set<u64>) {
+    let known = owned.clone()
+    let more = true
+    while more {
+        more = false
+        let locals: Map<u64, bloodclaat.thir.Ty> = Map.new()
+        for s in 0..b.stmts.len() {
+            let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+            if !known.contains(init) { continue }
+            let .Bind { id, by_ref: false, .. } = pat.kind else { continue }
+            let own = pat.clone()
+            own.ty = b.exprs[init].ty.clone()
+            locals.insert(id, own.ty.clone())
+            b.stmts[s].kind = .Let { pat: own, init, otherwise }
+        }
+        for e in 0..b.exprs.len() {
+            if known.contains(e) { continue }
+            let ty = b.exprs[e].ty.clone()
+            match b.exprs[e].kind {
+                .Var { id } => ty = locals.lookup(id) ?? continue,
+                .Wrap { of } => ty = if known.contains(of) { b.exprs[of].ty.clone() } else { continue },
+                .Borrow { of, .. } => ty.args = if known.contains(of) { [b.exprs[of].ty.clone()] } else { continue },
+                _ => continue,
+            }
+            b.exprs[e].ty = ty
+            known.insert(e)
+            more = true
+        }
+    }
+}
+
+/// What `lower_tree_ends` asks a tree for, by the name it gave it.
+pub fn World.tree_end(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, of: u64) -> Out {
+    let m = w.expr(b, mut c, of, true)
+    let entry = "${m.under(ATOM)}.${if name.starts_with("tree_first") { "first" } else { "last" }}_key_value_cloned()"
+    if name.ends_with("_entry") { return Out { pre: m.pre.clone(), s: entry, p: ATOM } }
+    Out { pre: m.pre.clone(), s: "${c.rt(w, if name.ends_with("_key") { "entry_key" } else { "entry_value" })}($entry)", p: ATOM }
+}
+
+/// Whether all that `e` answers is an end of a tree, or `None`.
+pub fn answers_tree_end(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let answers: Vec<u64> = []
+    answers_of(b, e, mut answers)
+    let ends = answers.count { x => b.exprs[x].kind is .Call { path, .. } && path.starts_with("bc::tree_") }
+    ends > 0 && ends == answers.count { x => !(b.exprs[x].kind is .Adt { fields, .. } && fields.len() == 0) }
+}
