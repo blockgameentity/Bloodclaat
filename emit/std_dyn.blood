@@ -5,3 +5,472 @@ namespace bloodclaat.emit
 
 // `dyn io::Write`: std's trait, so the enum of the writers the program turns into one is written
 // here, a variant each, whose methods call what a call on the writer itself would.
+
+pub fn is_io_write_dyn(t: bloodclaat.thir.Ty) -> bool { t.kind == .Dyn && t.name is "std::io::Write" | "core::io::write::Write" | "alloc::io::write::Write" }
+
+/// The enum, as the module of `c` writes it.
+pub fn World.io_write_type(w: World, mut c: Cx) -> str {
+    c.uses.insert("io-write")
+    w.spell(mut c, w.krate.name, "DynIoWrite")
+}
+
+/// The variant that holds a writer of type `from`, noted for the enum: a list of bytes, one of std's
+/// writers the runtime has, or a type of the program with a `Write` of its own.
+pub fn World.io_variant(w: World, mut c: Cx, from: bloodclaat.thir.Ty) -> Option<str> {
+    let p: view bloodclaat.thir.Ty = from.peel()
+    // The enum stands in the root module, which names the type as it sees it.
+    let at = Cx.new(w.krate.name, "DynIoWrite")
+    if p.is_std("Vec") && p.args.len() > 0 && p.args[0].is_prim("u8") {
+        c.uses.insert("io-write Vec|Vec<u8>|vec")
+        return .Some("Vec")
+    }
+    if p.kind != .Adt { return .None }
+    let std_name: str = system_type(p.name)
+    if std_name.len() > 0 {
+        let prefix = std.text.lower(std_name)
+        if !(["write", "write_all", "write_fmt", "flush"].all({ m => w.helpers.contains("${prefix}_$m") })) { return .None }
+        c.uses.insert("io-write $std_name|${w.ty(mut at, p.clone())}|$prefix")
+        if system_closes(p.name) { c.uses.insert("io-close $std_name") }
+        return .Some(std_name)
+    }
+    let i = w.type_def(p.name)
+    if i == bloodclaat.thir.NONE || w.needs_drop(p.to_owned()) { return .None }
+    let methods: Map<str, str> = Map.new()
+    for n in w.trait_fns.lookup(w.krate.types[i].path) ?? [] {
+        if w.krate.fns[n].of_trait != "std::Write" { continue }
+        let f: bloodclaat.krate.FnDef = w.krate.fns[n].clone()
+        // A method that needs a copy per type is asked for, as a call of it on the type would.
+        if w.needs.contains(n) {
+            match w.asked_copy(mut c, n, w.block_args(n, p.to_owned())) {
+                .Ok((copy, _)) => f = copy,
+                .Err(_) => continue,
+            }
+        }
+        let name = w.fn_name(f)
+        c.called(f.module, name.clone())
+        c.uses.insert("io-call ${f.module}::$name")
+        methods.insert(w.krate.fns[n].name.clone(), w.spell(mut at, f.module, name))
+    }
+    if !methods.contains_str("write") || !methods.contains_str("flush") { return .None }
+    let variant = "Own_${last_name(w.krate.types[i].path.clone())}${p.args.fold("", { all, a => "${all}_${last_name(a.name)}" })}"
+    c.uses.insert("io-write $variant|${w.ty(mut at, p.clone())}||${methods.lookup("write") ?? ""}|${methods.lookup("flush") ?? ""}|${methods.lookup("write_all") ?? ""}|${methods.lookup("write_fmt") ?? ""}")
+    .Some(variant)
+}
+
+/// The enum, for the root module.
+pub fn World.io_write_decls(w: World, out: Output) -> str {
+    if !out.uses.contains("io-write") { return w.io_read_decls(out) }
+    let marked = "io-write "
+    let made: Vec<str> = []
+    for u in out.uses.items_view() { if u.starts_with(marked) { made.push(u[marked.len()..].clone()) } }
+    std.slice.sort_by(mut made) { a, b => a.cmp(b) }
+    let rt = "${w.krate.name}.rt"
+    let variants = ""
+    let arms = Vec.filled<str>(4, "")
+    let ends = ""
+    let last = ""
+    for u in made {
+        let parts = std.text.split(u, "|")
+        let variant: str = parts[0].clone()
+        if variant == last || parts.len() < 3 { continue }
+        last = variant.clone()
+        variants.push("$variant(${parts[1]}),\n")
+        let prefix: str = parts[2].clone()
+        let calls: Vec<str> = if prefix.len() > 0 {
+            ["$rt.${prefix}_write(mut inner, bytes)", "$rt.${prefix}_write_all(mut inner, bytes)", "$rt.${prefix}_write_fmt(mut inner, text)", "$rt.${prefix}_flush(mut inner)"]
+        } else {
+            let (write, flush, all, fmt) = (parts[3].clone(), parts[4].clone(), parts[5].clone(), parts[6].clone())
+            // What the type leaves out is std's: `write` until all of it is taken.
+            let whole: str = if all.len() > 0 { "$all(mut inner, bytes)" } else {
+                "{\nlet done: u64 = 0\nlet answer: Result<(), $rt.IoError> = .Ok(())\nwhile done < bytes.len() {\nmatch move $write(mut inner, bytes[done..].to_vec()) {\n.Ok(n) => {\nif n == 0 {\nanswer = .Err($rt.IoError { kind: .WriteZero, code: -1, text: \"failed to write whole buffer\", debug: \"\" })\nbreak\n}\ndone += n\n}\n.Err(e) => if !(e.kind is .Interrupted) {\nanswer = .Err(move e)\nbreak\n},\n}\n}\nanswer\n}"
+            }
+            let formatted: str = if fmt.len() > 0 { "$fmt(mut inner, $rt.Arguments { text: text.clone() })" } else { "{\nlet bytes: [u8] = std.bytes.of_str(text)\n$whole\n}" }
+            ["$write(mut inner, bytes)", whole, formatted, "$flush(mut inner)"]
+        }
+        for k in 0..4 { arms[k].push(".$variant(v) => {\nlet inner = v\nlet done = ${calls[k]}\nthis = .$variant(move inner)\ndone\n},\n") }
+        ends.push(if out.uses.contains("io-close $variant") { ".$variant(inner) => $rt.${prefix}_close(move inner),\n" } else { ".$variant(_) => {},\n" })
+    }
+    // A program may name the type and make no writer of it: no value of it then exists.
+    if variants.len() == 0 {
+        variants = "Nothing,\n"
+        let answers = ["u64", "()", "()", "()"]
+        for k in 0..4 { arms[k] = ".Nothing => $rt.panic<Result<${answers[k]}, $rt.IoError>>(\"no writer was made\"),\n" }
+        ends = ".Nothing => {},\n"
+    }
+    let text = "\n/// Every `dyn io::Write`.\npub enum DynIoWrite {\n$variants}\n"
+    let heads = [("write", ", bytes: [u8]", "u64"), ("write_all", ", bytes: [u8]", "()"), ("write_fmt", ", text: str", "()"), ("flush", "", "()")]
+    for k in 0..4 {
+        let (name, given, answer) = heads[k].clone()
+        text.push("\npub fn DynIoWrite.$name(mut this: DynIoWrite$given) -> Result<$answer, $rt.IoError>${slot("${w.krate.name}::DynIoWrite.$name")} {\nmatch move this {\n${arms[k]}}\n}\n")
+    }
+    text.push("\npub fn DynIoWrite.dispose(move this: DynIoWrite) needs { std.os.Libc } {\nmatch move this {\n$ends}\n}\n")
+    "$text${w.io_read_decls(out)}"
+}
+
+/// The line that ends the `dyn io::Write` at `place`, taking it.
+pub fn World.io_write_dispose(w: World, mut c: Cx, place: str) -> str {
+    c.need("std.os.Libc")
+    "${w.io_write_type(mut c)}.dispose(move $place)\n"
+}
+
+/// A writer made into a `dyn io::Write`. A stream is its descriptor, so a `&mut` of one may be
+/// copied: what is written through either reaches the same place.
+pub fn World.io_unsize(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Out {
+    let from: view bloodclaat.thir.Ty = b.exprs[of].ty
+    let .Some(variant) = w.io_variant(mut c, from) else { return c.problem("${from.peel().name} as dyn std::io::Write") }
+    // What was made for the borrow is nobody's after it.
+    if from.kind is .Ref | .RefMut && variant != "Stream" && b.exprs[under_reborrows(b, of)].kind is .Var { .. } | .Field { .. } | .Index { .. } { return c.problem("a `&mut` of a value as `&mut dyn`") }
+    let spelled = w.io_write_type(mut c)
+    let held = w.value(b, mut c, of, true)
+    Out { pre: held.pre.clone(), s: "$spelled.$variant(${held.s})", p: ATOM }
+}
+
+pub fn array_length(s: str) -> u64 { std.num.parse_u64(s) ?? bloodclaat.thir.NONE }
+
+/// Notes what the methods of the enum need: what those of its writers do, whichever runs.
+pub fn World.io_write_effects(w: World, mut out: Output) {
+    let c = w.root_cx("DynIoWrite")
+    c.need("std.os.Libc")
+    for u in out.uses.items_view() { if u.starts_with("io-call ") { let _ = c.effect.calls.insert(u["io-call ".len()..].clone()) } }
+    for name in ["write", "write_all", "write_fmt", "flush"] { out.effects.insert("${w.krate.name}::DynIoWrite.$name", c.effect.clone()) }
+}
+
+/// Whether `t` is `Stdout`, `Stderr` or a lock of one.
+pub fn is_output_handle(t: bloodclaat.thir.Ty) -> bool {
+    t.kind == .Adt && t.name is "std::Stdout" | "std::StdoutLock" | "std::Stderr" | "std::StderrLock"
+}
+
+/// The blocks of trait `path`, those for any `T` last: `impl Trait for Box<T>` is read as one, which leaves
+/// what an associated type is to `T` itself.
+pub fn World.named_blocks_first(w: World, path: str) -> Vec<u64> {
+    let named: Vec<u64> = []
+    let any: Vec<u64> = []
+    for n in w.blocks_of(path) { if w.krate.trait_impls[n].self_ty.kind == .Param { any.push(n) } else { named.push(n) } }
+    for n in any { named.push(n) }
+    named
+}
+
+pub fn is_io_read_dyn(t: bloodclaat.thir.Ty) -> bool { t.kind == .Dyn && t.name is "std::io::Read" | "core::io::read::Read" | "alloc::io::read::Read" }
+
+/// The enum, as the module of `c` writes it.
+pub fn World.io_read_type(w: World, mut c: Cx) -> str {
+    c.uses.insert("io-read")
+    w.spell(mut c, w.krate.name, "DynIoRead")
+}
+
+/// The variant that holds a reader of type `from`, noted for the enum: one of std's readers the
+/// runtime has, or a type of the program with a `Read` of its own and nothing to end.
+pub fn World.io_read_variant(w: World, mut c: Cx, from: bloodclaat.thir.Ty) -> Option<str> {
+    let p: view bloodclaat.thir.Ty = from.peel()
+    if p.kind != .Adt { return .None }
+    // The enum stands in the root module, which names the type as it sees it.
+    let at = Cx.new(w.krate.name, "DynIoRead")
+    let methods = ["read", "read_exact", "read_to_end", "read_to_string"]
+    let calls: Vec<str> = []
+    let close = ""
+    let variant = ""
+    let std_name: str = system_type(p.name)
+    if std_name.len() > 0 {
+        let prefix = std.text.lower(std_name)
+        if !w.helpers.contains("${prefix}_read") { return .None }
+        for m in methods { calls.push(if w.helpers.contains("${prefix}_$m") { "${w.krate.name}.rt.${prefix}_$m" } else { "" }) }
+        if system_closes(p.name) { close = "${w.krate.name}.rt.${prefix}_close(move inner)" }
+        variant = std_name.clone()
+    } else {
+        let i = w.type_def(p.name)
+        if i == bloodclaat.thir.NONE || w.needs_drop(p.to_owned()) { return .None }
+        let found: Map<str, str> = Map.new()
+        for n in w.trait_fns.lookup(w.krate.types[i].path) ?? [] {
+            if w.krate.fns[n].of_trait != "std::Read" { continue }
+            let f: bloodclaat.krate.FnDef = w.krate.fns[n].clone()
+            // A method that needs a copy per type is asked for, as a call of it on the type would.
+            if w.needs.contains(n) {
+                match w.asked_copy(mut c, n, w.block_args(n, p.to_owned())) {
+                    .Ok((copy, _)) => f = copy,
+                    .Err(_) => continue,
+                }
+            }
+            let name = w.fn_name(f)
+            c.called(f.module, name.clone())
+            found.insert(w.krate.fns[n].name.clone(), w.spell(mut at, f.module, name))
+        }
+        if !found.contains_str("read") { return .None }
+        for m in methods { calls.push(found.lookup(m) ?? "") }
+        variant = "Own_${last_name(w.krate.types[i].path.clone())}${p.args.fold("", { all, a => "${all}_${last_name(a.name)}" })}"
+    }
+    c.uses.insert("io-read $variant\u{1}${w.ty(mut at, p.clone())}\u{1}${std.text.join(calls, "\u{1}")}\u{1}$close")
+    .Some(variant)
+}
+
+/// A reader made into a `dyn io::Read`. A `&mut` of one is lent (`lend_dyn`), not made here.
+pub fn World.io_read_unsize(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Out {
+    let from: view bloodclaat.thir.Ty = b.exprs[of].ty
+    let .Some(variant) = w.io_read_variant(mut c, from) else { return c.problem("${from.peel().name} as dyn std::io::Read") }
+    // What was made for the borrow is nobody's after it.
+    if from.kind is .Ref | .RefMut && variant != "Stream" && b.exprs[under_reborrows(b, of)].kind is .Var { .. } | .Field { .. } | .Index { .. } { return c.problem("a `&mut` of a value as `&mut dyn`") }
+    let spelled = w.io_read_type(mut c)
+    let held = w.value(b, mut c, of, true)
+    Out { pre: held.pre.clone(), s: "$spelled.$variant(${held.s})", p: ATOM }
+}
+
+/// The line that ends the `dyn io::Read` at `place`, taking it.
+pub fn World.io_read_dispose(w: World, mut c: Cx, place: str) -> str {
+    c.need("std.os.Libc")
+    "${w.io_read_type(mut c)}.dispose(move $place)\n"
+}
+
+/// The enum, for the root module.
+pub fn World.io_read_decls(w: World, out: Output) -> str {
+    if !out.uses.contains("io-read") { return "" }
+    let marked = "io-read "
+    let made: Vec<str> = []
+    for u in out.uses.items_view() { if u.starts_with(marked) { made.push(u[marked.len()..].clone()) } }
+    std.slice.sort_by(mut made) { a, b => a.cmp(b) }
+    let rt = "${w.krate.name}.rt"
+    let needs = "needs { std.os.Libc }"
+    let variants = ""
+    let arms = Vec.filled<str>(4, "")
+    let ends = ""
+    let last = ""
+    let given = [("read", ", mut into: [u8]", "u64", "mut into"), ("read_exact", ", mut into: [u8]", "()", "mut into"), ("read_to_end", ", mut into: Vec<u8>", "u64", "mut into"), ("read_to_string", ", mut into: str", "u64", "mut into")]
+    for u in made {
+        let parts = std.text.split(u, "\u{1}")
+        let variant: str = parts[0].clone()
+        if variant == last || parts.len() < 7 { continue }
+        last = variant.clone()
+        variants.push("$variant(${parts[1]}),\n")
+        for k in 0..4 {
+            let call: str = parts[2 + k].clone()
+            // What a reader leaves out is std's, made of its `read`.
+            arms[k].push(if call.len() > 0 {
+                ".$variant(v) => {\nlet inner = v\nlet done = $call(mut inner, mut into)\nthis = .$variant(move inner)\ndone\n},\n"
+            } else {
+                ".$variant(v) => {\nlet inner = v\nthis = .$variant(move inner)\nDynIoRead.by_${given[k].0}(mut this, mut into)\n},\n"
+            })
+        }
+        let close: str = parts[6].clone()
+        ends.push(if close.len() > 0 { ".$variant(inner) => $close,\n" } else { ".$variant(_) => {},\n" })
+    }
+    // A program may name the type and make no reader of it: no value of it then exists.
+    if variants.len() == 0 {
+        variants = "Nothing,\n"
+        for k in 0..4 { arms[k] = ".Nothing => $rt.panic<Result<${given[k].2}, $rt.IoError>>(\"no reader was made\"),\n" }
+        ends = ".Nothing => {},\n"
+    }
+    let text = "\n/// Every `dyn io::Read`.\npub enum DynIoRead {\n$variants}\n"
+    for k in 0..4 {
+        let (name, takes, answer, _) = given[k].clone()
+        text.push("\npub fn DynIoRead.$name(mut this: DynIoRead$takes) -> Result<$answer, $rt.IoError> $needs {\nmatch move this {\n${arms[k]}}\n}\n")
+    }
+    text.push("\npub fn DynIoRead.dispose(move this: DynIoRead) $needs {\nmatch move this {\n$ends}\n}\n")
+    text.push("\nfn DynIoRead.by_read_exact(mut this: DynIoRead, mut into: [u8]) -> Result<(), $rt.IoError> $needs {\nlet done: u64 = 0\nwhile done < into.len() {\nmatch move this.read(mut into[done..]) {\n.Ok(n) => {\nif n == 0 { return .Err($rt.std_error(.UnexpectedEof, \"failed to fill whole buffer\")) }\ndone += n\n}\n.Err(e) => if !(e.kind is .Interrupted) { return .Err(move e) },\n}\n}\n.Ok(())\n}\n")
+    // The sizes asked for are not std's, which grow: what is read is the same.
+    text.push("\nfn DynIoRead.by_read_to_end(mut this: DynIoRead, mut into: Vec<u8>) -> Result<u64, $rt.IoError> $needs {\nlet start = into.len()\nlet chunk: Vec<u8> = Vec.filled<u8>(8192, 0u8)\nloop {\nmatch move this.read(mut chunk[..]) {\n.Ok(n) => {\nif n == 0 { break }\nfor i in 0..n { into.push(chunk[i]) }\n}\n.Err(e) => if !(e.kind is .Interrupted) { return .Err(move e) },\n}\n}\n.Ok(into.len() - start)\n}\n")
+    text.push("\nfn DynIoRead.by_read_to_string(mut this: DynIoRead, mut into: str) -> Result<u64, $rt.IoError> $needs {\nlet bytes: Vec<u8> = []\nlet got = this.by_read_to_end(mut bytes)\n// What was read is appended where it is text, whether or not the reading failed.\nlet n = bytes.len()\nmatch try std.text.from_utf8(bytes) {\n.Ok(t) => into.push(t),\n.Err(_) => return .Err(match got { .Ok(_) => $rt.not_utf8(), .Err(e) => move e }),\n}\nmatch move got {\n.Ok(_) => .Ok(n),\n.Err(e) => .Err(move e),\n}\n}\n")
+    text
+}
+
+pub fn is_write_dyn(t: bloodclaat.thir.Ty) -> bool { t.kind == .Dyn && t.name is "std::fmt::Write" | "core::fmt::Write" }
+
+/// The variant that holds a value of type `from`.
+pub fn write_variant(from: bloodclaat.thir.Ty) -> Option<str> {
+    if from.kind == .Str || from.is_std("String") { return .Some("Str") }
+    .None
+}
+
+/// The enum, for the root module. `write_char` is `rt.Write`'s own: it writes the one character.
+pub fn World.write_dyn_decls(w: World, out: Output) -> str {
+    if !out.uses.contains("dyn-write") { return w.io_write_decls(out) }
+    let rt = "${w.krate.name}.rt"
+    "${w.io_write_decls(out)}\n/// Every `dyn fmt::Write`.\npub enum DynWrite {\nStr(str),\n}\n\nimpl $rt.Write for DynWrite {\nfn write_str(mut this: DynWrite, s: str) -> Result<(), $rt.FmtError> {\nmatch move this {\n.Str(v) => {\nlet inner = v\ninner.push(s)\nthis = .Str(move inner)\n},\n}\n.Ok(())\n}\n}\n"
+}
+
+/// Whether type `i`'s `fmt::Write` does nothing but hand on to the writer kept in field `field`, so
+/// that the cell of that field can stand behind a `&mut dyn fmt::Write` of the whole.
+pub fn World.forwards_write(w: World, i: u64, field: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let written = false
+    for n in w.blocks_of("std::FmtWrite") {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[n]
+        if block.self_ty.name != d.path { continue }
+        for k in w.fns_in.lookup(block.module) ?? [] {
+            let f: view bloodclaat.krate.FnDef = w.krate.fns[k]
+            if f.of_trait != "std::FmtWrite" || f.block != block.at.id { continue }
+            if !w.hands_on(k, i, field, true) { return false }
+            written = true
+        }
+    }
+    written
+}
+
+/// Whether function `k` of type `i` only calls the method of its own name on that field, or, from
+/// the `impl` of the trait, the type's own method of the name which does.
+priv fn World.hands_on(w: World, k: u64, i: u64, field: u64, in_trait: bool) -> bool {
+    let name: view str = w.krate.fns[k].name
+    let path = w.fn_body.lookup(k) ?? return false
+    // As it was written: the lowered body reaches the field through its guard.
+    let b = w.read_body(path)
+    if b.exprs.len() == 0 { return false }
+    let .Call { path: called, args } = b.exprs[made_by(b)].kind.clone() else { return false }
+    if !called.ends_with("::$name") || args.len() == 0 { return false }
+    let at = args[0]
+    loop {
+        at = strip(b, at)
+        match b.exprs[at].kind {
+            .Borrow { of } | .Deref { of } => at = of,
+            .Field { index } => return index == field,
+            .Var => break,
+            _ => return false,
+        }
+    }
+    if !in_trait { return false }
+    let of: view str = w.krate.types[i].path
+    for j in 0..w.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[j]
+        if f.of_trait.len() == 0 && f.name == name && f.owner == of { return w.hands_on(j, i, field, false) }
+    }
+    false
+}
+
+/// The kept writer of struct `i`, where its `fmt::Write` only forwards to it.
+pub fn World.forwarding_field(w: World, i: u64) -> Option<u64> {
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum { return .None }
+    for n in 0..w.krate.types[i].variants[0].fields.len() {
+        let ty: view bloodclaat.thir.Ty = w.krate.types[i].variants[0].fields[n].ty
+        if kept_dyn(ty) && is_write_dyn(ty.args[0]) { return if w.forwards_write(i, n) { .Some(n) } else { .None } }
+    }
+    .None
+}
+
+/// Where field `n` of struct `i` is another such struct: which it is, and its one field that holds the value.
+pub fn World.inner_holder(w: World, i: u64, n: u64) -> Option<(u64, u64)> {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || n >= d.variants[0].fields.len() || d.variants[0].fields[n].ty.kind != .Adt { return .None }
+    let j = w.type_def(d.variants[0].fields[n].ty.name)
+    if j == bloodclaat.thir.NONE || w.krate.types[j].is_enum || w.keeps_dyn(j) { return .None }
+    let own: Vec<u64> = []
+    for m in 0..w.krate.types[j].variants[0].fields.len() { if w.owned_field(j, m) { own.push(m) } }
+    if own.len() == 1 { .Some((j, own[0])) } else { .None }
+}
+
+/// Whether struct `i` has a field that is another such struct.
+pub fn World.holds_within(w: World, i: u64) -> bool {
+    for n in 0..w.krate.types[i].variants[0].fields.len() { if w.inner_holder(i, n).is_some() { return true } }
+    false
+}
+
+/// What the struct that call `e` makes is lent, where that is one `&mut`.
+pub fn World.inner_lent(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let .Call { path, args, .. } = b.exprs[strip(b, e)].kind else { return .None }
+    let n = w.fn_at.lookup(path)?
+    let held = w.holder_params(n, w.fn_body.lookup(n)?)
+    if held.len() == 1 && held[0].1 < args.len() { .Some(args[held[0].1]) } else { .None }
+}
+
+/// How the value that field `n` of struct `i` holds is named, in the struct within where there is one.
+pub fn World.held_name(w: World, i: u64, n: u64) -> str {
+    let name = field_name(w.krate.types[i].variants[0], n)
+    if w.inner_holder(i, n) is .Some((j, m)) { "$name.${field_name(w.krate.types[j].variants[0], m)}" } else { name }
+}
+
+/// `for x in state.steps(buf)`, where `steps` does nothing but fill a struct with `&mut`s of parts of
+/// its parameters, as anstream's `StripBytes::strip_next`: Blood takes those parts only where the
+/// struct is made in the block that hands them back. So the struct is written out in a local of a
+/// block of its own, and the loop asks it for each item.
+pub fn World.walk_made_holders(w: World, mut b: bloodclaat.thir.Body) {
+    let count = b.exprs.len()
+    let changed = false
+    for e in 0..count {
+        let .Match { on, arms, for_loop } = b.exprs[e].kind.clone() else { continue }
+        if !for_loop || arms.len() != 1 { continue }
+        let .Call { path, args, .. } = b.exprs[strip(b, on)].kind.clone() else { continue }
+        if short(path) != "core::iter::traits::collect::IntoIterator::into_iter" || args.len() != 1 { continue }
+        let made = strip(b, args[0])
+        let .Call { path: maker, args: given, .. } = b.exprs[made].kind.clone() else { continue }
+        let looped = b.arms[arms[0]].body
+        let turn = turn_of(b, looped) ?? continue
+        let .Match { on: next, arms: turns, .. } = b.exprs[turn].kind.clone() else { continue }
+        let .Some(g) = w.filled_holder(maker) else { continue }
+        if given.len() != g.params.len() || !(given.all { a => only_place(b, a) }) { continue }
+        // Named in a turn, on a way out, it would have to be handed back first.
+        let turned = within_tree(b, looped)
+        if given.any({ a => b.exprs[a].ty.kind == .RefMut && (turned.any { x => b.exprs[x].kind is .Var { id } && root(b, a) == .Some(id) }) }) { continue }
+        let before = b.clone()
+        let .Adt { path: of, variant, fields, base } = g.exprs[sole_answer(g)].kind.clone() else { continue }
+        let filled: Vec<bloodclaat.thir.FieldInit> = []
+        for x in fields { filled.push(bloodclaat.thir.FieldInit { field: x.field, value: grafted(mut b, g, x.value, before, given, made) }) }
+        b.exprs[made].kind = .Adt { path: of, variant, fields: filled, base }
+        b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat: b.arms[arms[0]].pat.clone(), init: made, otherwise: bloodclaat.thir.NONE }, loc: b.exprs[e].loc.clone() })
+        b.exprs[turn].kind = .Match { on: next, arms: turns, for_loop: false }
+        into_block(mut b, e, [b.stmts.len() - 1], looped)
+        changed = true
+    }
+    // A body's last expression is the whole of it.
+    if changed { b.exprs.push(b.exprs[count - 1].clone()) }
+}
+
+/// The `match` on `next` that each turn of a `for` is.
+pub fn turn_of(b: bloodclaat.thir.Body, looped: u64) -> Option<u64> {
+    let .Loop { body } = b.exprs[strip(b, looped)].kind.clone() else { return .None }
+    let at = strip(b, body)
+    if b.exprs[at].kind.clone() is .Block { id } {
+        let tail = b.blocks[id].tail
+        if tail != bloodclaat.thir.NONE { at = strip(b, tail) } else if b.blocks[id].stmts.len() > 0 && b.stmts[b.blocks[id].stmts[0]].kind.clone() is .Eval { expr } { at = strip(b, expr) }
+    }
+    if b.exprs[at].kind is .Match { .. } { .Some(at) } else { .None }
+}
+
+/// What a body answers with, out of the blocks that hold nothing else.
+priv fn sole_answer(g: bloodclaat.thir.Body) -> u64 {
+    let e = strip(g, g.exprs.len() - 1)
+    while g.exprs[e].kind is .Block { id } && g.blocks[id].stmts.len() == 0 && g.blocks[id].tail != bloodclaat.thir.NONE { e = strip(g, g.blocks[id].tail) }
+    e
+}
+
+/// The body of `maker`, where all it does is fill such a struct, an iterator of the program, from
+/// places of its parameters.
+priv fn World.filled_holder(w: World, maker: str) -> Option<bloodclaat.thir.Body> {
+    let i = w.fn_at.lookup(maker) ?? return .None
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if f.of_trait.len() > 0 || f.output.kind != .Adt || names_a_param(f.output) { return .None }
+    let j = w.type_def(f.output.name)
+    if j == bloodclaat.thir.NONE || !w.holds_mut(j) || w.own_method(f.output, "std::Iterator", "next") is .None { return .None }
+    let at = w.fn_body.lookup(i) ?? return .None
+    if !w.has_body(at) { return .None }
+    let g = w.named_body(at)
+    if g.exprs.len() == 0 || !(g.params.all { p => p.pat.kind is .Bind { .. } }) { return .None }
+    let .Adt { fields, base, .. } = g.exprs[sole_answer(g)].kind.clone() else { return .None }
+    if base != bloodclaat.thir.NONE || !(fields.all { x => only_place(g, x.value) }) { return .None }
+    .Some(g)
+}
+
+/// `e` of `g` as nodes of `b`, with what is `given` (nodes of `before`) for the parameters of `g`.
+priv fn grafted(mut b: bloodclaat.thir.Body, g: bloodclaat.thir.Body, e: u64, before: bloodclaat.thir.Body, given: Vec<u64>, like: u64) -> u64 {
+    let kind = g.exprs[e].kind.clone()
+    if kind is .Var { id } {
+        for k in 0..given.len() {
+            if g.params[k].pat.kind is .Bind { id: bound, .. } && bound == id { return grafted(mut b, before, given[k], before, [], like) }
+        }
+    }
+    match kind.clone() {
+        .Wrap { of } => return grafted(mut b, g, of, before, given, like),
+        .Borrow { unique, of } => { kind = .Borrow { unique, of: grafted(mut b, g, of, before, given, like) } },
+        .Deref { of } => {
+            let inner = grafted(mut b, g, of, before, given, like)
+            if b.exprs[inner].kind is .Borrow { of: place, .. } { return place }
+            kind = .Deref { of: inner }
+        }
+        .Field { of, variant, index } => { kind = .Field { of: grafted(mut b, g, of, before, given, like), variant, index } },
+        _ => {}
+    }
+    push_node(mut b, like, kind, g.exprs[e].ty.clone())
+}
+
+/// Whether `e` only names a place, or borrows one: it can be written twice, and in any order.
+pub fn only_place(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[e].kind {
+        .Var { .. } => true,
+        .Wrap { of } | .Borrow { of, .. } | .Deref { of } | .Field { of, .. } => only_place(b, of),
+        _ => false,
+    }
+}
