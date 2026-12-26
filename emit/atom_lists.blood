@@ -1,0 +1,504 @@
+/// `[AtomicU64]`, `Vec<AtomicU64>` and `Box<[AtomicU64]>` are `rt.Atoms`, one block of memory, in
+/// a program that keeps such a list in a static: what reads through any copy of its owner reaches
+/// the same cells. The block ends with its owner; a static and what is leaked never do. An array stays.
+///
+/// Here too: the second names of the addresses single atomics are reached by, the functions that answer
+/// a borrowed atomic, and `read_body`, which runs the passes over a body.
+namespace bloodclaat.emit
+
+priv fn atom_list_of(t: bloodclaat.thir.Ty) -> str { if (t.kind == .Slice && t.args.len() == 1) || t.is_std("Vec") && t.args.len() >= 1 { atomic_of(t.args[0]) } else { "" } }
+
+priv fn is_atoms(t: bloodclaat.thir.Ty) -> bool { t.is_std("Atoms") && t.args.len() == 1 }
+
+priv fn static_lists(t: bloodclaat.thir.Ty, mut found: Set<str>) {
+    if atom_list_of(t).len() > 0 { let _ = found.insert(atom_list_of(t)) }
+    for a in t.args { static_lists(a, mut found) }
+}
+
+/// The lists under each slot that `t` names, as in `[OnceLock<Box<[AtomicU64]>>; 10]`.
+priv fn slot_lists(t: bloodclaat.thir.Ty, mut found: Set<str>) {
+    if t.is_std("Slot") { static_lists(t, mut found) }
+    for a in t.args { slot_lists(a, mut found) }
+}
+
+/// The widths of the lists that statics keep.
+pub fn Program.find_atom_lists(mut p: Program) {
+    for c in p.krate.consts { slot_lists(c.ty, mut p.atom_lists) }
+}
+
+pub fn World.count_atom_list(w: World, mut t: bloodclaat.thir.Ty) -> bool {
+    let inner = atom_list_of(t)
+    if inner.len() == 0 || !w.atom_lists.contains(inner) { return false }
+    t = bloodclaat.thir.Ty { kind: .Adt, name: "std::Atoms", args: [bloodclaat.thir.Ty.prim(inner)] }
+    true
+}
+
+/// The `Vec` that makes a list before it becomes a block.
+priv fn made_as(mut t: bloodclaat.thir.Ty) {
+    if is_atoms(t) {
+        let atomic = bloodclaat.thir.Ty { kind: .Adt, name: "std::Atomic", args: [t.args[0].clone()] }
+        t = bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [atomic] }
+        return
+    }
+    for i in 0..t.args.len() { made_as(mut t.args[i]) }
+}
+
+/// An element of a list is the address of its cell, wherever a borrow of it goes.
+priv fn World.element_ty(w: World, mut t: bloodclaat.thir.Ty) -> bool {
+    // A closure's type names what it captures, the locals of the function around it among them.
+    if t.kind == .Closure { return false }
+    let inner = lent_atomic(t)
+    if inner.len() > 0 && w.atom_lists.contains(inner) {
+        t = atom_cell(inner)
+        return true
+    }
+    let found = false
+    for i in 0..t.args.len() { if w.element_ty(mut t.args[i]) { found = true } }
+    found
+}
+
+priv fn World.holds_element(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let typed = t.clone()
+    w.element_ty(mut typed)
+}
+
+priv fn World.takes_value(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let width = atomic_of(t)
+    if t.kind == .Adt && width.len() > 0 && w.atom_lists.contains(width) { return true }
+    t.kind == .Tuple && (t.args.any({ a => w.takes_value(a) }))
+}
+
+priv fn World.value_cell(w: World, mut t: bloodclaat.thir.Ty) -> bool {
+    let width = atomic_of(t)
+    if t.kind == .Adt && width.len() > 0 && w.atom_lists.contains(width) {
+        t = atom_cell(width)
+        return true
+    }
+    let found = false
+    for i in 0..t.args.len() { if w.value_cell(mut t.args[i]) { found = true } }
+    found
+}
+
+priv fn World.value_cells(w: World, mut b: bloodclaat.thir.Body) {
+    for i in 0..b.exprs.len() {
+        let t = b.exprs[i].ty.clone()
+        if w.value_cell(mut t) { b.exprs[i].ty = t.clone() }
+    }
+    for i in 0..b.params.len() {
+        let t = b.params[i].ty.clone()
+        if w.value_cell(mut t) { b.params[i].ty = t.clone() }
+        w.value_pat(mut b.params[i].pat)
+    }
+}
+
+priv fn World.value_pat(w: World, mut p: bloodclaat.thir.Pat) {
+    let _ = w.value_cell(mut p.ty)
+    let .Leaf { subs, fields } = p.kind.clone() else { return }
+    let typed = subs.clone()
+    for i in 0..typed.len() { w.value_pat(mut typed[i]) }
+    p.kind = .Leaf { subs: typed, fields }
+}
+
+priv fn World.element_pat(w: World, mut p: bloodclaat.thir.Pat) {
+    let _ = w.element_ty(mut p.ty)
+    let subs: Vec<bloodclaat.thir.Pat> = match p.kind {
+        .Bind { sub, .. } => sub.clone(),
+        .Variant { subs, .. } => subs.clone(),
+        .Leaf { subs, .. } => subs.clone(),
+        .Or { pats } => pats.clone(),
+        .Deref { sub } => sub.clone(),
+        _ => return,
+    }
+    for i in 0..subs.len() { w.element_pat(mut subs[i]) }
+    p.kind = match p.kind.clone() {
+        .Bind { name, id, by_ref, mutable, .. } => .Bind { name, id, by_ref, mutable, sub: subs },
+        .Variant { path, index, fields, .. } => .Variant { path, index, subs, fields },
+        .Leaf { fields, .. } => .Leaf { subs, fields },
+        .Or { .. } => .Or { pats: subs },
+        _ => .Deref { sub: subs },
+    }
+}
+
+priv fn list_call(path: str, move args: Vec<u64>) -> bloodclaat.thir.Kind { .Call { path: path.clone(), targs: [], fun: bloodclaat.thir.NONE, args } }
+
+/// The view of an array as a slice is still the array: it has no block.
+priv fn unlist(mut t: bloodclaat.thir.Ty) {
+    if is_atoms(t) {
+        let atomic = bloodclaat.thir.Ty { kind: .Adt, name: "std::Atomic", args: [t.args[0].clone()] }
+        t = bloodclaat.thir.Ty { kind: .Slice, name: "", args: [atomic] }
+        return
+    }
+    for i in 0..t.args.len() { unlist(mut t.args[i]) }
+}
+
+priv fn World.array_views(w: World, mut b: bloodclaat.thir.Body) {
+    let views: Set<u64> = Set.new()
+    loop {
+        let changed = false
+        for e in 0..b.exprs.len() {
+            if views.contains(e) || !is_atoms(b.exprs[e].ty.peel()) { continue }
+            let viewed = match b.exprs[e].kind.clone() {
+                .Coerce { of, .. } => b.exprs[of].ty.peel().kind == .Array || views.contains(of),
+                .Wrap { of } => b.exprs[of].ty.peel().kind == .Array || views.contains(of),
+                .Deref { of } => views.contains(of),
+                .Borrow { of, .. } => views.contains(of),
+                _ => false,
+            }
+            if viewed {
+                let _ = views.insert(e)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    for e in 0..b.exprs.len() {
+        if !views.contains(e) { continue }
+        let t = b.exprs[e].ty.clone()
+        unlist(mut t)
+        b.exprs[e].ty = t.clone()
+        // A function of the program takes a block.
+        if (b.exprs.any({ x => x.kind is .Call { path, args, .. } && w.fn_at.lookup(path) is .Some(_) && args.any({ a => a == e }) })) {
+            b.exprs[e].kind = .Unknown { name: "an array of atomics lent as a slice" }
+        }
+    }
+}
+
+/// Whether the function a closure is written in holds a list, which is then what hands it one.
+priv fn World.outer_lists(w: World, path: str) -> bool {
+    let at = path.find("::{closure") ?? return false
+    let outer = path[..at].clone()
+    if !w.has_body(outer) { return false }
+    let b = w.split_body(outer)
+    for e in 0..b.exprs.len() {
+        let t: view bloodclaat.thir.Ty = b.exprs[e].ty.peel()
+        if (is_atoms(t) || w.atom_lists.contains(atom_list_of(t))) && !(b.exprs[e].kind is .Coerce { .. }) && !of_static(b, e) { return true }
+    }
+    false
+}
+
+priv fn of_static(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[strip(b, e)].kind {
+        .Static { .. } => true,
+        .Borrow { of, .. } => of_static(b, of),
+        .Deref { of } => of_static(b, of),
+        .Coerce { of, .. } => of_static(b, of),
+        .Wrap { of } => of_static(b, of),
+        _ => false,
+    }
+}
+
+priv fn borrows_local(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = place_of(b, e)
+    at != e && b.exprs[at].kind is .Var { .. } && b.exprs[at].ty.kind == .Adt && atomic_of(b.exprs[at].ty).len() > 0
+}
+
+/// Rewrites what a body does with a list of atomics.
+pub fn World.atom_list_body(w: World, mut b: bloodclaat.thir.Body) {
+    if w.atom_lists.len() == 0 || b.exprs.len() == 0 { return }
+    w.array_views(mut b)
+    // A view of a static array of atomics is no list, whatever it was typed before.
+    let lists = false
+    for e in 0..b.exprs.len() { if is_atoms(b.exprs[e].ty.peel()) && !of_static(b, e) { lists = true } }
+    let elements = b.params.any({ p => p.ty.peel().kind == .Closure }) && b.params.any({ p => p.ty.peel().kind != .Closure && (w.holds_element(p.ty) || w.takes_value(p.ty)) }) && w.outer_lists(b.path)
+    if !lists && !elements { return }
+    let root = b.exprs.len() - 1
+    for e in 0..root + 1 { w.list_expr(mut b, e) }
+    // What a closure takes by value from a list that a `zip` consumes is a cell as well.
+    if elements && (b.params.any({ p => p.ty.peel().kind != .Closure && w.takes_value(p.ty) })) { w.value_cells(mut b) }
+    // Borrows of an element are its address; a local atomic that a body borrows stays a view.
+    for e in 0..b.exprs.len() {
+        // So does what only wraps such a borrow, as a thread's closure holds one it captures. A static stays in C.
+        if b.exprs[e].kind is .Borrow { .. } || borrows_local(b, e) || of_static(b, e) { continue }
+        if b.exprs[e].kind is .Deref { .. } && w.atom_lists.contains(atomic_of(b.exprs[e].ty)) {
+            b.exprs[e].ty = atom_cell(atomic_of(b.exprs[e].ty))
+            continue
+        }
+        let t = b.exprs[e].ty.clone()
+        if w.element_ty(mut t) { b.exprs[e].ty = t.clone() }
+    }
+    for i in 0..b.params.len() {
+        let t = b.params[i].ty.clone()
+        if w.element_ty(mut t) { b.params[i].ty = t.clone() }
+        w.element_pat(mut b.params[i].pat)
+    }
+    for i in 0..b.stmts.len() {
+        if !(b.stmts[i].kind is .Let { .. }) { continue }
+        let .Let { pat, init, otherwise } = b.stmts[i].kind.clone() else { continue }
+        let typed = pat.clone()
+        w.element_pat(mut typed)
+        b.stmts[i].kind = .Let { pat: typed, init, otherwise }
+    }
+    for i in 0..b.arms.len() { w.element_pat(mut b.arms[i].pat) }
+    // The body's value stays the last expression.
+    if b.exprs.len() > root + 1 {
+        let value = b.exprs[root].clone()
+        b.exprs.push(value)
+    }
+}
+
+priv fn World.list_expr(w: World, mut b: bloodclaat.thir.Body, e: u64) {
+    match b.exprs[e].kind.clone() {
+        .Index { of, at } => {
+            if !is_atoms(b.exprs[of].ty.peel()) { return }
+            let inner = b.exprs[of].ty.peel().args[0].name.clone()
+            if atomic_of(b.exprs[e].ty.peel()).len() == 0 {
+                b.exprs[e].kind = .Unknown { name: "a part of a list of atomics" }
+                return
+            }
+            b.exprs[e].kind = list_call("bc::atoms_at", [of, at])
+            b.exprs[e].ty = atom_cell(inner)
+        }
+        .Array { .. } | .Repeat { .. } => if is_atoms(b.exprs[e].ty) { made_list(mut b, e) },
+        .Call { path, args, .. } => {
+            if w.fn_at.lookup(path) is .Some(_) { return }
+            let name = last_name(short(path))
+            let takes = args.len() > 0 && is_atoms(b.exprs[args[0]].ty.peel())
+            if !takes {
+                if name == "zip" && args.len() == 2 && is_atoms(b.exprs[args[1]].ty.peel()) { other_side(mut b, e, args[1]) }
+                if !is_atoms(b.exprs[e].ty) { return }
+                if name is "collect" | "from_iter" | "from_elem" | "from_fn" | "into_boxed_slice" | "into_vec" | "box_assume_init_into_vec_unsafe" { made_list(mut b, e) }
+                return
+            }
+            if name is "index" | "index_mut" && args.len() == 2 && b.exprs[args[1]].ty.kind == .Prim && atomic_of(b.exprs[e].ty.peel()).len() > 0 {
+                let inner = b.exprs[args[0]].ty.peel().args[0].name.clone()
+                b.exprs[e].kind = list_call("bc::atoms_at", [args[0], args[1]])
+                b.exprs[e].ty = atom_cell(inner)
+            } else if name is "len" | "is_empty" {
+                b.exprs[e].kind = list_call("bc::atoms_$name", [args[0]])
+            } else if name is "deref" | "as_ref" | "as_slice" | "into_boxed_slice" | "borrow" | "clone" | "leak" {
+                if is_atoms(b.exprs[e].ty.peel()) { b.exprs[e].kind = .Wrap { of: args[0] } }
+            } else if name is "iter" | "into_iter" | "get" | "first" | "last" | "new_debug" {
+                if name == "new_debug" { return }
+                let inner = b.exprs[args[0]].ty.peel().args[0].clone()
+                let cells = bloodclaat.thir.Ty { kind: .Slice, name: "", args: [atom_cell(inner.name)] }
+                let lent = bloodclaat.thir.Ty { kind: .Ref, name: "", args: [cells] }
+                let node = b.exprs[args[0]].clone()
+                node.kind = list_call("bc::atoms_all", [args[0]])
+                node.ty = lent
+                b.exprs.push(move node)
+                let given = args.clone()
+                given[0] = b.exprs.len() - 1
+                let .Call { path, targs, fun, .. } = b.exprs[e].kind.clone() else { return }
+                b.exprs[e].kind = .Call { path, targs, fun, args: given }
+            } else {
+                b.exprs[e].kind = .Unknown { name: "`$name` of a list of atomics" }
+            }
+        }
+        _ => (),
+    }
+}
+
+/// The other side of a `zip` gives its cells. A list consumed there stays its owner's, which ends it.
+priv fn other_side(mut b: bloodclaat.thir.Body, e: u64, list: u64) {
+    let inner = b.exprs[list].ty.peel().args[0].name.clone()
+    let lent = list
+    if b.exprs[list].ty.kind != .Ref {
+        let borrow = b.exprs[list].clone()
+        borrow.kind = .Borrow { unique: false, of: list }
+        borrow.ty = bloodclaat.thir.Ty { kind: .Ref, name: "", args: [b.exprs[list].ty.clone()] }
+        b.exprs.push(move borrow)
+        lent = b.exprs.len() - 1
+    }
+    let node = b.exprs[list].clone()
+    node.kind = list_call("bc::atoms_all", [lent])
+    node.ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [atom_cell(inner)] }
+    b.exprs.push(move node)
+    let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { return }
+    let given = args.clone()
+    given[1] = b.exprs.len() - 1
+    b.exprs[e].kind = .Call { path, targs, fun, args: given }
+}
+
+/// Makes the list as a `Vec` of atomics first, and a block of what that holds.
+priv fn made_list(mut b: bloodclaat.thir.Body, e: u64) {
+    let node = b.exprs[e].clone()
+    made_as(mut node.ty)
+    if node.kind is .Call { .. } && node.kind.clone() is .Call { path, targs, fun, args } {
+        let typed = targs.clone()
+        for i in 0..typed.len() { made_as(mut typed[i]) }
+        node.kind = .Call { path, targs: typed, fun, args }
+    }
+    b.exprs.push(move node)
+    let made = b.exprs.len() - 1
+    b.exprs[e].kind = list_call("bc::atoms_of", [made])
+}
+
+/// Writes what [`World.atom_list_body`] made of a list.
+pub fn World.call_atom_list(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Out {
+    let list = w.expr(b, mut c, args[0], true)
+    let given = list.under(ATOM)
+    let at = args[0]
+    if path == "bc::atoms_len" { return Out { pre: list.pre.clone(), s: "$given.len", p: ATOM } }
+    if path == "bc::atoms_is_empty" { return Out { pre: list.pre.clone(), s: "($given.len == 0)", p: ATOM } }
+    if path == "bc::atoms_all" {
+        let inner = b.exprs[at].ty.peel().args[0].name.clone()
+        return Out { pre: list.pre.clone(), s: "${c.rt(w, "atoms_all")}($given, ${atom_size(inner)})", p: ATOM }
+    }
+    if path == "bc::atoms_at" {
+        let inner = b.exprs[at].ty.peel().args[0].name.clone()
+        let index = w.expr(b, mut c, args[1], true)
+        let held = c.fresh("list")
+        return Out { pre: "${list.pre}let $held = $given\n${index.pre}", s: "${c.rt(w, "atom_at")}($held.at, ${index.s}, $held.len, ${atom_size(inner)})", p: ATOM }
+    }
+    // `bc::atoms_of`: the words of what the `Vec` holds.
+    let inner = b.exprs[e].ty.args[0].clone()
+    c.need("${w.krate.name}.rt.Mem")
+    let made = c.fresh("made")
+    let words = c.fresh("words")
+    let i = c.fresh("i")
+    let loaded = atom("${c.rt(w, "atom_word_${inner.name}")}($made[$i])")
+    let word = if inner.is_prim("u64") { loaded.s.clone() } else { w.cast(mut c, loaded, inner, bloodclaat.thir.Ty.prim("u64")).flat() }
+    let pre = "${list.pre}let $made = $given\nlet $words: Vec<u64> = []\nfor $i in 0..$made.len() { $words.push($word) }\n"
+    Out { pre, s: "${c.rt(w, "atoms_of")}(move $words, ${atom_size(inner.name)})", p: ATOM }
+}
+
+/// `{:?}` of a list, from what its cells hold now.
+pub fn World.debug_atom_list(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str, f: str) -> str {
+    let inner = t.args[0].clone()
+    c.need("${w.krate.name}.rt.Mem")
+    let held = c.fresh("list")
+    let values = c.fresh("values")
+    let i = c.fresh("i")
+    let loaded = "${c.rt(w, "Mem")}.atomic_load($held.at + $i * ${atom_size(inner.name)}, ${atom_size(inner.name)})"
+    let element = if inner.is_prim("bool") { "($loaded != 0)" } else if inner.is_prim("u64") { loaded.clone() } else { w.cast(mut c, atom(loaded), bloodclaat.thir.Ty.prim("u64"), inner).flat() }
+    "{\nlet $held = $value\nlet $values: Vec<${inner.name}> = []\nfor $i in 0..$held.len { $values.push($element) }\n$values.fmt_debug(mut $f)\n}"
+}
+
+/// The atomic that a function of one `given` answers as a cell of `given`'s: where `given` is a
+/// reference to a struct with such a field, and `answer` a reference to an atomic of that width. Empty
+/// otherwise.
+pub fn World.answers_cell(w: World, given: bloodclaat.thir.Ty, answer: bloodclaat.thir.Ty) -> str {
+    if given.kind != .Ref || answer.kind != .Ref { return "" }
+    let inner = atomic_of(answer.peel())
+    let on = given.peel().to_owned()
+    let i = if on.kind == .Adt { w.type_def(on.name) } else { bloodclaat.thir.NONE }
+    if inner.len() == 0 || i == bloodclaat.thir.NONE || w.krate.types[i].is_enum { return "" }
+    for f in w.krate.types[i].variants[0].fields {
+        if f.ty.is_std("SharedAtomic") && f.ty.args.len() == 1 && f.ty.args[0].name == inner { return inner }
+    }
+    ""
+}
+
+/// A closure that answers one of several atomic fields of what it is given, as `|s| &s.hits` handed
+/// on as a `fn(&Stats) -> &AtomicU64`, answers the field's cell, and so does a call of it.
+pub fn World.answer_cells(w: World, mut b: bloodclaat.thir.Body) {
+    if b.exprs.len() == 0 { return }
+    // A call, of a closure or of what a parameter holds.
+    for e in 0..b.exprs.len() {
+        let .Call { fun, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if fun == bloodclaat.thir.NONE || args.len() != 1 { continue }
+        // A function pointer says what it answers.
+        let held: view bloodclaat.thir.Ty = b.exprs[place_of(b, fun)].ty.peel()
+        if held.kind == .FnPtr && held.args.len() == 2 && held.args[1].is_std("SharedAtomic") { b.exprs[e].ty = held.args[1].clone() }
+    }
+    for e in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if !(short(path) is "core::ops::function::Fn::call" | "core::ops::function::FnMut::call_mut" | "core::ops::function::FnOnce::call_once") || args.len() != 2 { continue }
+        let .Tuple { items } = b.exprs[place_of(b, args[1])].kind.clone() else { continue }
+        if items.len() != 1 { continue }
+        let inner = w.answers_cell(b.exprs[items[0]].ty, b.exprs[e].ty)
+        if inner.len() > 0 { b.exprs[e].ty = cell_of(inner) }
+    }
+    // What is handed on as such a function has to be able to answer a cell.
+    for e in 0..b.exprs.len() {
+        let .Coerce { of, .. } = b.exprs[e].kind.clone() else { continue }
+        let to: view bloodclaat.thir.Ty = b.exprs[e].ty
+        if to.kind != .FnPtr || to.args.len() != 2 || !to.args[1].is_std("SharedAtomic") { continue }
+        let closure = closure_at(b, of)
+        if closure.len() == 0 || !w.has_body(closure) || !w.only_fields(w.body(closure)) {
+            b.exprs[e].kind = .Unknown { name: "a function that answers a borrowed atomic, other than a field of what it is given" }
+        }
+    }
+    // The closure itself.
+    let given: Vec<u64> = []
+    let own = false
+    for i in 0..b.params.len() { if b.params[i].ty.peel().kind == .Closure { own = true } else { given.push(i) } }
+    if !own || given.len() != 1 { return }
+    let inner = w.answers_cell(b.params[given[0]].ty, b.exprs[b.exprs.len() - 1].ty)
+    if inner.len() == 0 || !w.only_fields(b) { return }
+    let borrowed = atomic_reference(b.exprs[b.exprs.len() - 1].ty)
+    let calls = b.exprs.len()
+    for e in 0..calls {
+        if atomic_reference(b.exprs[e].ty) != borrowed { continue }
+        if b.exprs[e].kind.clone() is .Borrow { of, .. } {
+            let field = place_of(b, of)
+            if b.exprs[field].kind is .Field { .. } { b.exprs[e].kind = .Call { path: "bc::cell_of", targs: [], fun: bloodclaat.thir.NONE, args: [field] } }
+            // A reborrow of the one made already.
+            else if b.exprs[field].kind is .Call { path, .. } && path == "bc::cell_of" { b.exprs[e].kind = b.exprs[field].kind.clone() }
+        }
+        b.exprs[e].ty = cell_of(inner)
+    }
+}
+
+priv fn cell_of(inner: str) -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Adt, name: "std::SharedAtomic", args: [bloodclaat.thir.Ty.prim(inner)] } }
+
+priv fn atomic_reference(t: bloodclaat.thir.Ty) -> str { if t.kind == .Ref { atomic_of(t.peel()) } else { "" } }
+
+/// Whether everything `body` can answer is a borrowed field that is a cell.
+priv fn World.only_fields(w: World, body: bloodclaat.thir.Body) -> bool {
+    let _ = w
+    if body.exprs.len() == 0 { return false }
+    let left: Vec<u64> = [body.exprs.len() - 1]
+    while left.len() > 0 {
+        let at = left.pop() ?? 0
+        match body.exprs[at].kind {
+            .Wrap { of } => left.push(of),
+            .Block { id } => if body.blocks[id].tail == bloodclaat.thir.NONE { return false } else { left.push(body.blocks[id].tail) },
+            .If { yes, no, .. } => { if no == bloodclaat.thir.NONE { return false }
+                left.push(yes)
+                left.push(no)
+            }
+            .Match { arms, .. } => for a in arms { left.push(body.arms[a].body) },
+            .Borrow { of, .. } => {
+                let field = place_of(body, of)
+                if !(body.exprs[field].kind is .Field { .. }) || !body.exprs[field].ty.is_std("SharedAtomic") { return false }
+            }
+            // Already made the cell it lends.
+            .Call { path, .. } => if path != "bc::cell_of" { return false },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The body at `path` made ready to be written: what Blood says otherwise is said its way.
+pub fn World.read_body(w: World, path: str) -> bloodclaat.thir.Body {
+    w.count_lowered()
+    let b = w.named_body(set_base(path))
+    if path != set_base(path) { w.set_answers(mut b, path.ends_with(TAKE_BODY)) }  // of the body as written
+    let path = set_base(path)
+    w.name_body_copies(mut b)
+    unwrapped_derefs(mut b); lower_found(mut b)
+    assigned_branches(mut b); never_poisoned(mut b)
+    w.inline_variant_getters(mut b)
+    lower_json(mut b)
+    lower_messages(mut b); lower_sized(mut b)
+    lower_slotmaps(mut b)
+    lower_axum(mut b); keep_pointer_names(mut b)
+    w.lower_awaits(mut b)
+    w.count_body(mut b); w.arc_receivers(path, mut b)
+    w.answer_cells(mut b); w.atom_list_body(mut b); w.lend_atoms(mut b)
+    w.lower_headers(mut b); w.lower_read_only_lends(mut b)
+    slice_branches(mut b)
+    w.lower_boxed_closures(mut b)
+    w.lower_resident(mut b)
+    w.lower_boxed(mut b)
+    w.lower_placed(mut b)
+    w.lower_blankets(mut b)
+    // Building a value of a copy builds that copy.
+    for i in 0..b.exprs.len() {
+        if !(b.exprs[i].ty.kind == .Adt && b.exprs[i].ty.name.contains("#")) { continue }
+        let .Adt { path: of, variant, fields, base } = b.exprs[i].kind.clone() else { continue }
+        let name: view str = b.exprs[i].ty.name
+        if name.starts_with("${of}#") { b.exprs[i].kind = .Adt { path: name.to_owned(), variant, fields, base } }
+    }
+    // An `async fn` only makes the block that is its body: called and awaited, it is that body.
+    w.apply_entry_held(path, mut b)
+    if w.is_async(path) && w.coroutine_of(b) is .Some(inner) {
+        let made = w.read_body(inner)
+        made.path = path.clone()
+        made.params = b.params.clone()
+        return made
+    }
+    b
+}
