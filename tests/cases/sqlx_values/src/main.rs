@@ -52,6 +52,18 @@ async fn main() -> Result<(), sqlx::Error> {
     show(sqlx::query("INSERT INTO small VALUES ($1)").bind(40000_i32).execute(&pool).await.map(|done| done.rows_affected()));
     let nul = sqlx::query_scalar("SELECT $1::TEXT").bind("a\0b").fetch_one(&pool).await;
     show::<String>(nul);
+    if let Err(sqlx::Error::Database(db)) = sqlx::query("INSERT INTO nowhere VALUES (1)").execute(&pool).await {
+        let kind = match db.code().as_deref() {
+            Some("42P01") => "no table",
+            Some(_) => "another",
+            None => "none",
+        };
+        let lent = match db.code() {
+            Some(code) => matches!(code, std::borrow::Cow::Borrowed(_)),
+            None => false,
+        };
+        println!("{kind} {lent} {}", matches!(db.code().as_deref(), Some("40P01" | "40001")));
+    }
     // A statement that failed is prepared again where its table has since changed.
     let twice = "SELECT v FROM later";
     show(sqlx::query(twice).execute(&pool).await.map(|done| done.rows_affected()));
