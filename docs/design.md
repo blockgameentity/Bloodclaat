@@ -1066,6 +1066,8 @@ function with a bound on such a trait is copied per type (`World.bounded_apart`)
 the function it reaches. So is every layer of `tower` (`impl<S> Layer<S> for TimeoutLayer`), whose associated type is
 read by the arguments of the bound too (`World.associated_by`): in a `Stack`, `Outer: Layer<Inner::Service>` is over what
 the inner layer makes. Not handled: such a trait with generic methods.
+So is a block whose trait puts a value of its own parameter in what a `&mut` lends (tokio-stream's
+`FromStreamPriv<T> for Vec<T>`, `fills_from_argument`): only a function can say that the value is `std.Storable`.
 
 A `where` on a type of the program, `Inner<A, A::Item>: Trait`, asks `A` for what the one impl of `Trait` for `Inner` asks
 of its parameters (`krate.take_over_bounds`), since Blood bounds parameters alone.
@@ -1118,9 +1120,10 @@ compares `self` with `key.borrow()` (indexmap's `Equivalent`) is written as conc
 one impl of a trait for a type, which also bounds a parameter `K: Eq` that a function hands on as both `Q` and `K` (`bound_by_lookup`): `Tr<T> for str` and `Tr<T> for T` for the program's type `T` that is
 `Borrow<str>`, one that a field keys a map by first, or `Tr<str> for str` where there is none (a second such
 type is a gap, unless only the first keys a map), and each integer
-and `bool` for itself. `T`'s `Hash` is the borrowed text's, as `Borrow` promises, or a lookup would miss.
-A method's `where String: Borrow<Q>` makes `Q` a `String`, converted by its callers. Not handled: a key
-of a program's own type that borrows as nothing else, `Comparable`.
+and `bool` for itself, as is a type of the program that keys a map in a field and borrows as nothing else
+(`asked_by_themselves`). `T`'s `Hash` is the borrowed text's, as `Borrow` promises, or a lookup would miss.
+A method's `where String: Borrow<Q>` makes `Q` a `String`, converted by its callers. Not handled: `Comparable`,
+and such a key no field names.
 
 Reported, not translated: other blanket impls, and impls for references or second ones with parameters,
 constants or generic methods (unless a second one translates to the same code as the first).
