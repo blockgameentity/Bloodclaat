@@ -7,6 +7,10 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::postgres::PgPoolOptions;
 
+struct Mail<'a> {
+    facts: Option<&'a Value>,
+}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let url = std::env::var("DATABASE_URL").unwrap_or_default();
@@ -36,6 +40,12 @@ async fn main() -> Result<(), sqlx::Error> {
         println!("{}", again.is_some());
         println!("{} | {}", row.get::<String, _>("bt"), row.get::<String, _>("pt"));
         println!("{b} | {p}");
+    }
+    // What a struct lends, there or not.
+    let facts = json!({"n": 7});
+    for mail in [Mail { facts: Some(&facts) }, Mail { facts: None }] {
+        let kept: Option<String> = sqlx::query_scalar("SELECT ($1::jsonb)::text").bind(mail.facts).fetch_one(&pool).await?;
+        println!("{kept:?} {}", mail.facts.is_some());
     }
     let docs: Vec<Value> = sqlx::query_scalar("SELECT b FROM t ORDER BY n").fetch_all(&pool).await?;
     println!("{}", docs.len());
