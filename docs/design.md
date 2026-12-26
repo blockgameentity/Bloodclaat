@@ -1620,6 +1620,11 @@ there on either fits or takes it back, so `pub` is no reason against it; one mad
 rejected, since earlier crates were not looked at with it in mind. Where a use does not
 fit, nothing changes, and the gap at `into_raw` names the first such use.
 
+A struct without `repr(C)` is a handle where it fits one (see the row of `Box::into_raw`). Where it does not, as one with
+a lock, a list or a `Drop` in it, it lies at an address all the same (`why_unfit`), in the layout `repr(C)` would give its
+fields: C has none to go by and only hands the pointer back, and every read is of a field by name. A cast of the pointer
+that counts on offsets of its own is not seen.
+
 Uses that fit now:
 
 - the struct is `repr(C)`, without parameters, derives or trait impls (`Send`, `Sync` and
