@@ -536,7 +536,9 @@ pub fn World.read_kept(w: World, path: str, mut b: bloodclaat.thir.Body) {
     let .Some(n) = w.fn_at.lookup(owner) else { return }
     let with = w.kept_generics(n)
     let none: Vec<str> = []
-    if with.len() > 0 { retype(mut b, with, none) }
+    if with.len() == 0 { return }
+    retype(mut b, with, none)
+    w.lend_contexts(mut b)
 }
 
 /// The type parameters of function `n` that name a closure it stores, each with the `dyn Fn` type
@@ -544,6 +546,7 @@ pub fn World.read_kept(w: World, path: str, mut b: bloodclaat.thir.Body) {
 pub fn World.kept_generics(w: World, n: u64) -> Map<str, bloodclaat.thir.Ty> {
     let with: Map<str, bloodclaat.thir.Ty> = Map.new()
     let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.abi.len() > 0 && f.generics.len() > 0 { return erased_generics(f) }
     if !(f.params.any { p => p.kind == .Dyn && is_boxed_fn(p) }) || !(f.generics.any { g => g.closure }) { return with }
     let .Some(path) = w.fn_body.lookup(n) else { return with }
     if !w.has_body(path) { return with }
@@ -556,7 +559,67 @@ pub fn World.kept_generics(w: World, n: u64) -> Map<str, bloodclaat.thir.Ty> {
     with
 }
 
-priv fn names_a_parameter(t: bloodclaat.thir.Ty) -> bool { t.kind == .Param || (t.args.any { a => names_a_parameter(a) }) }
+pub fn names_a_parameter(t: bloodclaat.thir.Ty) -> bool { t.kind == .Param || (t.args.any { a => names_a_parameter(a) }) }
+
+/// Whether function `f`, read for the closures of `erased_generics`, is the one that `targs` ask for.
+pub fn erased_for(f: bloodclaat.krate.FnDef, targs: Vec<bloodclaat.thir.Ty>) -> bool {
+    let with = erased_generics(f)
+    if with.len() != f.generics.len() || targs.len() != f.generics.len() { return false }
+    for k in 0..targs.len() {
+        let .Some(kept) = with.lookup(f.generics[k].name) else { return false }
+        if targs[k].kind != .Dyn || targs[k].name != kept.name || targs[k].args != kept.args { return false }
+    }
+    true
+}
+
+/// `f.take()` in a function C calls, `f` being the `&mut *data.cast::<Option<T>>()` at `e` and used for
+/// nothing else: the slot is given `None` in its place, and is not held while what was in it runs, as
+/// that may leave the function's frame for good.
+pub fn taken_at_once(mut b: bloodclaat.thir.Body, e: u64, from: u64) -> bool {
+    let held: bloodclaat.thir.Ty = b.exprs[e].ty.clone()
+    if !held.is_std("Option") { return false }
+    let let_at: Option<u64> = .None
+    let name: Option<u64> = .None
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, .. } = b.stmts[s].kind else { continue }
+        if init == bloodclaat.thir.NONE { continue }
+        if pat.kind is .Bind { id, .. } && borrowed_to(b, init, e) == e {
+            let_at = .Some(s)
+            name = .Some(id)
+        }
+    }
+    let uses = 0u64
+    let call: Option<u64> = .None
+    for x in 0..b.exprs.len() {
+        if b.exprs[x].kind is .Var { id } && Option.Some(id) == name { uses += 1 }
+        let .Call { path, args, .. } = b.exprs[x].kind else { continue }
+        if short(path) != "core::option::take" { continue }
+        let on = borrowed_to(b, args[0], e)
+        if on == e { call = .Some(x) }
+        if b.exprs[on].kind is .Var { id } && Option.Some(id) == name { call = .Some(x) }
+    }
+    let x = call ?? return false
+    if name.is_some() && uses != 1 { return false }
+    let slot = bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [held.clone()] }
+    let at = push_node(mut b, e, .Call { path: "handle::lent_at", targs: [], fun: bloodclaat.thir.NONE, args: [from] }, bloodclaat.thir.Ty { kind: .Ref, args: [slot] })
+    let none = push_node(mut b, e, .Adt { path: "std::Option", variant: 0, fields: [], base: bloodclaat.thir.NONE }, held)
+    b.exprs[x].kind = .Call { path: "bc::replace", targs: [], fun: bloodclaat.thir.NONE, args: [at, none] }
+    if let_at is .Some(gone) { for k in 0..b.blocks.len() { b.blocks[k].stmts = b.blocks[k].stmts.filter { s => s != gone } } }
+    true
+}
+
+/// The place that `at` borrows, borrowed and followed any number of times, or `e` where it comes to that.
+priv fn borrowed_to(b: bloodclaat.thir.Body, at: u64, e: u64) -> u64 {
+    let here = only(b, at)
+    loop {
+        if here == e { return e }
+        match b.exprs[here].kind {
+            .Borrow { of, .. } => here = only(b, of),
+            .Deref { of } => here = only(b, of),
+            _ => return here,
+        }
+    }
+}
 
 pub fn Walk.note(mut k: Walk, label: str, how: str) {
     if k.cause.contains(label) { return }
