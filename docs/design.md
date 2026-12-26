@@ -1050,7 +1050,12 @@ An `impl` with a parameter only the trait's arguments say, whose methods take a 
 `ContainsToken<C1> for RangeInclusive<C2>`, and its tuples), is plain functions too
 (`World.apart_by_argument`): a call says every parameter. A generic caller finds no `impl` there, so a
 function with a bound on such a trait is copied per type (`World.bounded_apart`), and each copy names
-the function it reaches. Not handled: such a trait with associated types or generic methods.
+the function it reaches. So is every layer of `tower` (`impl<S> Layer<S> for TimeoutLayer`), whose associated type is
+read by the arguments of the bound too (`World.associated_by`): in a `Stack`, `Outer: Layer<Inner::Service>` is over what
+the inner layer makes. Not handled: such a trait with generic methods.
+
+A `where` on a type of the program, `Inner<A, A::Item>: Trait`, asks `A` for what the one impl of `Trait` for `Inner` asks
+of its parameters (`krate.take_over_bounds`), since Blood bounds parameters alone.
 
 A blanket `impl<M: Bound> Trait for M` of the program with a method of its own is written once for each
 struct without parameters that satisfies the bounds, as an `impl` of its own (`emit/trait_calls.blood`,

@@ -410,3 +410,111 @@ priv fn peeled_id(t: std.json.Value) -> str {
     let .Some(p) = t.get_view("resolved_path") else { return "" }
     num(p, "id")
 }
+
+/// `where Inner<A, A::Item>: Trait` of the program's own `Inner`, as the types of futures that hand on to the one they
+/// hold have, is what the impl of `Trait` for `Inner` asks of its parameters: Blood bounds parameters alone, so `A` is
+/// asked for that. What such an impl leaves to another in turn is followed too.
+pub fn take_over_bounds(mut k: Krate) {
+    let blocks: Vec<Impl> = k.trait_impls.clone()
+    for j in 0..k.trait_impls.len() { follow_through(blocks, mut k.trait_impls[j].generics) }
+    for i in 0..k.fns.len() { follow_through(blocks, mut k.fns[i].generics) }
+}
+
+priv fn follow_through(blocks: Vec<Impl>, mut generics: Vec<Generic>) {
+    let open: Vec<(bloodclaat.thir.Ty, bloodclaat.thir.Ty)> = []
+    for g in 0..generics.len() { for t in generics[g].through { open.push(t.clone()) } }
+    let next = 0u64
+    // An impl may ask for itself again, one type deeper.
+    while next < open.len() && next < 32 {
+        let (on, asked) = open[next].clone()
+        next += 1
+        let .Some(j) = only_impl(blocks, on, asked.name) else { continue }
+        let given = blocks[j].self_ty.args.clone()
+        if given.len() != on.args.len() { continue }
+        let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+        for n in 0..given.len() {
+            if given[n].kind != .Param { continue }
+            let t = on.args[n].clone()
+            // Only the name of a parameter changes: what follows it, as in `A::Item`, stays.
+            if t.kind == .Param { t.name = "=${t.name}" }
+            with.insert(given[n].name.clone(), t)
+        }
+        for q in blocks[j].generics {
+            for t in q.through { open.push((bloodclaat.emit.substituted(t.0.clone(), with), bloodclaat.emit.substituted(t.1.clone(), with))) }
+            let .Some(of) = with.lookup(q.name) else { continue }
+            for b in q.bounds {
+                let bound = bloodclaat.emit.substituted(b.clone(), with)
+                if of.kind == .Param {
+                    let name = of.name[1..].clone()
+                    ask(mut generics, name, bound)
+                } else if of.kind == .Adt && !of.name.starts_with("std::") && bound.kind == .Adt { open.push((of.clone(), bound)) }
+            }
+        }
+    }
+}
+
+/// The one impl of the trait `path` for the type `on` is of.
+priv fn only_impl(blocks: Vec<Impl>, on: bloodclaat.thir.Ty, path: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for j in 0..blocks.len() {
+        if blocks[j].of_trait != path || blocks[j].self_ty.kind != .Adt || blocks[j].self_ty.name != on.name { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(j)
+    }
+    found
+}
+
+/// Adds `bound` to the parameter `name`, or, where that is an associated type as `A::Item`, to what `A` says of it.
+priv fn ask(mut generics: Vec<Generic>, name: str, bound: bloodclaat.thir.Ty) {
+    // A closure bound has no place in the head of an impl: the use of the inner one is the gap.
+    if bound.name is "std::Fn" | "std::FnMut" | "std::FnOnce" { return }
+    for g in 0..generics.len() {
+        let own = generics[g].name.clone()
+        let asked = bound.clone()
+        // `Inner<A, A::Item>` puts `A::Item` where the inner impl says what `Item` is: that says nothing of `A`.
+        asked.args = asked.args.filter({ a => a.kind != .Other || a.args.len() != 1 || a.args[0].kind != .Param || a.args[0].name != "$name::${a.name}" })
+        if name != own {
+            if !name.starts_with("$own::") || bound.kind == .Other { continue }
+            let item = name[own.len() + 2..].clone()
+            if item.contains("::") { continue }
+            asked = bloodclaat.thir.Ty { kind: .Other, name: item, args: [bound.clone()] }
+        }
+        if generics[g].bounds.contains(asked) { return }
+        // `F: TryFuture<Ok = T>` says more than the `F: TryFuture` that is there.
+        for n in 0..generics[g].bounds.len() {
+            if asked.kind != .Adt || generics[g].bounds[n].kind != .Adt || generics[g].bounds[n].name != asked.name { continue }
+            for a in asked.args { if !generics[g].bounds[n].args.contains(a) && a.kind == .Other { generics[g].bounds[n].args.push(a.clone()) } }
+            return
+        }
+        generics[g].bounds.push(asked)
+        return
+    }
+}
+
+/// `std::io::Cursor<T>` is one type in Blood, over bytes whatever `T` holds them, so an `impl<T: AsRef<[u8]>> Buf for
+/// Cursor<T>` and its methods have a `T` that nothing says: it is left out of heads and calls, as one that names a closure.
+pub fn leave_out_cursors(mut k: Krate) {
+    for j in 0..k.trait_impls.len() {
+        for g in 0..k.trait_impls[j].generics.len() {
+            let name = k.trait_impls[j].generics[g].name.clone()
+            if !in_cursor(k.trait_impls[j].self_ty, name) { continue }
+            if (k.trait_impls[j].trait_args.any { a => outside_cursor(a, name) }) { continue }
+            k.trait_impls[j].generics[g].closure = true
+        }
+    }
+    for i in 0..k.fns.len() {
+        for g in 0..k.fns[i].generics.len() {
+            let name = k.fns[i].generics[g].name.clone()
+            if !in_cursor(k.fns[i].on, name) && !(k.fns[i].params.any { p => in_cursor(p.peel(), name) }) { continue }
+            if outside_cursor(k.fns[i].output, name) || (k.fns[i].params.any { p => outside_cursor(p, name) }) { continue }
+            k.fns[i].generics[g].closure = true
+        }
+    }
+}
+
+priv fn in_cursor(t: bloodclaat.thir.Ty, name: str) -> bool { t.is_std("Cursor") && t.args.len() == 1 && t.args[0].kind == .Param && t.args[0].name == name }
+
+priv fn outside_cursor(t: bloodclaat.thir.Ty, name: str) -> bool {
+    if in_cursor(t, name) { return false }
+    t.kind == .Param && (t.name == name || t.name.starts_with("$name::")) || t.args.any { a => outside_cursor(a, name) }
+}
