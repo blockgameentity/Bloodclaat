@@ -456,23 +456,29 @@ pub fn Program.copy_stepped(mut p: Program, i: u64, request: str, mut out: Outpu
 pub const NUMBER: str = "number_"
 
 /// The structs that the crate in `o` compares by where they are, if they may carry a number.
-pub fn Program.scan_compared(mut p: Program, o: Open) {
+pub fn Program.scan_compared(mut p: Program, o: Open) needs { std.tasks.Tasks } {
+    let found = std.tasks.par_map_dynamic(o.dump.order.clone(), 8) { path => p.world(o).compared_in(path) }
+    for here in found { for name in here { let _ = p.compared.insert(name.clone()) } }
+}
+
+priv fn World.compared_in(w: World, path: str) -> Vec<str> {
     let found: Vec<str> = []
-    for path in o.dump.order {
-        if !o.dump.calls_like(path, "::ptr::eq") { continue }
-        let w = p.world(o)
-        let b = w.read_body(path)
-        for x in b.exprs {
-            let .Call { path: how, args, .. } = x.kind else { continue }
-            if short(how) != "core::ptr::eq" { continue }
-            for a in args {
-                let .Some(name) = pointee(b.exprs[a].ty) else { continue }
-                let i = w.type_def(name)
-                if i != bloodclaat.thir.NONE && w.may_carry(i) { found.push(w.krate.types[i].path.clone()) }
-            }
+    let (_, raw) = w.dump.calls(path)
+    if !raw && !w.dump.calls_like(path, "::ptr::eq") { return found }
+    let b = w.read_body(path)
+    for x in b.exprs {
+        let asked: Vec<u64> = match x.kind {
+            .Call { path: how, args, .. } => if short(how) == "core::ptr::eq" { args.clone() } else { continue },
+            // `r as *const S as usize`.
+            .Cast { of } => if x.ty.kind == .Prim && b.exprs[under_casts(b, of)].kind is .RawBorrow { .. } { [under_casts(b, of)] } else { continue },
+            _ => continue,
+        }
+        for a in asked {
+            let i = w.type_def(pointee(b.exprs[a].ty) ?? continue)
+            if i != bloodclaat.thir.NONE && w.may_carry(i) { found.push(w.krate.types[i].path.clone()) }
         }
     }
-    for name in found { let _ = p.compared.insert(name.clone()) }
+    found
 }
 
 /// Whether values of struct `i` are only made by literals and only moved.
@@ -504,13 +510,16 @@ pub fn Program.settle_compared(mut p: Program, o: Open, bodies: Map<u64, str>) {
 }
 
 /// Whether the body `b`, a `const fn` if `steady`, reads a `name` through a raw pointer or hands one to
-/// what may, writes one over, or lends one written on the spot, which Rust may keep as a constant.
+/// what may, writes one over, reckons with its address, or lends one written on the spot, which Rust may keep as a constant.
 priv fn World.unnumbered(w: World, b: bloodclaat.thir.Body, name: str, steady: bool) -> bool {
+    // An address that is reckoned with, as for the index of an element, is more than a name.
+    let sized = b.exprs.any({ x => x.kind is .Call { path, targs, .. } && last_name(short(path)) == "size_of" && targs.any({ t => is_named(t, name) }) })
     for x in b.exprs {
         let bad = match x.kind {
             .Deref { of } => pointee(b.exprs[of].ty) == Option.Some(name.clone()),
-            .Cast { of } => if pointee(x.ty) == Option.Some(name.clone()) { b.exprs[of].ty.kind != .Ref && b.exprs[of].ty.kind != .RefMut && pointee(b.exprs[of].ty) != Option.Some(name.clone()) } else { pointee(b.exprs[of].ty) == Option.Some(name.clone()) && !opaque_pointer(x.ty) },
+            .Cast { of } => if pointee(x.ty) == Option.Some(name.clone()) { b.exprs[of].ty.kind != .Ref && b.exprs[of].ty.kind != .RefMut && pointee(b.exprs[of].ty) != Option.Some(name.clone()) } else { pointee(b.exprs[of].ty) == Option.Some(name.clone()) && (sized || !opaque_pointer(x.ty)) },
             .Assign { lhs, .. } => is_named(b.exprs[lhs].ty, name),
+            .Binary { op, lhs, rhs } => !(op is "Eq" | "Ne") && (pointee(b.exprs[under_casts(b, lhs)].ty) == Option.Some(name.clone()) || pointee(b.exprs[under_casts(b, rhs)].ty) == Option.Some(name.clone())),
             .Borrow { of, .. } => is_named(b.exprs[of].ty, name) && b.exprs[strip(b, of)].kind is .Adt { .. },
             .Adt { .. } => steady && is_named(x.ty, name),
             .Call { path: how, targs, args, .. } => {
