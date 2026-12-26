@@ -1,0 +1,352 @@
+/// Closures written where they are used: one bound to a local that is given away once, and one put into a
+/// struct that a method takes apart at once, whose fields become locals.
+namespace bloodclaat.emit
+
+// `Adapter::new(write_all).write_fmt(args)`, as anstream writes: a struct is made around a closure and
+// given by value, on the spot, to a method of its own. Blood keeps no function that changes what it
+// captured, and here nothing has to keep one: the struct never has a name outside those two
+// functions. So the method's body is written where it is called, each field a local, and the
+// closure stays the local it was.
+//
+// What std calls through `&mut self` is written there too: `fmt::write(&mut self, args)` is the
+// struct's own `write_str` with the text of `args`, which is made where `format_args!` stands. Rust
+// hands on one piece at a time, so a writer that fails midway has seen the pieces before.
+//
+// Only what is listed in `copied` is moved this way. Anything else, as a `return`, a loop, or a call that
+// panics with its place, leaves the call as it is, and that is a gap.
+
+/// Where the locals made here are numbered from; a body's own are far below.
+const UNFOLDED: u64 = 1u64 << 60
+
+/// How many numbers one body copied in has to itself.
+const ROOM: u64 = 1u64 << 32
+
+/// A body being written into another.
+struct Unfolding {
+    /// The parameter that is the struct, where the body has one.
+    me: u64
+    /// What is added to the number of each of its locals.
+    by: u64
+    /// The local that stands for each field.
+    fields: Vec<(u64, u64)>
+    /// The struct's type as the caller has it, and its place in `krate.types`.
+    of: bloodclaat.thir.Ty
+    at: u64
+    with: Map<str, bloodclaat.thir.Ty>
+    /// The methods of its `fmt::Write`, each with its body.
+    writes: Vec<(u64, Option<str>)>
+    /// The call that is replaced.
+    like: u64
+}
+
+/// Whether `t` is a type of the program given a closure.
+priv fn given_closure(t: bloodclaat.thir.Ty) -> bool { t.kind == .Adt && !t.name.starts_with("std::") && (t.args.any { a => a.kind == .Closure }) }
+
+/// Writes out each such call in `b`, and answers the structs that are gone from it. `fn_at` and
+/// `fn_body` are those of the crate `b` is in.
+pub fn World.unfold_kept_closures(w: World, mut b: bloodclaat.thir.Body, fn_at: Map<str, u64>, fn_body: Map<u64, str>) -> Vec<u64> {
+    let gone: Vec<u64> = []
+    let count = b.exprs.len()
+    for e in 0..count {
+        let .Call { args, .. } = b.exprs[e].kind.clone() else { continue }
+        if args.len() == 0 || !given_closure(b.exprs[args[0]].ty) { continue }
+        if w.unfolded(b, e, fn_at, fn_body) is .Some((next, i)) {
+            b = next
+            gone.push(i)
+        }
+    }
+    // A body's last expression is the whole of it.
+    if gone.len() > 0 { b.exprs.push(b.exprs[count - 1].clone()) }
+    gone
+}
+
+/// `b` with call `e` written out, and the struct that was made for it.
+priv fn World.unfolded(w: World, b: bloodclaat.thir.Body, e: u64, fn_at: Map<str, u64>, fn_body: Map<u64, str>) -> Option<(bloodclaat.thir.Body, u64)> {
+    let .Call { path, args, .. } = b.exprs[e].kind.clone() else { return .None }
+    let made = strip(b, args[0])
+    let .Call { path: maker, args: given, .. } = b.exprs[made].kind.clone() else { return .None }
+    let of = b.exprs[made].ty.clone()
+    let at = w.type_def(of.name)
+    if at == bloodclaat.thir.NONE || w.krate.types[at].is_enum { return .None }
+    // Its end would have to run where the method's does.
+    if w.krate.fns.any({ f => f.of_trait == "std::Drop" && f.on.name == of.name }) { return .None }
+    let maker_at = fn_at.lookup(maker) ?? return .None
+    let path_at = fn_at.lookup(path) ?? return .None
+    let (g, makes) = w.plain_body(maker_at, of, fn_body.lookup(maker_at)) ?? return .None
+    let (m, does) = w.plain_body(path_at, of, fn_body.lookup(path_at)) ?? return .None
+    if g.params.len() != given.len() || m.params.len() != args.len() || !(m.params[0].ty.kind == .Adt && m.params[0].ty.name == of.name) { return .None }
+    let .Adt { path: filled, fields, base, .. } = g.exprs[sole_answer(g)].kind.clone() else { return .None }
+    if w.type_def(filled) != at || base != bloodclaat.thir.NONE { return .None }
+
+    let out = b.clone()
+    let stmts: Vec<u64> = []
+    let first = UNFOLDED + e * 4 * ROOM
+    let writes: Vec<(u64, Option<str>)> = []
+    for i in 0..w.krate.fns.len() { if w.krate.fns[i].of_trait == "std::FmtWrite" && w.krate.fns[i].on.name == of.name { writes.push((i, fn_body.lookup(i))) } }
+    let u = Unfolding { me: bloodclaat.thir.NONE, by: first, fields: [], of: of.clone(), at, with: makes, writes, like: e }
+    // What the maker is given, in Rust's order. A closure that has a name keeps it.
+    let named: Vec<(u64, u64)> = []
+    for k in 0..given.len() {
+        let id = bound_as(g.params[k].pat) ?? return .None
+        if b.exprs[given[k]].ty.kind == .Closure && b.exprs[strip(b, given[k])].kind is .Var { id: local } {
+            named.push((id, local))
+            continue
+        }
+        named.push((id, id + first))
+        stmts.push(let_local(mut out, e, g.params[k].pat, id + first, b.exprs[given[k]].ty, given[k]))
+    }
+    let held: Vec<(u64, u64)> = []
+    for x in fields {
+        let from = strip(g, x.value)
+        if g.exprs[from].kind is .Var { id } {
+            held.push((x.field, (named.find { n => n.0 == id } ?? return .None).1))
+            continue
+        }
+        let value = w.copied(mut out, g, from, u) ?? return .None
+        let local = first + ROOM - 1 - x.field
+        let pat = bloodclaat.thir.Pat { kind: .Bind { name: w.krate.types[at].variants[0].fields[x.field].name.clone(), id: local, by_ref: false, mutable: true, sub: [] }, ty: out.exprs[value].ty.clone(), loc: b.exprs[e].loc.clone() }
+        stmts.push(let_local(mut out, e, pat, local, out.exprs[value].ty.clone(), value))
+        held.push((x.field, local))
+    }
+    u.fields = held
+    u.with = does
+    u.by = first + ROOM
+    u.me = bound_as(m.params[0].pat) ?? return .None
+    for k in 1..args.len() {
+        let id = bound_as(m.params[k].pat) ?? return .None
+        stmts.push(let_local(mut out, e, m.params[k].pat, id + u.by, b.exprs[args[k]].ty, args[k]))
+    }
+    let answer = w.copied(mut out, m, m.exprs.len() - 1, u) ?? return .None
+    let last = answered_by(mut out, e, first + 2 * ROOM - 1, answer)
+    stmts.push(last.0)
+    into_block(mut out, e, stmts, last.1)
+    .Some((out, at))
+}
+
+/// The body of function `i`, one with nothing of its own to be told, and what the parameters of its
+/// block are for a struct of type `of`.
+priv fn World.plain_body(w: World, i: u64, of: bloodclaat.thir.Ty, path: Option<str>) -> Option<(bloodclaat.thir.Body, Map<str, bloodclaat.thir.Ty>)> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if f.generics.len() != f.outer || f.asynchronous || f.tracks || f.on.kind != .Adt || f.on.name != of.name || f.on.args.len() != of.args.len() { return .None }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    for k in 0..of.args.len() { if f.on.args[k].kind == .Param { with.insert(param_base(f.on.args[k].name), of.args[k].clone()) } }
+    let path = path ?? return .None
+    if !w.has_body(path) { return .None }
+    let g = w.named_body(path)
+    if g.exprs.len() == 0 { return .None }
+    .Some((g, with))
+}
+
+/// The local a parameter is, where its pattern is only a name.
+priv fn bound_as(p: bloodclaat.thir.Pat) -> Option<u64> {
+    let .Bind { id, by_ref: false, sub, .. } = p.kind else { return .None }
+    if sub.len() == 0 && id < ROOM / 2 { .Some(id) } else { .None }
+}
+
+/// `let` of local `id`, named as `pat` is, to expression `init`.
+priv fn let_local(mut b: bloodclaat.thir.Body, like: u64, pat: bloodclaat.thir.Pat, id: u64, ty: bloodclaat.thir.Ty, init: u64) -> u64 {
+    let name: str = match pat.kind { .Bind { name, .. } => name.clone(), _ => "kept" }
+    let mutable = pat.kind is .Bind { mutable: true, .. }
+    let own = bloodclaat.thir.Pat { kind: .Bind { name, id, by_ref: false, mutable, sub: [] }, ty: ty.clone(), loc: b.exprs[like].loc.clone() }
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat: own, init, otherwise: bloodclaat.thir.NONE }, loc: b.exprs[like].loc.clone() })
+    b.stmts.len() - 1
+}
+
+/// What a body answers, `value`, as a local with its type: Blood takes no type for the arms of a `match` from
+/// the place where a block stands. The `let` and the use of it.
+priv fn answered_by(mut b: bloodclaat.thir.Body, like: u64, id: u64, value: u64) -> (u64, u64) {
+    let ty = b.exprs[value].ty.clone()
+    let pat = bloodclaat.thir.Pat { kind: .Bind { name: "answer", id, by_ref: false, mutable: false, sub: [] }, ty: ty.clone(), loc: b.exprs[like].loc.clone() }
+    let line = let_local(mut b, like, pat, id, ty.clone(), value)
+    (line, push_node(mut b, like, .Var { id }, ty))
+}
+
+/// Whether local `id` is such an answer, or a field that is not one of the maker's parameters: its type is written.
+pub fn is_unfolded_answer(id: u64) -> bool { id >= UNFOLDED && id % ROOM > ROOM - 1000 }
+
+/// Whether `e` is the struct itself, or a borrow of it.
+priv fn is_me(g: bloodclaat.thir.Body, e: u64, me: u64) -> bool {
+    match g.exprs[e].kind {
+        .Var { id } => id == me,
+        .Wrap { of } | .Borrow { of, .. } | .Deref { of } | .Coerce { of, .. } => is_me(g, of, me),
+        _ => false,
+    }
+}
+
+/// Expression `e` of `g` as one of `b`, or nothing where it holds what is not known to mean the same there.
+priv fn World.copied(w: World, mut b: bloodclaat.thir.Body, g: bloodclaat.thir.Body, e: u64, u: Unfolding) -> Option<u64> {
+    let ty = substituted(g.exprs[e].ty.clone(), u.with)
+    let kind: bloodclaat.thir.Kind = match g.exprs[e].kind.clone() {
+        .Wrap { of } => return w.copied(mut b, g, of, u),
+        .Var { id } => {
+            // The struct as a whole has no name here.
+            if id == u.me || id >= ROOM / 2 { return .None }
+            .Var { id: id + u.by }
+        }
+        .Bool { yes } => .Bool { yes },
+        .Int { digits, neg } => .Int { digits, neg },
+        .Text { escaped } => .Text { escaped },
+        .Const { path, targs } => if targs.len() == 0 { .Const { path, targs } } else { return .None },
+        .Zst { path, targs } => {
+            let own: Vec<bloodclaat.thir.Ty> = []
+            for t in targs { own.push(substituted(t.clone(), u.with)) }
+            .Zst { path, targs: own }
+        }
+        .Field { of, variant, index } => {
+            if u.me != bloodclaat.thir.NONE && is_me(g, of, u.me) {
+                let (_, local) = u.fields.find { f => f.0 == index } ?? return .None
+                .Var { id: local }
+            } else {
+                .Field { of: w.copied(mut b, g, of, u)?, variant, index }
+            }
+        }
+        .Borrow { unique, of } => .Borrow { unique, of: w.copied(mut b, g, of, u)? },
+        .Deref { of } => .Deref { of: w.copied(mut b, g, of, u)? },
+        .Coerce { of, how } => .Coerce { of: w.copied(mut b, g, of, u)?, how },
+        .Unary { not, arg } => .Unary { not, arg: w.copied(mut b, g, arg, u)? },
+        .Logic { and, lhs, rhs } => .Logic { and, lhs: w.copied(mut b, g, lhs, u)?, rhs: w.copied(mut b, g, rhs, u)? },
+        .Assign { lhs, rhs } => .Assign { lhs: w.copied(mut b, g, lhs, u)?, rhs: w.copied(mut b, g, rhs, u)? },
+        .Tuple { items } => .Tuple { items: w.copied_all(mut b, g, items, u)? },
+        .Adt { path, variant, fields, base } => {
+            if base != bloodclaat.thir.NONE { return .None }
+            let own: Vec<bloodclaat.thir.FieldInit> = []
+            for x in fields { own.push(bloodclaat.thir.FieldInit { field: x.field, value: w.copied(mut b, g, x.value, u)? }) }
+            .Adt { path, variant, fields: own, base }
+        }
+        .If { cond, yes, no } => {
+            let cond = w.copied(mut b, g, cond, u)?
+            let yes = w.copied(mut b, g, yes, u)?
+            .If { cond, yes, no: if no == bloodclaat.thir.NONE { no } else { w.copied(mut b, g, no, u)? } }
+        }
+        .Match { on, arms, for_loop: false } => {
+            let on = w.copied(mut b, g, on, u)?
+            let own: Vec<u64> = []
+            for a in arms {
+                if g.arms[a].guard != bloodclaat.thir.NONE { return .None }
+                let arm = g.arms[a].clone()
+                if !moved_pat(mut arm.pat, u) { return .None }
+                arm.body = w.copied(mut b, g, arm.body, u)?
+                arm.loc = b.exprs[u.like].loc.clone()
+                b.arms.push(arm)
+                own.push(b.arms.len() - 1)
+            }
+            .Match { on, arms: own, for_loop: false }
+        }
+        .Block { id } => {
+            if g.blocks[id].labelled { return .None }
+            let stmts: Vec<u64> = []
+            for s in g.blocks[id].stmts {
+                let kind: bloodclaat.thir.StmtKind = match g.stmts[s].kind.clone() {
+                    .Eval { expr } => .Eval { expr: w.copied(mut b, g, expr, u)? },
+                    .Let { pat, init, otherwise } => {
+                        if init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE { return .None }
+                        let own = pat.clone()
+                        if !moved_pat(mut own, u) { return .None }
+                        .Let { pat: own, init: w.copied(mut b, g, init, u)?, otherwise }
+                    }
+                }
+                b.stmts.push(bloodclaat.thir.Stmt { kind, loc: b.exprs[u.like].loc.clone() })
+                stmts.push(b.stmts.len() - 1)
+            }
+            let tail = g.blocks[id].tail
+            let last = if tail == bloodclaat.thir.NONE { tail } else { w.copied(mut b, g, tail, u)? }
+            b.blocks.push(bloodclaat.thir.Block { stmts, tail: last, scope: bloodclaat.thir.NONE, labelled: false, loc: bloodclaat.thir.no_loc() })
+            .Block { id: b.blocks.len() - 1 }
+        }
+        .Call { path, targs, args, .. } => {
+            let name = short(path)
+            if name == "core::fmt::write" && args.len() == 2 && u.me != bloodclaat.thir.NONE && is_me(g, args[0], u.me) { return w.write_here(mut b, g, args[1], u) }
+            // One that may panic says where it stands.
+            if path.len() == 0 || last_name(name) is "unwrap" | "expect" | "unwrap_err" | "expect_err" || name.contains("::panicking::") { return .None }
+            let own: Vec<bloodclaat.thir.Ty> = []
+            for t in targs { own.push(substituted(t.clone(), u.with)) }
+            .Call { path, targs: own, fun: bloodclaat.thir.NONE, args: w.copied_all(mut b, g, args, u)? }
+        }
+        _ => return .None,
+    }
+    .Some(push_node(mut b, u.like, kind, ty))
+}
+
+priv fn World.copied_all(w: World, mut b: bloodclaat.thir.Body, g: bloodclaat.thir.Body, items: Vec<u64>, u: Unfolding) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for x in items { out.push(w.copied(mut b, g, x, u)?) }
+    .Some(out)
+}
+
+/// `fmt::write(&mut self, args)`: the struct's own `write_str`, given the text.
+priv fn World.write_here(w: World, mut b: bloodclaat.thir.Body, g: bloodclaat.thir.Body, args: u64, u: Unfolding) -> Option<u64> {
+    // One with a `write_char` or a `write_fmt` of its own is called otherwise.
+    if u.writes.len() != 1 || w.krate.fns[u.writes[0].0].name != "write_str" || u.by % (4 * ROOM) >= 2 * ROOM { return .None }
+    let (h, with) = w.plain_body(u.writes[0].0, u.of, u.writes[0].1.clone())?
+    if h.params.len() != 2 { return .None }
+    let given = w.copied(mut b, g, args, u)?
+    let id = bound_as(h.params[1].pat)?
+    let inner = Unfolding { me: bound_as(h.params[0].pat)?, by: u.by + ROOM, fields: u.fields.clone(), of: u.of.clone(), at: u.at, with, writes: u.writes.clone(), like: u.like }
+    let text = push_node(mut b, u.like, .Call { path: TEXT_OF, targs: [], fun: bloodclaat.thir.NONE, args: [given] }, h.params[1].ty)
+    let bound = let_local(mut b, u.like, h.params[1].pat, id + inner.by, h.params[1].ty, text)
+    let answer = w.copied(mut b, h, h.exprs.len() - 1, inner)?
+    let block = push_node(mut b, u.like, .Tuple { items: [] }, b.exprs[answer].ty.clone())
+    let last = answered_by(mut b, u.like, u.by + 2 * ROOM - 1, answer)
+    into_block(mut b, block, [bound, last.0], last.1)
+    .Some(block)
+}
+
+/// Takes from what the body at `path` names the structs that are gone once it is read, with their
+/// functions: `unreached` then leaves them out where nothing else names them.
+pub fn World.forget_unfolded(w: World, path: str, claims: Claims, mut paths: Vec<str>, mut words: Vec<str>) {
+    if !(paths.any { p => claims.fn_at.lookup(p) is .Some(i) && w.keeps_function(w.krate.fns[i].on) }) { return }
+    let b = w.named_body(path)
+    let gone = w.unfold_kept_closures(mut b, claims.fn_at, claims.fn_body)
+    if gone.len() == 0 { return }
+    let left = within_tree(b, b.exprs.len() - 1)
+    for i in gone {
+        let name = last_name(w.krate.types[i].path)
+        if left.any({ e => type_says(b.exprs[e].ty, name) }) { continue }
+        let kept: Vec<str> = []
+        for p in paths { if !(claims.fn_at.lookup(p) is .Some(n) && w.type_def(w.krate.fns[n].on.name) == i) { kept.push(p.clone()) } }
+        paths = kept
+        let said: Vec<str> = []
+        for x in words { if x != name { said.push(x.clone()) } }
+        words = said
+    }
+}
+
+/// Whether `t` is a struct of the program with a field whose type is a parameter, which may be a closure.
+priv fn World.keeps_function(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum { return false }
+    w.krate.types[i].variants[0].fields.any { f => f.ty.kind == .Param }
+}
+
+priv fn type_says(t: bloodclaat.thir.Ty, name: str) -> bool { last_name(t.name) == name || t.args.any { a => type_says(a, name) } }
+
+/// The text of an `fmt::Arguments`, as a `&str`.
+pub const TEXT_OF: str = "bc::text_of"
+
+/// Numbers the locals `p` binds as those of the body it is moved to.
+priv fn moved_pat(mut p: bloodclaat.thir.Pat, u: Unfolding) -> bool {
+    p.ty = substituted(p.ty.clone(), u.with)
+    match p.kind.clone() {
+        .Wild | .Const { .. } | .Text { .. } | .Range { .. } => {}
+        .Bind { name, id, by_ref, mutable, sub } => {
+            let own = moved_pats(sub, u) ?? return false
+            if id >= ROOM / 2 { return false }
+            p.kind = .Bind { name, id: id + u.by, by_ref, mutable, sub: own }
+        }
+        .Variant { path, index, subs, fields } => { p.kind = .Variant { path, index, subs: moved_pats(subs, u) ?? return false, fields } }
+        .Leaf { subs, fields } => { p.kind = .Leaf { subs: moved_pats(subs, u) ?? return false, fields } }
+        .Deref { sub } => { p.kind = .Deref { sub: moved_pats(sub, u) ?? return false } }
+        _ => return false,
+    }
+    true
+}
+
+priv fn moved_pats(pats: Vec<bloodclaat.thir.Pat>, u: Unfolding) -> Option<Vec<bloodclaat.thir.Pat>> {
+    let out: Vec<bloodclaat.thir.Pat> = []
+    for p in pats {
+        let own = p.clone()
+        if !moved_pat(mut own, u) { return .None }
+        out.push(own)
+    }
+    .Some(out)
+}
