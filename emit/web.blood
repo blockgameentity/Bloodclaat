@@ -28,6 +28,7 @@ pub fn axum_type(t: bloodclaat.thir.Ty) -> str {
     if axum_json_type(t.name) { return "WireAnswer" }
     if t.name is "axum::extract::MatchedPath" | "axum::extract::matched_path::MatchedPath" { return "AxumMatched" }
     if axum_next_type(t.name) { return "AxumNext" }
+    if t.name is "axum::extract::rejection::JsonRejection" { return "AxumJsonRejection" }
     if t.name is "tower_http::cors::CorsLayer" { return "AxumCors" }
     if t.name is "tower_http::cors::AllowOrigin" | "tower_http::cors::allow_origin::AllowOrigin" { return "AxumOrigins" }
     if axum_limit_type(t.name) { return "AxumLimit" }
@@ -68,6 +69,8 @@ pub fn World.call_axum(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
     if path.starts_with("tower_http::catch_panic::") { return .Some(if w.aborts() && (path.ends_with("::new") && args.len() == 0 || path.ends_with("::custom") && args.len() == 1 && names_function(b, args[0])) { Out { pre: "", s: "()", p: ATOM } } else { c.problem("call to $path") }) }
     if path.starts_with("tower_http::") { return .Some(w.call_axum_cors(b, mut c, path, args)) }
     if path == "axum::json_made" { return .Some(w.axum_json_made(b, mut c, args[0])) }
+    if path == "axum::json_read" { return .Some(w.axum_json_read(b, mut c, e, args)) }
+    if path is "axum::json_body" | "axum::json_error" { return .Some(Out { pre: "", s: path[6..].clone(), p: ATOM }) }
     let name = last_name(path)
     if path.starts_with("axum::routing::") && name == "layer" && args.len() == 2 && axum_type(b.exprs[args[1]].ty) == "AxumCatch" {
         // A panic in a handler ends the program here as in such a build.
@@ -271,7 +274,7 @@ pub fn axum_effects(root: str, uses: Set<str>, mut effects: Map<str, Effect>) {
     for n in ["$root::axum_run", "rt::axum_find", "rt::axum_allowed", "rt::axum_bare"] { let _ = dispatch.calls.insert("$n") }
     effects.insert("$root::axum_dispatch", dispatch)
     let serve = Effect.new()
-    for n in ["$root::axum_dispatch", "rt::wire_serve"] { let _ = serve.calls.insert(n.clone()) }
+    let _ = serve.needs.insert("std.tasks.Tasks"); for n in ["$root::axum_dispatch", "rt::wire_open", "rt::wire_workers", "rt::wire_work", "rt::wire_poll", "rt::panic"] { let _ = serve.calls.insert(n.clone()) }
     effects.insert("$root::axum_serve", serve)
 }
 
@@ -311,7 +314,150 @@ pub fn axum_root(root: str, uses: Set<str>) -> str {
     let rt = "$root.rt"
     text.push("\n/// Goes down a route's chain: the outermost layer first.\npub fn axum_run(move chain: Vec<u64>, params: $rt.AxumParams, states: Vec<AxumState>, move work: $rt.WireWork) -> $rt.WireAnswer${slot("$root::axum_run")} {\nlet number = chain.pop() ?? $rt.AXUM_NOT_FOUND\nlet handler = number % 4294967296u64\nlet at = number / 4294967296u64\nif handler == $rt.AXUM_NOT_FOUND { return $rt.axum_missing() }\nif handler == $rt.AXUM_NOT_ALLOWED { return $rt.axum_status(405u16) }\nif handler >= $rt.AXUM_STRIP {\nwork.head.target = $rt.axum_stripped(work.head.target, handler - $rt.AXUM_STRIP)\nreturn axum_run(move chain, params, states, move work)\n}\nif handler == $rt.AXUM_MAX_BODY || handler == $rt.AXUM_ANY_BODY { return axum_run(move chain, params, states, move work) }\nif handler == $rt.AXUM_LENGTH_LIMIT {\nif $rt.axum_too_long(work.head, at) { return $rt.axum_length_refused() }\nreturn axum_run(move chain, params, states, move work)\n}\n$arms$rt.panic(\"a request for a handler that is not there\")\n}\n")
     text.push("\npub fn axum_dispatch(router: $rt.AxumRouter<AxumState>, move work: $rt.WireWork) -> $rt.WireAnswer${slot("$root::axum_dispatch")} {\nmatch move $rt.axum_find(router, work.head.method, work.head.target) {\n.Err(answer) => answer,\n.Ok(call) => {\n${axum_matched_put(uses, rt)}$rt.axum_bare($rt.axum_allowed(axum_run(call.chain.clone(), call.params, router.states, move work), call.allow), call.chain)\n},\n}\n}\n")
-    text.push("\n/// `axum::serve`, which does not return. Unlike in Rust, a panic in a request ends the whole program.\npub fn axum_serve(move listener: $root.rt.TcpListener, move router: $root.rt.AxumRouter<AxumState>) -> Result<(), $root.rt.IoError>${slot("$root::axum_serve")} {\n$root.rt.wire_serve(listener.fd, router, { move work, mut out, done, ack => axum_dispatch(router, move work) })\n.Ok(())\n}\n")
+    text.push(axum_served(root, slot("$root::axum_serve")))
+    text
+}
+
+// `axum::Json` read out of a request by an extractor of the program: `Json::<T>::from_request(request, state).await`
+// is the `T` itself, or a `JsonRejection`, which says which of the four it is and no more.
+
+/// Whether `e` asks for a `Json<T>`: the type inside.
+priv fn json_asked(b: bloodclaat.thir.Body, e: u64) -> Option<bloodclaat.thir.Ty> {
+    let .Call { path, targs, args, .. } = b.exprs[e].kind.clone() else { return .None }
+    if !path.ends_with("::FromRequest::from_request") || args.len() != 2 || targs.len() == 0 { return .None }
+    if axum_json_type(targs[0].name) && targs[0].args.len() == 1 { .Some(targs[0].args[0].clone()) } else { .None }
+}
+
+/// Writes out each such call in `b` as `axum::json_read` of the request, of `from_slice::<T>` of the body and of
+/// what tells the errors of that apart, so that the reach and the copies of generics see ordinary calls. A body
+/// that answers with a `Json` too is left as it is, a gap: the two are not one type here.
+pub fn lower_json_read(mut b: bloodclaat.thir.Body) {
+    let count = b.exprs.len()
+    let asked: Vec<(u64, bloodclaat.thir.Ty)> = []
+    for e in 0..count {
+        if json_asked(b, e) is .Some(of) { asked.push((e, of)) }
+        if b.exprs[e].kind is .Adt { path, .. } && axum_json_type(path) { return }
+    }
+    if asked.len() == 0 { return }
+    for (e, of) in asked {
+        let .Call { args, .. } = b.exprs[e].kind.clone() else { continue }
+        let bytes = bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [bloodclaat.thir.Ty.prim("u8")] }
+        let failed = bloodclaat.thir.Ty { kind: .Adt, name: "serde_json::error::Error" }
+        let body = added_call(mut b, e, bytes.clone(), "axum::json_body", [], [])
+        let lent = added_borrow(mut b, e, body)
+        let slice = bloodclaat.thir.Ty { kind: .Ref, args: [bloodclaat.thir.Ty { kind: .Slice, args: [bloodclaat.thir.Ty.prim("u8")] }] }
+        let part = added_call(mut b, e, move slice, "core::ops::deref::Deref::deref", [bytes], [lent])
+        let answer = bloodclaat.thir.Ty { kind: .Adt, name: "std::Result", args: [of.clone(), failed.clone()] }
+        let parsed = added_call(mut b, e, move answer, "serde_json::de::from_slice", [of.clone()], [part])
+        let error = added_call(mut b, e, move failed, "axum::json_error", [], [])
+        let told = added_borrow(mut b, e, error)
+        let class = added_call(mut b, e, bloodclaat.thir.Ty { kind: .Adt, name: "serde_json::error::Category" }, "serde_json::error::{impl#0}::classify", [], [told])
+        b.exprs[e].kind = .Call { path: "axum::json_read", targs: [], fun: bloodclaat.thir.NONE, args: [args[0], parsed, class] }
+    }
+    for i in 0..b.exprs.len() { without_json(mut b.exprs[i].ty) }
+    for i in 0..b.arms.len() { json_pattern(mut b.arms[i].pat) }
+    for i in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[i].kind.clone() else { continue }
+        json_pattern(mut pat)
+        b.stmts[i].kind = .Let { pat, init, otherwise }
+    }
+    // The last expression is the body's own: it stays last.
+    let root = b.exprs[count - 1].clone()
+    b.exprs[count - 1].kind = .Tuple { items: [] }
+    b.exprs.push(root)
+}
+
+priv fn added_borrow(mut b: bloodclaat.thir.Body, e: u64, of: u64) -> u64 {
+    let made = b.exprs.len()
+    let ty = bloodclaat.thir.Ty { kind: .Ref, args: [b.exprs[of].ty.clone()] }
+    b.exprs.push(bloodclaat.thir.Expr { kind: .Borrow { unique: false, of }, ty, scope: b.exprs[e].scope, loc: b.exprs[e].loc.clone() })
+    made
+}
+
+/// Makes each `Json<T>` in `t` its `T`.
+priv fn without_json(mut t: bloodclaat.thir.Ty) {
+    while axum_json_type(t.name) && t.args.len() == 1 { t = t.args[0].clone() }
+    for i in 0..t.args.len() { without_json(mut t.args[i]) }
+}
+
+/// Makes each pattern `Json(x)` in `p` its `x`.
+priv fn json_pattern(mut p: bloodclaat.thir.Pat) {
+    while axum_json_type(p.ty.name) && p.kind.clone() is .Leaf { subs, .. } {
+        // One that names nothing takes anything.
+        if subs.len() == 1 { p = subs[0].clone() } else { p.kind = .Wild }
+    }
+    without_json(mut p.ty)
+    p.kind = match p.kind.clone() {
+        .Bind { name, id, by_ref, mutable, sub } => .Bind { name, id, by_ref, mutable, sub: json_patterns(sub) },
+        .Variant { path, index, subs, fields } => .Variant { path, index, subs: json_patterns(subs), fields },
+        .Leaf { subs, fields } => .Leaf { subs: json_patterns(subs), fields },
+        .Or { pats } => .Or { pats: json_patterns(pats) },
+        .Deref { sub } => .Deref { sub: json_patterns(sub) },
+        k => k,
+    }
+}
+
+priv fn json_patterns(of: Vec<bloodclaat.thir.Pat>) -> Vec<bloodclaat.thir.Pat> {
+    let out = of.clone()
+    for i in 0..out.len() { json_pattern(mut out[i]) }
+    out
+}
+
+/// `axum::json_read`: nothing is parsed where the head or the body is refused.
+pub fn World.axum_json_read(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, args: Vec<u64>) -> Out {
+    let request = w.value(b, mut c, args[0], true)
+    let given: str = if is_place(b, args[0]) { "move ${request.flat()}" } else { request.flat() }
+    let parsed = w.value(b, mut c, args[1], true)
+    let class = w.value(b, mut c, args[2], true)
+    let (read, refused, value) = (c.fresh("read"), c.fresh("refused"), c.fresh("value"))
+    let of = w.ty(mut c, b.exprs[e].ty)
+    atom("{\n${request.pre}let $read: $of = match move ${c.rt(w, "axum_json_request")}($given) {\n.Err($refused) => .Err($refused),\n.Ok(json_body) => match move ${parsed.flat()} {\n.Ok($value) => .Ok(move $value),\n.Err(json_error) => .Err(match ${class.flat()} {\n.Data => .JsonDataError,\n_ => .JsonSyntaxError,\n}),\n},\n}\n$read\n}")
+}
+
+/// The variant of `JsonRejection` at `index` as a pattern: what it carries is not kept, so it may not be named.
+pub fn json_rejection_variant(path: str, index: u64, subs: Vec<bloodclaat.thir.Pat>) -> Option<str> {
+    if path != "axum::extract::rejection::JsonRejection" || index > 3 || !(subs.all { s => s.kind is .Wild }) { return .None }
+    .Some(["JsonDataError", "JsonSyntaxError", "MissingJsonContentType", "BytesRejection"][index].clone())
+}
+
+/// The extractor `own` as it is written for the type `t` a handler takes, on a router of `state`: the copy for
+/// it where only copies are written, as of one generic over what it reads. With it, what its parameters stand
+/// for; nothing where the type and the state do not say that.
+pub fn World.extractor_copy(w: World, mut d: Cx, own: u64, t: bloodclaat.thir.Ty, state: Option<bloodclaat.thir.Ty>) -> Option<(bloodclaat.krate.FnDef, Map<str, bloodclaat.thir.Ty>)> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[own]
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    if t.args.len() > 0 {
+        let params: Vec<str> = []
+        for g in f.generics { params.push(g.name.clone()) }
+        if !w.matches(f.on, t, params, mut with) { return .None }
+    }
+    if !w.is_copied(own) { return .Some((f.to_owned(), with)) }
+    let on: view bloodclaat.thir.Ty = f.params[1].peel()
+    if on.kind == .Param && with.lookup(on.name).is_none() {
+        let given = match state { .Some(s) => s.clone(), .None => bloodclaat.thir.Ty { kind: .Tuple } }
+        with.insert(on.name.clone(), move given)
+    }
+    let targs: Vec<bloodclaat.thir.Ty> = []
+    for g in f.generics { targs.push((with.lookup(g.name) ?? return .None).clone()) }
+    let .Ok((copy, _)) = w.asked_copy(mut d, own, targs) else { return .None }
+    .Some((copy, with))
+}
+
+/// `axum::serve` in the root module `root`, `needs` standing where its effects go. It starts the workers itself:
+/// a `fork` may use what a handler needs, `std.Unsafe` too, while a closure given to a function that forks may not.
+pub fn axum_served(root: str, needs: str) -> str {
+    let rt = "$root.rt"
+    let text = "\n/// `axum::serve`, which does not return. Unlike in Rust, a panic in a request ends the whole program.\n"
+    text.push("pub fn axum_serve(move listener: $rt.TcpListener, move router: $rt.AxumRouter<AxumState>) -> Result<(), $rt.IoError>$needs {\n")
+    text.push("let (woken, wake) = $rt.wire_open(listener.fd)\nlet count = $rt.wire_workers()\n")
+    text.push("let jobs = std.sync.Channel.new<$rt.WireJob>(0)\nlet done = std.sync.Channel.new<$rt.WireDone>(0)\n")
+    text.push("let acks: Vec<std.sync.Channel<bool>> = []\nfor _ in 0..count { acks.push(std.sync.Channel.new<bool>(0)) }\n")
+    text.push("scope {\nlet workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []\n")
+    text.push("for w in 0..count {\nworkers.push(fork { $rt.wire_work(jobs, done, acks[w], w, wake, { move work, mut out, done, ack => axum_dispatch(router, move work) }) })\n}\n")
+    text.push("$rt.wire_poll(listener.fd, woken, router, jobs, done, acks)\nstd.sync.Channel.close(jobs)\n")
+    text.push("for w in 0..count { std.sync.Channel.close(acks[w]) }\nfor task in move workers { std.tasks.Task.join_ok(move task) }\n}\n")
+    text.push("let _ = std.sync.Channel.into_vec(move jobs)\nlet _ = std.sync.Channel.into_vec(move done)\n")
+    text.push("for ack in move acks { let _ = std.sync.Channel.into_vec(move ack) }\n$rt.panic<()>(\"axum::serve: poll failed\")\n.Ok(())\n}\n")
     text
 }
 

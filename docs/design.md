@@ -1241,7 +1241,7 @@ out. A scoped thread that changes a local it borrows, a scope passed on to anoth
 
 ## axum
 
-`axum` is a mapped crate (`emit/web.blood`, `emit/axum_extract.blood`): `hyper` and `tower` under it are hand-written futures, which have no
+`axum` is a mapped crate (`emit/web.blood`, `emit/axum_extract.blood`, `emit/axum_json.blood`): `hyper` and `tower` under it are hand-written futures, which have no
 form here. `runtime/route.blood` matches paths by `matchit`'s rules, `runtime/axum.blood` is the `Router`, and
 `runtime/serve.blood` speaks HTTP/1 as `hyper` does, one task polling all connections and a worker running each
 handler. A handler is a number. Where a function is made one, its answering function is written (each extractor
@@ -1255,7 +1255,10 @@ program, and last the body as a `String` or the `Request`; answers of `()`, text
 bytes, `StatusCode`, `(StatusCode, T)`, `Result`, `Html`, `Json`, `Response` and the program's own `IntoResponse`. A
 router given anything else is a gap with its whole function: no route is served without what was asked for it.
 `Json(x)` as an answer is the bytes `serde_json::to_vec` of the program itself makes of `x`, or the 500 of `axum` with the error's text; `Json` as an
-extractor is a gap.
+extractor of a handler is a gap: its rejection's text names the place in the value, which is not kept. An extractor of the program may
+call `Json::<T>::from_request(request, state).await`: that is the `T` itself or an `rt.AxumJsonRejection`, which a `match` tells apart by its
+four variants; what those carry, and `Display` and `body_text` of a rejection, are gaps. The content type is read by `mime`'s rules, before the
+body. An extractor generic over what it reads, `ApiJson<T>`, is copied for each type the handlers take.
 
 A router keeps each state it is given once, and a handler's number says which one its route has. All states are
 variants of the root's `AxumState`, so there is one kind of router. `State<T>` is a copy of the state per request,
