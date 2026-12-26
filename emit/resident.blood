@@ -37,13 +37,21 @@ pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, fro
             for (name, at) in one { if !p.read_through.contains(name) { p.read_through.insert(name.clone(), at.clone()) } }
         }
     }
-    for name in made {
+    // One without a `repr` first: what it nests is kept at its place only where it is in memory itself.
+    made = p.world(o).plain_last(made)
+    let next = 0
+    while next < made.len() {
+        let name: str = made[next].clone()
+        next += 1
         if p.tentative.contains(name) || p.rejected.contains(name) { continue }
         // Crates before this one have been looked at without it, which is right only where
         // none of them can name it.
         match p.why_unfit(o, here, name) {
             .Some(why) => p.rejected.insert(name.clone(), why),
-            .None => { let _ = p.tentative.insert(name.clone()) }
+            .None => {
+                let _ = p.tentative.insert(name.clone())
+                if p.own_layout.contains(name) { p.world(o).nest_closure(mut made) }
+            }
         }
     }
     let written = p.world(o).written_in_place(skipped)
@@ -92,13 +100,16 @@ pub fn Program.settle_resident(mut p: Program) {
     for name in p.boxed_seen.items_view() { if !p.read_through.contains_str(name) { let _ = p.boxed_copy.insert(name.clone()) } }
     for name in p.tentative.items_view() { let _ = p.resident.insert(name.clone()) }
     if p.resident.len() == 0 { return }
+    for name in p.resident.items_view() { if !p.given.contains(name) && (p.krate.types.any { t => t.path == name && t.repr.kind is "c" | "transparent" }) { let _ = p.rowed.insert(name.clone()) } }
     for i in 0..p.krate.fns.len() {
         for n in 0..p.krate.fns[i].params.len() {
             let t = p.krate.fns[i].params[n].clone()
+            row_address(mut t, p.rowed)
             if !value_ref(t, p.loaned) { as_address(mut t, p.resident) }
             p.krate.fns[i].params[n] = t
         }
         let t = p.krate.fns[i].output.clone()
+        row_address(mut t, p.rowed)
         as_address(mut t, p.resident)
         p.krate.fns[i].output = t
     }
@@ -113,6 +124,18 @@ pub fn Program.settle_resident(mut p: Program) {
             }
         }
     }
+}
+
+/// `names`, those of C's layout after the others.
+priv fn World.plain_last(w: World, names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names { if !w.laid_out(n) { out.push(n.clone()) } }
+    for n in names { if w.laid_out(n) { out.push(n.clone()) } }
+    out
+}
+
+priv fn called_path(b: bloodclaat.thir.Body, e: u64) -> str {
+    match b.exprs[e].kind { .Call { path, .. } => path.clone(), .Zst { path, .. } => path.clone(), _ => "" }
 }
 
 /// The structs the body at `path` boxes and makes raw, or makes raw or takes back as a box.
@@ -224,7 +247,8 @@ priv fn World.unfit_own(w: World, name: str) -> Option<str> {
         if block.self_ty.kind == .Adt && block.self_ty.name == d.path && !(block.of_trait is "std::Send" | "std::Sync" | "std::Drop") && !w.trait_at_address(block) { return .Some("it implements ${block.of_trait}") }
     }
     for f in d.variants[0].fields {
-        if f.ty.kind != .Param && !holds_in_c(w, f.ty) && w.slab_ty(f.ty) is .None && !(w.nested(f.ty) && w.unfit_own(f.ty.name) is .None) {
+        if f.ty.kind != .Param && !holds_in_c(w, f.ty) && w.slab_ty(f.ty) is .None && !(w.nested(in_line(f.ty)) && w.unfit_own(in_line(f.ty).name) is .None) {
+            if w.nested(in_line(f.ty)) && w.unfit_own(in_line(f.ty).name) is .Some(why) { return .Some("its field `${f.name}` is a ${in_line(f.ty).name}, of which $why") }
             return .Some("its field `${f.name}` is not a number, a pointer or an atomic")
         }
     }
@@ -298,13 +322,17 @@ priv fn World.misfit(w: World, b: bloodclaat.thir.Body, name: str, handle: bool)
         // One that makes raw or takes back a box of what it is given has a copy for this struct.
         if b.exprs[e].kind is .Call { path, .. } && w.dump.has(path) && w.boxes_raw(path) || b.exprs[e].kind is .Zst { path, .. } && w.dump.has(path) && w.boxes_raw(path) { continue }
         for t in targs {
-            if by_value(t, name) || !handle && !(passed && t.kind == .Ptr) && t.kind is .Ref | .RefMut | .Ptr && t.args.len() == 1 && t.args[0].kind == .Adt && t.args[0].name == name {
+            if !handle && w.laid_out(name) && over_a_row(called_path(b, e), t, name) { continue }
+            if by_value(t, name) || !handle && !(passed && (t.kind == .Ptr || goes_through(called_path(b, e)))) && t.kind is .Ref | .RefMut | .Ptr && t.args.len() == 1 && t.args[0].kind == .Adt && t.args[0].name == name {
                 return .Some(("a generic function is given it", e))
             }
         }
     }
     .None
 }
+
+/// Whether `path` is of an `Option` or an iterator, which hand a reference to their closures and answers only.
+priv fn goes_through(path: str) -> bool { path.starts_with("core::option::") || path.starts_with("core::iter::") }
 
 /// Whether the std function at `path` only hands on the values it is given.
 priv fn only_passes(path: str) -> bool {
@@ -352,6 +380,7 @@ pub fn World.kept_at_address(w: World, t: bloodclaat.thir.Ty) -> bool {
 pub fn World.lower_resident(w: World, mut b: bloodclaat.thir.Body) {
     if w.resident.len() == 0 { return }
     w.read_none_only(mut b)
+    w.lower_rows(mut b)
     w.lower_owned(mut b)
     w.lower_leases(mut b)
     w.lower_given(mut b)
@@ -377,9 +406,11 @@ pub fn World.lower_resident(w: World, mut b: bloodclaat.thir.Body) {
     for i in 0..b.exprs.len() {
         // A borrowed value of a lent struct stays one; what is read from where it is stored is its address.
         if value_ref(b.exprs[i].ty, w.loaned) && !(b.exprs[i].kind is .Field { .. } | .Deref { .. } | .Call { .. }) { continue }
+        row_address(mut b.exprs[i].ty, w.rowed)
         as_address(mut b.exprs[i].ty, w.resident)
     }
     for i in 0..b.params.len() {
+        row_address(mut b.params[i].ty, w.rowed)
         if !value_ref(b.params[i].ty, w.loaned) { as_address(mut b.params[i].ty, w.resident) }
         w.address_pat(mut b.params[i].pat)
     }
@@ -416,6 +447,7 @@ priv fn World.read_handles(w: World, mut b: bloodclaat.thir.Body) {
 }
 
 pub fn World.address_pat(w: World, mut p: bloodclaat.thir.Pat) {
+    row_address(mut p.ty, w.rowed)
     if !value_ref(p.ty, w.loaned) { as_address(mut p.ty, w.resident) }
     let subs: Vec<bloodclaat.thir.Pat> = match p.kind {
         .Bind { sub, .. } => sub.clone(),
@@ -479,7 +511,7 @@ pub fn World.resident_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: s
         let v = w.value(b, mut c, value, true)
         let held = c.fresh("part")
         let slot = w.slab_ty(ty)
-        let nest = w.nested(ty) && w.owns_memory(ty.name)
+        let nest = w.nested(in_line(ty)) && w.owns_memory(in_line(ty).name)
         if slot is .None && !nest && !holds_in_c(w, ty) && ty.kind != .FnPtr { return c.problem("a boxed ${of.name} that holds a ${ty.name}") }
         if slot is .Some(slot) {
             let put = w.cell_op(mut c, ty, "put")
@@ -487,10 +519,15 @@ pub fn World.resident_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: s
         } else { pre.push("${v.pre}let $held: ${w.ty(mut c, ty)} = ${v.s}\n") }
         if nest {
             // Its bytes move in, and the memory it was made in is given back.
+            if w.struct_row(ty) is .Some((_, count, size)) {
+                writes.push("for n in 0..$count {\n${c.rt(w, "copy_bytes")}($held[n].at, ${moved_by(made, offset)}.add(n, $size), $size)\n${w.krate.name}.rt.Mem.free($held[n].at.addr)\n}\n")
+                continue
+            }
             let .Some((size, _)) = w.kept_layout(ty) else { return c.problem("a boxed ${of.name}, whose layout Rust does not fix") }
             writes.push("${c.rt(w, "copy_bytes")}($held.at, ${moved_by(made, offset)}, $size)\n${w.krate.name}.rt.Mem.free($held.at.addr)\n")
             continue
         }
+        if slot is .None && w.c_data(ty) { writes.push(w.write_data(mut c, ty, held, moved_by(made, offset))); continue }
         let (kind, what) = if slot is .Some(_) { ("u64", "$held.at") } else { (w.ty(mut c, ty), held.clone()) }
         writes.push("${c.rt(w, "write")}<$kind>(${moved_by(made, offset)}, $what)\n")
     }

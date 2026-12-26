@@ -502,6 +502,17 @@ pub fn World.lower_slabs(w: World, mut b: bloodclaat.thir.Body) {
         let _ = peeked.insert(field)
         b.exprs[field].kind = .Tuple { items: [] }
     }
+    // One item of a row is reached without the list of them.
+    for e in 0..n {
+        if b.exprs[e].ty.kind != .Ptr { continue }
+        let .Index { of, at } = b.exprs[e].kind.clone() else { continue }
+        let place = strip(b, of)
+        let .Some((owner, index, pointer)) = w.slab_field(b, place) else { continue }
+        if w.struct_row(w.field_in_place(owner, index)) is .None { continue }
+        b.exprs[e].kind = .Call { path: "slab::pick::$index", targs: [owner], fun: bloodclaat.thir.NONE, args: [pointer, at] }
+        let _ = peeked.insert(place)
+        b.exprs[place].kind = .Tuple { items: [] }
+    }
     for e in 0..n {
         if peeked.contains(e) { continue }
         let .Some((owner, index, pointer)) = w.slab_field(b, e) else { continue }
@@ -510,6 +521,10 @@ pub fn World.lower_slabs(w: World, mut b: bloodclaat.thir.Body) {
             // A nested struct is its address, so many bytes on.
             let there = slab_node(mut b, e, .Call { path: "slab::at::+$index", targs: [owner], fun: bloodclaat.thir.NONE, args: [pointer] }, bloodclaat.thir.Ty { kind: .Ptr, name: "mut", args: [field] })
             b.exprs[e].kind = .Deref { of: there }
+            continue
+        }
+        if w.struct_row(field) is .Some(_) {
+            b.exprs[e].kind = .Call { path: "slab::row::$index", targs: [owner], fun: bloodclaat.thir.NONE, args: [pointer] }
             continue
         }
         if w.slab_ty(field) is .None { continue }
@@ -582,6 +597,142 @@ pub fn World.slab_peek(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, 
     }
     let op = w.cell_op(mut c, list, if path == "slab::item" { "item" } else { "len" })
     Out { pre, s: "$op(${cell.under(ATOM)}$at)", p: ATOM }
+}
+
+/// What the array `t` is of, how many, and the size of one, where it is an array of structs of C's layout
+/// that lie in the struct holding it.
+pub fn World.struct_row(w: World, t: bloodclaat.thir.Ty) -> Option<(bloodclaat.thir.Ty, u64, u64)> {
+    if t.kind != .Array || t.args.len() != 1 || !w.nested(t.args[0]) { return .None }
+    let count = std.text.parse_u64(t.name) ?? return .None
+    let (size, _) = w.kept_layout(t.args[0]) ?? return .None
+    .Some((t.args[0].clone(), count, size))
+}
+
+/// What of a field of type `t` lies in the struct itself: the field, or each item of an array.
+pub fn in_line(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty { if t.kind == .Array && t.args.len() == 1 { t.args[0].clone() } else { t.clone() } }
+
+/// Whether `t` is an array or a slice of the struct `name`.
+pub fn row_of(t: bloodclaat.thir.Ty, name: str) -> bool { t.kind is .Array | .Slice && t.args.len() == 1 && t.args[0].kind == .Adt && t.args[0].name == name }
+
+/// Whether `t` only refers to a row of `name`, or goes over one by reference.
+pub fn refers_to_row(t: bloodclaat.thir.Ty, name: str) -> bool {
+    t.kind is .Ref | .RefMut && t.args.len() == 1 && row_of(t.args[0], name) || t.name is "std::Iter" | "std::IterMut" && t.args.len() == 1 && t.args[0].kind == .Adt && t.args[0].name == name
+}
+
+/// Whether the std function `path`, given `t` as a type, only goes over a row of `name`, or makes one.
+pub fn over_a_row(path: str, t: bloodclaat.thir.Ty, name: str) -> bool {
+    let at = short(path)
+    if at is "core::slice::iter" | "core::slice::iter_mut" | "core::slice::len" | "core::slice::is_empty" | "core::array::from_fn" { return true }
+    !holds_one(t, name, true) && !(t.kind == .Adt && t.name == name) && !row_of(t, name) && (at.starts_with("core::iter::") || at.starts_with("core::slice::iter::"))
+}
+
+/// The array of `name` that each literal in `b` keeps in a field, as an expression that makes it.
+pub fn made_rows(b: bloodclaat.thir.Body, name: str) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for x in b.exprs {
+        let .Adt { fields, .. } = x.kind else { continue }
+        for f in fields {
+            if !row_of(b.exprs[f.value].ty, name) { continue }
+            let end = strip(b, f.value)
+            let made = b.exprs[end].kind is .Array { .. } || b.exprs[end].kind is .Call { path, .. } && short(path) == "core::array::from_fn"
+            if !made { continue }
+            let at = f.value
+            while at != end {
+                let _ = out.insert(at)
+                at = match b.exprs[at].kind { .Wrap { of } => of, .Coerce { of, .. } => of, _ => end }
+            }
+            let _ = out.insert(end)
+        }
+    }
+    out
+}
+
+/// Whether `e` is a row where it lies: behind a reference or a pointer, or a field.
+pub fn row_in_place(b: bloodclaat.thir.Body, e: u64) -> bool { b.exprs[strip(b, e)].kind is .Deref { .. } | .Field { .. } }
+
+/// A reference to a row of one of `rowed`, in `t`, made one to the list of the addresses of its items. That list
+/// is never written: what is written is what the addresses lead to.
+pub fn row_address(mut t: bloodclaat.thir.Ty, rowed: Set<str>) {
+    if rowed.len() == 0 { return }
+    for i in 0..t.args.len() {
+        let a = t.args[i].clone()
+        row_address(mut a, rowed)
+        t.args[i] = a
+    }
+    if t.args.len() != 1 { return }
+    let refers = t.kind is .Ref | .RefMut
+    if refers && !in_row(t.args[0], rowed) { return }
+    let item: bloodclaat.thir.Ty = if refers { t.args[0].args[0].clone() } else { t.args[0].clone() }
+    if item.kind != .Adt || !rowed.contains(item.name) || !refers_to_row(t, item.name) { return }
+    let to = bloodclaat.thir.Ty { kind: .Ptr, name: "mut", args: [item] }
+    if t.kind == .Adt {
+        t.name = "std::Iter"
+        t.args = [to]
+    } else {
+        t.kind = .Ref
+        let list = t.args[0].clone()
+        list.args = [to]
+        t.args = [list]
+    }
+}
+
+/// Makes the rows that `b` reaches the lists of their items' addresses, and an item the place its address leads to.
+pub fn World.lower_rows(w: World, mut b: bloodclaat.thir.Body) {
+    if w.rowed.len() == 0 { return }
+    let n = b.exprs.len()
+    for e in 0..n {
+        let ty = b.exprs[e].ty.clone()
+        match b.exprs[e].kind.clone() {
+            .Borrow { unique: true, of } => if in_row(b.exprs[of].ty, w.rowed) { b.exprs[e].kind = .Borrow { unique: false, of } },
+            .Call { path, targs, fun, args } => {
+                let given = targs.clone()
+                let read = short(path).starts_with("core::slice::")
+                for i in 0..given.len() {
+                    let t = given[i].clone()
+                    if read && t.kind == .Adt && w.rowed.contains(t.name) { t = bloodclaat.thir.Ty { kind: .Ptr, name: "mut", args: [t.clone()] } }
+                    row_address(mut t, w.rowed)
+                    given[i] = t
+                }
+                let over = short(path) == "core::slice::iter_mut" && targs.len() > 0 && targs[0].kind == .Adt && w.rowed.contains(targs[0].name)
+                b.exprs[e].kind = .Call { path: if over { path.replace("iter_mut", "iter") } else { path.clone() }, targs: given, fun, args }
+            },
+            .Index { of, at } => if ty.kind == .Adt && w.rowed.contains(ty.name) {
+                let there = slab_node(mut b, e, .Index { of, at }, bloodclaat.thir.Ty { kind: .Ptr, name: "mut", args: [ty] })
+                b.exprs[e].kind = .Deref { of: there }
+            },
+            _ => {}
+        }
+    }
+    for e in 0..n {
+        if !in_row(b.exprs[e].ty, w.rowed) || !row_in_place(b, e) { continue }
+        let ty = b.exprs[e].ty.clone()
+        ty.args = [bloodclaat.thir.Ty { kind: .Ptr, name: "mut", args: [ty.args[0].clone()] }]
+        b.exprs[e].ty = ty
+    }
+    value_last(mut b, n)
+}
+
+priv fn in_row(t: bloodclaat.thir.Ty, rowed: Set<str>) -> bool { t.kind is .Array | .Slice && t.args.len() == 1 && t.args[0].kind == .Adt && rowed.contains(t.args[0].name) }
+
+/// Keeps the value of `b`, which had `n` expressions, its last one.
+priv fn value_last(mut b: bloodclaat.thir.Body, n: u64) {
+    if b.exprs.len() == n { return }
+    let value = b.exprs[n - 1].clone()
+    b.exprs[n - 1].kind = .Tuple { items: [] }
+    b.exprs[n - 1].ty = bloodclaat.thir.Ty { kind: .Tuple }
+    b.exprs.push(value)
+}
+
+/// Writes the plain struct `value` to `at`: whole where Blood may copy it, or else field by field.
+pub fn World.write_data(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str, at: str) -> str {
+    if !w.c_data(t) || w.copies(t) { return "${c.rt(w, "write")}<${w.ty(mut c, t)}>($at, $value)\n" }
+    let out = ""
+    let v = w.krate.types[w.type_def(t.name)].variants[0].clone()
+    for n in 0..v.fields.len() {
+        let .Some(offset) = w.field_offset(t, n) else { return "${c.problem("a field of a ${t.name}, whose layout Rust does not fix").s}\n" }
+        out.push(w.write_data(mut c, v.fields[n].ty, "$value.${field_name(v, n)}", moved_by(at, offset)))
+    }
+    out
 }
 
 /// The `defer` that puts a value back with `store`, where the flag `kept`, if any, still says so.

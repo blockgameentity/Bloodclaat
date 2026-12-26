@@ -1678,6 +1678,13 @@ code read more than the first word of some objects; nothing moves out of it but 
   there and frees the memory they came from; a move out does the reverse. `&outer.inner` is the
   outer address and the offset. An inner struct that is plain data elsewhere stays plain data: it is
   read and written whole at the offset, and its address is given only where a raw pointer is made.
+- **Arrays of them in a struct** (`devices: [Device; 3]`), done: the items lie in line. Wherever the array is reached,
+  `&[Device; 3]` or `&mut [Device]` is the list of the items' addresses (`lower_rows`, `row_address`), which is only
+  read: what is written is what an address leads to. `a.items[i]` is worked out without the list. The array is made of
+  its items or by `array::from_fn`, in the literal of what holds it; each item is ended, in order, with it. Not yet: a
+  list of them (`Vec<Device>`), one assigned over, moved, taken apart by a pattern or cut into ranges, and the list
+  of more than 64 items.
+- **A plain struct with derives but no `Copy`** (`Default`), in such a struct, is written field by field.
 - **With type parameters**, done for types: the struct has a layout for each type it is given (`field_in_place`), and
   every function that names it with a parameter of its own is copied for that type (`lent_from_pointer`), so a table
   holds `release::<File>` and `release::<Queue>`. A field of type `T` that C cannot hold lies in a slot like any
