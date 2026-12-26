@@ -82,11 +82,18 @@ pub fn World.return_ty(w: World, mut c: Cx, b: bloodclaat.thir.Body, e: u64, f: 
         let answers: Vec<u64> = []
         answers_of(b, e, mut answers)
         if answers.len() > 0 && !(answers.any { a => !steps_cursor(b, a) }) { return " -> ${w.ty(mut c, without_refs(real))}" }
+        // So is what a closure shows of such an item. What is lent beside it goes out as a copy.
+        let known = real.args.len() == 1 && real.args[0].kind == .Ref && real.args[0].args[0].kind == .Adt && w.type_def(real.args[0].args[0].name) != bloodclaat.thir.NONE
+        let shown = known && answers.any { a => steps_cursor(b, a) || shown_step(b, a) }
+        if shown && (answers.all { a => steps_cursor(b, a) || shown_step(b, a) || b.exprs[place_of(b, a)].kind is .Adt { .. } }) {
+            for a in answers { if b.exprs[place_of(b, a)].kind is .Adt { fields, .. } && fields.len() == 1 { let _ = c.owned_here.insert("${b.path} ${fields[0].value}") } }
+            return " -> ${w.ty(mut c, without_refs(real))}"
+        }
     }
     if made_array(b, at, real) is .Some(part) { let _ = c.owned_here.insert("array ${b.path} $part"); return " -> ${w.ty(mut c, real.peel())}" }
     // What a `dyn Any` holds is read by copy, so no view of it can be handed on.
     let owned = without_refs(real)
-    if (w.asks_any(b, 0u64) || real.is_std("Option") && w.only_cursors(b, e)) && !w.shares(owned, mut Set.new()) { return " -> ${w.ty(mut c, owned)}" }
+    if (w.asks_any(b, 0u64) || f.of_trait.len() > 0 && w.steps_own_read(b) || real.is_std("Option") && w.only_cursors(b, e)) && !w.shares(owned, mut Set.new()) { return " -> ${w.ty(mut c, owned)}" }
     " -> ${w.ty(mut c, w.read_by_value(f, real))}"
 }
 
@@ -96,8 +103,6 @@ priv fn made_answer(b: bloodclaat.thir.Body, e: u64) -> bool {
     answers_of(b, e, mut answers)
     answers.any { a => b.exprs[place_of(b, a)].kind is .Adt { .. } }
 }
-
-priv fn no_items(b: bloodclaat.thir.Body, e: u64) -> bool { b.exprs[place_of(b, e)].kind is .Array { items } && items.len() == 0 }
 
 priv fn one_item(b: bloodclaat.thir.Body, e: u64) -> bool {
     b.exprs[place_of(b, e)].kind is .Call { path, .. } && path == "core::slice::raw::from_ref"
@@ -124,15 +129,84 @@ priv fn constant_list(b: bloodclaat.thir.Body, e: u64) -> bool {
     }
 }
 
+/// The body of `next` of the program's iterator `t`.
+priv fn World.own_step(w: World, t: bloodclaat.thir.Ty) -> Option<str> {
+    if t.kind != .Adt || w.type_def(t.name) == bloodclaat.thir.NONE { return .None }
+    for j in w.blocks_of("std::Iterator") {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if block.self_ty.name != t.name { continue }
+        for k in w.fns_in.lookup(block.module) ?? [] {
+            if w.krate.fns[k].block != block.at.id || w.krate.fns[k].name != "next" { continue }
+            let path = w.fn_body.lookup(k) ?? continue
+            if w.has_body(path) { return .Some(path) }
+        }
+    }
+    .None
+}
+
+/// Whether `b` steps an iterator of the program's own whose items are read out of a `dyn Any`.
+priv fn World.steps_own_read(w: World, b: bloodclaat.thir.Body) -> bool {
+    for x in b.exprs {
+        let .Call { path, args, .. } = x.kind else { continue }
+        if args.len() != 1 || !(path.ends_with("::Iterator::next")) || !(x.ty.is_std("Option") && x.ty.args[0].kind == .Ref) { continue }
+        if w.own_step(b.exprs[args[0]].ty.peel()) is .Some(step) && w.asks_any(w.read_body(step), 0u64) { return true }
+    }
+    false
+}
+
+/// Whether the method `path` of a trait answers an associated type that `own_read_answers` made a value of
+/// its own for the type the call names, where Rust answers a reference.
+pub fn World.answers_owned(w: World, path: str, targs: Vec<bloodclaat.thir.Ty>) -> bool {
+    if targs.len() == 0 || targs[0].kind != .Adt { return false }
+    let cut = path.rfind("::") ?? return false
+    let n = w.trait_at(path[..cut].clone()) ?? return false
+    let name: view str = path[cut + 2..]
+    for m in w.krate.traits[n].methods {
+        if m.name != name || m.output.kind != .Param || !m.output.name.starts_with("Self::") { continue }
+        for j in w.blocks_of(w.krate.traits[n].path) {
+            let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+            if block.self_ty.name == targs[0].name && block.types.lookup(m.output.name[6..].clone()) is .Some(ty) { return ty.is_std("Option") && ty.args[0].kind != .Ref }
+        }
+    }
+    false
+}
+
+/// An associated type bound to an `Option<&T>` that a method of its block reads out of a `dyn Any` is an
+/// `Option<T>`: what is read there is a copy, and no view of it can be handed on.
+pub fn Program.own_read_answers(mut p: Program, o: Open, from: u64, to: u64) {
+    let here: Set<str> = Set.new()
+    for i in from..to { here.insert(p.krate.modules[i].path.clone()) }
+    for j in 0..p.krate.trait_impls.len() {
+        let block = p.krate.trait_impls[j].clone()
+        if !here.contains(block.module) || block.of_trait.starts_with("std::") || block.of_trait.starts_with("core::") { continue }
+        for name in block.types.keys_view() {
+            let ty = block.types.lookup(name) ?? continue
+            if !ty.is_std("Option") || ty.args.len() != 1 || ty.args[0].kind != .Ref { continue }
+            let w = p.world(o)
+            if w.shares(without_refs(ty), mut Set.new()) { continue }
+            let read = false
+            for k in w.fns_in.lookup(block.module) ?? [] {
+                if w.krate.fns[k].block != block.at.id { continue }
+                let path = w.fn_body.lookup(k) ?? continue
+                if !w.has_body(path) { continue }
+                let b = w.read_body(path)
+                if b.exprs.len() > 0 && b.exprs[b.exprs.len() - 1].ty.is_std("Option") && (w.asks_any(b, 0u64) || w.steps_own_read(b)) { read = true }
+            }
+            if read { p.krate.trait_impls[j].types.insert(name.clone(), without_refs(ty)) }
+        }
+    }
+}
+
 /// Whether `b`, a closure in it or what it lends through takes a reference out of a `dyn Any`.
 pub fn World.asks_any(w: World, b: bloodclaat.thir.Body, deep: u64) -> bool {
     for x in b.exprs {
         match x.kind {
             .Closure { path } => if w.has_body(path) && w.asks_any(w.read_body(path), deep) { return true },
-            .Call { path, args, .. } => {
+            .Call { path, targs, args, .. } => {
                 if path.starts_with("core::any::") && path.ends_with("::downcast_ref") && args.len() == 1 && is_any(b.exprs[args[0]].ty.peel()) { return true }
                 let lends = x.ty.kind == .Ref || x.ty.is_std("Option") && x.ty.args.len() == 1 && x.ty.args[0].kind == .Ref
                 if lends && deep < 2u64 && w.has_body(path) && w.asks_any(w.read_body(path), deep + 1u64) { return true }
+                if lends && w.answers_owned(path, targs) { return true }
             }
             _ => {}
         }
@@ -237,75 +311,6 @@ pub fn World.kept_lists(w: World, mut c: Cx, t: bloodclaat.thir.Ty, ty: str) -> 
     out
 }
 
-pub fn World.const_piece(w: World, k: bloodclaat.krate.ConstDef, path: str, mut out: Output, mut uses: Set<str>) -> Piece {
-    let name = w.const_name(k)
-    let c = Cx.new(k.module, name)
-    for top in w.tops { c.roots.insert(top.clone()) }
-    c.closed = true
-    let piece = Piece { line: k.at.line, id: k.at.id, name: name.clone(), public: k.public, text: "" , lifted: "" }
-    let b = w.body(path)
-    let e = b.exprs.len() - 1
-    if !(w.site_static(path) || w.made_static(path) || w.run_const(path)) { listed_in_tuples(mut b) }
-    let v = w.value(b, mut c, e, true)
-    // A constant of reference type is the value itself: there is nothing it could borrow from.
-    let declared: view bloodclaat.thir.Ty = b.exprs[e].ty
-    let shown = if declared.kind == .Ref && (declared.peel().kind == .Adt || declared.peel().kind == .Dyn && !is_boxed_fn(declared.peel()) && fmt_trait(declared.peel().name) is .None) { declared.peel().to_owned() } else { declared.to_owned() }
-    // What a call lends is a view, which the constant copies. std's own, as a `&CStr`, is kept as it is.
-    if declared.kind == .Ref && declared.peel().kind == .Adt && w.type_def(declared.peel().name) != bloodclaat.thir.NONE && lends_call(b, e) { v.s = "${v.under(ATOM)}.to_owned()" }
-    // Blood keeps no slice in a constant, so one is the array it was made from.
-    let ty = if shown.peel().kind != .Slice {
-        w.let_ty(b, mut c, e, shown)
-    } else if array_behind(b, e) is .Some(array) {
-        // A list of `&dyn` holds the values: a constant's views would be of what it makes itself.
-        let of = array.clone()
-        if of.args.len() == 1 && of.args[0].kind == .Ref && of.args[0].peel().kind == .Dyn { of.args[0] = of.args[0].peel().to_owned() }
-        w.ty(mut c, of)
-    } else if w.unsized_const(path) {
-        // A function answers the list, which it owns.
-        if !v.s.starts_with("std.bytes.of_str(") { v.s = "${v.under(ATOM)}.to_vec()" }
-        w.ty(mut c, bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [shown.peel().args[0].clone()] })
-    } else {
-        c.problem("constant slice of unknown length").s
-    }
-    if w.owned_lists(path, b, mut c, e) is .Some((owned, made)) {
-        ty = owned; v.s = made
-    }
-    if !(w.site_static(path) || w.made_static(path) || w.run_const(path)) {
-        for a in shown.peel().args { ty = w.kept_lists(mut c, a.clone(), ty) }
-    }
-    w.undeclared(mut c, "", false)
-    // Blood has no constant that takes type parameters, and rustc names one by `T/#0`.
-    if w.dump.has_param_zero(path) { let _ = c.problem("constant of a generic impl") }
-    out.total += 1
-    take_uses(c, mut uses)
-    for p in c.problems { out.problems.push(p.clone()) }
-    let run = w.run_const(path)
-    if c.machine.ops.len() > 0 && !run { let _ = c.problem("constant that calls C") }
-    // Blood keeps a constant in read-only storage, so what changes cannot be one. A macro's `static` in
-    // a function is not told from a constant.
-    if declared.kind != .Ptr && !w.site_static(path) && atomic_of(declared).len() == 0 && w.changes(declared, 0) && !w.unchanging(declared, mut Set.new()) { let _ = c.problem("static of this type") }
-    if c.problems.len() > 0 || v.pre.len() > 0 && !run {
-        out.absent.insert("${k.module}::$name")
-        piece.text = "// Not translated: $name\n"
-        return piece
-    }
-    out.done += 1
-    // A constant holds no atomic, so such a static is the function that makes what it starts as,
-    // which takes a slot for each lock. One made by calls needs what they do, as its readers do.
-    let made = run || w.site_static(path) || w.made_static(path)
-    if made {
-        if w.site_static(path) && w.shared_parts(b.exprs[e].ty, mut Set.new()) is .Some((_, locks)) && locks { c.need("${w.krate.name}.$CELLS") }
-        out.effects.insert("${k.module}::$name", c.effect.clone())
-        if run { out.machine.add(c.machine.clone()) }
-    }
-    piece.text = "${doc_lines(k.docs)}${HOLE}${if made { "fn $name() -> $ty${slot("${k.module}::$name")} {\n${v.pre}${v.s}\n}" } else { "const $name: $ty = ${v.s}" }}\n"
-    let refs: Vec<str> = []
-    for r in c.effect.calls.items_view() { refs.push(r.clone()) }
-    refs.sort()
-    piece.stubs.push(Stub { refs, in_trait: false, drops: true, was: piece.text.clone(), text: "// Not translated: \u{5}\n", lifted: "", effect: Effect.new(), key: "${k.module}::$name", name: name.clone(), file: k.at.file.clone(), line: k.at.line })
-    piece
-}
-
 /// Whether `t` is a struct of the program with an atomic of Blood's own for a field, which derives
 /// no `Default` and has none written.
 priv fn World.keeps_plain_atomics(w: World, t: bloodclaat.thir.Ty) -> bool {
@@ -338,12 +343,6 @@ pub fn World.views_field(w: World, i: u64) -> bool {
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     let c = Cx.new(d.module, d.name)
     for v in d.variants { for f in v.fields { if f.ty.kind == .Ref && w.ty(mut c, f.ty).starts_with("view ") { return true } } }
-    false
-}
-
-/// Whether `d` keeps a `&mut` of what is written as a view, as rand_core's `UnwrapMut<R>(&mut R)` does.
-priv fn World.keeps_mut_view(w: World, mut c: Cx, d: bloodclaat.krate.TypeDef) -> bool {
-    for v in d.variants { for f in v.fields { if f.ty.kind == .RefMut && w.ty(mut c, f.ty).starts_with("view ") { return true } } }
     false
 }
 

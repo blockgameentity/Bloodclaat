@@ -485,3 +485,86 @@ pub fn reads_its_own(d: bloodclaat.thir.Dump, path: str, calls: Vec<str>) -> boo
     for x in b.exprs { if x.kind is .Call { path: callee, .. } && callee == "bc::ordering_of" { raw -= 2 } }
     raw == 0
 }
+
+/// Whether `e` maps the step of a list cursor to a part of the item.
+priv fn shown_step(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let .Call { path, args, .. } = b.exprs[place_of(b, e)].kind else { return false }
+    short(path) == "core::option::map" && args.len() == 2 && steps_cursor(b, args[0]) && b.exprs[strip(b, args[1])].kind is .Closure { .. }
+}
+
+priv fn no_items(b: bloodclaat.thir.Body, e: u64) -> bool { b.exprs[place_of(b, e)].kind is .Array { items } && items.len() == 0 }
+
+pub fn World.const_piece(w: World, k: bloodclaat.krate.ConstDef, path: str, mut out: Output, mut uses: Set<str>) -> Piece {
+    let name = w.const_name(k)
+    let c = Cx.new(k.module, name)
+    for top in w.tops { c.roots.insert(top.clone()) }
+    c.closed = true
+    let piece = Piece { line: k.at.line, id: k.at.id, name: name.clone(), public: k.public, text: "" , lifted: "" }
+    let b = w.body(path)
+    let e = b.exprs.len() - 1
+    if !(w.site_static(path) || w.made_static(path) || w.run_const(path)) { listed_in_tuples(mut b) }
+    let v = w.value(b, mut c, e, true)
+    // A constant of reference type is the value itself: there is nothing it could borrow from.
+    let declared: view bloodclaat.thir.Ty = b.exprs[e].ty
+    let shown = if declared.kind == .Ref && (declared.peel().kind == .Adt || declared.peel().kind == .Dyn && !is_boxed_fn(declared.peel()) && fmt_trait(declared.peel().name) is .None) { declared.peel().to_owned() } else { declared.to_owned() }
+    // What a call lends is a view, which the constant copies. std's own, as a `&CStr`, is kept as it is.
+    if declared.kind == .Ref && declared.peel().kind == .Adt && w.type_def(declared.peel().name) != bloodclaat.thir.NONE && lends_call(b, e) { v.s = "${v.under(ATOM)}.to_owned()" }
+    // Blood keeps no slice in a constant, so one is the array it was made from.
+    let ty = if shown.peel().kind != .Slice {
+        w.let_ty(b, mut c, e, shown)
+    } else if array_behind(b, e) is .Some(array) {
+        // A list of `&dyn` holds the values: a constant's views would be of what it makes itself.
+        let of = array.clone()
+        if of.args.len() == 1 && of.args[0].kind == .Ref && of.args[0].peel().kind == .Dyn { of.args[0] = of.args[0].peel().to_owned() }
+        w.ty(mut c, of)
+    } else if w.unsized_const(path) {
+        // A function answers the list, which it owns.
+        if !v.s.starts_with("std.bytes.of_str(") { v.s = "${v.under(ATOM)}.to_vec()" }
+        w.ty(mut c, bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [shown.peel().args[0].clone()] })
+    } else {
+        c.problem("constant slice of unknown length").s
+    }
+    if w.owned_lists(path, b, mut c, e) is .Some((owned, made)) {
+        ty = owned; v.s = made
+    }
+    if !(w.site_static(path) || w.made_static(path) || w.run_const(path)) {
+        for a in shown.peel().args { ty = w.kept_lists(mut c, a.clone(), ty) }
+    }
+    w.undeclared(mut c, "", false)
+    // Blood has no constant that takes type parameters, and rustc names one by `T/#0`.
+    if w.dump.has_param_zero(path) { let _ = c.problem("constant of a generic impl") }
+    out.total += 1
+    take_uses(c, mut uses)
+    for p in c.problems { out.problems.push(p.clone()) }
+    let run = w.run_const(path)
+    if c.machine.ops.len() > 0 && !run { let _ = c.problem("constant that calls C") }
+    // Blood keeps a constant in read-only storage, so what changes cannot be one. A macro's `static` in
+    // a function is not told from a constant.
+    if declared.kind != .Ptr && !w.site_static(path) && atomic_of(declared).len() == 0 && w.changes(declared, 0) && !w.unchanging(declared, mut Set.new()) { let _ = c.problem("static of this type") }
+    if c.problems.len() > 0 || v.pre.len() > 0 && !run {
+        out.absent.insert("${k.module}::$name")
+        piece.text = "// Not translated: $name\n"
+        return piece
+    }
+    out.done += 1
+    // A constant holds no atomic, so such a static is the function that makes what it starts as,
+    // which takes a slot for each lock. One made by calls needs what they do, as its readers do.
+    let made = run || w.site_static(path) || w.made_static(path)
+    if made {
+        if w.site_static(path) && w.shared_parts(b.exprs[e].ty, mut Set.new()) is .Some((_, locks)) && locks { c.need("${w.krate.name}.$CELLS") }
+        out.effects.insert("${k.module}::$name", c.effect.clone())
+        if run { out.machine.add(c.machine.clone()) }
+    }
+    piece.text = "${doc_lines(k.docs)}${HOLE}${if made { "fn $name() -> $ty${slot("${k.module}::$name")} {\n${v.pre}${v.s}\n}" } else { "const $name: $ty = ${v.s}" }}\n"
+    let refs: Vec<str> = []
+    for r in c.effect.calls.items_view() { refs.push(r.clone()) }
+    refs.sort()
+    piece.stubs.push(Stub { refs, in_trait: false, drops: true, was: piece.text.clone(), text: "// Not translated: \u{5}\n", lifted: "", effect: Effect.new(), key: "${k.module}::$name", name: name.clone(), file: k.at.file.clone(), line: k.at.line })
+    piece
+}
+
+/// Whether `d` keeps a `&mut` of what is written as a view, as rand_core's `UnwrapMut<R>(&mut R)` does.
+pub fn World.keeps_mut_view(w: World, mut c: Cx, d: bloodclaat.krate.TypeDef) -> bool {
+    for v in d.variants { for f in v.fields { if f.ty.kind == .RefMut && w.ty(mut c, f.ty).starts_with("view ") { return true } } }
+    false
+}

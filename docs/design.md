@@ -88,7 +88,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | closure passed to a call | inline `{ x => .. }`; one bound to a local or returning early becomes a function taking its captures |
 | a struct made around a closure and given by value on the spot to a method of its own, `Adapter::new(write_all).write_fmt(args)`, as anstream writes (`emit/unfolded.blood`) | the method is written where it is called: each field is a local, the closure stays the local it was, and `fmt::write(&mut self, args)` is the struct's own `write_str`, given the whole text once. Known difference: Rust hands on a piece at a time, so a writer that fails midway has kept the pieces before. What names the struct as a whole otherwise, returns early, loops or may panic with its place is a gap |
 | function that only returns a closure | a function that takes the closure's parameters after its own; the arguments are held where the closure goes |
-| `F: Fn`, `impl Fn`, `&dyn Fn` parameter | parameter of type `(A) -> B`, which can be called and passed on but not stored; a `let` that only renames it is it |
+| `F: Fn`, `impl Fn`, `&dyn Fn` parameter | parameter of type `(A) -> B`, which can be called and passed on but not stored; a `let` that only renames it is it. A method of a trait declares and implements it so too, and a `&mut value` given to it as a `&mut dyn` is held for the call and handed back |
 | a `Box<dyn Fn>`, `F: Fn` or `impl Fn` parameter that its function stores (`emit/writeback.blood`): as a field, in std's collections, a channel or a thread, returned, or captured by a closure so stored | the `dyn Fn` enum, into which callers coerce what they give; a trait's methods keep the closure form
 | `uuid`: the text of a `Uuid` | mapped onto the runtime, not translated: `encode_lower` and `encode_upper` of `Hyphenated`, `Simple`, `Braced` and `Urn` are one function of the runtime (`rt.uuid_text`), which writes into the program's buffer and answers the text, a copy of what it wrote. `uuid`'s own `Display`, `Debug`, `LowerHex` and `UpperHex` call these and are translated as they stand, so they ignore a width as Rust's do |
 | `getrandom` 0.2 to 0.4 (mapped) | the kernel's `getrandom(2)` through C (`memory.c`), all of the buffer or its error, a signal waited out, and no other source and no fallback. Mapped: `getrandom` (0.2), `fill`, `u32`, `u64`, the error with `code`, `raw_os_error`, `Display` and `Debug`; `rand_core`'s `OsRng` goes through them. A gap: `SysRng`, a custom backend, and a dependency renamed in `Cargo.toml`, whose types rustc prints by the new name |
@@ -224,6 +224,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | a function that only prefetches (`_mm_prefetch`) | left out where it is called, with the local that held its address: a hint changes nothing a program can see |
 | any other union without type parameters, as `memchr`'s `SearcherKind` | an enum with a variant for each field; writing a field makes that variant, reading the one written answers it, and reading another panics, naming both. A union with a field that is read and never written is meant to be reinterpreted, and stays a reported gap |
 | immutable `static` | `const` |
+| an associated type bound to `Option<&T>` whose method reads a `dyn Any` (`Program.own_read_answers`) | bound to `Option<T>`: what is read there is a copy, which no one lends |
 | `take` and `mem::replace` of a value that keeps a reference (`World.keeps_lent`) | copied out before the new one is put there, as `mem.replace` stores no view; where it keeps a `&mut` or something owned beside it, a gap: a copy would lose writes, and Blood lets no such value be written over |
 | `match r { Ok(x) => x }`, `let Ok(x) = r;` of a `Result` whose other side has no value (`Infallible`) | an arm or an `else` that panics (`without_value`), which Blood asks for |
 | `fn make(input: I, kind: Kind) -> Self`, `fn take(&self, n: usize) -> Self` of a trait that `&[u8]` implements too, as nom has them | the row names what is given by value (`World.given_up`); `take` takes `self` by value and a call gives it a copy, which of a slice copies nothing (`World.gives_part`). A slice handed by value to a generic function whose answer keeps it is refused by Blood |
@@ -510,7 +511,9 @@ every `return` and `?`. A value with drop work or a view, a `&mut dyn` passed on
 making that may fail while the owner outlives the body are gaps.
 
 A `&mut dyn fmt::Write` field is kept the same way, in an enum of its own (`DynWrite`, `emit/kept_dyn.blood`), whose only
-variant so far is the `String`; any other writer behind it is a gap. A struct of the program whose `fmt::Write` only hands
+variant so far is the `String`; any other writer behind it is a gap. As an argument or in a `let` (`World.write_let`) a
+`Formatter` may stand there too: it is taken into the enum and goes back after the call, or where the block of the `let` ends;
+one that is used again in that block is a gap. A struct of the program whose `fmt::Write` only hands
 on to such a field stands for its cell: a `&mut` of it kept in another is a copy of the handle, calls of `fmt::Write` on
 it go to the cell, and its `impl` is not written (a bound on `fmt::Write` does not take it). A struct that keeps only
 such handles may be given to a call whose answer can hold nothing. A writer made for one call from a `&mut`, as
