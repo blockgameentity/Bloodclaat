@@ -1731,7 +1731,7 @@ that impl asks the value for: the first call of one argument in its `index` that
 
 ## The cache pool (`regex_automata::util::pool`)
 
-That module alone is mapped, not translated (`emit/pools.blood`): it is a lock free stack on raw pointers that hands
+That module alone is mapped, not translated (`emit/system.blood`): it is a lock free stack on raw pointers that hands
 out the caches of a search.
 
 - A `Pool<T, F>` is a slot of its own, as a `Mutex` is, holding the caches nobody uses, beside its `F`.

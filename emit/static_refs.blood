@@ -596,4 +596,147 @@ pub fn Program.hold_leaked(mut p: Program, fixed: Set<u64>) {
 priv fn names_kept(t: bloodclaat.thir.Ty, lent: bool, mut into: Set<str>) {
     if lent && t.kind == .Adt { let _ = into.insert(t.name.clone()) }
     for a in t.args { names_kept(a, t.kind == .Ref, mut into) }
+// How large rustc makes a type whose layout no rule of the language fixes, for `size_of` alone: what
+// is kept in raw memory here is not laid out by it. A type this is not sure of has no answer.
+
+/// Size and alignment, and between how many and how many values no `T` has that an enum around it may
+/// tell its other variants by.
+priv struct Measure { size: u64, align: u64, least: u64, most: u64 }
+
+/// More spare values than any enum has variants.
+const PLENTY: u64 = 1152921504606846976
+
+priv fn measure_of(size: u64, align: u64, spare: u64) -> Measure { Measure { size, align, least: spare, most: spare } }
+
+/// The size and alignment rustc gives `t`.
+pub fn World.measured(w: World, t: bloodclaat.thir.Ty) -> Option<(u64, u64)> {
+    let m = w.measure(t, 0) ?? return .None
+    .Some((m.size, m.align))
+}
+
+priv fn World.measure(w: World, t: bloodclaat.thir.Ty, depth: u64) -> Option<Measure> {
+    if depth > 32 { return .None }
+    if t.told.starts_with("box ") || t.told.starts_with("arc ") || t.told.starts_with("rc ") {
+        // A boxed slice is a `Vec` here, told from a boxed `Vec` by its mark.
+        let wide = w.unsized(t) || t.is_std("Vec") && !t.told.contains(" vec ")
+        return .Some(measure_of(if wide { 16 } else { 8 }, 8, 1))
+    }
+    match t.kind {
+        .Prim => {
+            let (size, align) = w.layout(t) ?? return .None
+            .Some(measure_of(size, align, if t.name == "bool" { 254 } else if t.name == "char" { PLENTY } else if t.is_nonzero() { 1 } else { 0 }))
+        }
+        .Ref | .RefMut | .FnPtr => {
+            let (size, align) = w.layout(t) ?? return .None
+            .Some(measure_of(size, align, 1))
+        }
+        .Ptr => if w.unsized(t.args[0]) { .None } else { .Some(measure_of(8, 8, 0)) },
+        .Tuple => w.measured_fields(t.args, depth),
+        .Array => {
+            let n = std.text.parse_u64(t.name) ?? return .None
+            let item = w.measure(t.args[0], depth + 1) ?? return .None
+            .Some(Measure { size: item.size * n, align: item.align, least: 0, most: item.most })
+        }
+        .Adt => w.measured_adt(t, depth),
+        _ => .None,
+    }
+}
+
+priv fn World.measured_adt(w: World, t: bloodclaat.thir.Ty, depth: u64) -> Option<Measure> {
+    if t.told.contains("smallvec ") || t.told.starts_with("array ") { return .None }
+    if t.is_std("PhantomData") { return .Some(measure_of(0, 1, 0)) }
+    // The capacity of a list is never above `isize::MAX`.
+    if t.is_std("Vec") || t.is_std("String") { return .Some(measure_of(24, 8, PLENTY)) }
+    if t.is_std("HashMap") && as_made(t) { return .Some(measure_of(48, 8, 1)) }
+    if t.is_std("BTreeMap") && as_made(t) { return .Some(measure_of(24, 8, 0)) }
+    if atomic_of(t).len() > 0 {
+        let (size, align) = w.layout(t) ?? return .None
+        return .Some(measure_of(size, align, 0))
+    }
+    let nothing: Vec<bloodclaat.thir.Ty> = []
+    if t.is_std("Option") && t.args.len() == 1 { return w.measured_enum([nothing, [t.args[0].clone()]], depth) }
+    if t.is_std("Result") && t.args.len() == 2 { return w.measured_enum([[t.args[0].clone()], [t.args[1].clone()]], depth) }
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE { return .None }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.generics.len() != t.args.len() || d.repr.packed != 0 || d.repr.align != 0 { return .None }
+    // Laid out as written: the rule of the language says how.
+    if !(d.repr.kind is "rust" | "transparent") || d.repr.int.len() > 0 {
+        let (size, align) = w.layout(t) ?? return .None
+        return .Some(Measure { size, align, least: 0, most: PLENTY })
+    }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    for n in 0..t.args.len() { with.insert(d.generics[n].name.clone(), t.args[n].clone()) }
+    let variants: Vec<Vec<bloodclaat.thir.Ty>> = []
+    for v in d.variants {
+        if v.discriminant.len() > 0 { return .None }
+        variants.push(v.fields.map { f => substituted(f.ty.clone(), with) })
+    }
+    if d.is_enum { w.measured_enum(variants, depth) } else { w.measured_fields(variants[0], depth) }
+}
+
+/// A struct: its fields are put in an order that needs no padding between them.
+priv fn World.measured_fields(w: World, fields: Vec<bloodclaat.thir.Ty>, depth: u64) -> Option<Measure> {
+    let out = measure_of(0, 1, 0)
+    for f in fields {
+        let m = w.measure(f, depth + 1) ?? return .None
+        out = Measure { size: out.size + m.size, align: std.num.max(out.align, m.align), least: std.num.max(out.least, m.least), most: std.num.max(out.most, m.most) }
+    }
+    out.size = round_up(out.size, out.align)
+    .Some(out)
+}
+
+/// An enum: a tag before the fields of each variant, or the values that the largest one cannot have.
+priv fn World.measured_enum(w: World, variants: Vec<Vec<bloodclaat.thir.Ty>>, depth: u64) -> Option<Measure> {
+    let n = variants.len()
+    if n == 0 || n > 256 { return .None }
+    if n == 1 { return w.measured_fields(variants[0], depth) }
+    let whole: Vec<Measure> = []
+    let largest: u64 = 0
+    let tagged: u64 = 1
+    let align: u64 = 1
+    for v in 0..n {
+        let m = w.measured_fields(variants[v], depth) ?? return .None
+        if v > 0 && m.size >= whole[largest].size { largest = v }
+        align = std.num.max(align, m.align)
+        // Behind the tag, the least aligned first; or those that fill a word later, where that differs.
+        let ends: Vec<u64> = []
+        for by_size in [false, true] {
+            let parts: Vec<(u64, u64, u64)> = []
+            for f in variants[v] {
+                let p = w.measure(f, depth + 1) ?? return .None
+                let key = p.align
+                while by_size && key < 8 && p.size > 0 && p.size % (key * 2) == 0 { key *= 2 }
+                parts.push((key, p.align, p.size))
+            }
+            parts.sort()
+            let end: u64 = 1
+            for (_, a, s) in parts { end = round_up(end, a) + s }
+            ends.push(end)
+        }
+        if ends[0] != ends[1] { return .None }
+        tagged = std.num.max(tagged, ends[0])
+        whole.push(m)
+    }
+    tagged = round_up(tagged, align)
+    let with_tag = Measure { size: tagged, align, least: 256 - n, most: if tagged == 1 { 256 - n } else { PLENTY } }
+    let size = round_up(whole[largest].size, align)
+    if size == 0 { return .Some(with_tag) }
+    let first = if largest == 0 { 1u64 } else { 0u64 }
+    let last = if largest == n - 1 { n - 2 } else { n - 1 }
+    let told_by = last - first + 1
+    let beside: u64 = 0
+    for v in 0..n { if v != largest { beside = std.num.max(beside, whole[v].size) } }
+    if whole[largest].most < told_by || beside == whole[largest].size { return .Some(with_tag) }
+    if whole[largest].least >= told_by && beside == 0 { return .Some(Measure { size, align, least: whole[largest].least - told_by, most: whole[largest].most - told_by }) }
+    // Whether the others fit beside those values is not worked out here.
+    if size == tagged { .Some(Measure { size, align, least: 0, most: PLENTY }) } else { .None }
+}
+
+/// Whether a map has the hasher and the allocator it has when none is named.
+priv fn as_made(t: bloodclaat.thir.Ty) -> bool {
+    if t.args.len() < 2 { return false }
+    for k in 2..t.args.len() { if !t.args[k].name.ends_with("RandomState") && !t.args[k].name.ends_with("Global") { return false } }
+    true
+
 }
