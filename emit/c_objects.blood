@@ -507,6 +507,74 @@ priv fn is_copy_bound(f: bloodclaat.krate.FnDef, name: str) -> bool {
     f.generics.any { g => g.name == base && (g.bounds.any { b => b.name == "std::Copy" }) }
 }
 
+/// Whether the local `id`, which `arg` lends to a struct, is given away whole only once the struct is done
+/// with, on every way there. Rust ends the borrow before the move, and Blood frees nothing that is still to
+/// be moved, so the address holds as long as it is read. Not so where a way out in between reads the struct.
+pub fn World.given_later(w: World, b: bloodclaat.thir.Body, id: u64, arg: u64) -> bool {
+    let above = parents(b)
+    // Only a lender whose signature says that the struct borrows: what holds a raw pointer may outlive the move.
+    let lender = above.lookup(arg) ?? return false
+    let .Call { path, args, .. } = b.exprs[lender].kind else { return false }
+    let f = w.fn_at.lookup(path) ?? return false
+    for k in 0..args.len() { if args[k] == arg && !w.krate.fns[f].tied.contains(k) { return false } }
+    for blk in b.blocks {
+        let own = blk.stmts.any { s => b.stmts[s].kind is .Let { pat, .. } && pat.kind is .Bind { id: bound, .. } && bound == id }
+        if !own { continue }
+        let steps: Vec<u64> = []
+        for s in blk.stmts { match b.stmts[s].kind { .Eval { expr } => steps.push(expr), .Let { init, .. } => steps.push(init) } }
+        steps.push(blk.tail)
+        let lent = false
+        for top in steps {
+            if top == bloodclaat.thir.NONE { continue }
+            let under = within_tree(b, top)
+            if under.contains(arg) { lent = true }
+            if !lent { continue }
+            for e in under { if b.exprs[e].kind is .Var { .. } && w.keeps_pointers(b.exprs[e].ty.peel()) && leaves_there(b, above, e, top) { return false } }
+            for e in under { if gives_whole(b, above, e, id) && !(within_tree(b, e).contains(arg)) && always_there(b, above, e, top) { return true } }
+        }
+        return false
+    }
+    false
+}
+
+/// Whether `e` is the local `id` itself, moved into what is made or called there.
+priv fn gives_whole(b: bloodclaat.thir.Body, above: Map<u64, u64>, e: u64, id: u64) -> bool {
+    if !(b.exprs[e].kind is .Var { id: named } && named == id) { return false }
+    let up = above.lookup(e) ?? return true
+    while b.exprs[up].kind is .Wrap { .. } { up = above.lookup(up) ?? return true }
+    b.exprs[up].kind is .Call { .. } | .Adt { .. } | .Tuple { .. } | .Array { .. } | .Return { .. } | .Block { .. }
+}
+
+/// Whether `e` is run whenever what follows `top` is.
+priv fn always_there(b: bloodclaat.thir.Body, above: Map<u64, u64>, e: u64, top: u64) -> bool {
+    let at = e
+    while at != top {
+        let up = above.lookup(at) ?? return false
+        match b.exprs[up].kind {
+            .If { cond, .. } => if at != cond { return false },
+            .Match { on, .. } => if at != on { return false },
+            .Logic { lhs, .. } => if at != lhs { return false },
+            .Loop { .. } => return false,
+            _ => {}
+        }
+        at = up
+    }
+    true
+}
+
+/// Whether `e` is in a branch under `top` that may leave the function or the loop it is in.
+priv fn leaves_there(b: bloodclaat.thir.Body, above: Map<u64, u64>, e: u64, top: u64) -> bool {
+    let at = e
+    while at != top {
+        let up = above.lookup(at) ?? return true
+        if b.exprs[up].kind is .Return { .. } | .Break { .. } { return true }
+        let branch = match b.exprs[up].kind { .If { cond, .. } => at != cond, .Match { on, .. } => at != on, .Loop { .. } => true, _ => false }
+        if branch && (within_tree(b, at).any { x => b.exprs[x].kind is .Return { .. } | .Break { .. } | .Continue { .. } || b.exprs[x].ty.kind == .Never }) { return true }
+        at = up
+    }
+    false
+}
+
 /// The variables that hold an address in the function around the closure at `path`, which the
 /// closure may capture. The function is read as its dump has it: its own passes may be reading this
 /// closure.
