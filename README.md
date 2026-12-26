@@ -16,18 +16,18 @@ Two real programs run as translated, with nothing edited by hand:
 - A command-line tool with an HTTP server of its own, 1,166 of 1,166 items without its external crates. All 173 calls that were
   compared gave the same. A panic while a request is served ends the whole program, where Rust ends only that connection.
 
-The test build is the whole workspace of Bloody with what it reaches of its external crates: 183 crates with 157,800 items.
-Measured at 6173624c (2026-12-26):
+The test build is the whole workspace of Bloody with what it reaches of its external crates: 183 crates with 157,760 items.
+Measured at 92722e91 (2026-12-26):
 
 | | Items without a reported gap | Left |
 |---|---|---|
-| Bloody's own 26 crates | 31,935 of 33,062 (96.6%) | 1,127 |
-| 157 external crates | 121,654 of 124,738 (97.5%) | 3,084 |
-| All | 153,589 of 157,800 (97.3%) | 4,211 |
+| Bloody's own 26 crates | 32,073 of 33,062 (97.0%) | 989 |
+| 157 external crates | 121,604 of 124,698 (97.5%) | 3,094 |
+| All | 153,677 of 157,760 (97.4%) | 4,083 |
 
 The runtime stands in for 157 of those left.
 A generic function copied for a type counts as an item for each copy.
-Not in the count: 46,532 items that the program does not reach or that are generic and nothing uses (`--all`
+Not in the count (46,532 at 6173624c): items that the program does not reach or that are generic and nothing uses (`--all`
 translates the first too), and the mapped crates below.
 Every function that C calls now runs its translated body; at 15cbee65, 1,433 of them only stopped the program.
 
