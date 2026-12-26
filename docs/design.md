@@ -935,6 +935,12 @@ So is a trait's one impl for a slice, written for `&[T]` over any `T`, an `impl`
 others stay gaps, since Blood has one impl of a trait for a slice, and so does every block where one
 is for `&mut [T]`.
 
+An `impl` with a parameter only the trait's arguments say, whose methods take a receiver (winnow's
+`ContainsToken<C1> for RangeInclusive<C2>`, and its tuples), is plain functions too
+(`World.apart_by_argument`): a call says every parameter. A generic caller finds no `impl` there, so a
+function with a bound on such a trait is copied per type (`World.bounded_apart`), and each copy names
+the function it reaches. Not handled: such a trait with associated types or generic methods.
+
 A blanket `impl<M: Bound> Trait for M` of the program with a method of its own is written once for each
 struct without parameters that satisfies the bounds, as an `impl` of its own (`emit/trait_calls.blood`,
 tracing-subscriber's `FormatFields`). A method of it with type parameters of its own (digest's
