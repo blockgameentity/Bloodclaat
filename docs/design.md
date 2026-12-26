@@ -1419,6 +1419,17 @@ them. Mapped: `new`, `builder` with `user_agent`, `timeout`, `connect_timeout`, 
 classes; anything else is reported, `json` among it. Differences: the response's body is read whole by `send`; an error's `Debug` has no
 cause and its causes are libcurl's; TLS is the system library's, not rustls.
 
+What `reqwest` is built with of `gzip`, `deflate`, `brotli` and `zstd` (`reqwest_codings`, from the features of its dump) a client asks
+for and decodes, as `tower-http` does it for `reqwest`: `accept-encoding` is sent unless the request has one, an answer whose
+`content-encoding` is exactly one that is on is decoded whether it was asked for or not, both that header and `content-length` are taken
+out of it, and any other is left as it came. `gzip(bool)`, `no_gzip()` and their kin turn one on or off. libcurl's own decoding is
+not used: it takes a body that is cut off for whole, and decodes what nobody asked for. `runtime/system.c` calls zlib, brotli and zstd by
+name instead, the libraries libcurl has loaded; where one is missing the first request panics and names it, and so it does where two
+versions of `reqwest` in one program differ in these features. Differences: the headers of a request stand in another order and case than
+`hyper` writes them; `chunk` of a damaged body answers the error at once, where Rust may first give what could be read; and bytes behind the
+end of a gzip, deflate or brotli body are left out, where Rust refuses them if they arrive in a later piece of the network's. From
+0.13 on a body's error names its URL; that of `json` does not here, and with 0.12 beside 0.13 in one program both do.
+
 ## Async
 
 A future does nothing until it is awaited, and runs once, so one awaited where it is made is what it runs: `f(x).await` is the call

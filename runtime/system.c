@@ -1,5 +1,6 @@
 /* Starting and waiting for processes, for `std::process::Command`. */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -402,4 +403,81 @@ int32_t bc_exec(const uint8_t *program, size_t program_len, const uint8_t *args,
     }
     forget(&a);
     return failed;
+}
+
+/* Content encodings, read by the libraries libcurl reads them with. It has them loaded, so they are found
+   by name, and one that is not there is refused before anything is asked. Its own decoding is not used: it takes a body
+   that is cut off for a whole one, and reads encodings that nobody asked for. */
+struct zip {
+    const uint8_t *in; unsigned left; unsigned long taken;
+    uint8_t *out; unsigned room; unsigned long given;
+    const char *msg; void *state, *alloc, *free, *opaque; int kind; unsigned long sum, reserved;
+};
+struct span { void *at; size_t size, pos; };
+#define LIBRARY(coding) ((coding) == 8 ? "libzstd.so.1" : (coding) == 4 ? "libbrotlidec.so.1" : "libz.so.1")
+
+static void *found(int coding, const char *name) {
+    void *library = dlopen(LIBRARY(coding), RTLD_LAZY);
+    return library ? dlsym(library, name) : NULL;
+}
+
+int32_t bc_http_decoder(int32_t coding) {
+    return found(coding, coding == 8 ? "ZSTD_decompressStream" : coding == 4 ? "BrotliDecoderDecompressStream" : "inflate") != NULL;
+}
+
+typedef int (*adder)(void *, const char *, size_t);
+
+static int unzip(int coding, const char *from, size_t len, adder add, void *into, char *out, size_t room) {
+    int (*start)(struct zip *, int, const char *, int) = found(coding, "inflateInit2_");
+    int (*run)(struct zip *, int) = found(coding, "inflate"), (*end)(struct zip *) = found(coding, "inflateEnd"), r;
+    struct zip z = {0};
+    size_t at = 0;
+    if (start(&z, coding == 1 ? 31 : 15, "1", sizeof z)) return 0;
+    do {
+        if (!z.left) {
+            z.left = len - at > 1 << 30 ? 1 << 30 : (unsigned)(len - at);
+            z.in = (const uint8_t *)from + at;
+            at += z.left;
+        }
+        z.out = (uint8_t *)out;
+        z.room = (unsigned)room;
+        r = run(&z, 0);
+        if ((r == 0 || r == 1) && !add(into, out, room - z.room)) r = -4;
+    } while (r == 0);
+    end(&z);
+    return r == 1;
+}
+
+/* Gives `add` what the `len` bytes at `from` say; 0 where they are damaged or end too early. What comes behind
+   the end is left out, only zstd goes on with a second one. No bytes at all say nothing. */
+int bc_decoded(int coding, const char *from, size_t len, adder add, void *into) {
+    static __thread char out[1 << 16];
+    size_t r = 1;
+    if (!len) return 1;
+    if (coding == 8) {
+        void *(*make)(void) = found(coding, "ZSTD_createDStream"), *s = make();
+        size_t (*run)(void *, struct span *, struct span *) = found(coding, "ZSTD_decompressStream"), (*end)(void *) = found(coding, "ZSTD_freeDStream");
+        unsigned (*bad)(size_t) = found(coding, "ZSTD_isError");
+        struct span in = {(void *)from, len, 0}, o;
+        do {
+            o = (struct span){out, sizeof out, 0};
+            r = s ? run(s, &o, &in) : 1;
+            if (!s || bad(r) || !add(into, out, o.pos)) { r = 1; break; }
+        } while (in.pos < in.size || (r && o.pos == o.size));
+        end(s);
+    } else if (coding == 4) {
+        void *(*make)(void *, void *, void *) = found(coding, "BrotliDecoderCreateInstance"), *s = make(NULL, NULL, NULL);
+        int (*run)(void *, size_t *, const char **, size_t *, char **, size_t *) = found(coding, "BrotliDecoderDecompressStream"), step = s ? 3 : 0;
+        void (*end)(void *) = found(coding, "BrotliDecoderDestroyInstance");
+        const char *in = from;
+        for (size_t left = len, room; step == 3;) {
+            char *at = out;
+            room = sizeof out;
+            step = run(s, &left, &in, &room, &at, NULL);
+            if (!add(into, out, sizeof out - room)) step = 0;
+        }
+        if (s) end(s);
+        r = step != 1;
+    } else r = !unzip(coding, from, len, add, into, out, sizeof out);
+    return r == 0;
 }

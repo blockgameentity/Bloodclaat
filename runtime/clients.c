@@ -314,6 +314,17 @@ void bc_http_copy(int64_t h, int32_t part, uint8_t *into, size_t len) {
     if (len && t->len >= len) memcpy(into, t->at, len);
 }
 
+/* Puts what the body of `h` says in the place of it, 0 where it is damaged or ends too early (`system.c`). */
+int bc_decoded(int coding, const char *from, size_t len, int (*add)(void *, const char *, size_t), void *into);
+static int add_to(void *into, const char *from, size_t n) { return add(into, from, n); }
+int32_t bc_http_decode(int64_t h, int32_t coding) {
+    struct text *t = &((struct answer *)(intptr_t)h)->part[BODY], to = {0};
+    int whole = bc_decoded(coding, t->at, t->len, add_to, &to);
+    free(t->at);
+    *t = to;
+    return whole;
+}
+
 void bc_http_free(int64_t h) {
     struct answer *a = (struct answer *)(intptr_t)h;
     if (!a) return;
