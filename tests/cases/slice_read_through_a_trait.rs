@@ -21,6 +21,12 @@ pub trait Buf {
         }
         Ok(self.get_u8())
     }
+    fn take(self, limit: usize) -> Take<Self>
+    where
+        Self: Sized,
+    {
+        Take { inner: self, limit }
+    }
     fn copy_to_slice(&mut self, mut dst: &mut [u8]) {
         while !dst.is_empty() {
             let src = self.chunk();
@@ -29,6 +35,17 @@ pub trait Buf {
             dst = &mut dst[n..];
             self.advance(n);
         }
+    }
+}
+
+pub struct Take<T> {
+    inner: T,
+    limit: usize,
+}
+
+impl<T: Buf> Take<T> {
+    fn left(&self) -> usize {
+        self.inner.remaining().min(self.limit)
     }
 }
 
@@ -44,6 +61,30 @@ impl Buf for &[u8] {
             panic!("{n} asked, {} there", self.len());
         }
         *self = &self[n..];
+    }
+}
+
+impl<T: Buf + ?Sized> Buf for &mut T {
+    fn remaining(&self) -> usize {
+        (**self).remaining()
+    }
+    fn chunk(&self) -> &[u8] {
+        (**self).chunk()
+    }
+    fn advance(&mut self, n: usize) {
+        (**self).advance(n)
+    }
+    fn has_remaining(&self) -> bool {
+        (**self).has_remaining()
+    }
+    fn get_u8(&mut self) -> u8 {
+        (**self).get_u8()
+    }
+    fn try_get_u8(&mut self) -> Result<u8, usize> {
+        (**self).try_get_u8()
+    }
+    fn copy_to_slice(&mut self, dst: &mut [u8]) {
+        (**self).copy_to_slice(dst)
     }
 }
 
@@ -76,4 +117,5 @@ fn main() {
     println!("{:?} {}", rest.try_get_u8(), rest.has_remaining());
     let mut owned = Owned { bytes: bytes.to_vec(), at: 1 };
     println!("{} {:?} {}", owned.get_u8(), owned.try_get_u8(), owned.remaining());
+    println!("{}", owned.take(2).left());
 }
