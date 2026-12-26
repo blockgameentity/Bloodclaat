@@ -25,7 +25,9 @@ struct OneOf(Vec<Possible>);
 
 impl<P: Into<Possible>, const C: usize> From<[P; C]> for OneOf {
     fn from(values: [P; C]) -> Self {
-        OneOf(values.into_iter().map(|v| v.into()).collect())
+        let mut all: Vec<Possible> = values.into_iter().map(|v| v.into()).collect();
+        all.truncate(C.min(9));
+        OneOf(all)
     }
 }
 
