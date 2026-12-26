@@ -1685,6 +1685,8 @@ code read more than the first word of some objects; nothing moves out of it but 
   list of them (`Vec<Device>`), one assigned over, moved, taken apart by a pattern or cut into ranges, and the list
   of more than 64 items.
 - **A plain struct with derives but no `Copy`** (`Default`), in such a struct, is written field by field.
+- **A box leaked into a `NonNull`** (`NonNull::from(Box::leak(b))`) is one made raw, and `p.as_ref()` is `&*p.as_ptr()`
+  (`lower_non_null`): a counted object held by a guard is an object like any other.
 - **With type parameters**, done for types: the struct has a layout for each type it is given (`field_in_place`), and
   every function that names it with a parameter of its own is copied for that type (`lent_from_pointer`), so a table
   holds `release::<File>` and `release::<Queue>`. A field of type `T` that C cannot hold lies in a slot like any
