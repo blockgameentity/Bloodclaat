@@ -69,6 +69,10 @@ async fn main() -> Result<(), sqlx::Error> {
     show(sqlx::query(twice).execute(&pool).await.map(|done| done.rows_affected()));
     sqlx::query("CREATE TABLE later(v INT2)").execute(&pool).await?;
     show(sqlx::query(twice).execute(&pool).await.map(|done| done.rows_affected()));
+    let some: Vec<Option<String>> = vec![Some("a".to_string()), None, Some(String::new())];
+    show::<Option<String>>(sqlx::query_scalar("SELECT array_to_string($1::TEXT[], ',', '-')").bind(&some).fetch_one(&pool).await);
+    show::<Vec<Option<String>>>(sqlx::query_scalar("SELECT $1::TEXT[] || NULL::TEXT").bind(some).fetch_one(&pool).await);
+    show::<Vec<Option<String>>>(sqlx::query_scalar("SELECT 1::INT4").fetch_one(&pool).await);
     // A list made in the call that binds it, of one that may be missing.
     for picked in [Some([3_i64, 4].as_slice()), Some(&[]), None] {
         show::<Option<bool>>(sqlx::query_scalar("SELECT 4 = ANY($1)").bind(picked.map(|p| p.to_vec())).fetch_one(&pool).await);
