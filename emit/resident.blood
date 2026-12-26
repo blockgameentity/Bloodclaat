@@ -504,42 +504,6 @@ pub fn World.resident_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: s
     Out { pre, s: made, p: ATOM }
 }
 
-/// Whether a pointer to the struct at `name` is a cell naming its slot.
-pub fn World.behind_handle(w: World, name: str) -> bool { w.given.contains(name) || !w.lies_in_c(name) }
-
-/// Why the struct at `name`, which has no C layout, cannot be held in a slot with the address of
-/// a cell naming it as its pointer, or nothing.
-priv fn World.unfit_handle(w: World, name: str) -> Option<str> {
-    let i = w.type_def(name)
-    if i == bloodclaat.thir.NONE { return .Some("it is not of this program") }
-    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
-    if d.is_enum || d.generics.len() > 0 { return .Some("it is an enum or has parameters") }
-    if d.derives.len() > 0 { return .Some("it derives ${d.derives[0]}") }
-    for block in w.krate.trait_impls {
-        if block.self_ty.kind == .Adt && block.self_ty.name == d.path && !(block.of_trait is "std::Send" | "std::Sync") { return .Some("it implements ${block.of_trait}") }
-    }
-    for f in d.variants[0].fields {
-        if atomic_of(f.ty).len() > 0 || f.ty.is_std("SharedAtomic") { continue }
-        if w.needs_drop(f.ty) || w.holds_interior(f.ty, mut Set.new()) { return .Some("its field `${f.name}` changes in place or has drop work") }
-    }
-    for t in w.krate.types {
-        for v in t.variants { for f in v.fields { if by_value(f.ty, d.path) { return .Some("${t.path} holds it by value") } } }
-    }
-    for c in w.krate.consts { if by_value(c.ty, d.path) { return .Some("${c.name} holds it by value") } }
-    .None
-}
-
-/// The box made raw of any value of a struct that is held behind a handle: the value moves into
-/// its slot, wherever it was made.
-pub fn World.handle_made(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
-    if made_raw(b, e) is .Some(found) { return .Some(found) }
-    let boxed = call_of(b, e, "alloc::boxed::into_raw") ?? return .None
-    let inner = strip(b, boxed)
-    let value = call_of(b, inner, "alloc::boxed::new") ?? return .None
-    let of: view bloodclaat.thir.Ty = b.exprs[value].ty
-    if of.kind == .Adt && w.behind_handle(of.name) { .Some((inner, value)) } else { .None }
-}
-
 /// `x as T` where `x` or `T` is 128 bits wide.
 pub fn World.wide_cast(w: World, mut c: Cx, a: Out, from: bloodclaat.thir.Ty, to: bloodclaat.thir.Ty) -> Out {
     let x = a.under(ATOM)
@@ -558,43 +522,4 @@ pub fn World.wide_cast(w: World, mut c: Cx, a: Out, from: bloodclaat.thir.Ty, to
     }
     let wide = if from.is_prim("bool") { "${c.rt(w, "bit")}(${a.flat()}).to_u64()" } else if w.ty(mut c, from) == "u64" { a.flat() } else { "$x.to_u64()" }
     atom("$kind.from_u64($wide)")
-}
-
-/// `*p` and `p.as_ref()` of a boxed value's pointer, where the whole program only reads through
-/// it: a copy of what its slot holds, as a struct behind a handle is read.
-pub fn World.lower_boxed(w: World, mut b: bloodclaat.thir.Body) {
-    // Empty while the crates are scanned, which must see the pointers as they are written.
-    if w.boxed_copy.len() == 0 { return }
-    // A crate scanned before the box was seen may write through one: that stays a gap.
-    let written = written_derefs(b)
-    for e in 0..b.exprs.len() {
-        let (how, of) = match b.exprs[e].kind.clone() {
-            .Deref { of } => if written.contains(e) { continue } else { ("handle::get", of) },
-            .Call { path, args, .. } => if args.len() == 1 && asks_ref(short(path)) { ("handle::asked", args[0]) } else { continue },
-            _ => continue,
-        }
-        let .Some(name) = pointee(b.exprs[of].ty) else { continue }
-        // Cast from a pointer to another struct, it reads no value of its own: a header's whole, a prefix.
-        if recast(b, of, name) { continue }
-        if !w.boxed_copy.contains(name) || w.resident.contains(name) || w.given.contains(name) || !w.copy_read(name) { continue }
-        let held: bloodclaat.thir.Ty = b.exprs[of].ty.args[0].clone()
-        b.exprs[e].kind = .Call { path: how, targs: [held], fun: bloodclaat.thir.NONE, args: [of] }
-    }
-}
-
-/// `p.as_ref()` of a boxed value's pointer: nothing for null, else the copy of what its slot holds.
-pub fn World.boxed_asked(w: World, mut c: Cx, p: Out, of: bloodclaat.thir.Ty, tag: u64) -> Out {
-    let asked = c.fresh("asked")
-    let found = c.fresh("found")
-    let read = w.handle_read(mut c, atom(asked.clone()), of, tag)
-    Out { pre: "${p.pre}let $asked = ${p.s}\nlet $found: Option<${w.ty(mut c, of)}> = if $asked.addr == 0u64 {\n.None\n} else {\n${read.pre}.Some(move ${read.s})\n}\n", s: found, p: ATOM }
-}
-
-/// Whether all `b` answers is `p.as_ref()` of boxed values, or nothing: copies, which no one lends.
-pub fn answers_boxed(b: bloodclaat.thir.Body, e: u64) -> bool {
-    let answers: Vec<u64> = []
-    answers_of(b, e, mut answers)
-    for x in b.exprs { if x.kind is .Return { value } && value != bloodclaat.thir.NONE { answers_of(b, value, mut answers) } }
-    (answers.any { x => b.exprs[x].kind is .Call { path, .. } && path == "handle::asked" })
-        && (answers.all { x => b.exprs[x].kind is .Call { path, .. } && path == "handle::asked" || b.exprs[x].kind is .Adt { fields, .. } && fields.len() == 0 })
 }

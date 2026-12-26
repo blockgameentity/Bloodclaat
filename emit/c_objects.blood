@@ -1,0 +1,419 @@
+/// Structs that lie at their C address, as the types, traits and functions of the program see them, and the
+/// functions that C is given by address, with their copies per type.
+namespace bloodclaat.emit
+
+/// Whether `t` is a table of functions: one field that is an array of pointers, or only pointers.
+priv fn World.is_table(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || !w.laid_out(t.name) { return false }
+    let fields: view Vec<bloodclaat.krate.Field> = w.krate.types[i].variants[0].fields
+    fields.len() > 0 && fields.all { f => f.ty.kind is .Ptr | .FnPtr || f.ty.kind == .Array && f.ty.args.len() > 0 && f.ty.args[0].kind is .Ptr | .FnPtr }
+}
+
+/// Whether the struct at `name`, whose layout Rust leaves open, begins with a reference to a table of
+/// functions, as a COM object does. Its fields lie here in the order they are written, so the table comes first.
+pub fn World.table_first(w: World, name: str) -> bool {
+    let i = w.type_def(name)
+    if i == bloodclaat.thir.NONE { return false }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || d.repr.kind != "rust" || d.generics.len() > 0 || d.variants[0].fields.len() == 0 { return false }
+    let first: view bloodclaat.thir.Ty = d.variants[0].fields[0].ty
+    first.kind is .Ref | .Ptr && first.args.len() == 1 && w.is_table(first.args[0])
+}
+
+/// Whether the struct at `name`, once its box is made raw, lies at its address and is no handle.
+pub fn World.lies_in_c(w: World, name: str) -> bool { w.laid_out(name) || w.table_first(name) }
+
+/// Whether one of `targs` is a struct at its address, which a function is copied for.
+pub fn World.given_in_place(w: World, targs: Vec<bloodclaat.thir.Ty>) -> bool { targs.any { t => t.kind == .Adt && w.owns_memory(t.name) } }
+
+/// Whether function `n` takes a raw pointer to a type parameter of its own, in a program with a struct at
+/// its address: a call that gives it one is of a copy, for which the body is kept.
+pub fn World.points_to_given(w: World, n: u64) -> bool {
+    w.resident.len() > 0 && w.krate.fns[n].params.any { t => t.kind == .Ptr && t.args.len() == 1 && t.args[0].kind == .Param }
+}
+
+/// Notes the atomics that `share_atoms` gives cells of their own, of a struct that may lie at its address.
+pub fn Program.note_table_atoms(mut p: Program, changed: Vec<(u64, u64, Vec<bloodclaat.thir.Ty>)>) {
+    let noted: Vec<(str, bloodclaat.thir.Ty)> = []
+    {
+        let w = p.world(Open.none(""))
+        for (i, f, _) in changed {
+            let path: str = w.krate.types[i].path.clone()
+            if w.table_first(path) { noted.push(("$path $f", w.krate.types[i].variants[0].fields[f].ty.clone())) }
+        }
+    }
+    for (key, ty) in noted { p.table_atoms.insert(key.clone(), ty.clone()) }
+}
+
+/// Puts them back into the structs that were chosen: there they lie in place, where C has them.
+pub fn Program.place_table_atoms(mut p: Program) {
+    for i in 0..p.krate.types.len() {
+        let path: str = p.krate.types[i].path.clone()
+        if !p.resident.contains(path) || p.krate.types[i].is_enum { continue }
+        for f in 0..p.krate.types[i].variants[0].fields.len() {
+            if p.table_atoms.lookup("$path $f") is .Some(ty) { p.krate.types[i].variants[0].fields[f].ty = ty.clone() }
+        }
+    }
+}
+
+/// The parameters `T` of `f` that its body borrows to write through a `*mut T`: what such a borrow is
+/// depends on the type, a struct at its address or a value in a slot, so each has a copy.
+pub fn World.lent_from_pointer(w: World, path: str, f: bloodclaat.krate.FnDef, mut into: Vec<str>) {
+    if w.resident.len() == 0 || f.generics.len() == 0 { return }
+    let b = w.read_body(path)
+    for x in b.exprs {
+        if x.ty.args.len() > 0 { w.params_in_place(x.ty, f, mut into) }
+        let .Borrow { of, .. } = x.kind else { continue }
+        if x.ty.kind != .RefMut { continue }
+        let .Deref { of: pointer } = b.exprs[strip(b, of)].kind else { continue }
+        let t: view bloodclaat.thir.Ty = b.exprs[pointer].ty
+        if t.kind == .Ptr && t.args.len() == 1 && t.args[0].kind == .Param { params_in(t.args[0], f, mut into) }
+    }
+}
+
+/// Whether the table is at the start of such a struct here: only a field that wants more than a word's
+/// alignment would come before it.
+pub fn World.table_lies_first(w: World, name: str) -> bool {
+    w.table_first(name) && w.krate.types[w.type_def(name)].variants[0].fields.all { f => !(w.layout(f.ty) is .Some((_, align)) && align > 8) }
+}
+
+/// The type of field `index` of the struct `of`, with the types that `of` gives its parameters.
+pub fn World.field_in_place(w: World, of: bloodclaat.thir.Ty, index: u64) -> bloodclaat.thir.Ty {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[w.type_def(of.name)]
+    let ty = d.variants[0].fields[index].ty.clone()
+    if of.args.len() != d.generics.len() || of.args.len() == 0 { return ty }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    for n in 0..of.args.len() { with.insert(d.generics[n].name.clone(), of.args[n].clone()) }
+    substituted(ty, with)
+}
+
+/// Whether the parameters of `d` keep it from lying at its C address: it has a layout for each type that it
+/// is given, so each function that touches it is copied for that type, which its `Drop` is not yet.
+pub fn World.unfit_params(w: World, d: bloodclaat.krate.TypeDef) -> bool { (d.generics.any { g => g.is_const }) || d.generics.len() > 0 && w.droppers.contains(d.path) }
+
+/// Adds the parameters that `t` gives a struct at its C address.
+priv fn World.params_in_place(w: World, t: bloodclaat.thir.Ty, f: bloodclaat.krate.FnDef, mut into: Vec<str>) {
+    if t.kind == .Adt && t.args.len() > 0 && w.owns_memory(t.name) { for a in t.args { params_in(a, f, mut into) } }
+    for a in t.args { w.params_in_place(a, f, mut into) }
+}
+
+/// The widths of the lists of atomics in what `t` points to, where that is a `repr(C)` struct given a type.
+pub fn World.given_lists(w: World, t: bloodclaat.thir.Ty, mut found: Set<str>) {
+    if t.kind != .Ptr || t.args.len() != 1 || t.args[0].kind != .Adt || t.args[0].args.len() == 0 || !w.laid_out(t.args[0].name) { return }
+    for a in t.args[0].args {
+        let i = if a.kind == .Adt { w.type_def(a.name) } else { bloodclaat.thir.NONE }
+        if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum { continue }
+        for f in w.krate.types[i].variants[0].fields { static_lists(f.ty, mut found) }
+    }
+}
+
+/// Whether a leaked box of `t` that is only read is the list itself, of which each holder has a copy:
+/// numbers and pointers side by side, which nothing changes. Its `as_ptr` is a lasting copy for C.
+pub fn World.leaked_list(w: World, t: bloodclaat.thir.Ty) -> bool { t.kind == .Slice && t.args.len() == 1 && atomic_of(t.args[0]).len() == 0 && holds_in_c(w, t.args[0]) }
+
+/// What a slot keeps of a `t` behind a `&'static`: a list is one of its own there.
+pub fn as_kept(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    let list = if t.kind == .Ref && t.args.len() == 1 { t.args[0].clone() } else { t.clone() }
+    if list.kind == .Slice { bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: list.args.clone() } } else { t.clone() }
+}
+
+/// Whether `f`, which C can be given the address of, has types for parameters, so that each type it is
+/// named with makes one C function.
+pub fn is_typed_export(f: bloodclaat.krate.FnDef) -> bool {
+    f.abi.len() > 0 && !f.foreign && f.owner.len() == 0 && !f.unread_generics && f.generics.len() > 0 && !(f.generics.any { g => g.is_const }) && erased_generics(f).len() == 0
+}
+
+/// The copy of such a function `i` for `targs`, what asks for it after `#G `, and the key of its C name.
+pub fn World.c_copy(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> Option<(bloodclaat.krate.FnDef, str, str)> {
+    let made = w.typed_copy(i, targs) ?? return .None
+    let key = "${i}_${made.name}"
+    .Some((made, w.typed_request(i, targs), key))
+}
+
+pub fn World.typed_copy(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> Option<bloodclaat.krate.FnDef> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if !is_typed_export(f) || targs.len() != f.generics.len() || (targs.any { t => names_a_parameter(t) || t.kind is .Closure | .Callable }) { return .None }
+    .Some((w.type_copy(i, f.generics.map { g => g.name.clone() }, targs, [], false) ?? return .None).0)
+}
+
+pub fn World.typed_request(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> str {
+    let text = ""
+    for t in targs { encode(t, w.identified.contains(i), mut text) }
+    "$i $text|"
+}
+
+/// The copy that `listed` asks for, `F` with values of constants or `G` with types, and its key.
+pub fn World.listed_copy(w: World, listed: str) -> Option<(bloodclaat.krate.FnDef, str)> {
+    let at = listed[2..].find(" ") ?? return .None
+    let i = std.text.parse_u64(listed[2..2 + at]) ?? return .None
+    let given: str = listed[at + 3..].clone()
+    if listed.starts_with("G ") {
+        let (made, _, key) = w.c_copy(i, decode_request(given).0) ?? return .None
+        return .Some((made, key))
+    }
+    let values: Vec<str> = []
+    for v in given.split(",") { values.push("$v") }
+    .Some((w.fn_copy(w.krate.fns[i], values) ?? return .None, copy_key(i, values)))
+}
+
+pub fn copy_key(i: u64, values: Vec<str>) -> str { "${i}_${std.text.join(values, "_").replace("-", "m")}" }
+
+/// A function used as a C function pointer.
+pub fn World.reify(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Out {
+    let item: view bloodclaat.thir.Ty = b.exprs[of].ty
+    if item.kind != .FnDef { return c.problem("function used as a value") }
+    let symbol = ""
+    let shim = ""
+    // Blood drops a callback nothing names, so taking the address passes it to the shim.
+    let root = ""
+    let kept = ""
+    if w.foreign(item.name) is .Some(i) {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        symbol = w.linker_name(i)
+        shim = w.shim_name("addr_c_${f.name}")
+        for l in f.libs { c.machine.libs.push(l.clone()) }
+    } else {
+        let .Some(i) = w.fn_at.lookup(item.name) else { return c.problem("function used as a value") }
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if f.foreign { return c.problem("address of a naked function") }
+        if f.abi.len() == 0 { return c.problem("function used as a value") }
+        if b.exprs[strip(b, of)].kind is .Zst { targs, .. } && erased_generics(f).len() > 0 && !erased_for(f, targs) { return c.problem("C function pointer to ${f.name} for one type of closure") }
+        let made = f.clone()
+        let key = "$i"
+        let values: Vec<str> = []
+        if w.is_const_fn(f) {
+            if b.exprs[strip(b, of)].kind is .Zst { targs, .. } {
+                for k in 0..targs.len() {
+                    if k >= f.generics.len() || !f.generics[k].is_const { continue }
+                    if targs[k].kind != .Const || !bloodclaat.thir.is_literal(targs[k].name) { return c.problem("const generic value that is not known") }
+                    values.push(targs[k].name.clone())
+                }
+            }
+            made = w.fn_copy(f, values) ?? return c.problem("const generic value that is not known")
+            key = copy_key(i, values)
+        }
+        let typed = ""
+        if is_typed_export(f) {
+            let targs: Vec<bloodclaat.thir.Ty> = if b.exprs[strip(b, of)].kind is .Zst { targs, .. } { targs.clone() } else { [] }
+            made = w.typed_copy(i, targs) ?? return c.problem("C function pointer to ${f.name}, for a type that is not known")
+            typed = w.typed_request(i, targs)
+            key = "${i}_${made.name}"
+        }
+        if w.export_symbol(made, key).len() == 0 { return c.problem("C function pointer to ${f.name}") }
+        if key == "$i" {
+            c.machine.exports.push(i)
+        } else if typed.len() > 0 {
+            c.uses.insert("#G $typed")
+            c.uses.insert("#X $typed")
+        } else {
+            // The copy has no number yet: it is asked for, and exported once made.
+            let listed = std.text.join(values, ",")
+            c.uses.insert("#F $i $listed")
+            c.uses.insert("#X $i $listed")
+        }
+        symbol = w.c_symbol(made, key)
+        shim = w.shim_name("addr_fn$key")
+        root = w.callback_to(mut c, made, key)
+        kept = w.signature_type(made, key)
+    }
+    // A label of its own keeps this declaration from clashing with the function's real one.
+    let params: Vec<str> = []
+    let unused = "void"
+    if root.len() > 0 {
+        params.push("keep: $kept")
+        unused = "void *keep"
+    }
+    // A label of its own keeps this declaration from clashing with the function's real one.
+    let code = "extern void ${shim}_to(void) __asm__(\"$symbol\");\nuint64_t $shim($unused) { return (uint64_t)&${shim}_to; }\n"
+    atom("${w.shim(mut c, shim, params, "u64", code)}($root)")
+}
+
+/// Whether a pointer to the struct at `name` is a cell naming its slot.
+pub fn World.behind_handle(w: World, name: str) -> bool { w.given.contains(name) || !w.lies_in_c(name) }
+
+/// Why the struct at `name`, which has no C layout, cannot be held in a slot with the address of
+/// a cell naming it as its pointer, or nothing.
+pub fn World.unfit_handle(w: World, name: str) -> Option<str> {
+    let i = w.type_def(name)
+    if i == bloodclaat.thir.NONE { return .Some("it is not of this program") }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || d.generics.len() > 0 { return .Some("it is an enum or has parameters") }
+    if d.derives.len() > 0 { return .Some("it derives ${d.derives[0]}") }
+    for block in w.krate.trait_impls {
+        if block.self_ty.kind == .Adt && block.self_ty.name == d.path && !(block.of_trait is "std::Send" | "std::Sync") { return .Some("it implements ${block.of_trait}") }
+    }
+    for f in d.variants[0].fields {
+        if atomic_of(f.ty).len() > 0 || f.ty.is_std("SharedAtomic") { continue }
+        if w.needs_drop(f.ty) || w.holds_interior(f.ty, mut Set.new()) { return .Some("its field `${f.name}` changes in place or has drop work") }
+    }
+    for t in w.krate.types {
+        for v in t.variants { for f in v.fields { if by_value(f.ty, d.path) { return .Some("${t.path} holds it by value") } } }
+    }
+    for c in w.krate.consts { if by_value(c.ty, d.path) { return .Some("${c.name} holds it by value") } }
+    .None
+}
+
+/// The box made raw of any value of a struct that is held behind a handle: the value moves into
+/// its slot, wherever it was made.
+pub fn World.handle_made(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
+    if made_raw(b, e) is .Some(found) { return .Some(found) }
+    let boxed = call_of(b, e, "alloc::boxed::into_raw") ?? return .None
+    let inner = strip(b, boxed)
+    let value = call_of(b, inner, "alloc::boxed::new") ?? return .None
+    let of: view bloodclaat.thir.Ty = b.exprs[value].ty
+    if of.kind == .Adt && w.behind_handle(of.name) { .Some((inner, value)) } else { .None }
+}
+
+/// `*p` and `p.as_ref()` of a boxed value's pointer, where the whole program only reads through
+/// it: a copy of what its slot holds, as a struct behind a handle is read.
+pub fn World.lower_boxed(w: World, mut b: bloodclaat.thir.Body) {
+    // Empty while the crates are scanned, which must see the pointers as they are written.
+    if w.boxed_copy.len() == 0 { return }
+    // A crate scanned before the box was seen may write through one: that stays a gap.
+    let written = written_derefs(b)
+    for e in 0..b.exprs.len() {
+        let (how, of) = match b.exprs[e].kind.clone() {
+            .Deref { of } => if written.contains(e) { continue } else { ("handle::get", of) },
+            .Call { path, args, .. } => if args.len() == 1 && asks_ref(short(path)) { ("handle::asked", args[0]) } else { continue },
+            _ => continue,
+        }
+        let .Some(name) = pointee(b.exprs[of].ty) else { continue }
+        // Cast from a pointer to another struct, it reads no value of its own: a header's whole, a prefix.
+        if recast(b, of, name) { continue }
+        if !w.boxed_copy.contains(name) || w.resident.contains(name) || w.given.contains(name) || !w.copy_read(name) { continue }
+        let held: bloodclaat.thir.Ty = b.exprs[of].ty.args[0].clone()
+        b.exprs[e].kind = .Call { path: how, targs: [held], fun: bloodclaat.thir.NONE, args: [of] }
+    }
+}
+
+/// `p.as_ref()` of a boxed value's pointer: nothing for null, else the copy of what its slot holds.
+pub fn World.boxed_asked(w: World, mut c: Cx, p: Out, of: bloodclaat.thir.Ty, tag: u64) -> Out {
+    let asked = c.fresh("asked")
+    let found = c.fresh("found")
+    let read = w.handle_read(mut c, atom(asked.clone()), of, tag)
+    Out { pre: "${p.pre}let $asked = ${p.s}\nlet $found: Option<${w.ty(mut c, of)}> = if $asked.addr == 0u64 {\n.None\n} else {\n${read.pre}.Some(move ${read.s})\n}\n", s: found, p: ATOM }
+}
+
+/// Whether all `b` answers is `p.as_ref()` of boxed values, or nothing: copies, which no one lends.
+pub fn answers_boxed(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let answers: Vec<u64> = []
+    answers_of(b, e, mut answers)
+    for x in b.exprs { if x.kind is .Return { value } && value != bloodclaat.thir.NONE { answers_of(b, value, mut answers) } }
+    (answers.any { x => b.exprs[x].kind is .Call { path, .. } && path == "handle::asked" })
+        && (answers.all { x => b.exprs[x].kind is .Call { path, .. } && path == "handle::asked" || b.exprs[x].kind is .Adt { fields, .. } && fields.len() == 0 })
+}
+
+/// Whether `block` may be of a struct at its C address: a trait of the program without parameters, which
+/// is called on the struct itself or through a bound. `World.misfit` refuses one seen as `dyn`.
+pub fn World.trait_at_address(w: World, block: bloodclaat.krate.Impl) -> bool {
+    let .Some(n) = w.trait_places.lookup(block.of_trait) else { return false }
+    w.krate.traits[n].generics.len() == 0 && block.trait_args.len() == 0
+}
+
+/// Whether `e` names a function of the program that is copied for a struct at its C address given to it
+/// as a type, or a method of a trait that the struct may have there: see `World.asked_copy`.
+pub fn World.copied_at_address(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let path: str = match b.exprs[e].kind {
+        .Call { path, .. } => path.clone(),
+        .Zst { path, .. } => path.clone(),
+        _ => return false,
+    }
+    if w.fn_at.lookup(path) is .Some(i) { return w.krate.fns[i].owner.len() == 0 && w.krate.fns[i].of_trait.len() == 0 && !w.krate.fns[i].foreign && !(w.krate.fns[i].generics.any { g => g.closure }) }
+    // One of the crate being looked at, whose functions have no numbers yet.
+    w.trait_item(path) is .Some(_) || w.dump.has(path) && !path.contains("{")
+}
+
+/// Whether the place `e` lies in a struct at its C address that a reference leads to.
+pub fn World.in_owned_memory(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = strip(b, e)
+    while b.exprs[at].kind is .Field { of, .. } { at = strip(b, of) }
+    let .Deref { of } = b.exprs[at].kind else { return false }
+    b.exprs[of].ty.kind is .Ref | .RefMut && b.exprs[of].ty.args.len() == 1 && b.exprs[of].ty.args[0].kind == .Adt && w.owns_memory(b.exprs[of].ty.args[0].name)
+}
+
+/// The methods with a receiver of the traits that a struct at its C address implements, as `trait::method`.
+/// The receiver is the address, which no `impl` for the struct can take: they leave their traits, as
+/// methods with effects do, and are called by the type.
+pub fn World.receivers_apart(w: World) -> Vec<str> {
+    let out: Vec<str> = []
+    for block in w.krate.trait_impls {
+        if block.self_ty.kind != .Adt || !w.owns_memory(block.self_ty.name) { continue }
+        let .Some(n) = w.trait_places.lookup(block.of_trait) else { continue }
+        for m in w.krate.traits[n].methods {
+            let method = "${block.of_trait}::${m.name}"
+            if m.has_self && !out.contains(method) { out.push(method) }
+        }
+    }
+    out
+}
+
+/// Whether the function or the trait's method `path` answers the address of an atomic.
+pub fn World.lends_cell(w: World, path: str) -> bool {
+    if w.fn_at.lookup(path) is .Some(f) { return is_cell(w.krate.fns[f].output) }
+    let name = last_name(path)
+    if path.len() < name.len() + 2 { return false }
+    let .Some(n) = w.trait_places.lookup(path[0..path.len() - name.len() - 2]) else { return false }
+    w.krate.traits[n].methods.any({ m => m.name == name && is_cell(m.output) })
+}
+
+/// The head of a trait's default method that is copied for a struct at its C address.
+pub fn World.head_at_address(w: World, mut params: Vec<bloodclaat.thir.Ty>, mut output: bloodclaat.thir.Ty) {
+    if w.resident.len() == 0 { return }
+    for i in 0..params.len() {
+        let t = params[i].clone()
+        if !value_ref(t, w.loaned) { as_address(mut t, w.resident) }
+        params[i] = t
+    }
+    as_address(mut output, w.resident)
+}
+
+/// The body of such a default: `Self` was no struct yet when it was read.
+pub fn World.body_at_address(w: World, on: bloodclaat.thir.Ty, mut b: bloodclaat.thir.Body) {
+    if on.kind != .Adt || !w.owns_memory(on.name) { return }
+    for e in 0..b.exprs.len() {
+        if b.exprs[e].kind is .Borrow { of, .. } && b.exprs[e].ty.args.len() == 1 && b.exprs[e].ty.args[0].kind == .Adt && b.exprs[e].ty.args[0].name == on.name { b.exprs[e].kind = .RawBorrow { of } }
+    }
+    for e in 0..b.exprs.len() { as_address(mut b.exprs[e].ty, w.resident) }
+    for i in 0..b.params.len() {
+        as_address(mut b.params[i].ty, w.resident)
+        w.address_pat(mut b.params[i].pat)
+    }
+    for i in 0..b.arms.len() { w.address_pat(mut b.arms[i].pat) }
+    for i in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[i].kind.clone() else { continue }
+        let held = pat.clone()
+        w.address_pat(mut held)
+        b.stmts[i].kind = .Let { pat: held, init, otherwise }
+    }
+}
+
+/// The atomics in a struct at its C address have one themselves, so its methods answer it. A method of
+/// a trait does where every struct that answers an atomic by it is such a struct.
+pub fn Program.lend_owned_atoms(mut p: Program) {
+    let apart: Set<str> = Set.new()
+    let found: Vec<u64> = []
+    {
+        let w = p.world(Open.none(""))
+        for i in 0..w.krate.fns.len() {
+            let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+            if lent_atomic(f.output).len() == 0 { continue }
+            if f.on.kind == .Adt && w.owns_memory(f.on.name) { found.push(i) } else if f.of_trait.len() > 0 { let _ = apart.insert("${f.of_trait}::${f.name}") }
+        }
+    }
+    let answered: Set<str> = Set.new()
+    for i in found {
+        let method = "${p.krate.fns[i].of_trait}::${p.krate.fns[i].name}"
+        if p.krate.fns[i].of_trait.len() > 0 {
+            if apart.contains(method) { continue }
+            let _ = answered.insert(method)
+        }
+        p.krate.fns[i].output = atom_cell(lent_atomic(p.krate.fns[i].output))
+    }
+    for i in 0..p.krate.traits.len() {
+        for m in 0..p.krate.traits[i].methods.len() {
+            let inner = lent_atomic(p.krate.traits[i].methods[m].output)
+            if inner.len() > 0 && answered.contains("${p.krate.traits[i].path}::${p.krate.traits[i].methods[m].name}") { p.krate.traits[i].methods[m].output = atom_cell(inner) }
+        }
+    }
+}
