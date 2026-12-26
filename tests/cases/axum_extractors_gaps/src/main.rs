@@ -1,6 +1,4 @@
 //! What a layer or a handler may not do yet: each is named, and no route is built with it left out.
-// `axum` puts `MatchedPath` there itself, so answering `None` for it would be wrong.
-//@ gap: an extension of type `axum::extract::MatchedPath`
 //@ gap: a call that may drop a value with drop work
 //@ gap: a handler that takes `std::Option`
 //@ gap: the layer `axum::Extension`
@@ -9,7 +7,7 @@
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
-use axum::extract::{Extension, MatchedPath, Request};
+use axum::extract::{Extension, Request};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
@@ -19,11 +17,6 @@ struct Stamp(u32);
 
 #[derive(Clone)]
 struct Holds(Arc<Mutex<u32>>);
-
-async fn matched(request: Request, next: Next) -> Response {
-    let _ = request.extensions().get::<MatchedPath>();
-    next.run(request).await
-}
 
 async fn holding(mut request: Request, next: Next) -> Response {
     request.extensions_mut().insert(Holds(Arc::new(Mutex::new(1))));
@@ -54,7 +47,6 @@ fn layered() -> Router {
 fn guarded() -> Router {
     Router::new()
         .route("/", get(root))
-        .layer(middleware::from_fn(matched))
         .layer(middleware::from_fn(holding))
         .layer(middleware::from_fn(taking))
 }

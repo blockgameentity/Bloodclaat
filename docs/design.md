@@ -1251,7 +1251,7 @@ counting up the handles in it, or what the program's `FromRef` takes of it. `Met
 
 `Extensions` are a list in the request, the answer and their parts, of one enum the translator writes into the runtime, with a
 variant for each type of the program that is inserted or asked for: `get` answers a copy, `insert` what stood there. A type
-of a mapped crate is a gap (`axum` puts `MatchedPath` there itself, so `None` would be wrong), and so is one with drop work
+of a mapped crate is a gap, but for `MatchedPath`, which `axum_dispatch` puts there itself where the program asks for it, and so is one with drop work
 or counted handles, which nothing would end. `Extension<T>` with no `T` there answers the 500 of `axum` and its text.
 An extractor of the program is its `from_request_parts`, or for a handler's last argument its `from_request`, called in turn
 with the head; what it changes there is seen after it, and its rejection is answered as `IntoResponse` makes it. The state of
