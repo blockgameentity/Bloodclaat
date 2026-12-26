@@ -5,45 +5,6 @@ namespace bloodclaat.emit
 /// Whether a field declared as `t` is a `&mut T` kept in a cell, as [`Program.choose_cells`] marks it.
 pub fn kept_cell(t: bloodclaat.thir.Ty) -> bool { t.kind == .RefMut && t.told.starts_with(CELL) }
 
-/// Marks the `&mut T` fields of each struct with a `Drop` that a method of its own takes by value, as
-/// `finish(self)`: no block holds such a struct to its end, so what it writes to is in a cell.
-pub fn Program.choose_cells(mut p: Program) {
-    let ended: Set<str> = Set.new()
-    for f in p.krate.fns {
-        if f.has_self && f.of_trait.len() == 0 && f.params.len() > 0 && f.params[0].kind is .Adt | .Param && !answers_self(f.output) && p.droppers.contains(f.owner) { let _ = ended.insert(f.owner.clone()) }
-    }
-    // So is one that a signature names within an enum of the program, as `Event<Contents>`: whoever is given the event takes it apart.
-    let readers: Set<str> = Set.new()
-    for f in p.krate.fns {
-        for t in f.params { p.put_in_enums(t, false, mut ended) }
-        p.put_in_enums(f.output, false, mut ended)
-        for g in f.generics { for b in g.bounds { p.put_in_enums(b, false, mut ended) } }
-        // One over a `&mut R` that its methods read through has no value of a type to hold.
-        if f.owner.len() > 0 && f.on.kind == .Adt { for g in f.generics { if g.bounds.any({ b => b.name == "std::Read" }) { let _ = readers.insert("${f.owner} ${g.name}") } } }
-    }
-    // So does one whose block has another such struct as a type of its own, as serde's `FlatMapSerializer` has its
-    // `FlatMapSerializeStruct`: the `&mut` goes on from the one to the other, and back to who lent it.
-    for b in p.krate.trait_impls {
-        if !p.adapts(b.self_ty) { continue }
-        for t in b.types.values() { if p.adapts(t) {
-            let _ = ended.insert(t.name.clone())
-            let _ = ended.insert(b.self_ty.name.clone())
-        } }
-    }
-    for i in 0..p.krate.types.len() {
-        if p.krate.types[i].is_enum || p.krate.types[i].members.len() > 0 { continue }
-        let path = p.krate.types[i].path.clone()
-        let named = ended.contains(path)
-        for n in 0..p.krate.types[i].variants[0].fields.len() {
-            let t = p.krate.types[i].variants[0].fields[n].ty.clone()
-            if t.kind != .RefMut || t.args[0].kind is .Str | .Slice | .Dyn { continue }
-            if !named && !(t.args[0].kind == .Param && readers.contains("$path ${t.args[0].name}")) { continue }
-            t.told = CELL.clone()
-            p.krate.types[i].variants[0].fields[n].ty = t
-        }
-    }
-}
-
 /// Notes the structs of the program that `t` has as an argument of one of its enums.
 pub fn Program.put_in_enums(p: Program, t: bloodclaat.thir.Ty, within: bool, mut into: Set<str>) {
     let i = if t.kind == .Adt { p.krate.type_at.lookup(t.name) ?? bloodclaat.thir.NONE } else { bloodclaat.thir.NONE }
@@ -343,18 +304,6 @@ pub fn World.lend_temporary(w: World, mut b: bloodclaat.thir.Body, e: u64) {
     }
 }
 
-/// The span of the first mention of the local spelled `root` within `arm`.
-pub fn first_mention(b: bloodclaat.thir.Body, c: Cx, root: str, arm: bloodclaat.thir.Loc, apart: Set<u64>) -> Option<bloodclaat.thir.Loc> {
-    let first: Option<bloodclaat.thir.Loc> = .None
-    for i in 0..b.exprs.len() {
-        if !(b.exprs[i].kind is .Var { id } && within(b.exprs[i].loc, arm) && !apart.contains(i) && c.names.lookup(id) is .Some(name) && first_word(name) == root) { continue }
-        let loc = b.exprs[i].loc.clone()
-        let earlier = if first is .Some(f) { starts_before(loc, f) } else { true }
-        if earlier { first = .Some(loc) }
-    }
-    first
-}
-
 /// Whether the holder `id` is last used before the point `at`, and nothing between `after`, the
 /// rest of its block, and that point leaves the block some other way.
 pub fn done_by(b: bloodclaat.thir.Body, id: u64, after: bloodclaat.thir.Loc, at: bloodclaat.thir.Loc) -> bool {
@@ -393,35 +342,6 @@ priv fn keeper_arg(b: bloodclaat.thir.Body, e: u64) -> u64 {
 priv fn given_away(b: bloodclaat.thir.Body, id: u64) -> bool {
     !(b.exprs.any { x => x.kind is .Call { args, .. } && !holds_nothing(x.ty) && (args.any { a => b.exprs[strip(b, a)].kind is .Var { id: read } && read == id }) })
         && !(b.exprs.any { x => x.kind is .Adt { fields, .. } && (fields.any { f => b.exprs[strip(b, f.value)].kind is .Var { id: read } && read == id }) })
-}
-
-/// Where the owner is named in the very statement that last uses holder `id`, as in a branch on what
-/// a call of it answered, or past the `?` of that call: the call, and where it ends. It is bound
-/// first and the value handed back behind it. An answer that may borrow cannot be.
-priv fn split_after(b: bloodclaat.thir.Body, c: Cx, of: u64, id: u64, after: bloodclaat.thir.Loc) -> Option<(u64, bloodclaat.thir.Loc)> {
-    let last: Option<bloodclaat.thir.Loc> = .None
-    for x in b.exprs {
-        if !(x.kind is .Var { id: read } && read == id && within(x.loc, after)) { continue }
-        let later = if last is .Some(l) { x.loc.line > l.line || x.loc.line == l.line && x.loc.col > l.col } else { true }
-        if later { last = .Some(x.loc.clone()) }
-    }
-    let .Some(mention) = last else { return .None }
-    // The outermost call around it.
-    let found: Option<u64> = .None
-    for i in 0..b.exprs.len() {
-        let .Call { path } = b.exprs[i].kind else { continue }
-        if path.ends_with("::ops::try_trait::Try::branch") || !within(mention, b.exprs[i].loc) || !within(b.exprs[i].loc, after) { continue }
-        let wider = if found is .Some(f) { within(b.exprs[f].loc, b.exprs[i].loc) } else { true }
-        if wider { found = .Some(i) }
-    }
-    let .Some(call) = found else { return .None }
-    if holds_ref(b.exprs[call].ty) { return .None }
-    let end = b.exprs[call].loc.clone()
-    end.line = end.end_line
-    end.col = end.end_col
-    let .Some(use) = first_mention(b, c, root_name(b, c, of), after, Set.new()) else { return .None }
-    if use.line < end.line || use.line == end.line && use.col < end.col { return .None }
-    .Some((call, end))
 }
 
 /// The variable `e` is found from, through fields, borrows and the receivers of calls, and whether a
