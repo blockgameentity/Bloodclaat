@@ -513,6 +513,79 @@ pub fn World.plain_fields(w: World, i: u64, v: bloodclaat.krate.Variant) -> bool
     true
 }
 
+/// Makes each `RefCell` that a local of the function holds, and that is only borrowed and read, a slot as
+/// a local `Mutex` is: a closure that borrows it writes to what the function reads after. One that is
+/// lent, moved or stored stays what it was.
+pub fn World.own_local_cells(w: World, mut b: bloodclaat.thir.Body) {
+    if !(b.exprs.any { x => is_plain_cell(x.ty) }) { return }
+    let made: Set<u64> = Set.new()
+    let kept: Set<u64> = Set.new()
+    let left: Vec<str> = [b.path[..b.path.find("::{closure#") ?? b.path.len()].clone()]
+    while left.len() > 0 {
+        let path = left.pop() ?? ""
+        if !w.has_body(path) { continue }
+        let of = w.named_body(path)
+        w.cell_uses(of, mut made, mut kept)
+        for x in of.exprs { if x.kind is .Closure { path: inner, .. } { left.push(inner.clone()) } }
+    }
+    for id in kept.items() { let _ = made.remove(id) }
+    if made.len() == 0 { return }
+    for i in 0..b.exprs.len() {
+        let x = b.exprs[i].clone()
+        let changed = match x.kind {
+            .Var { id } => made.contains(id) && is_plain_cell(x.ty),
+            _ => false,
+        }
+        if changed { b.exprs[i].ty = owned_cell(x.ty) }
+    }
+    for i in 0..b.exprs.len() {
+        // What borrows the local or stands for it has its type too.
+        let at = place_of(b, i)
+        let .Var { id } = b.exprs[at].kind else { continue }
+        if !made.contains(id) { continue }
+        if is_plain_cell(b.exprs[i].ty) { b.exprs[i].ty = owned_cell(b.exprs[i].ty) }
+        if b.exprs[i].ty.kind is .Ref | .RefMut && b.exprs[i].ty.args.len() == 1 && is_plain_cell(b.exprs[i].ty.args[0]) { b.exprs[i].ty.args[0] = owned_cell(b.exprs[i].ty.args[0]) }
+    }
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+        let .Bind { id, .. } = pat.kind else { continue }
+        if !made.contains(id) { continue }
+        pat.ty = owned_cell(pat.ty)
+        b.stmts[s].kind = .Let { pat, init, otherwise }
+        let at = init
+        loop {
+            b.exprs[at].ty = owned_cell(b.exprs[at].ty)
+            let .Wrap { of } = b.exprs[at].kind else { break }
+            at = of
+        }
+    }
+}
+
+priv fn is_plain_cell(t: bloodclaat.thir.Ty) -> bool { t.is_std("RefCell") && t.args.len() == 1 && !is_generic(t.args[0]) }
+
+priv fn owned_cell(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: t.args.clone(), told: "refcell " } }
+
+/// Adds the locals of `b` that `RefCell::new` makes to `made`, and to `kept` those used in any way but a
+/// call of a method of the cell or a closure's capture.
+priv fn World.cell_uses(w: World, b: bloodclaat.thir.Body, mut made: Set<u64>, mut kept: Set<u64>) {
+    let _ = w
+    for s in b.stmts {
+        let .Let { pat, init, .. } = s.kind else { continue }
+        let .Bind { id, by_ref: false, .. } = pat.kind else { continue }
+        if init == bloodclaat.thir.NONE || !is_plain_cell(b.exprs[init].ty) { continue }
+        if b.exprs[strip(b, init)].kind is .Call { path, args, .. } && args.len() == 1 && short(path) == "core::cell::new" { let _ = made.insert(id) }
+    }
+    let known: Set<u64> = Set.new()
+    for x in b.exprs {
+        match x.kind {
+            .Call { path, args, .. } if args.len() > 0 && short(path).starts_with("core::cell::") => { let _ = known.insert(place_of(b, args[0])) }
+            .Closure { upvars, .. } => for u in upvars { let _ = known.insert(place_of(b, u)) },
+            _ => {}
+        }
+    }
+    for e in 0..b.exprs.len() { if b.exprs[e].kind is .Var { id } && is_plain_cell(b.exprs[e].ty) && !known.contains(e) { let _ = kept.insert(id) } }
+}
+
 /// The array `to` of the items of the list `arg`, which has as many: Blood keeps the two apart where a parameter asks for one.
 pub fn World.array_of_list(w: World, b: bloodclaat.thir.Body, mut c: Cx, arg: u64, to: bloodclaat.thir.Ty) -> Option<Out> {
     let n = std.text.parse_u64(to.name) ?? return .None

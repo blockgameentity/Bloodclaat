@@ -125,7 +125,7 @@ pub fn World.converted(w: World, mut c: Cx, from: bloodclaat.thir.Ty, to: bloodc
     // An `OwnedFd` and a `File` are the same descriptor.
     if from.kind == .Adt && to.kind == .Adt && system_closes(from.name) && system_closes(to.name) { return "${c.rt(w, "${std.text.lower(system_type(to.name))}_from_${std.text.lower(system_type(from.name))}")}(${if value.contains("(") { "" } else { "move " }}$value)" }
     // `?` on a `Result<_, &str>` where the error is a `String`.
-    if (to.is_std("String") || to.kind == .Str) && from.peel().kind == .Str { return "$value.clone()" }
+    if (to.is_std("String") || to.kind == .Str) && (from.peel().kind == .Str || from.kind is .Ref | .RefMut && from.peel().is_std("String")) { return "$value.clone()" }
     if w.from_impl(mut c, from, to) is .Some(f) {
         return "$f(${if w.rust_copy(from) { "" } else { "move " }}$value)"
     }
@@ -426,6 +426,113 @@ fn is_nameless(kind: bloodclaat.thir.TyKind) -> bool { kind is .Prim | .Tuple | 
 /// Whether two paths name one type that the runtime stands for. Rustdoc writes where `redis` declares
 /// its `RedisError`, and rustc where the program reaches it.
 pub fn one_client_type(a: str, b: str) -> bool { sqlx_type(a) != "" && sqlx_type(a) == sqlx_type(b) && last_name(a) == last_name(b) }
+
+/// `reader.read_to_end(into)`, `read_to_string` and `read_exact` by the reader's `read`, as the trait has them:
+/// one that was interrupted is asked again. Std asks for other sizes, which grow: what is read is the same.
+pub fn World.read_whole(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Out {
+    if b.exprs[strip(b, args[0])].kind is .Borrow { of, .. } && !is_place(b, of) { return c.problem("`$name` on a value made for the call") }
+    let .Call { args: given, .. } = b.exprs[args[2]].kind.clone() else { return c.problem("`$name`") }
+    let .Var { id: part } = b.exprs[given[1]].kind else { return c.problem("`$name`") }
+    let error = w.ty(mut c, b.exprs[args[2]].ty.args[1].clone())
+    let dest = w.expr(b, mut c, args[1], false)
+    let into = dest.under(ATOM)
+    let (chunk, got, at, done, bytes) = (c.fresh("chunk"), c.fresh("got"), c.fresh("at"), c.fresh("done"), c.fresh("bytes"))
+    let exact = name == "read_exact"
+    let text = name == "read_to_string"
+    c.names.insert(part, if exact { "$into[$at..]" } else { "$chunk[..]" })
+    let read = w.value(b, mut c, args[2], true)
+    let turn = "${read.pre}let $got: u64 = match ${read.flat()} {\n.Ok(n) => n,\n.Err(e) => {\nif e.kind == .Interrupted { continue }\nbreak Result.Err(e)\n}\n}\n"
+    if exact {
+        let short = "${c.rt(w, "std_error")}(.UnexpectedEof, \"failed to fill whole buffer\")"
+        return Out { pre: "", s: "{\n${dest.pre}let $at: u64 = 0\nlet $done: Result<(), $error> = loop {\nif $at >= $into.len() { break Result.Ok(()) }\n${turn}if $got == 0 { break Result.Err($short) }\n$at += $got\n}\nmove $done\n}", p: ATOM }
+    }
+    let list = if text { bytes.clone() } else { into.clone() }
+    let made = if text { "let $bytes: Vec<u8> = []\n" } else { "" }
+    // What was read is appended where it is text, whether or not the reading failed.
+    let after = if text { "match try std.text.from_utf8($bytes) {\n.Ok(t) => $into.push(t),\n.Err(_) => if $done.is_ok() { $done = .Err(${c.rt(w, "not_utf8")}()) },\n}\n" } else { "" }
+    Out { pre: "", s: "{\n${dest.pre}${made}let $chunk: Vec<u8> = Vec.filled<u8>(8192, 0u8)\nlet $at: u64 = 0\nlet $done: Result<u64, $error> = loop {\n${turn}if $got == 0 { break Result.Ok($at) }\nfor i in 0..$got { $list.push($chunk[i]) }\n$at += $got\n}\n${after}move $done\n}", p: ATOM }
+}
+
+/// Names what a read of `std::io` puts its bytes in where that is made for the call and thrown away, as in
+/// `stdin().read_line(&mut String::new())`: Blood writes only through a name.
+pub fn name_thrown_sinks(mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { continue }
+        if args.len() != 2 || !last_name(short(path)).starts_with("read") || !(short(path).starts_with("std::io::") || short(path).starts_with("alloc::io::")) || !ends_statement(b, e) { continue }
+        let at = strip(b, args[1])
+        while b.exprs[at].kind is .Borrow { of, .. } && b.exprs[strip(b, of)].kind is .Deref { of: inner } { at = strip(b, inner) }
+        let .Borrow { unique: true, of } = b.exprs[at].kind else { continue }
+        if is_place(b, of) || !(b.exprs[strip(b, of)].kind is .Call { .. }) { continue }
+        let ty = b.exprs[of].ty.clone()
+        let id = (1u64 << 52) + 2 * at + 1
+        let pat = bloodclaat.thir.Pat { kind: .Bind { name: "sink", id, by_ref: false, mutable: true, sub: [] }, ty: ty.clone(), loc: bloodclaat.thir.no_loc() }
+        b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat, init: of, otherwise: bloodclaat.thir.NONE }, loc: bloodclaat.thir.no_loc() })
+        let named = add_node(mut b, e, .Var { id }, ty)
+        let lent = add_node(mut b, e, .Borrow { unique: true, of: named }, b.exprs[at].ty.clone())
+        let whole = b.exprs[e].ty.clone()
+        let call = add_node(mut b, e, .Call { path, targs, fun, args: [args[0], lent] }, whole)
+        into_block(mut b, e, [b.stmts.len() - 1], call)
+    }
+}
+
+/// A block around a guard whose `&mut` nobody takes, as of `cell.borrow_mut().get_or_insert_with(f);`,
+/// has none: what fills the value is its last statement.
+pub fn unused_lends(mut b: bloodclaat.thir.Body) {
+    for s in 0..b.stmts.len() {
+        let .Eval { expr } = b.stmts[s].kind else { continue }
+        let at = strip(b, expr)
+        let .Block { id } = b.exprs[at].kind else { continue }
+        let tail = b.blocks[id].tail
+        if tail == bloodclaat.thir.NONE || b.exprs[tail].ty.kind != .RefMut { continue }
+        b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: tail }, loc: bloodclaat.thir.no_loc() })
+        b.blocks[id].stmts.push(b.stmts.len() - 1)
+        b.blocks[id].tail = bloodclaat.thir.NONE
+        let x = expr
+        loop {
+            b.exprs[x].ty = bloodclaat.thir.Ty { kind: .Tuple }
+            let .Wrap { of } = b.exprs[x].kind else { break }
+            x = of
+        }
+    }
+}
+
+/// Puts beside `reader.read_to_end(into)` and its kin the `read` its loop makes, for a reader of the program
+/// that has only the trait's. One made for the call gets a name, where only `?` stands between it and the statement.
+pub fn World.lower_read_whole(w: World, mut b: bloodclaat.thir.Body, e: u64, name: str, args: Vec<u64>) {
+    let of: bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel().to_owned()
+    let i = w.local_type(of)
+    if i == bloodclaat.thir.NONE || args.len() != 2 || name == "read" || !b.exprs[e].ty.is_std("Result") { return }
+    let own: Vec<u64> = w.trait_fns.lookup(w.krate.types[i].path) ?? []
+    if own.any({ n => w.krate.fns[n].of_trait == "std::Read" && w.krate.fns[n].name == name }) { return }
+    let whole = b.exprs[e].ty.clone()
+    let ty = whole.clone()
+    ty.args[0] = bloodclaat.thir.Ty.prim("usize")
+    let slice = bloodclaat.thir.Ty { kind: .Slice, args: [bloodclaat.thir.Ty.prim("u8")] }
+    // No local of rustc's has so high a number.
+    let id = (1u64 << 52) + 2 * e
+    let reader = args[0]
+    let lets: Vec<u64> = []
+    if b.exprs[strip(b, reader)].kind is .Borrow { of: made, .. } && !is_place(b, made) && ends_statement(b, e) {
+        let pat = bloodclaat.thir.Pat { kind: .Bind { name: "reader", id: id + 1, by_ref: false, mutable: true, sub: [] }, ty: of.clone(), loc: bloodclaat.thir.no_loc() }
+        b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat, init: made, otherwise: bloodclaat.thir.NONE }, loc: bloodclaat.thir.no_loc() })
+        lets.push(b.stmts.len() - 1)
+        let named = add_node(mut b, e, .Var { id: id + 1 }, of.clone())
+        reader = add_node(mut b, e, .Borrow { unique: true, of: named }, bloodclaat.thir.Ty { kind: .RefMut, args: [of.clone()] })
+    }
+    let part = add_node(mut b, e, .Var { id }, bloodclaat.thir.Ty { kind: .RefMut, args: [slice] })
+    let read = add_node(mut b, e, .Call { path: "alloc::io::read::Read::read", targs: [of], fun: bloodclaat.thir.NONE, args: [reader, part] }, ty)
+    let call = plain_call("alloc::io::copy::$name", [reader, args[1], read])
+    if lets.len() == 0 { b.exprs[e].kind = call } else { let at = add_node(mut b, e, call, whole); into_block(mut b, e, move lets, at) }
+}
+
+/// Whether nothing but `?` is done with `e` in its statement, so that what was made for it ends right after it.
+pub fn ends_statement(b: bloodclaat.thir.Body, e: u64) -> bool {
+    b.stmts.any { s =>
+        let at = strip(b, match s.kind { .Eval { expr } => expr, .Let { init, .. } => init })
+        if at < b.exprs.len() && b.exprs[at].kind is .Match { on, .. } && is_try(b, on) && b.exprs[strip(b, on)].kind is .Call { args, .. } { at = strip(b, args[0]) }
+        at == e
+    }
+}
 
 /// A formatter, as serde_json's `PrettyFormatter`: lent bytes or text in it, and `&mut self` methods
 /// of traits that answer nothing but success or failure, so none hands out a part of what is lent. It
