@@ -1212,6 +1212,15 @@ A trait of constants alone for `&str` or `&[u8]` is an `impl` for `str` or `[u8]
 has as that type, as the one for `String`, says the same (`World.lent_constants`), and `impl<T: Tagged> Tagged for &T`
 that hands each constant on is the one of `T` (`World.hands_constants_on`).
 
+A trait with an associated type that is bound by a trait with associated types of its own (`type BufferKind: Kind`) has
+those as parameters too (`Core<BufferKind, BufferKind_Pos>`, `Program.nested_types`), and a struct that keeps one adds it
+(`Buffer<K, K_Pos>`). A default of `K::Pos` is written where its trait bounds it by `Default` (`World.item_defaults`).
+A conversion whose source or answer alone names an associated type (`From<&Managed<P>> for Lent<P::T>`) is copied for its
+own parameters (`World.said_apart`), and found by what it converts from where its answer has lost them
+(`World.said_by_source`).
+A function pointer kept as a number calls the closures that are written: one whose function is a stub is left out, its
+number stays (`World.closures_gone`).
+
 A blanket impl for references to a wrapper of its parameter, whose method only calls a method of the parameter's trait, is
 written at the calls too: clap's `value_parser!` picks a parser for a type by how deep the reference is that it calls on,
 and Blood has no references to tell them by. The receiver is dropped, so it must be one that does nothing.
