@@ -52,4 +52,6 @@ pub fn shown() {
     println!("{:?}", http::Response::new("text"));
     answer.head.headers_mut().insert("x-a", HeaderValue::from_static("1"));
     println!("{answer:?}");
+    let asked = http::Request::new(());
+    println!("{asked:?}");
 }
