@@ -105,3 +105,342 @@ priv fn swap_type(mut t: bloodclaat.thir.Ty, was: bloodclaat.thir.Ty, now: blood
     }
     for k in 0..t.args.len() { swap_type(mut t.args[k], was, now) }
 }
+
+/// Names the items of an iterator of iterators given to a function copied per type of them, as
+/// `GroupInfo::new(groups.iter().map(|g| g.iter().map(..)))`: a chain has a closure in its type, which
+/// no copy can be named by, so each is the list of what it yields that `cursor_value` makes of it.
+pub fn World.lower_chain_items(w: World, mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { continue }
+        if !(targs.any { t => runs_a_closure(t) }) { continue }
+        let i = w.fn_at.lookup(path) ?? continue
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if f.generics.len() != targs.len() { continue }
+        let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+        for k in 0..targs.len() { with.insert(f.generics[k].name.clone(), targs[k].clone()) }
+        for k in 0..targs.len() {
+            let g: view bloodclaat.krate.Generic = f.generics[k]
+            if !runs_a_closure(targs[k]) || !takes_iterator(g) || !(f.generics.any { o => o.name != g.name && takes_iterator(o) && (o.bounds.any { bound => names_impl(bound, g.name) }) }) { continue }
+            for bound in g.bounds {
+                for a in bound.args {
+                    if a.kind != .Other || a.name != "Item" || a.args.len() != 1 { continue }
+                    let item = substituted(a.args[0].clone(), with)
+                    if closed(item) && !runs_a_closure(item) { targs[k] = bloodclaat.thir.Ty { kind: .Adt, name: "std::IntoIter", args: [item] } }
+                }
+            }
+        }
+        b.exprs[e].kind = .Call { path, targs, fun, args }
+    }
+}
+
+/// Whether `t` is an adapter of the standard library with a closure in it.
+priv fn runs_a_closure(t: bloodclaat.thir.Ty) -> bool { t.kind == .Adt && t.name.starts_with("std::") && (t.args.any { a => a.kind == .Closure || runs_a_closure(a) }) }
+
+// How large rustc makes a type whose layout no rule of the language fixes, for `size_of` alone: what
+// is kept in raw memory here is not laid out by it. A type this is not sure of has no answer.
+
+/// Size and alignment, and between how many and how many values no `T` has that an enum around it may
+/// tell its other variants by.
+priv struct Measure { size: u64, align: u64, least: u64, most: u64 }
+
+/// More spare values than any enum has variants.
+const PLENTY: u64 = 1152921504606846976
+
+priv fn measure_of(size: u64, align: u64, spare: u64) -> Measure { Measure { size, align, least: spare, most: spare } }
+
+/// The size and alignment rustc gives `t`.
+pub fn World.measured(w: World, t: bloodclaat.thir.Ty) -> Option<(u64, u64)> {
+    let m = w.measure(t, 0) ?? return .None
+    .Some((m.size, m.align))
+}
+
+pub fn World.measure(w: World, t: bloodclaat.thir.Ty, depth: u64) -> Option<Measure> {
+    if depth > 32 { return .None }
+    if t.told.starts_with("box ") || t.told.starts_with("arc ") || t.told.starts_with("rc ") {
+        // A boxed slice is a `Vec` here, told from a boxed `Vec` by its mark.
+        let wide = w.unsized(t) || t.is_std("Vec") && !t.told.contains(" vec ")
+        return .Some(measure_of(if wide { 16 } else { 8 }, 8, 1))
+    }
+    match t.kind {
+        .Prim => {
+            let (size, align) = w.layout(t) ?? return .None
+            .Some(measure_of(size, align, if t.name == "bool" { 254 } else if t.name == "char" { PLENTY } else if t.is_nonzero() { 1 } else { 0 }))
+        }
+        .Ref | .RefMut | .FnPtr => {
+            let (size, align) = w.layout(t) ?? return .None
+            .Some(measure_of(size, align, 1))
+        }
+        .Ptr => if w.unsized(t.args[0]) { .None } else { .Some(measure_of(8, 8, 0)) },
+        .Tuple => w.measured_fields(t.args, depth),
+        .Array => {
+            let n = std.text.parse_u64(t.name) ?? return .None
+            let item = w.measure(t.args[0], depth + 1) ?? return .None
+            .Some(Measure { size: item.size * n, align: item.align, least: 0, most: item.most })
+        }
+        .Adt => w.measured_adt(t, depth),
+        _ => .None,
+    }
+}
+
+/// A struct: its fields are put in an order that needs no padding between them.
+pub fn World.measured_fields(w: World, fields: Vec<bloodclaat.thir.Ty>, depth: u64) -> Option<Measure> {
+    let out = measure_of(0, 1, 0)
+    for f in fields {
+        let m = w.measure(f, depth + 1) ?? return .None
+        out = Measure { size: out.size + m.size, align: std.num.max(out.align, m.align), least: std.num.max(out.least, m.least), most: std.num.max(out.most, m.most) }
+    }
+    out.size = round_up(out.size, out.align)
+    .Some(out)
+}
+
+// `regex_automata::util::pool`, which hands out the caches of a search. The crate's own is a lock
+// free stack with a slot for one thread, on raw pointers. Here a `Pool<T, F>` is a locked list of the
+// caches nobody uses beside its `F`. `get` takes one or has `F` make one, outside the lock, so that a
+// search inside another has a cache of its own; the guard gives it back when it ends or is `put`.
+
+/// What a type of the pool's is here.
+pub fn cache_pool_type(path: str, args: Vec<bloodclaat.thir.Ty>) -> Option<bloodclaat.thir.Ty> {
+    if path == "regex_automata::util::pool::PoolGuard" && args.len() > 1 { return .Some(bloodclaat.thir.Ty { kind: .Adt, name: "std::CacheGuard", args: [args[args.len() - 2].clone()] }) }
+    if path != "regex_automata::util::pool::Pool" { return .None }
+    let t = args[0].clone()
+    // A `Pool<T>` leaves out that it is made by a `fn() -> T`.
+    let made_by = if args.len() > 1 { args[1].clone() } else { bloodclaat.thir.Ty { kind: .FnPtr, args: [t.clone()] } }
+    .Some(bloodclaat.thir.Ty { kind: .Tuple, args: [cache_slot(t), made_by] })
+}
+
+priv fn cache_slot(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [t.clone()] }] }
+}
+
+/// The calls of the pool's methods in `b`, as what they do to the list and the function.
+pub fn lower_cache_pool(mut b: bloodclaat.thir.Body) {
+    let before = b.exprs.len()
+    for e in 0..before {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if !path.starts_with("regex_automata::util::pool::") || args.len() == 0 { continue }
+        let name = short(path)
+        let last = args[args.len() - 1]
+        if name is "regex_automata::util::pool::new" | "regex_automata::util::pool::with_capacity" | "regex_automata::util::pool::with_available_parallelism_capacity" {
+            let pool = b.exprs[e].ty.clone()
+            if pool.kind != .Tuple { continue }
+            let none = push_node(mut b, e, .Call { path: "alloc::vec::new", targs: [], fun: bloodclaat.thir.NONE, args: [] }, pool.args[0].args[0].clone())
+            let slot = push_node(mut b, e, .Call { path: "std::sync::poison::mutex::new", targs: [], fun: bloodclaat.thir.NONE, args: [none] }, pool.args[0].clone())
+            b.exprs[e].kind = .Tuple { items: [slot, last] }
+        } else if name == "regex_automata::util::pool::get" {
+            let pool: bloodclaat.thir.Ty = b.exprs[last].ty.peel().to_owned()
+            if pool.kind != .Tuple { continue }
+            let at = push_node(mut b, e, .Deref { of: last }, pool.clone())
+            let slot = push_node(mut b, e, .Field { of: at, variant: 0, index: 0 }, pool.args[0].clone())
+            let made_by = push_node(mut b, e, .Field { of: at, variant: 0, index: 1 }, pool.args[1].clone())
+            let lent = push_node(mut b, e, .Borrow { unique: false, of: made_by }, bloodclaat.thir.Ty { kind: .Ref, args: [pool.args[1].clone()] })
+            let none = push_node(mut b, e, .Tuple { items: [] }, bloodclaat.thir.Ty { kind: .Tuple })
+            let made = push_node(mut b, e, .Call { path: "core::ops::function::Fn::call", targs: [], fun: bloodclaat.thir.NONE, args: [lent, none] }, pool.args[0].args[0].args[0].clone())
+            let slot_lent = push_node(mut b, e, .Borrow { unique: false, of: slot }, bloodclaat.thir.Ty { kind: .Ref, args: [pool.args[0].clone()] })
+            b.exprs[e].kind = .Call { path: "bc::pool_cache", targs: [], fun: bloodclaat.thir.NONE, args: [slot_lent, made] }
+        } else if name == "regex_automata::util::pool::put" {
+            b.exprs[e].kind = .Call { path: "core::mem::drop", targs: [], fun: bloodclaat.thir.NONE, args: [last] }
+        }
+    }
+    // The body's value is its last expression.
+    if b.exprs.len() > before {
+        let value = b.exprs[before - 1].clone()
+        b.exprs.push(value)
+    }
+}
+
+/// `get`: a cache off the list in the slot `args[0]`, or the one that `args[1]` makes.
+pub fn World.lend_cache(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, args: Vec<u64>) -> Out {
+    let list = b.exprs[args[0]].ty.peel().args[0].clone()
+    let slot = w.expr(b, mut c, args[0], false).flat()
+    let made = w.value(b, mut c, args[1], true).flat()
+    let (pool, found) = (c.fresh("pool"), c.fresh("found"))
+    let take = w.cell_op(mut c, list, "cache_take")
+    let guard = w.ty(mut c, b.exprs[e].ty)
+    atom("{\nlet $pool = ${c.rt(w, "Handle")} { at: ${slot}.at }\nmatch $take($pool) {\n.Some($found) => $guard { pool: $pool, value: $found },\n.None => $guard { pool: $pool, value: $made },\n}\n}")
+}
+
+/// Lines that end the guard of type `t` held at `place`: its cache goes back.
+pub fn World.keep_cache(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> str {
+    let keep = w.cell_op(mut c, cache_slot(t.args[0].clone()).args[0].clone(), "cache_keep")
+    let ended = c.fresh("ended")
+    "let $ended = move $place\nlet ${ended}_pool = ${c.rt(w, "Handle")} { at: $ended.pool.at }\n$keep(${ended}_pool, move $ended.value)\n"
+}
+
+/// Whether `module` is the pool's, whose items are not read.
+pub fn in_cache_pool(module: str) -> bool { module == "regex_automata::util::pool" || module.starts_with("regex_automata::util::pool::") }
+
+/// How many bytes rustc gives the tag of an enum that says its own numbers and holds nothing else,
+/// and how many values of it no variant has.
+pub fn tag_of(d: bloodclaat.krate.TypeDef) -> Option<(u64, u64)> {
+    let low: i64 = 0
+    let high: i64 = 0
+    let next: i64 = 0
+    for k in 0..d.variants.len() {
+        let v: view bloodclaat.krate.Variant = d.variants[k]
+        if v.shape != .Unit { return .None }
+        if v.discriminant.len() > 0 { next = std.text.parse_i64(v.discriminant) ?? return .None }
+        if k == 0 {
+            low = next
+            high = next
+        }
+        low = std.num.min(low, next)
+        high = std.num.max(high, next)
+        next += 1
+    }
+    if low < -2147483648 || high > 4294967295 || low < 0 && high > 2147483647 { return .None }
+    let bits: u64 = if low >= 0 { if high < 256 { 8 } else if high < 65536 { 16 } else { 32 } } else if low >= -128 && high < 128 { 8 } else if low >= -32768 && high < 32768 { 16 } else { 32 }
+    .Some((bits / 8, (1u64 << bits) - (high - low + 1).to_u64()))
+}
+
+/// Where body `b` steps the local `id`: the calls of `next` and `next_back`, and of `into_iter` for a
+/// `for`. Nothing where it is used in any other way.
+priv fn steps_of(b: bloodclaat.thir.Body, id: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let walked: Set<u64> = Set.new()
+    for x in b.exprs { if x.kind is .Match { on, for_loop: true, .. } { let _ = walked.insert(strip(b, on)) } }
+    for x in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[x].kind else { continue }
+        if args.len() != 1 { continue }
+        let name = short(path)
+        let at = strip(b, args[0])
+        if name is "core::iter::traits::iterator::Iterator::next" | "core::iter::traits::double_ended::DoubleEndedIterator::next_back" {
+            let .Borrow { unique: true, of } = b.exprs[at].kind else { continue }
+            at = strip(b, of)
+        } else if name != "core::iter::traits::collect::IntoIterator::into_iter" || !walked.contains(x) { continue }
+        if b.exprs[at].kind is .Var { id: used } && used == id && seen.insert(at) { found.push(x) }
+    }
+    let none: Vec<u64> = []
+    for x in 0..b.exprs.len() { if b.exprs[x].kind is .Var { id: used } && used == id && !seen.contains(x) { return none } }
+    found
+}
+
+/// Makes the parameter of `b` that `path` ends in what the chain walks, and calls the closure, a parameter after all others,
+/// on what each step gives.
+pub fn step_apart(mut b: bloodclaat.thir.Body, path: str) {
+    let j = std.text.parse_u64(path[(path.find(STEP_BODY) ?? return) + STEP_BODY.len()..]) ?? return
+    if j >= b.params.len() || b.exprs.len() == 0 { return }
+    let .Bind { id, .. } = b.params[j].pat.kind else { return }
+    let root = b.exprs.len() - 1
+    let source = param_ty("Stepped")
+    let item = param_ty("SteppedItem")
+    let made = param_ty("SteppedTo")
+    let step = bloodclaat.thir.Ty { kind: .Callable, args: [item.clone(), made.clone()] }
+    b.params[j].ty = source.clone()
+    b.params[j].pat.ty = source.clone()
+    let pat = bloodclaat.thir.Pat { kind: .Bind { name: "step", id: STEP, by_ref: false, mutable: false, sub: [] }, ty: step.clone(), loc: bloodclaat.thir.no_loc() }
+    let last = b.params[j].clone()
+    last.pat = pat
+    last.ty = step.clone()
+    b.params.push(move last)
+    let calls = steps_of(b, id)
+    for x in 0..root + 1 { if b.exprs[x].kind is .Var { id: used } && used == id { b.exprs[x].ty = source.clone() } }
+    for x in calls {
+        let .Call { path, fun, args, .. } = b.exprs[x].kind.clone() else { continue }
+        let given = push_node(mut b, x, .Var { id: STEP }, step.clone())
+        if last_name(short(path)) == "into_iter" {
+            let mapped = bloodclaat.thir.Ty { kind: .Adt, name: "std::Map", args: [source.clone(), step.clone()] }
+            let chain = push_node(mut b, x, .Call { path: "core::iter::traits::iterator::Iterator::map", targs: [source.clone(), made.clone(), step.clone()], fun, args: [args[0], given] }, mapped.clone())
+            b.exprs[x].kind = .Call { path, targs: [mapped.clone()], fun, args: [chain] }
+            b.exprs[x].ty = mapped
+            continue
+        }
+        b.exprs[args[0]].ty = bloodclaat.thir.Ty { kind: .RefMut, args: [source.clone()] }
+        b.exprs[strip(b, args[0])].ty = b.exprs[args[0]].ty.clone()
+        let stepped = push_node(mut b, x, .Call { path, targs: [source.clone()], fun, args }, bloodclaat.thir.Ty { kind: .Adt, name: "std::Option", args: [item.clone()] })
+        b.exprs[x].kind = .Call { path: "core::option::map", targs: [item.clone(), made.clone(), step.clone()], fun, args: [stepped, given] }
+    }
+    // The body's value is its last expression.
+    let value = b.exprs[root].clone()
+    b.exprs.push(move value)
+}
+
+/// What an iterator of type `t`, which runs no code of the program, yields.
+priv fn plain_item(t: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
+    if t.args.len() == 0 { return .None }
+    let of = t.args[0].clone()
+    if t.is_std("Range") || t.is_std("IntoIter") { return .Some(of) }
+    if t.is_std("Iter") { return .Some(bloodclaat.thir.Ty { kind: .Ref, args: [of] }) }
+    if (t.is_std("Copied") || t.is_std("Cloned")) && of.is_std("Iter") && of.args.len() > 0 { return .Some(of.args[0].clone()) }
+    .None
+}
+
+/// Function `i` with parameter `j` apart: `types` are its type arguments, that of `j` being what the
+/// chain walks, then what that yields and what the closure answers.
+pub fn World.stepped_copy(w: World, i: u64, j: u64, types: Vec<bloodclaat.thir.Ty>) -> Option<(bloodclaat.krate.FnDef, Map<str, bloodclaat.thir.Ty>)> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    let k = generic_of(f, j) ?? return .None
+    let n = f.generics.len()
+    if types.len() != n + 2 { return .None }
+    let names: Vec<str> = []
+    for g in f.generics { names.push(g.name.clone()) }
+    let (copy, with) = w.type_copy(i, names, types[..n].to_vec(), [], true) ?? return .None
+    copy.name = "${copy.name}_stepped"
+    copy.params[j] = types[k].clone()
+    copy.params.push(bloodclaat.thir.Ty { kind: .Callable, args: [types[n].clone(), types[n + 1].clone()] })
+    with.insert("Stepped", types[k].clone())
+    with.insert("SteppedItem", types[n].clone())
+    with.insert("SteppedTo", types[n + 1].clone())
+    .Some((copy, with))
+}
+
+/// The call of function `i` given such a chain, as one of its copy that steps it.
+pub fn World.call_stepped(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Option<Out> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if targs.len() != f.generics.len() || f.params.len() != args.len() || f.foreign || f.of_trait.len() > 0 || w.is_const_fn(f) { return .None }
+    let path = w.fn_body.lookup(i) ?? return .None
+    for j in 0..args.len() {
+        let k = generic_of(f, j) ?? continue
+        if f.params[j].kind is .Ref | .RefMut || !takes_iterator(f.generics[k]) { continue }
+        let given = strip(b, args[j])
+        let at = kept_chain(b, c, given) ?? given
+        let .Call { path: adapter, targs: of, args: chain, .. } = b.exprs[at].kind else { continue }
+        if short(adapter) != "core::iter::traits::iterator::Iterator::map" || chain.len() != 2 || of.len() != 3 { continue }
+        let source: bloodclaat.thir.Ty = b.exprs[strip(b, chain[0])].ty.clone()
+        let item = plain_item(source) ?? continue
+        // What is not taken of items with drop work ends with the chain, which an object of its own does.
+        if w.needs_drop(item) { continue }
+        // One kept in a local is read at the call, where the ends of its range have to be what they were.
+        if at != given && (!source.is_std("Range") || !steady_range(b, chain[0])) { continue }
+        if closure_at(b, chain[1]).len() == 0 || !w.has_body(path) { continue }
+        let quiet = c.clone()
+        if w.pure_stages(b, w.pipe(b, mut quiet, at)) { continue }
+        let body = w.read_body(path)
+        if j >= body.params.len() { continue }
+        let .Bind { id, .. } = body.params[j].pat.kind else { continue }
+        if steps_of(body, id).len() == 0 { continue }
+        let types = targs.clone()
+        types[k] = source
+        types.push(item)
+        types.push(of[1].clone())
+        if !(types.all { t => closed(t) && !(t.kind is .Closure | .Callable | .FnDef) }) { continue }
+        let (copy, _) = w.stepped_copy(i, j, types) ?? continue
+        let text = ""
+        for t in types { encode(t, false, mut text) }
+        c.uses.insert("#P $i $j $text")
+        let parts = args.clone()
+        parts[j] = chain[0]
+        parts.push(chain[1])
+        return .Some(w.call_def(b, mut c, copy, [], parts))
+    }
+    .None
+}
+
+/// Whether the ends of the range at `e` are numbers, or locals nothing is assigned to.
+priv fn steady_range(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let .Adt { fields, .. } = b.exprs[place_of(b, e)].kind else { return false }
+    fields.all { f => match b.exprs[place_of(b, f.value)].kind { .Int { .. } => true, .Var { id } => !assigned(b, id), _ => false } }
+}
+
+/// The copy of function `i` that `request` asks for, to be translated.
+pub fn Program.copy_stepped(mut p: Program, i: u64, request: str, mut out: Output) -> Option<OneCopy> {
+    let space = request.find(" ") ?? return .None
+    let j = std.text.parse_u64(request[..space]) ?? return .None
+    let (copy, with) = p.world(Open.none("")).stepped_copy(i, j, decode_types(request[space + 1..])) ?? return .None
+    let at = p.krate.fns.len()
+    let path = p.fn_body.lookup(i) ?? return .None
+    let body = "$path$STEP_BODY$j"
+    let made = p.add_copy(i, copy, with, mut out)
+    p.fn_body.insert(at, body)
+    made
+}
