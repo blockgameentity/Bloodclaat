@@ -598,3 +598,82 @@ pub fn World.back_early(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, ar
 priv fn reads_bound(b: bloodclaat.thir.Body, pat: bloodclaat.thir.Pat, at: bloodclaat.thir.Loc) -> bool {
     b.exprs.any { x => x.kind is .Var { id } && binds(pat, id) && within(x.loc, at) }
 }
+
+/// A walk of a part of such an array, `STATIC[a..b]`, or of one row of an array of them: the
+/// elements from the first of the part to its end, whose bounds are checked before the walk
+/// starts, as Rust slices before it iterates.
+pub fn World.walked_part(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, numbered: bool) -> Option<StaticWalk> {
+    let at = place_of(b, on)
+    loop {
+        match b.exprs[at].kind {
+            .Borrow { of, .. } => at = place_of(b, of),
+            .Coerce { of, .. } => at = place_of(b, of),
+            .Deref { of } => if b.exprs[strip(b, of)].kind is .Static { .. } { break } else { at = place_of(b, of) },
+            _ => break,
+        }
+    }
+    let cut: Option<(u64, u64)> = match b.exprs[at].kind.clone() {
+        .Index { of, at: range } => if part_type(b.exprs[range].ty) { .Some((of, range)) } else { .None },
+        .Call { path, args, .. } => if args.len() == 2 && short(path) == "core::ops::index::Index::index" && part_type(b.exprs[args[1]].ty) { .Some((args[0], args[1])) } else { .None },
+        _ => .None,
+    }
+    let whole = match cut { .Some((of, _)) => of, .None => at }
+    let (path, native, row) = w.stored_part(b, whole)?
+    if cut is .None && row == bloodclaat.thir.NONE { return .None }
+    let count = if row == bloodclaat.thir.NONE { native.count } else { native.row }
+    let pre = ""
+    let base = ""
+    if row != bloodclaat.thir.NONE {
+        let v = w.expr(b, mut c, row, true)
+        base = c.fresh("first")
+        pre.push("${v.pre}let $base = ${c.rt(w, "flat_index")}(${v.s}, ${native.count / native.row}, 0, ${native.row})\n")
+    }
+    let from = "0"
+    let to = "$count"
+    if cut is .Some((_, range)) {
+        let .Adt { fields, .. } = b.exprs[strip(b, range)].kind.clone() else { return .None }
+        let name: str = b.exprs[range].ty.name.clone()
+        for f in fields {
+            let v = w.expr(b, mut c, f.value, true)
+            let own = c.fresh("bound")
+            pre.push("${v.pre}let $own: u64 = ${v.s}\n")
+            // `..end` has its end first and only.
+            if f.field == 0 && name != "std::RangeTo" { from = own } else { to = own }
+        }
+        // A number is compared with no other, which would give it no type.
+        let outside = if to == "$count" { "$from > $count" } else { "$from > $to || $to > $count" }
+        pre.push("if $outside { ${c.rt(w, "panic")}<()>(\"a slice out of range of a static\") }\n")
+    }
+    if base.len() > 0 {
+        from = "$base + $from"
+        to = "$base + $to"
+    }
+    .Some(StaticWalk { path, whole: "", count, index: c.fresh("at"), numbered, stored: true, from, to, pre })
+}
+
+priv fn part_type(t: bloodclaat.thir.Ty) -> bool { t.is_std("Range") || t.is_std("RangeTo") || t.is_std("RangeFrom") }
+
+/// The array of atomics in C storage that `place` is, if it is the whole of one.
+pub fn World.stored_array(w: World, b: bloodclaat.thir.Body, place: u64) -> Option<str> {
+    let .Deref { of } = b.exprs[place].kind else { return .None }
+    let .Static { path } = b.exprs[strip(b, of)].kind else { return .None }
+    let native = w.natives.lookup(path) ?? return .None
+    if native.atomic && native.count > 0 && native.row == 0 { .Some(path.clone()) } else { .None }
+}
+
+/// Binds the names of `p` to the element at `index` of a walk: of its parts where it is lent, or in
+/// C storage to the index itself, which only a call on the element can use.
+pub fn World.name_at(w: World, mut c: Cx, p: bloodclaat.thir.Pat, whole: str, path: str, index: str, stored: bool) -> bool {
+    if !stored { return w.name_element(mut c, p, "$whole[$index]", path) }
+    match p.kind {
+        .Wild => true,
+        .Deref { sub } => w.name_at(mut c, sub[0], whole, path, index, stored),
+        .Bind { id, sub, .. } => {
+            if sub.len() > 0 { return false }
+            c.statics.insert(id, path.clone())
+            c.element_at.insert(id, index.clone())
+            true
+        }
+        _ => false,
+    }
+}
