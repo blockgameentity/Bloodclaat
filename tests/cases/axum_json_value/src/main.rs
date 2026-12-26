@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::Path;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -75,6 +76,25 @@ async fn told(Path(n): Path<i64>) -> Result<Response, Refused> {
     Ok(page_with_cursor(vec![], n, Some("c1".to_string())).into_response())
 }
 
+struct ApiState {
+    client: Option<Arc<String>>,
+}
+
+/// Two keys written by index into an object, as a sign-in page is told which doors are open.
+async fn methods(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
+    let open = state.client.is_some();
+    let mut data = json!({ "remote": open, "local": true });
+    if !open {
+        data["reason_code"] = Value::String("not_configured".to_string());
+        data["reason"] = Value::String("Not configured on this server. Use the other login.".to_string());
+    }
+    (StatusCode::OK, Json(json!({ "success": true, "data": data })))
+}
+
+fn doors(state: Arc<ApiState>) -> Router {
+    Router::new().route("/methods", get(methods)).with_state(state)
+}
+
 /// A key that is no text is refused when it is written.
 async fn unwritable() -> impl IntoResponse {
     let mut by_pair: HashMap<(u8, u8), u8> = HashMap::new();
@@ -99,12 +119,14 @@ async fn main() {
         .route("/new", get(new_item))
         .route("/listed/{n}", get(listed))
         .route("/told/{n}", get(told))
-        .route("/unwritable", get(unwritable));
+        .route("/unwritable", get(unwritable))
+        .nest("/closed", doors(Arc::new(ApiState { client: None })))
+        .nest("/open", doors(Arc::new(ApiState { client: Some(Arc::new("c".to_string())) })));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let asked = tokio::task::spawn_blocking(move || {
-        for target in ["/version", "/item/3", "/item/0", "/new", "/listed/2", "/listed/9", "/told/0", "/told/5", "/unwritable"] {
+        for target in ["/version", "/item/3", "/item/0", "/new", "/listed/2", "/listed/9", "/told/0", "/told/5", "/unwritable", "/closed/methods", "/open/methods"] {
             println!("{target}: {}", ask(&address, target));
         }
     });
