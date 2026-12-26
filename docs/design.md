@@ -678,7 +678,8 @@ reference handed to what takes the atomic itself, as a generic parameter.
 
 A `&STATIC` of an atomic that is kept as a value (in a tuple, a list or an array literal, in `Some`, `Ok` or `Err`, or
 as what an `if`, a `match` or a `let` answers) is that address too, and every `&AtomicX` in the body that keeps it, and
-in the closures written there, is then typed `rt.Atom`. A call on the static itself stays as it is. A list element or
+in the closures written there, is then typed `rt.Atom`. So is a `&s.hits` kept like that, of a field
+that has a cell of its own. A call on the static itself stays as it is. A list element or
 a field without a cell that would need the same type there is a named gap.
 
 A `fmt` or `Default` impl that needs effects, as one that reads or makes such a cell does, leaves its trait like a
