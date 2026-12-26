@@ -1277,7 +1277,9 @@ the same with `serde_urlencoded::from_str`, and its rejection has the one varian
 `form_urlencoded::parse` are read into a list at once.
 `Multipart`, as a handler's last argument or by `Multipart::from_request`, is read by `multer`'s rules (`runtime/mapped_crates.blood`): `next_field`, and of a field `name`, `file_name`,
 `content_type`, `headers`, `bytes` and `chunk`, which gives all of a part at once, as Rust does where the body is there. So a body over the limit, or cut short, is an error before its first
-field, where Rust may hand on the fields that came before it. `Field::text` is a gap: a part may name any encoding. An extractor generic over what it reads, `ApiJson<T>`, is copied for each type the handlers take.
+field, where Rust may hand on the fields that came before it. `Field::text` is a gap: a part may name any encoding.
+`Form<T>` as a handler's last argument is `T` by `serde_urlencoded::from_bytes`, of the body or of a `GET`'s query, with `axum`'s refusals; their text begins with the field a value was wrong in, which is not
+kept, so a `T` is a gap unless its `Deserialize` is derived and its fields are `String`s and `Option<String>`s, whose values are never wrong. An extractor generic over what it reads, `ApiJson<T>`, is copied for each type the handlers take.
 
 A router keeps each state it is given once, and a handler's number says which one its route has. All states are
 variants of the root's `AxumState`, so there is one kind of router. `State<T>` is a copy of the state per request,
