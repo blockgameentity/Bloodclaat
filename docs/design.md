@@ -1537,7 +1537,7 @@ and the places that repeat it, and change the runtime and the emitter to what th
 ## Handles to structs
 
 Which of the two a struct whose pointer the program makes with `Box::into_raw` gets depends on its layout alone:
-**`repr(C)` or `repr(transparent)`: kept at its C address (below). Any other: a handle.** C cannot depend on the
+**`repr(C)` or `repr(transparent)`, or no `repr` and a first field that is a reference or pointer to a table of functions: kept at its C address (below). Any other: a handle.** C cannot depend on the
 layout of the latter, so its value stays a Blood value in the slab of its type (the locked one `Arc` uses, so other
 threads reach it), and its pointer is the address of a cell of C memory that holds the type's tag and the slot.
 `&T`, `*const T` and `*mut T` are that address (`rt.Ptr`), so comparing, null, `*mut c_void` to C and back, `as usize`
@@ -1649,6 +1649,14 @@ code read more than the first word of some objects; nothing moves out of it but 
   the struct (`body_at_address`). One that answers a `&AtomicX` answers the atomic's address, where
   every struct that has the trait lies at a C address (`lend_owned_atoms`); else it is a gap. Behind
   `dyn` such a struct stays a gap.
+- **Without a `repr`, a table first** (`emit/cell_fields.blood`), as a COM object whose first field is a
+  `&'static Vtbl<5>`: C reads the first word and finds the table, so a handle cannot stand for it. The table
+  lies at the start; the fields after it have offsets of ours, which differ from those of `rustc`. Rust leaves that
+  layout unspecified, so no right program can tell. One that counts on it all the same, by a cast to another type
+  or through a `void *`, reads our offsets, which nothing here sees. With a field aligned to more than eight
+  bytes, which would come before the table, the struct is a gap. Its atomics lie in place.
+- **Generic functions** that box, borrow or end a `T` behind a `*mut T` (`new<T>`, `this<T>`, `hand_out<T>`) have a
+  copy for each such struct.
 - **`pub`.** The choice is made over every crate of the program, so a use in another crate counts
   like one at home.
 

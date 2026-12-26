@@ -468,3 +468,81 @@ priv fn associated(k: bloodclaat.krate.Krate, t: bloodclaat.thir.Ty, depth: u64)
     if found is .Some(is) { return associated(k, is, depth + 1) }
     out
 }
+
+// Structs without a `repr` that lie at an address all the same: C reads the table their first word
+// leads to, and nothing else of them.
+
+/// Whether `t` is a table of functions: one field that is an array of pointers, or only pointers.
+priv fn World.is_table(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || !w.laid_out(t.name) { return false }
+    let fields: view Vec<bloodclaat.krate.Field> = w.krate.types[i].variants[0].fields
+    fields.len() > 0 && fields.all { f => f.ty.kind is .Ptr | .FnPtr || f.ty.kind == .Array && f.ty.args.len() > 0 && f.ty.args[0].kind is .Ptr | .FnPtr }
+}
+
+/// Whether the struct at `name`, whose layout Rust leaves open, begins with a reference to a table of
+/// functions, as a COM object does. Its fields lie here in the order they are written, so the table comes first.
+pub fn World.table_first(w: World, name: str) -> bool {
+    let i = w.type_def(name)
+    if i == bloodclaat.thir.NONE { return false }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || d.repr.kind != "rust" || d.generics.len() > 0 || d.variants[0].fields.len() == 0 { return false }
+    let first: view bloodclaat.thir.Ty = d.variants[0].fields[0].ty
+    first.kind is .Ref | .Ptr && first.args.len() == 1 && w.is_table(first.args[0])
+}
+
+/// Whether the struct at `name`, once its box is made raw, lies at its address and is no handle.
+pub fn World.lies_in_c(w: World, name: str) -> bool { w.laid_out(name) || w.table_first(name) }
+
+/// Whether one of `targs` is a struct at its address, which a function is copied for.
+pub fn World.given_in_place(w: World, targs: Vec<bloodclaat.thir.Ty>) -> bool { targs.any { t => t.kind == .Adt && w.owns_memory(t.name) } }
+
+/// Whether function `n` takes a raw pointer to a type parameter of its own, in a program with a struct at
+/// its address: a call that gives it one is of a copy, for which the body is kept.
+pub fn World.points_to_given(w: World, n: u64) -> bool {
+    w.resident.len() > 0 && w.krate.fns[n].params.any { t => t.kind == .Ptr && t.args.len() == 1 && t.args[0].kind == .Param }
+}
+
+/// Notes the atomics that `share_atoms` gives cells of their own, of a struct that may lie at its address.
+pub fn Program.note_table_atoms(mut p: Program, changed: Vec<(u64, u64, Vec<bloodclaat.thir.Ty>)>) {
+    let noted: Vec<(str, bloodclaat.thir.Ty)> = []
+    {
+        let w = p.world(Open.none(""))
+        for (i, f, _) in changed {
+            let path: str = w.krate.types[i].path.clone()
+            if w.table_first(path) { noted.push(("$path $f", w.krate.types[i].variants[0].fields[f].ty.clone())) }
+        }
+    }
+    for (key, ty) in noted { p.table_atoms.insert(key.clone(), ty.clone()) }
+}
+
+/// Puts them back into the structs that were chosen: there they lie in place, where C has them.
+pub fn Program.place_table_atoms(mut p: Program) {
+    for i in 0..p.krate.types.len() {
+        let path: str = p.krate.types[i].path.clone()
+        if !p.resident.contains(path) || p.krate.types[i].is_enum { continue }
+        for f in 0..p.krate.types[i].variants[0].fields.len() {
+            if p.table_atoms.lookup("$path $f") is .Some(ty) { p.krate.types[i].variants[0].fields[f].ty = ty.clone() }
+        }
+    }
+}
+
+/// The parameters `T` of `f` that its body borrows to write through a `*mut T`: what such a borrow is
+/// depends on the type, a struct at its address or a value in a slot, so each has a copy.
+pub fn World.lent_from_pointer(w: World, path: str, f: bloodclaat.krate.FnDef, mut into: Vec<str>) {
+    if w.resident.len() == 0 || !(f.params.any { t => t.kind == .Ptr && t.args.len() == 1 && t.args[0].kind == .Param }) { return }
+    let b = w.read_body(path)
+    for x in b.exprs {
+        let .Borrow { of, .. } = x.kind else { continue }
+        if x.ty.kind != .RefMut { continue }
+        let .Deref { of: pointer } = b.exprs[strip(b, of)].kind else { continue }
+        let t: view bloodclaat.thir.Ty = b.exprs[pointer].ty
+        if t.kind == .Ptr && t.args.len() == 1 && t.args[0].kind == .Param { params_in(t.args[0], f, mut into) }
+    }
+}
+
+/// Whether the table is at the start of such a struct here: only a field that wants more than a word's
+/// alignment would come before it.
+pub fn World.table_lies_first(w: World, name: str) -> bool {
+    w.table_first(name) && w.krate.types[w.type_def(name)].variants[0].fields.all { f => !(w.layout(f.ty) is .Some((_, align)) && align > 8) }
+}
