@@ -163,12 +163,12 @@ pub fn written_in(b: bloodclaat.thir.Body, id: u64) -> bool {
 pub fn World.object(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, at: u64, p: Pipe) -> Option<str> {
     // One that is lent is an object whatever it runs, as what the call takes is gone from it.
     let coded = p.stages.any { s => runs_code(s.kind) }
-    if !coded && w.lent_on(b, id).len() == 0 && !rest_asked(b, id) && !w.needs_drop(b.exprs[at].ty.clone()) { return .None }
+    if !coded && !p.runs && w.lent_on(b, id).len() == 0 && !rest_asked(b, id) && !w.needs_drop(b.exprs[at].ty.clone()) { return .None }
     // No copy of what holds a function value can be kept: that one is stepped over the numbers.
     if w.by_number(w.first_takes(b, p.stages)) { return .None }
-    let item: bloodclaat.thir.Ty = w.wanted_item(b, id, at, p.stages) ?? return .None
+    let item: bloodclaat.thir.Ty = w.wanted_item(b, id, at, p.stages) ?? (if p.runs { return .Some(c.problem(LISTED_EARLY).s.clone()) } else { return .None })
     if is_generic(item) { return .None }
-    let made = w.build_object(b, mut c, at, p, item) ?? return .None
+    let made = w.build_object(b, mut c, at, p, item) ?? (if p.runs { return .Some(c.problem(LISTED_EARLY).s.clone()) } else { return .None })
     let (lines, kind, init, left) = made
     if kind.len() == 0 { return .Some(lines) }
     let it = c.declare(id, name, kind_type(kind, item, left))
@@ -194,7 +194,7 @@ pub fn World.end_object(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) 
 
 /// What each step of chain `p` answers, where the last closure that makes items says.
 pub fn World.item_made(w: World, b: bloodclaat.thir.Body, stages: Vec<Stage>, source: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
-    let item = if source.is_std("Range") && source.args.len() == 1 { .Some(source.args[0].clone()) } else if cursor_item(source.clone()) is .Some(found) { .Some(found.clone()) } else { text_item(source.clone()) }
+    let item = if source.is_std("Range") && source.args.len() == 1 { .Some(source.args[0].clone()) } else if cursor_item(source.clone()) is .Some(found) { .Some(found.clone()) } else if text_item(source.clone()) is .Some(piece) { .Some(piece) } else { w.own_item(source) }
     for s in stages {
         if s.kind == "enumerate" {
             let of = item ?? return .None
@@ -307,7 +307,7 @@ pub fn World.objects_passed(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64
             let _ = c.problem("an iterator of borrows given to a function that answers with them")
             continue
         }
-        if temporary is .None && (!coded || w.pure_stages(b, p)) { continue }
+        if temporary is .None && (!coded && !p.runs || w.pure_stages(b, p)) { continue }
         let source = w.chain_source(b, at)
         // The ends of a range are read again, which only a literal is sure to give as it was.
         if temporary is .None && at != given && b.exprs[source].ty.peel().is_std("Range") && !literal_range(b, source) { continue }
@@ -383,6 +383,8 @@ pub fn World.first_takes(w: World, b: bloodclaat.thir.Body, stages: Vec<Stage>) 
 pub fn World.build_object(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64, p: Pipe, answered: bloodclaat.thir.Ty) -> Option<(str, str, str, Option<bloodclaat.thir.Ty>)> {
     let from = strip(b, at)
     from = w.chain_source(b, from)
+    // The left of a `zip` whose right side is kept beside it.
+    while p.runs && b.exprs[from].ty.peel().is_std("Zip") && b.exprs[from].kind is .Call { args, .. } && args.len() == 2 { from = w.chain_source(b, args[0]) }
     let source: view bloodclaat.thir.Ty = b.exprs[from].ty.peel()
     if w.shares(source.to_owned(), mut Set.new()) || w.shares(answered, mut Set.new()) { return .None }
     // The struct is written outside the generics of the function it is made in.
@@ -411,7 +413,7 @@ pub fn World.build_object(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64,
         let body = w.stage_body(b, s)
         if !(body.exprs[place_of(body, s.arg)].kind is .Int { .. }) { return .None }
     }
-    let written = p.stages.all { s => s.kind is "map" | "filter" | "filter_map" | "inspect" | "take_while" | "skip_while" | "map_while" | "cloned" | "flatten_some" | "enumerate" | "take" | "skip" | "step_by" }
+    let written = p.stages.all { s => s.kind is "map" | "filter" | "filter_map" | "inspect" | "take_while" | "skip_while" | "map_while" | "cloned" | "flatten_some" | "enumerate" | "take" | "skip" | "step_by" || s.kind == "zip" && s.with[0].own.is_some() }
     if !written { return .None }
     for top in w.tops { sub.roots.insert(top.clone()) }
     let x = sub.fresh("item")
@@ -419,7 +421,19 @@ pub fn World.build_object(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64,
     let text = text_call(b, from)
     // How the rest of the text is read out of the object, where it has a text.
     let rest = ""
-    if text is .Some((of, on)) && of is "chars" | "char_indices" | "bytes" {
+    // One that runs in the source, not only beside it in a `zip`, is stepped or a gap: never listed.
+    if p.runs && p.own.is_none() && (p.pull.len() > 0 || !(p.stages.any { s => s.kind == "zip" })) { return .None }
+    if p.own.is_some() && p.runs {
+        // The program's own iterator is kept in the struct, and asked when Rust asks it.
+        let own = p.own.clone() ?? return .None
+        if w.needs_drop(own) { return .Some((c.problem("an adapter held as a value over an iterator with drop work").s, "", "", .None)) }
+        pre = p.pre.clone()
+        fields.push("source_own: ${w.ty(mut c, own)}")
+        made.push("source_own: ${stepped_name(p.pull)}")
+        w.pulls(mut sub, own)
+        head.push("let .Some($x) = it.source_own.next() else { return .None }\n")
+        stages = p.stages.clone()
+    } else if text is .Some((of, on)) && of is "chars" | "char_indices" | "bytes" {
         // The text, and how far into it the next item starts.
         let r = w.expr(b, mut c, on, false)
         pre = r.pre.clone()
@@ -482,6 +496,21 @@ pub fn World.build_object(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64,
         made.push("$src: ${c.rt(w, "cursor")}(move $items)")
         head.push("let .Some($x) = it.$src.next() else { return .None }\n")
     }
+    // An iterator of the program's on the right of a `zip` is kept beside the source.
+    for i in 0..stages.len() {
+        if stages[i].kind != "zip" { continue }
+        let q = stages[i].with[0].clone()
+        let other = q.own.clone() ?? return .None
+        if w.needs_drop(other) || is_generic(other) || w.shares(other, mut Set.new()) { return .None }
+        let beside = c.fresh("beside")
+        pre.push(q.pre)
+        fields.push("$beside: ${w.ty(mut c, other)}")
+        made.push("$beside: ${stepped_name(q.pull)}")
+        w.pulls(mut sub, other)
+        q.pre = ""
+        q.pull = "it.$beside.next()"
+        stages[i].with = [q]
+    }
     let lets = ""
     let caps: Vec<u64> = []
     let muts: Vec<bool> = []
@@ -490,7 +519,7 @@ pub fn World.build_object(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64,
         let path = closure_at(body, s.arg)
         if path.len() == 0 { path = closure_bound(body, s.arg) }
         // A function named as it is captures nothing.
-        if path.len() > 0 { w.captures(c, w.body(path), mut caps, mut muts) } else if !(s.kind is "take" | "skip" | "step_by" | "enumerate" | "cloned" | "flatten_some") && body.exprs[place_of(body, s.arg)].ty.peel().kind != .FnDef { return .None }
+        if path.len() > 0 { w.captures(c, w.body(path), mut caps, mut muts) } else if !(s.kind is "take" | "skip" | "step_by" | "enumerate" | "cloned" | "flatten_some" | "zip") && body.exprs[place_of(body, s.arg)].ty.peel().kind != .FnDef { return .None }
     }
     for i in 0..caps.len() {
         let ty = c.tys.lookup(caps[i]) ?? return .None
