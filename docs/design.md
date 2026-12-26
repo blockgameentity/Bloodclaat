@@ -339,6 +339,7 @@ a function that is a method of a trait or generic.
 
 A function that fills an `Option` of its receiver with `get_or_insert_with` or its kin, works on it and answers a field of it, as clap's
 `pending_values_mut`, stays called and answers nothing: its caller names that field behind the call (`emit/elements.blood`).
+So does one that only fills it and answers its ``pending_values_mut`, stays called and answers nothing: its caller names that field behind the call (`emit/elements.blood`).mut`, as the cache getters of regex-automata do.
 
 A function that only answers a `&mut` of a field or element of an argument, or of what an `Option` there
 holds (`self.obj.as_mut().unwrap()`), is not called: its call is
