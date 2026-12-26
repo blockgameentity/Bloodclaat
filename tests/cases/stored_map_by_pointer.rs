@@ -62,6 +62,13 @@ impl<T> DoubleEndedIterator for Values<T> {
 
 impl<T> ExactSizeIterator for Values<T> {}
 
+impl<T> Default for Values<T> {
+    fn default() -> Self {
+        let empty: Vec<Vec<Raw>> = Vec::new();
+        Values { iter: empty.into_iter().flatten().map(|_| unreachable!("nothing is kept")), len: 0 }
+    }
+}
+
 struct Matched {
     vals: Vec<Vec<Raw>>,
 }
@@ -94,6 +101,9 @@ fn main() {
     let mut ends = values::<String>(&[&["x", "y", "z"]]).unwrap();
     println!("{:?} {:?} {:?} {:?}", ends.next_back(), ends.next(), ends.next_back(), ends.next());
     println!("{}", values::<u32>(&[&[]]).is_none());
+    let mut none = Values::<u32>::default();
+    println!("{:?} {}", none.next(), none.len());
+    println!("{:?}", values::<String>(&[]).unwrap_or_default().next_back());
     for v in values::<u32>(&[&["1"], &["2"]]).unwrap() {
         println!("{v}");
     }
