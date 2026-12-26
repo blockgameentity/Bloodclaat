@@ -10,6 +10,18 @@ enum Fault {
     Unread(String),
 }
 
+/// Every kind there is, and an arm for those to come.
+fn grave(kind: ServerErrorKind) -> &'static str {
+    match kind {
+        ServerErrorKind::ResponseError | ServerErrorKind::NoPerm => "ours",
+        ServerErrorKind::BusyLoading | ServerErrorKind::TryAgain | ServerErrorKind::ClusterDown | ServerErrorKind::MasterDown => "later",
+        ServerErrorKind::Moved | ServerErrorKind::Ask | ServerErrorKind::CrossSlot => "elsewhere",
+        ServerErrorKind::ReadOnly | ServerErrorKind::ExecAbort | ServerErrorKind::NoScript => "refused",
+        ServerErrorKind::NotBusy | ServerErrorKind::NoSub => "idle",
+        _ => "new",
+    }
+}
+
 impl From<RedisError> for Fault {
     fn from(error: RedisError) -> Self {
         if error.is_connection_dropped() || error.is_connection_refusal() || error.is_timeout() {
@@ -51,6 +63,7 @@ macro_rules! run {
 
 #[tokio::main]
 async fn main() -> Result<(), RedisError> {
+    println!("{} {} {}", grave(ServerErrorKind::NoPerm), grave(ServerErrorKind::Ask), grave(ServerErrorKind::NoSub));
     let url = std::env::var("REDIS_URL").unwrap_or_default();
     let own = std::env::var("CASE_REDIS").unwrap_or_default();
     assert!(!own.is_empty() && url == format!("redis+unix://{own}/s"), "not the case's own server");

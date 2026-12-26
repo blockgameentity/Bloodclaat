@@ -53,6 +53,17 @@ mod look {
     }
 }
 
+// Borrows as text and is never compared, as lapin's `Queue`: it can key no map.
+struct Queue {
+    name: String,
+}
+
+impl Borrow<str> for Queue {
+    fn borrow(&self) -> &str {
+        &self.name
+    }
+}
+
 // Borrows as text too, declared first, and keys no map.
 struct Label {
     text: String,
@@ -135,4 +146,7 @@ fn main() {
     let label = Label { text: "label".to_string() };
     let other: &str = label.borrow();
     println!("{other} {}", label == label);
+    let queue = Queue { name: "queue".to_string() };
+    let other: &str = queue.borrow();
+    println!("{other}");
 }

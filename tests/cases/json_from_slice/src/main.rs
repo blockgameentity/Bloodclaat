@@ -25,7 +25,36 @@ fn show(how: &str, song: Result<Song, String>) {
     }
 }
 
+trait Source {
+    fn id(&self) -> &'static str;
+    fn token(&self, text: &str) -> Option<String>;
+}
+
+struct Desk;
+
+impl Source for Desk {
+    fn id(&self) -> &'static str {
+        "desk"
+    }
+
+    fn token(&self, text: &str) -> Option<String> {
+        minted(text).ok()
+    }
+}
+
+/// Declares its struct below another type's `impl`, which the derived one is not a part of.
+fn minted(text: &str) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        access_token: Option<String>,
+    }
+
+    let parsed: Answer = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    parsed.access_token.filter(|t| !t.trim().is_empty()).ok_or_else(|| "no token".to_string())
+}
+
 fn main() {
+    println!("{} {:?} {:?}", Desk.id(), Desk.token(r#"{"access_token": "abc", "more": 1}"#), minted("{}"));
     let texts = [
         r#"{"title": "one", "plays": 3, "offset": -12, "ratio": 0.5, "tags": ["a", "b\n", "é"]}"#,
         r#"{"ratio": 2e3, "title": "tab\there é", "plays": 0, "offset": 9, "extra": [1, {"a": null}], "tags": []}"#,

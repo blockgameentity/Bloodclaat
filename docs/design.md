@@ -1125,6 +1125,19 @@ is a gap, and so is `dyn` of such a trait. Not handled: a method that also answe
 The bytes of a text that a `&[u8]` field keeps (anstream's `StrippedStr`, `Input::new` of regex-automata)
 are lent by the text itself (`text_bytes`): Blood takes a `str` for a `[u8]` parameter without a copy,
 where `std.bytes.of_str` makes a list of its own.
+A struct with a derived `Default` has such a field as a `Vec` of its own: it takes a copy when it is made and at
+each narrowing (`tests/cases/bytes_kept_and_narrowed`).
+
+Smaller rules, each with a case. A type inside a module named by a keyword is found without the `r#` rustc prints
+(`module_named_by_keyword`). An impl a derive writes inside a function is that of the trait whose methods it has, and
+an `impl` line above it counts only where its trait declares the method (`json_from_slice`). A lookup trait such as
+indexmap's `Equivalent` is written for a type only if it is compared (`borrowed_key`). An impl for `Infallible` names
+that type, also as an associated type (`infallible_as_its_own_type`). A constant list of other constant lists is
+written out (`const_list_of_named_lists`). A copy into a part of a list has the start of the part and what it measures
+worked out ahead (`chunks_of_a_known_size`). Counted gaps: `Debug` of a client, pool, `Parts` or join handle, which in
+Rust shows what the library keeps inside (`axum_form_gaps`, `debug_of_a_join_handle`); a `fmt::Write` whose `write_str`
+needs effects, called through the trait (`write_char_by_pointer`); reaching into a `RefCell` held by a `task_local!`
+(`tokio_task_local_cell`); an address asked of a generic struct (`address_of_generic_atomics`).
 
 What a reference reaches that Blood cannot lend. Gaps: a `&mut` parameter a trait method answers back
 (`AsLockedWrite`), and a reference to a type parameter answered by a method of a pattern binding

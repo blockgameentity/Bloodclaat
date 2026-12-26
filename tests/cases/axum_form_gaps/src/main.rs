@@ -1,8 +1,10 @@
 //! Forms whose refusals would name the field a value was wrong in, which is not kept: no route is built with one.
+//! Nor is a value shown whose library alone knows what is in it.
 //@ gaps-in: form_urlencoded percent-encoding serde serde_core serde_urlencoded itoa ryu
 //@ gap: a `Form` of `axum_form_gaps::numbers::Age`, which is more than texts
 //@ gap: a `Form` of `axum_form_gaps::own::Word`, which is more than texts
 //@ gap: a `Form` of `axum_form_gaps::by::Loud`, which is more than texts
+//@ gap: Debug of http::request::Parts
 
 use axum::routing::post;
 use axum::{Form, Router};
@@ -55,6 +57,16 @@ async fn loud(Form(form): Form<by::Loud>) -> String {
     form.word
 }
 
+/// What `Debug` shows of the parts is what `http` keeps in them.
+#[derive(Debug)]
+struct Kept {
+    parts: axum::http::request::Parts,
+}
+
+fn kept(parts: axum::http::request::Parts) -> usize {
+    format!("{:?}", Kept { parts }).len()
+}
+
 fn one() -> Router {
     Router::new().route("/", post(aged))
 }
@@ -68,6 +80,6 @@ fn three() -> Router {
 }
 
 fn main() {
-    let _ = (one(), two(), three());
+    let _ = (one(), two(), three(), kept as fn(_) -> _);
     println!("built");
 }
