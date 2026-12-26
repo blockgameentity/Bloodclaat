@@ -587,3 +587,102 @@ priv fn forget_cells(t: bloodclaat.thir.Ty, mut found: Set<str>) {
     if t.is_std("Cell") { let _ = found.remove(cell_key(t)) }
     for a in t.args { forget_cells(a, mut found) }
 }
+
+/// The `map.remove(&key)` statements within `arm`, of the map and the key that a value was taken out of.
+/// Rust has them only where the value is done with: each then says that it is not put back. Answers the
+/// flag that says so, nothing where there is none, and where those statements name the map.
+pub fn World.dropped_in(w: World, b: bloodclaat.thir.Body, mut c: Cx, map: u64, key: u64, arm: bloodclaat.thir.Loc) -> (str, Set<u64>) {
+    let named: Set<u64> = Set.new()
+    let flag = ""
+    let of: view bloodclaat.thir.Ty = b.exprs[map].ty.peel()
+    let .Some((held, fields, _)) = chain(b, map) else { return (flag, named) }
+    let .Some((keyed, part, _)) = chain(b, key) else { return (flag, named) }
+    // A key that is written meanwhile is not the one taken out, and a value with drop work is ended by `remove`.
+    if of.args.len() < 2 || w.droppy(of.args[1], mut Set.new()) { return (flag, named) }
+    for x in b.exprs {
+        let lhs = match x.kind { .Assign { lhs, .. } | .OpAssign { lhs, .. } => lhs, _ => continue }
+        if chain(b, lhs) is .Some((id, _, _)) && id == keyed { return (flag, named) }
+    }
+    for s in b.stmts {
+        let .Eval { expr } = s.kind else { continue }
+        if !within(b.exprs[expr].loc, arm) { continue }
+        let call = strip(b, expr)
+        let .Call { path, args, .. } = b.exprs[call].kind else { continue }
+        if short(path) != "alloc::collections::btree::map::remove" || args.len() != 2 { continue }
+        let .Some((from, at, root)) = chain(b, args[0]) else { continue }
+        let .Some((by, step, _)) = chain(b, args[1]) else { continue }
+        if !(from == held && at == fields && by == keyed && step == part) { continue }
+        if flag.len() == 0 { flag = c.fresh("kept") }
+        c.overwrites.insert(call, flag.clone())
+        let _ = named.insert(root)
+    }
+    (flag, named)
+}
+
+/// The `defer` that puts a value back with `store`, where the flag `kept`, if any, still says so.
+pub fn kept_back(kept: str, store: str) -> str {
+    if kept.len() == 0 { return "defer { $store }\n" }
+    "let $kept = true\ndefer { if $kept { $store } }\n"
+}
+
+/// For the `let else` of `init`, whose rest of the block is `rest`: the last statement of it that
+/// names what was bound, and the span from the `let` to there. None where the value of the block does.
+pub fn named_until(b: bloodclaat.thir.Body, init: u64, rest: bloodclaat.thir.Loc) -> Option<(u64, bloodclaat.thir.Loc)> {
+    for blk in b.blocks {
+        for i in 0..blk.stmts.len() {
+            let .Let { pat, init: of, otherwise } = b.stmts[blk.stmts[i]].kind.clone() else { continue }
+            if of != init || otherwise == bloodclaat.thir.NONE { continue }
+            let first = statement_loc(b, blk.stmts[i])
+            // A `rest` that starts elsewhere is not this statement's: nothing would put the value back.
+            if rest.line != first.end_line || rest.col != first.end_col { return .None }
+            if blk.tail != bloodclaat.thir.NONE && reads_bound(b, pat, b.exprs[blk.tail].loc) { return .None }
+            let k = i
+            for j in i + 1..blk.stmts.len() { if reads_bound(b, pat, statement_loc(b, blk.stmts[j])) { k = j } }
+            let span = rest.clone()
+            let end = statement_loc(b, blk.stmts[k])
+            span.end_line = end.end_line
+            span.end_col = end.end_col
+            return .Some((blk.stmts[k], span))
+        }
+    }
+    .None
+}
+
+pub fn after_key(b: bloodclaat.thir.Body, s: u64) -> str { "${statement_key(b, s)}+" }
+
+/// Whether a value taken out of the map `on` can go back at the end of `span`: nothing there
+/// looks at the map, and no `&mut` made there may outlast it.
+pub fn World.back_early_fits(w: World, b: bloodclaat.thir.Body, c: Cx, on: u64, span: bloodclaat.thir.Loc, seen: Set<u64>) -> bool {
+    let of: view bloodclaat.thir.Ty = b.exprs[on].ty.peel()
+    if of.args.len() < 2 || w.droppy(of.args[1], mut Set.new()) || escapes_but(w, b, c, on, span, seen) { return false }
+    for s in b.stmts {
+        if s.kind is .Let { pat, init, .. } && init != bloodclaat.thir.NONE && within(b.exprs[init].loc, span) && lends(pat.ty) { return false }
+    }
+    !b.exprs.any { x => x.kind is .Assign { rhs, .. } && within(x.loc, span) && lends(b.exprs[rhs].ty) }
+}
+
+/// Unmarks the removes within `arm` that `dropped_in` gave the flag `kept`.
+pub fn World.forget_dropped(w: World, b: bloodclaat.thir.Body, mut c: Cx, kept: str, arm: bloodclaat.thir.Loc) {
+    if kept.len() == 0 { return }
+    for i in 0..b.exprs.len() {
+        if within(b.exprs[i].loc, arm) && (c.overwrites.lookup(i) ?? "") == kept { let _ = c.overwrites.remove(i) }
+    }
+}
+
+/// Where the `let else` of `e`, a `get_mut` whose `rest` looks at the map again, puts the value back
+/// before that: the flag that says it is still out, and the key of the statement it goes after.
+pub fn World.back_early(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, args: Vec<u64>, rest: bloodclaat.thir.Loc, kept: str) -> Option<(str, str)> {
+    w.forget_dropped(b, mut c, kept, rest)
+    let .Some((k, span)) = named_until(b, e, rest) else { return .None }
+    let (again, seen) = w.dropped_in(b, mut c, args[0], args[1], span)
+    if !w.back_early_fits(b, c, args[0], span, seen) {
+        w.forget_dropped(b, mut c, again, span)
+        return .None
+    }
+    .Some((if again.len() > 0 { again } else { c.fresh("kept") }, after_key(b, k)))
+}
+
+/// Whether anything within `at` names a local that `pat` binds.
+priv fn reads_bound(b: bloodclaat.thir.Body, pat: bloodclaat.thir.Pat, at: bloodclaat.thir.Loc) -> bool {
+    b.exprs.any { x => x.kind is .Var { id } && binds(pat, id) && within(x.loc, at) }
+}
