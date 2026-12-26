@@ -1054,6 +1054,9 @@ a constant of the trait is read or a method called on a type with arguments (`Ve
 asked for there (`World.ask_blanket`). A copied method is called by its full name: Blood finds one by `.` only in
 the module that declares the type.
 
+A type of the program named as a number type of Blood, half's `f16`, is written `f16_` (`type_word`); its `Debug`
+says the name Rust has.
+
 A trait whose only blankets are over std's traits (toml_write's `impl<W: fmt::Write> TomlWrite for W`) gets
 no `impl` for any type, its methods being plain functions per type, so a generic function is not bounded
 by it; it keeps the supertraits' bounds.
