@@ -844,7 +844,9 @@ while translating, is in no total and on no line, as is one the runtime stands i
 (`Program.never_asked`).
 
 An `impl` of one of the program's traits for such a type is copied with the type. A length or argument
-that a declaration names by a constant of its own module takes that constant's value.
+that a declaration names by a constant of its own module takes that constant's value. The default of a
+const parameter is the constant of the module of the type, whatever a module that leaves the argument out
+calls by that name; `impl Id` is the block of that one type.
 
 An `impl` of a program trait for `[T; N]` is written once for each length that a struct's bounded
 parameter, or a spelled type argument, is given (`SmallVec<[u8; 4]>` asks for `Array` at 4), or a call
