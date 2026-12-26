@@ -1,0 +1,426 @@
+/// Atomics and other cells that several places share: the statics that hold them, also inside a function, the
+/// fields that get a cell of their own, and what hands such a cell on.
+namespace bloodclaat.emit
+
+/// The expression under the borrows and derefs of `e` that is an address already.
+pub fn lent_cell(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let at = e
+    loop {
+        if is_cell(b.exprs[at].ty) && !(b.exprs[at].kind is .Field { .. }) { return .Some(at) }
+        match b.exprs[at].kind {
+            .Wrap { of } => at = of,
+            .Borrow { of, .. } => at = of,
+            .Deref { of } => at = of,
+            _ => return .None,
+        }
+    }
+}
+
+/// Whether `t` keeps a `Cell` or an atomic in place, which no `std.Clone` bound of Blood takes.
+/// What a handle leads to is not part of the value.
+pub fn World.holds_cell(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    let at = t.peel()
+    if is_handle(at) || is_weak(at) || is_guard(at) || !(at.kind is .Adt | .Array | .Tuple) { return false }
+    if atomic_of(at).len() > 0 || at.is_std("Cell") { return true }
+    for a in at.args { if w.holds_cell(a, mut seen) { return true } }
+    let i = if at.kind == .Adt { w.type_def(at.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !seen.insert(w.krate.types[i].path.clone()) { return false }
+    for v in w.krate.types[i].variants { for f in v.fields { if w.holds_cell(f.ty, mut seen) { return true } } }
+    false
+}
+
+/// Finds the types of the statics and constants written inside functions, which rustdoc does not list, in
+/// the text of their crate: a struct with atomics that one holds is laid out by its initialiser, as one of
+/// a listed static is. Of several types of one name it is that of the line's own file, where one is declared there.
+/// A type of another crate is not looked for.
+pub fn find_inner_statics(mut program: bloodclaat.emit.Program, crates: Vec<bloodclaat.crates.Crate>, modules: Vec<(u64, u64)>) needs { std.sys.Fs } {
+    for c in 0..crates.len() {
+        let here: Set<str> = Set.new()
+        for m in modules[c].0..modules[c].1 { here.insert(program.krate.modules[m].path.clone()) }
+        let known: Map<str, Vec<(str, str)>> = Map.new()
+        let changing = false
+        for d in program.krate.types {
+            if !here.contains(d.module) { continue }
+            let list = known.remove(last_name(d.path)) ?? []
+            list.push((d.path.clone(), d.at.file.clone()))
+            known.insert(last_name(d.path), move list)
+            if (d.variants.any { v => v.fields.any { f => atomic_of(f.ty).len() > 0 } }) { changing = true }
+        }
+        if !changing { continue }
+        for file in program.krate.files(modules[c].0, modules[c].1) {
+            let text = try { std.sys.Fs.read_text(std.path.join(crates[c].root, file))? } catch {
+                std.sys.IoError { .. } => "".clone()
+                std.Malformed { .. } => "".clone()
+            }
+            let foreign = used_of_std(text)
+            let (tested, inside) = (false, false)
+            for line in text.split("\n") {
+                // The tests of a file are no part of the program.
+                if inside { inside = line != "}"; continue }
+                if tested && line.starts_with("mod ") && line.ends_with("{") { inside = true; continue }
+                tested = line == "#[cfg(test)]"
+                for name in inner_static(line) {
+                    let named = known.lookup(name) ?? continue
+                    let own = named.any { d => d.1 == file }
+                    if !own && foreign.contains(name) { continue }
+                    for d in named { if !own || d.1 == file { let _ = program.krate.inner_statics.insert(d.0.clone()) } }
+                }
+            }
+        }
+    }
+}
+
+/// The names in the type of the static or constant that the indented `line` declares, without those it holds
+/// behind what is made as the program runs, as in `Vec<Arc<Slot>>`, and without std's paths.
+priv fn inner_static(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = line.trim()
+    if start.len() == line.trim_end().len() || !(start.starts_with("static ") || start.starts_with("const ")) { return out }
+    let colon = start.find(": ") ?? return out
+    let end = start.find(" = ") ?? start.len()
+    let name = ""
+    // How many brackets are open inside such a one, from its own on.
+    let behind: u64 = 0
+    let std_path = false
+    for i in colon + 1..end {
+        let b = start.byte(i)
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' {
+            name.push(std.text.from_scalar(b.to_u32()))
+            continue
+        }
+        if name is "std" | "core" | "alloc" && start[i..].starts_with("::") { std_path = true }
+        if name.len() > 0 && behind == 0 && !std_path { out.push(name.clone()) }
+        if b == ':' && std_path { name = ""; continue }
+        std_path = false
+        if b == '<' && (behind > 0 || made_later(name)) { behind += 1 }
+        if b == '>' && behind > 0 { behind -= 1 }
+        name = ""
+    }
+    if name.len() > 0 && behind == 0 && !std_path { out.push(name) }
+    out
+}
+
+/// The words of the `use` lines of `text` that bring something of std in.
+priv fn used_of_std(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let using = false
+    for line in text.split("\n") {
+        let start = line.trim()
+        if start.starts_with("use std::") || start.starts_with("use core::") || start.starts_with("use alloc::") { using = true }
+        if !using { continue }
+        let from: u64 = 0
+        for i in 0..=start.len() {
+            if i < start.len() && (start.byte(i) == '_' || start.byte(i) >= 'a' && start.byte(i) <= 'z' || start.byte(i) >= 'A' && start.byte(i) <= 'Z' || start.byte(i) >= '0' && start.byte(i) <= '9') { continue }
+            if i > from { let _ = out.insert(start[from..i].clone()) }
+            from = i + 1
+        }
+        if start.contains(";") { using = false }
+    }
+    out
+}
+
+/// Notes the atomics that `share_atoms` gives cells of their own, each of which its struct has back where it lies at its address.
+pub fn Program.note_table_atoms(mut p: Program, changed: Vec<(u64, u64, Vec<bloodclaat.thir.Ty>)>) {
+    let noted: Vec<(str, bloodclaat.thir.Ty)> = []
+    {
+        let w = p.world(Open.none(""))
+        for (i, f, _) in changed {
+            let path: str = w.krate.types[i].path.clone()
+            noted.push(("$path $f", w.krate.types[i].variants[0].fields[f].ty.clone()))
+        }
+    }
+    for (key, ty) in noted { p.table_atoms.insert(key.clone(), ty.clone()) }
+}
+
+/// Puts them back into the structs that were chosen: there they lie in place, where C has them.
+pub fn Program.place_table_atoms(mut p: Program) {
+    for i in 0..p.krate.types.len() {
+        let path: str = p.krate.types[i].path.clone()
+        if p.krate.types[i].is_enum || !p.world(Open.none("")).owns_memory(path) { continue }
+        for f in 0..p.krate.types[i].variants[0].fields.len() {
+            if p.table_atoms.lookup("$path $f") is .Some(ty) { p.krate.types[i].variants[0].fields[f].ty = ty.clone() }
+        }
+    }
+}
+
+/// The atomics in a struct at its C address have one themselves, so its methods answer it. A method of
+/// a trait does where every struct that answers an atomic by it is such a struct.
+pub fn Program.lend_owned_atoms(mut p: Program) {
+    let apart: Set<str> = Set.new()
+    let found: Vec<u64> = []
+    {
+        let w = p.world(Open.none(""))
+        for i in 0..w.krate.fns.len() {
+            let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+            if lent_atomic(f.output).len() == 0 { continue }
+            if f.on.kind == .Adt && w.owns_memory(f.on.name) { found.push(i) } else if f.of_trait.len() > 0 { let _ = apart.insert("${f.of_trait}::${f.name}") }
+        }
+    }
+    let answered: Set<str> = Set.new()
+    for i in found {
+        let method = "${p.krate.fns[i].of_trait}::${p.krate.fns[i].name}"
+        if p.krate.fns[i].of_trait.len() > 0 {
+            if apart.contains(method) { continue }
+            let _ = answered.insert(method)
+        }
+        p.krate.fns[i].output = atom_cell(lent_atomic(p.krate.fns[i].output))
+    }
+    for i in 0..p.krate.traits.len() {
+        for m in 0..p.krate.traits[i].methods.len() {
+            let inner = lent_atomic(p.krate.traits[i].methods[m].output)
+            if inner.len() > 0 && answered.contains("${p.krate.traits[i].path}::${p.krate.traits[i].methods[m].name}") { p.krate.traits[i].methods[m].output = atom_cell(inner) }
+        }
+    }
+}
+
+/// A trait's method without parameters that answers a reference to such a static, as the
+/// `default_instance` protobuf generates, answers the value itself in the trait and every block.
+pub fn Program.own_celled_answers(mut p: Program, name: str) {
+    let owned: Set<str> = Set.new()
+    let w = p.world(Open.none(name))
+    for f in w.krate.fns {
+        if f.of_trait.len() > 0 && f.params.len() == 0 && f.output.kind == .Ref && w.celled(if f.output.args[0].is_std("Self") || f.output.args[0].name == "Self" { f.on } else { f.output.args[0] }) { let _ = owned.insert("${f.of_trait}::${f.name}") }
+    }
+    for i in 0..p.krate.traits.len() {
+        for j in 0..p.krate.traits[i].methods.len() {
+            let m: view bloodclaat.krate.FnDef = p.krate.traits[i].methods[j]
+            if owned.contains("${p.krate.traits[i].path}::${m.name}") && m.output.kind == .Ref { p.krate.traits[i].methods[j].output = m.output.args[0].clone() }
+        }
+    }
+    for i in 0..p.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+        if f.output.kind == .Ref && owned.contains("${f.of_trait}::${f.name}") { p.krate.fns[i].output = f.output.args[0].clone() }
+    }
+}
+
+/// A struct that a slot holds is read out of it by copying, and Blood has no second name for an
+/// atomic. So atomic fields become `std::SharedAtomic`, the address of a cell of its own that the
+/// copies share. Which structs are ever held only the bodies of every crate could say, and those are
+/// not all loaded at once, so every struct's fields are rewritten but a static's, which is one value
+/// for good, and one with a `repr`, whose layout the program may count on.
+pub fn Program.share_atoms(mut p: Program, name: str) {
+    p.find_identities()
+    p.share_thread_cells()
+    p.share_owned_cells()
+    p.share_pooled_atomics()
+    p.keep_formatter_bytes()
+    p.own_taken_lists(name)
+    let w = p.world(Open.none(name))
+    let fixed: Set<u64> = Set.new()
+    for i in 0..p.krate.consts.len() { w.find_static(p.krate.consts[i].ty, mut fixed) }
+    for path in p.krate.inner_statics.items_view() { w.find_static(bloodclaat.thir.Ty { kind: .Adt, name: path.clone() }, mut fixed) }
+    // A static declared inside a function, as a macro's callsite is, is in no list. What one starts as is
+    // made by a `const fn`, and holds references to what describes it. Any other such static is a gap.
+    for f in p.krate.fns {
+        let made = if f.output.is_std("Self") { f.on } else { f.output }
+        if f.is_const && w.holds_reference(made) { w.find_static(made, mut fixed) }
+    }
+    let changed: Vec<(u64, u64, Vec<bloodclaat.thir.Ty>)> = []
+    for i in 0..p.krate.types.len() {
+        if fixed.contains(i) && !p.identities.contains(p.krate.types[i].path) || p.krate.types[i].is_enum || p.krate.types[i].repr.kind != "rust" { continue }
+        for f in 0..p.krate.types[i].variants[0].fields.len() {
+            let ty: view bloodclaat.thir.Ty = p.krate.types[i].variants[0].fields[f].ty
+            let inner = atomic_of(ty)
+            if inner.len() > 0 { changed.push((i, f, [bloodclaat.thir.Ty.prim(inner)])) }
+            // The address, and a mark that tells a pointer from a number. The pointee is left out: it is
+            // often the struct itself.
+            if pointer_in(ty) is .Some(_) { changed.push((i, f, [bloodclaat.thir.Ty.prim("u64"), bloodclaat.thir.Ty.prim("ptr")])) }
+        }
+    }
+    p.note_table_atoms(changed)
+    for (i, f, args) in changed {
+        p.krate.types[i].variants[0].fields[f].ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::SharedAtomic", args: args.clone() }
+    }
+    p.hold_leaked(fixed)
+    p.lend_declared(fixed)
+    p.own_celled_answers(name)
+}
+
+/// Whether the place `at` is a field that keeps its atomic in a cell of its own, as declared: a body that is
+/// only looked at has not been typed for it.
+pub fn World.keeps_its_atom(w: World, b: bloodclaat.thir.Body, at: u64) -> bool {
+    let .Field { of, variant, index } = b.exprs[at].kind else { return false }
+    let t: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE { return is_cell(b.exprs[at].ty) }
+    let v = if w.krate.types[i].is_enum { variant } else { 0 }
+    v < w.krate.types[i].variants.len() && index < w.krate.types[i].variants[v].fields.len() && is_cell(w.krate.types[i].variants[v].fields[index].ty)
+}
+
+/// The variables that hold an address in the function around the closure at `path`, which the
+/// closure may capture. The function is read as its dump has it: its own passes may be reading this
+/// closure.
+pub fn World.captured_atoms(w: World, path: str, mut cells: Set<u64>) {
+    let at = path.find("::{closure") ?? return
+    let outer = path[..at].clone()
+    if !w.has_body(outer) { return }
+    let b = w.split_body(outer)
+    if w.fn_at.lookup(outer) is .Some(f) {
+        for k in 0..std.num.min(b.params.len(), w.krate.fns[f].params.len()) { if is_cell(w.krate.fns[f].params[k]) { bound_atoms(b.params[k].pat, mut cells) } }
+    }
+    let names: Vec<(u64, u64)> = []
+    let given: Set<u64> = Set.new()
+    let _ = w.given_locals(b, mut names, mut given)
+    for id in given.items() { let _ = cells.insert(id) }
+}
+
+/// A static or thread-local named where its value is read.
+pub fn World.static_value(w: World, mut c: Cx, path: str, ty: bloodclaat.thir.Ty) -> Out {
+    if w.tables.contains(path) { return c.problem("the static , which C holds") }
+    if w.natives.lookup(path) is .Some(n) {
+        if n.atomic || n.count > 0 || n.thread { return c.problem("reference to the static $path") }
+        return w.native_call(mut c, path, "get", "")
+    }
+    if w.globals.lookup(path) is .Some(g) && (w.locks_only(g.value, 0) || w.identity_value(g.value) || w.celled(g.value)) { return w.force(mut c, path) }
+    let .Some(i) = w.const_at.lookup(path) else { return c.problem("static $path") }
+    let of = if ty.args.len() == 1 { ty.args[0].clone() } else { ty.clone() }
+    if w.site_static(path) {
+        if c.sites.lookup(path) is .Some(lent) { return atom(lent) }
+        return c.problem("a static with atomics, other than by a call on it")
+    }
+    // What a function answers is named with its call already.
+    if w.run_const(path) { return w.named(mut c, path, of, []) }
+    if w.made_static(path) { return atom("${w.named(mut c, path, of, []).s}()") }
+    if ty.kind == .Ptr || w.krate.consts[i].mutable || w.changes(of, 0) && !w.unchanging(of, mut Set.new()) {
+        return c.problem("static $path of type ${of.name}${if w.table_refusal(i) is .Some(why) { ", whose initialiser has $why" } else { "" }}")
+    }
+    w.named(mut c, path, of, [])
+}
+
+/// `STATIC = rhs` and `STATIC op= rhs`; `op` is empty for the first.
+pub fn World.static_write(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: Slot, op: str, lhs: u64, rhs: u64) -> Out {
+    if s.native.atomic || s.native.thread { return c.problem("assignment to a static") }
+    let value = w.value(b, mut c, rhs, true)
+    let pre = value.pre.clone()
+    let v = value.s.clone()
+    // Rust reads the static after the right side has run.
+    if op.len() > 0 && !(b.exprs[strip(b, rhs)].kind is .Var { .. } | .Int { .. } | .Bool { .. }) {
+        let own = c.fresh("operand")
+        pre.push("let $own = $v\n")
+        v = own
+    }
+    let at = w.slot_index(b, mut c, s)
+    pre.push(at.pre)
+    let scalar = s.index == bloodclaat.thir.NONE
+    if op.len() > 0 {
+        let plain = if op.ends_with("Assign") { op[..op.len() - 6].clone() } else { op.clone() }
+        let sign = match plain {
+            "Add" => "+",
+            "Sub" => "-",
+            "Mul" => "*",
+            "Div" => "/",
+            "Rem" => "%",
+            "BitAnd" => "&",
+            "BitOr" => "|",
+            "BitXor" => "^",
+            _ => return c.problem("operator $op on a static"),
+        }
+        if b.exprs[lhs].ty.is_int() && plain is "Add" | "Sub" | "Mul" { c.wraps = true }
+        v = "${w.native_call(mut c, s.path, if scalar { "get" } else { "get_at" }, at.s).s} $sign $v"
+    }
+    let set = w.native_call(mut c, s.path, if scalar { "set" } else { "set_at" }, listed(at.s, v))
+    Out { pre, s: set.s.clone(), p: 0 }
+}
+
+/// An atomic operation on a static. C does every one with the strongest ordering, which any of
+/// Rust's allows, so the orderings are dropped.
+pub fn World.static_atomic(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: Slot, name: str, args: Vec<u64>) -> Out {
+    if !s.native.atomic { return c.problem("atomic $name on a static") }
+    let at = w.slot_index(b, mut c, s)
+    let pre = at.pre.clone()
+    let values: u64 = match name {
+        "load" | "fetch_update" | "try_update" => 0,
+        "compare_exchange" | "compare_exchange_weak" => 2,
+        "store" | "swap" | "fetch_add" | "fetch_sub" | "fetch_and" | "fetch_or" | "fetch_xor" | "fetch_nand" | "fetch_max" | "fetch_min" => 1,
+        _ => return c.problem("call to atomic $name on a static"),
+    }
+    if name == "fetch_update" || name == "try_update" {
+        let load = w.native_call(mut c, s.path, "load", at.s).s.clone()
+        let f = w.inline_closure(b, mut c, args[3])
+        return Out { pre, s: "${c.rt(w, "try_update")}($load, $f, ${w.exchange(mut c, s, at.s)})", p: ATOM }
+    }
+    let parts: Vec<str> = []
+    for a in args[1..1 + values] {
+        let v = w.expr(b, mut c, a, true)
+        pre.push(v.pre)
+        parts.push(if b.exprs[a].ty.kind == .Ptr { "${v.under(ATOM)}.addr" } else { v.s.clone() })
+    }
+    if name is "fetch_nand" | "fetch_max" | "fetch_min" {
+        let v = c.fresh("operand")
+        pre.push("let $v = ${parts[0]}\n")
+        let new = match name {
+            "fetch_nand" => if s.native.elem == "bool" { "!(old && $v)" } else { "~(old & $v)" },
+            "fetch_max" => "std.num.max(old, $v)",
+            _ => "std.num.min(old, $v)",
+        }
+        let load = w.native_call(mut c, s.path, "load", at.s).s.clone()
+        return Out { pre, s: "${c.rt(w, "update")}($load, { old => $new }, ${w.exchange(mut c, s, at.s)})", p: ATOM }
+    }
+    if values == 2 {
+        let expected = parts[0].clone()
+        if !(b.exprs[strip(b, args[1])].kind is .Var { .. } | .Int { .. } | .Bool { .. }) {
+            expected = c.fresh("expected")
+            pre.push("let $expected = ${parts[0]}\n")
+        }
+        let call = w.native_call(mut c, s.path, "compare_exchange", listed(at.s, "$expected, ${parts[1]}"))
+        return Out { pre, s: "${c.rt(w, if b.exprs[args[1]].ty.kind == .Ptr { "exchanged_pointer" } else { "exchanged" })}(${c.rt(w, "paired")}(${call.s}, $expected))", p: ATOM }
+    }
+    let call = w.native_call(mut c, s.path, name, listed(at.s, std.text.join(parts, ", ")))
+    Out { pre, s: call.s.clone(), p: ATOM }
+}
+
+/// `get`, `set`, `replace` and `take` on a thread-local `Cell`.
+pub fn World.static_cell(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: Slot, name: str, args: Vec<u64>) -> Out {
+    // The whole of an array of `Cell`s is not one.
+    if (s.native.count > 0) != (s.index != bloodclaat.thir.NONE) { return c.problem("call to $name on a thread-local") }
+    let at = w.slot_index(b, mut c, s)
+    let indexed = s.index != bloodclaat.thir.NONE
+    match name {
+        "get" => {
+            let call = w.native_call(mut c, s.path, if indexed { "get_at" } else { "get" }, at.s)
+            Out { pre: at.pre.clone(), s: call.s.clone(), p: ATOM }
+        }
+        "set" | "replace" => {
+            let v = w.value(b, mut c, args[1], true)
+            let call = w.native_call(mut c, s.path, if name != "set" { "swap" } else if indexed { "set_at" } else { "set" }, listed(at.s, v.s))
+            Out { pre: "${at.pre}${v.pre}", s: call.s.clone(), p: ATOM }
+        }
+        "take" => {
+            let call = w.native_call(mut c, s.path, "swap", listed(at.s, if s.native.elem == "bool" { "false" } else { "0" }))
+            Out { pre: at.pre.clone(), s: call.s.clone(), p: ATOM }
+        }
+        _ => c.problem("call to $name on a thread-local"),
+    }
+}
+
+/// `std::thread::LocalKey`: `with` splices its closure in, the rest are the `Cell`'s own.
+pub fn World.call_local(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>, ty: bloodclaat.thir.Ty) -> Out {
+    let at = place_of(b, args[0])
+    let .Const { path, .. } = b.exprs[at].kind.clone() else { return c.problem("thread-local passed as a value") }
+    if !w.locals.contains(path) && !w.natives.contains(path) { return w.unsupported_path(mut c, "thread-local $path", ty) }
+    if name == "try_with" {
+        let done = w.call_local(b, mut c, "with", args, ty.clone())
+        if w.locals.lookup(path) is .Some(l) && l.ends { return w.try_ending(mut c, path, done, ty) }
+        // Any other value outlives all the code that can reach it here.
+        let result = c.fresh("done")
+        return Out { pre: done.pre.clone(), s: "{\nlet $result: ${w.ty(mut c, ty)} = .Ok(${done.s})\n$result\n}", p: ATOM }
+    }
+    if w.locals.lookup(path) is .Some(l) { return w.call_slot_local(b, mut c, path, l, name, args, ty) }
+    let .Some(native) = w.natives.lookup(path) else { return w.unsupported_path(mut c, "thread-local $path", ty) }
+    if name == "with" && passes_cell_get(b, args[1]) { return w.static_cell(b, mut c, Slot { path: path.clone(), native, index: bloodclaat.thir.NONE, within: bloodclaat.thir.NONE }, "get", [args[0]]) }
+    if name != "with" { return w.static_cell(b, mut c, Slot { path: path.clone(), native, index: bloodclaat.thir.NONE, within: bloodclaat.thir.NONE }, name, args) }
+    let closure = closure_at(b, args[1])
+    if closure.len() == 0 { return c.problem("function passed as a value") }
+    let body = w.body(closure)
+    let statics: Map<u64, str> = Map.new()
+    for p in closure_params(body) {
+        let .Bind { id, .. } = p.pat.kind else { return c.problem("pattern on a thread-local") }
+        statics.insert(id, path.clone())
+    }
+    // One that returns early stays a function.
+    if returns(body) { return atom(w.call_lifted_body(mut c, body, "", statics)) }
+    statics.for_each { id, at => c.statics.insert(id, at.clone()) }
+    let text = w.tail(body, mut c, body.exprs.len() - 1, true)
+    let line = text.trim()
+    atom(if line.contains("\n") { "{\n$text}" } else { line.clone() })
+}

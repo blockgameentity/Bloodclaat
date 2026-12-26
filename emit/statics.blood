@@ -39,29 +39,6 @@ pub fn World.changes(w: World, t: bloodclaat.thir.Ty, depth: u64) -> bool {
     false
 }
 
-/// A static or thread-local named where its value is read.
-pub fn World.static_value(w: World, mut c: Cx, path: str, ty: bloodclaat.thir.Ty) -> Out {
-    if w.tables.contains(path) { return c.problem("the static , which C holds") }
-    if w.natives.lookup(path) is .Some(n) {
-        if n.atomic || n.count > 0 || n.thread { return c.problem("reference to the static $path") }
-        return w.native_call(mut c, path, "get", "")
-    }
-    if w.globals.lookup(path) is .Some(g) && (w.locks_only(g.value, 0) || w.identity_value(g.value) || w.celled(g.value)) { return w.force(mut c, path) }
-    let .Some(i) = w.const_at.lookup(path) else { return c.problem("static $path") }
-    let of = if ty.args.len() == 1 { ty.args[0].clone() } else { ty.clone() }
-    if w.site_static(path) {
-        if c.sites.lookup(path) is .Some(lent) { return atom(lent) }
-        return c.problem("a static with atomics, other than by a call on it")
-    }
-    // What a function answers is named with its call already.
-    if w.run_const(path) { return w.named(mut c, path, of, []) }
-    if w.made_static(path) { return atom("${w.named(mut c, path, of, []).s}()") }
-    if ty.kind == .Ptr || w.krate.consts[i].mutable || w.changes(of, 0) && !w.unchanging(of, mut Set.new()) {
-        return c.problem("static $path of type ${of.name}${if w.table_refusal(i) is .Some(why) { ", whose initialiser has $why" } else { "" }}")
-    }
-    w.named(mut c, path, of, [])
-}
-
 /// A place in C storage: which static, and the element of an array.
 pub struct Slot {
     pub path: str
@@ -132,148 +109,10 @@ pub fn World.native_call(w: World, mut c: Cx, path: str, op: str, args: str) -> 
 
 priv fn listed(a: str, b: str) -> str { if a.len() == 0 { b.clone() } else if b.len() == 0 { a.clone() } else { "$a, $b" } }
 
-/// `STATIC = rhs` and `STATIC op= rhs`; `op` is empty for the first.
-pub fn World.static_write(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: Slot, op: str, lhs: u64, rhs: u64) -> Out {
-    if s.native.atomic || s.native.thread { return c.problem("assignment to a static") }
-    let value = w.value(b, mut c, rhs, true)
-    let pre = value.pre.clone()
-    let v = value.s.clone()
-    // Rust reads the static after the right side has run.
-    if op.len() > 0 && !(b.exprs[strip(b, rhs)].kind is .Var { .. } | .Int { .. } | .Bool { .. }) {
-        let own = c.fresh("operand")
-        pre.push("let $own = $v\n")
-        v = own
-    }
-    let at = w.slot_index(b, mut c, s)
-    pre.push(at.pre)
-    let scalar = s.index == bloodclaat.thir.NONE
-    if op.len() > 0 {
-        let plain = if op.ends_with("Assign") { op[..op.len() - 6].clone() } else { op.clone() }
-        let sign = match plain {
-            "Add" => "+",
-            "Sub" => "-",
-            "Mul" => "*",
-            "Div" => "/",
-            "Rem" => "%",
-            "BitAnd" => "&",
-            "BitOr" => "|",
-            "BitXor" => "^",
-            _ => return c.problem("operator $op on a static"),
-        }
-        if b.exprs[lhs].ty.is_int() && plain is "Add" | "Sub" | "Mul" { c.wraps = true }
-        v = "${w.native_call(mut c, s.path, if scalar { "get" } else { "get_at" }, at.s).s} $sign $v"
-    }
-    let set = w.native_call(mut c, s.path, if scalar { "set" } else { "set_at" }, listed(at.s, v))
-    Out { pre, s: set.s.clone(), p: 0 }
-}
-
-/// An atomic operation on a static. C does every one with the strongest ordering, which any of
-/// Rust's allows, so the orderings are dropped.
-pub fn World.static_atomic(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: Slot, name: str, args: Vec<u64>) -> Out {
-    if !s.native.atomic { return c.problem("atomic $name on a static") }
-    let at = w.slot_index(b, mut c, s)
-    let pre = at.pre.clone()
-    let values: u64 = match name {
-        "load" | "fetch_update" | "try_update" => 0,
-        "compare_exchange" | "compare_exchange_weak" => 2,
-        "store" | "swap" | "fetch_add" | "fetch_sub" | "fetch_and" | "fetch_or" | "fetch_xor" | "fetch_nand" | "fetch_max" | "fetch_min" => 1,
-        _ => return c.problem("call to atomic $name on a static"),
-    }
-    if name == "fetch_update" || name == "try_update" {
-        let load = w.native_call(mut c, s.path, "load", at.s).s.clone()
-        let f = w.inline_closure(b, mut c, args[3])
-        return Out { pre, s: "${c.rt(w, "try_update")}($load, $f, ${w.exchange(mut c, s, at.s)})", p: ATOM }
-    }
-    let parts: Vec<str> = []
-    for a in args[1..1 + values] {
-        let v = w.expr(b, mut c, a, true)
-        pre.push(v.pre)
-        parts.push(if b.exprs[a].ty.kind == .Ptr { "${v.under(ATOM)}.addr" } else { v.s.clone() })
-    }
-    if name is "fetch_nand" | "fetch_max" | "fetch_min" {
-        let v = c.fresh("operand")
-        pre.push("let $v = ${parts[0]}\n")
-        let new = match name {
-            "fetch_nand" => if s.native.elem == "bool" { "!(old && $v)" } else { "~(old & $v)" },
-            "fetch_max" => "std.num.max(old, $v)",
-            _ => "std.num.min(old, $v)",
-        }
-        let load = w.native_call(mut c, s.path, "load", at.s).s.clone()
-        return Out { pre, s: "${c.rt(w, "update")}($load, { old => $new }, ${w.exchange(mut c, s, at.s)})", p: ATOM }
-    }
-    if values == 2 {
-        let expected = parts[0].clone()
-        if !(b.exprs[strip(b, args[1])].kind is .Var { .. } | .Int { .. } | .Bool { .. }) {
-            expected = c.fresh("expected")
-            pre.push("let $expected = ${parts[0]}\n")
-        }
-        let call = w.native_call(mut c, s.path, "compare_exchange", listed(at.s, "$expected, ${parts[1]}"))
-        return Out { pre, s: "${c.rt(w, if b.exprs[args[1]].ty.kind == .Ptr { "exchanged_pointer" } else { "exchanged" })}(${c.rt(w, "paired")}(${call.s}, $expected))", p: ATOM }
-    }
-    let call = w.native_call(mut c, s.path, name, listed(at.s, std.text.join(parts, ", ")))
-    Out { pre, s: call.s.clone(), p: ATOM }
-}
-
 /// The closure `update` exchanges a static with.
-priv fn World.exchange(w: World, mut c: Cx, s: Slot, index: str) -> str {
+pub fn World.exchange(w: World, mut c: Cx, s: Slot, index: str) -> str {
     let call = w.native_call(mut c, s.path, "compare_exchange", listed(index, "old, new"))
     "{ old, new => ${c.rt(w, "paired")}(${call.s}, old) }"
-}
-
-/// `get`, `set`, `replace` and `take` on a thread-local `Cell`.
-pub fn World.static_cell(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: Slot, name: str, args: Vec<u64>) -> Out {
-    // The whole of an array of `Cell`s is not one.
-    if (s.native.count > 0) != (s.index != bloodclaat.thir.NONE) { return c.problem("call to $name on a thread-local") }
-    let at = w.slot_index(b, mut c, s)
-    let indexed = s.index != bloodclaat.thir.NONE
-    match name {
-        "get" => {
-            let call = w.native_call(mut c, s.path, if indexed { "get_at" } else { "get" }, at.s)
-            Out { pre: at.pre.clone(), s: call.s.clone(), p: ATOM }
-        }
-        "set" | "replace" => {
-            let v = w.value(b, mut c, args[1], true)
-            let call = w.native_call(mut c, s.path, if name != "set" { "swap" } else if indexed { "set_at" } else { "set" }, listed(at.s, v.s))
-            Out { pre: "${at.pre}${v.pre}", s: call.s.clone(), p: ATOM }
-        }
-        "take" => {
-            let call = w.native_call(mut c, s.path, "swap", listed(at.s, if s.native.elem == "bool" { "false" } else { "0" }))
-            Out { pre: at.pre.clone(), s: call.s.clone(), p: ATOM }
-        }
-        _ => c.problem("call to $name on a thread-local"),
-    }
-}
-
-/// `std::thread::LocalKey`: `with` splices its closure in, the rest are the `Cell`'s own.
-pub fn World.call_local(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>, ty: bloodclaat.thir.Ty) -> Out {
-    let at = place_of(b, args[0])
-    let .Const { path, .. } = b.exprs[at].kind.clone() else { return c.problem("thread-local passed as a value") }
-    if !w.locals.contains(path) && !w.natives.contains(path) { return w.unsupported_path(mut c, "thread-local $path", ty) }
-    if name == "try_with" {
-        let done = w.call_local(b, mut c, "with", args, ty.clone())
-        if w.locals.lookup(path) is .Some(l) && l.ends { return w.try_ending(mut c, path, done, ty) }
-        // Any other value outlives all the code that can reach it here.
-        let result = c.fresh("done")
-        return Out { pre: done.pre.clone(), s: "{\nlet $result: ${w.ty(mut c, ty)} = .Ok(${done.s})\n$result\n}", p: ATOM }
-    }
-    if w.locals.lookup(path) is .Some(l) { return w.call_slot_local(b, mut c, path, l, name, args, ty) }
-    let .Some(native) = w.natives.lookup(path) else { return w.unsupported_path(mut c, "thread-local $path", ty) }
-    if name == "with" && passes_cell_get(b, args[1]) { return w.static_cell(b, mut c, Slot { path: path.clone(), native, index: bloodclaat.thir.NONE, within: bloodclaat.thir.NONE }, "get", [args[0]]) }
-    if name != "with" { return w.static_cell(b, mut c, Slot { path: path.clone(), native, index: bloodclaat.thir.NONE, within: bloodclaat.thir.NONE }, name, args) }
-    let closure = closure_at(b, args[1])
-    if closure.len() == 0 { return c.problem("function passed as a value") }
-    let body = w.body(closure)
-    let statics: Map<u64, str> = Map.new()
-    for p in closure_params(body) {
-        let .Bind { id, .. } = p.pat.kind else { return c.problem("pattern on a thread-local") }
-        statics.insert(id, path.clone())
-    }
-    // One that returns early stays a function.
-    if returns(body) { return atom(w.call_lifted_body(mut c, body, "", statics)) }
-    statics.for_each { id, at => c.statics.insert(id, at.clone()) }
-    let text = w.tail(body, mut c, body.exprs.len() - 1, true)
-    let line = text.trim()
-    atom(if line.contains("\n") { "{\n$text}" } else { line.clone() })
 }
 
 priv fn c_type(elem: str) -> str {
