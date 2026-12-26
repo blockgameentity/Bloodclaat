@@ -16,6 +16,7 @@ pub fn axum_type(t: bloodclaat.thir.Ty) -> str {
     if axum_next_type(t.name) { return "AxumNext" }
     if t.name is "axum::extract::rejection::JsonRejection" { return "AxumJsonRejection" }
     if t.name is "axum::extract::rejection::QueryRejection" { return "AxumQueryRejection" }
+    if axum_multipart_type(t.name).len() > 0 { return axum_multipart_type(t.name) }
     if t.name is "tower_http::cors::CorsLayer" { return "AxumCors" }
     if t.name is "tower_http::cors::AllowOrigin" | "tower_http::cors::allow_origin::AllowOrigin" { return "AxumOrigins" }
     if axum_limit_type(t.name) { return "AxumLimit" }
@@ -131,6 +132,10 @@ priv fn axum_wrapper(name: str) -> bool { axum_json_type(name) || axum_query_typ
 /// `Query` is `axum::query_read` of the head and of `serde_urlencoded::from_str::<T>` of its query. A body
 /// that answers with a `Json` too is left as it is, a gap: the two are not one type here.
 pub fn lower_json_read(mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        let .Call { path, targs, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if path.ends_with("::FromRequest::from_request") && args.len() == 2 && targs.len() > 0 && axum_multipart_type(targs[0].name) == "AxumMultipart" { b.exprs[e].kind = plain_call("${MULTIPART}from_request", [args[0]]) }
+    }
     let count = b.exprs.len()
     let asked: Vec<(u64, bloodclaat.thir.Ty)> = []
     for e in 0..count {
@@ -231,6 +236,7 @@ pub fn World.axum_query_read(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u6
 
 /// The variant of `JsonRejection` or `QueryRejection` at `index` as a pattern: what it carries is not kept, so it may not be named.
 pub fn json_rejection_variant(path: str, index: u64, subs: Vec<bloodclaat.thir.Pat>) -> Option<str> {
+    if axum_multipart_type(path) == "AxumMultipartRejection" && index == 0 && (subs.all { s => s.kind is .Wild }) { return .Some("InvalidBoundary") }
     if path == "axum::extract::rejection::QueryRejection" && index == 0 && (subs.all { s => s.kind is .Wild }) { return .Some("FailedToDeserializeQueryString") }
     if path != "axum::extract::rejection::JsonRejection" || index > 3 || !(subs.all { s => s.kind is .Wild }) { return .None }
     .Some(["JsonDataError", "JsonSyntaxError", "MissingJsonContentType", "BytesRejection"][index].clone())
@@ -458,6 +464,50 @@ pub fn World.axum_handler(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, 
     calls.sort()
     let _ = c.uses.insert("${AXUM}h$AXUM_FIELD$id$AXUM_FIELD$text$AXUM_FIELD${std.text.join(needs, "\n")}$AXUM_FIELD${std.text.join(calls, "\n")}")
     w.spell(mut c, root, "axum_h_$id")
+}
+
+// `axum::extract::Multipart`: `runtime/mapped_crates.blood` reads the body, which is all there, as `multer` does.
+
+pub const MULTIPART: str = "axum::extract::multipart::"
+
+/// The runtime type standing for the type of `Multipart` at `name`, or an empty string.
+pub fn axum_multipart_type(name: str) -> str {
+    match name {
+        "axum::extract::Multipart" | "axum::extract::multipart::Multipart" => "AxumMultipart",
+        "axum::extract::multipart::Field" => "AxumField",
+        "axum::extract::multipart::MultipartError" => "AxumMultipartError",
+        "axum::extract::multipart::MultipartRejection" | "axum::extract::rejection::MultipartRejection" => "AxumMultipartRejection",
+        _ => "",
+    }
+}
+
+/// Whether `name` is one of the errors of `Multipart`, which are shown and answered with.
+pub fn axum_multipart_failure(name: str) -> bool { axum_multipart_type(name) is "AxumMultipartError" | "AxumMultipartRejection" }
+
+/// A call on a `Multipart`, a `Field` of one or an error of either. What is not listed here is a gap, as
+/// `Field::text`, which reads any encoding a part names.
+pub fn World.call_axum_multipart(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, args: Vec<u64>) -> Out {
+    if args.len() != 1 { return c.problem("call to $path") }
+    let on: str = axum_multipart_type(b.exprs[args[0]].ty.peel().name)
+    let name = last_name(path)
+    if name == "from_request" || on == "AxumField" && name == "bytes" {
+        let given = w.value(b, mut c, args[0], true)
+        return Out { pre: given.pre.clone(), s: "${c.rt(w, if name == "bytes" { "axum_field_bytes" } else { "axum_multipart" })}(${if is_place(b, args[0]) { "move " } else { "" }}${given.flat()})", p: ATOM }
+    }
+    let of = w.expr(b, mut c, args[0], false)
+    if on == "AxumMultipart" && name == "next_field" { return Out { pre: of.pre.clone(), s: "${c.rt(w, "axum_next_field")}(mut ${of.flat()})", p: ATOM } }
+    if on == "AxumField" && name == "chunk" { return Out { pre: of.pre.clone(), s: "${c.rt(w, "axum_field_chunk")}(mut ${of.flat()})", p: ATOM } }
+    if on == "AxumField" && name is "name" | "file_name" | "content_type" | "headers" { return Out { pre: of.pre.clone(), s: "${c.rt(w, "axum_field_$name")}(${of.flat()})", p: ATOM } }
+    if axum_multipart_failure(b.exprs[args[0]].ty.peel().name) && name == "body_text" { return Out { pre: of.pre.clone(), s: "${c.rt(w, "${std.text.lower(on)}_text")}(${of.flat()})", p: ATOM } }
+    if on == "AxumMultipartError" && name == "status" { return Out { pre: of.pre.clone(), s: "${c.rt(w, "StatusCode")} { code: ${of.under(ATOM)}.status }", p: ATOM } }
+    c.problem("call to $path")
+}
+
+/// An error of `Multipart` as the answer it makes.
+pub fn World.axum_multipart_refused(w: World, mut c: Cx, name: str, value: str) -> str {
+    let kind = axum_multipart_type(name)
+    let held = c.fresh("refused")
+    "{\nlet $held = $value\n${c.rt(w, "axum_with_status")}(${if kind == "AxumMultipartError" { "$held.status" } else { "400u16" }}, ${c.rt(w, "axum_text")}(${c.rt(w, "${std.text.lower(kind)}_text")}($held)))\n}"
 }
 
 /// The struct of each iterator object `c` wrote, with a `next` that only stops.
