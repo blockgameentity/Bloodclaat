@@ -49,3 +49,247 @@ pub fn share_converted(mut b: bloodclaat.thir.Body, e: u64) -> bool {
     b.exprs[e].kind = .Call { path: "bc::share", targs: [], fun: bloodclaat.thir.NONE, args: args.clone() }
     true
 }
+
+// A local lent to C as the context of a callback, `dl_iterate_phdr(Some(each), (&raw mut out).cast())`,
+// where C has no layout for it. It moves into a slot around the call, C hands the callback the slot's
+// number, and the callback's `&mut *data.cast::<T>()` borrows the slot. Caller and callback each go
+// by the type alone: nothing else can make an address of such a value.
+// Only for functions known to call back before they return: one that keeps the pointer stays a gap.
+
+priv fn is_context(t: bloodclaat.thir.Ty) -> bool { t.kind == .Ptr && t.args.len() == 1 && t.args[0].name.ends_with("c_void") }
+
+priv fn context_node(mut b: bloodclaat.thir.Body, like: u64, kind: bloodclaat.thir.Kind, ty: bloodclaat.thir.Ty) -> u64 {
+    let x = b.exprs[like].clone()
+    x.kind = kind.clone()
+    x.ty = ty.clone()
+    b.exprs.push(move x)
+    b.exprs.len() - 1
+}
+
+pub fn World.lower_contexts(w: World, mut b: bloodclaat.thir.Body) {
+    if b.is_const || b.exprs.len() == 0 { return }
+    let size = b.exprs.len()
+    for e in 0..size {
+        if !(b.exprs[e].kind is .Call { .. }) { continue }
+        let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { continue }
+        let .Some(i) = w.foreign(path) else { continue }
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if !(w.linker_name(i) is "dl_iterate_phdr" | "qsort_r" | "mi_stats_print_out" | "mi_heap_visit_blocks" | "_Unwind_Backtrace") { continue }
+        for n in 0..std.num.min(args.len(), f.params.len()) {
+            if !is_context(f.params[n]) { continue }
+            let .RawBorrow { of } = b.exprs[raw_of(b, args[n])].kind else { continue }
+            let local = strip(b, reborrowed_place(b, of))
+            if !(b.exprs[local].kind is .Var { .. }) || !w.lent_by_slot(b.exprs[local].ty) { continue }
+            w.lend_in_slot(mut b, e, path, targs, fun, args, n, local)
+            break
+        }
+    }
+    w.borrow_context(mut b, size)
+    if b.exprs.len() > size {
+        let value = b.exprs[size - 1].clone()
+        b.exprs.push(value)
+    }
+}
+
+/// The call at `e` with `local` in a slot while it runs.
+priv fn World.lend_in_slot(w: World, mut b: bloodclaat.thir.Body, e: u64, path: str, targs: Vec<bloodclaat.thir.Ty>, fun: u64, args: Vec<u64>, n: u64, local: u64) {
+    let _ = w
+    let id = (1u64 << 46) + e * 2
+    let held: bloodclaat.thir.Ty = b.exprs[local].ty.clone()
+    let slot = bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [held.clone()] }
+    let answer = b.exprs[e].ty.clone()
+    let unit = bloodclaat.thir.Ty { kind: .Tuple }
+    let given = context_node(mut b, local, b.exprs[local].kind.clone(), held.clone())
+    let shared = context_node(mut b, e, .Call { path: "bc::share", targs: [], fun: bloodclaat.thir.NONE, args: [given] }, slot.clone())
+    let stmts: Vec<u64> = [named_let(mut b, shared, "context", id)]
+    let of = context_node(mut b, e, .Var { id }, slot.clone())
+    let passed = args.clone()
+    passed[n] = context_node(mut b, args[n], .Call { path: "handle::lent_word", targs: [], fun: bloodclaat.thir.NONE, args: [of] }, b.exprs[args[n]].ty.clone())
+    let call = context_node(mut b, e, .Call { path: path.clone(), targs: targs.clone(), fun, args: passed }, answer.clone())
+    let nothing = answer.kind == .Tuple && answer.args.len() == 0
+    if nothing {
+        b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: call }, loc: bloodclaat.thir.no_loc() })
+        stmts.push(b.stmts.len() - 1)
+    } else { stmts.push(named_let(mut b, call, "answered", id + 1)) }
+    let again = context_node(mut b, e, .Var { id }, slot)
+    let value = context_node(mut b, e, .Call { path: "bc::unlocked_value", targs: [], fun: bloodclaat.thir.NONE, args: [again] }, held.clone())
+    let place = context_node(mut b, local, b.exprs[local].kind.clone(), held)
+    let back = context_node(mut b, e, .Assign { lhs: place, rhs: value }, unit)
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: back }, loc: bloodclaat.thir.no_loc() })
+    stmts.push(b.stmts.len() - 1)
+    let tail = if nothing { bloodclaat.thir.NONE } else { context_node(mut b, e, .Var { id: id + 1 }, answer) }
+    b.blocks.push(bloodclaat.thir.Block { stmts, tail, scope: bloodclaat.thir.NONE, labelled: false, loc: bloodclaat.thir.no_loc() })
+    b.exprs[e].kind = .Block { id: b.blocks.len() - 1 }
+}
+
+/// In a function C calls, `*data.cast::<T>()` of its context: the slot, borrowed as a `RefCell` is.
+priv fn World.borrow_context(w: World, mut b: bloodclaat.thir.Body, size: u64) {
+    let .Some(i) = w.fn_at.lookup(b.path) else { return }
+    if w.krate.fns[i].abi.len() == 0 { return }
+    let found: Vec<(u64, u64)> = []
+    for e in 0..size {
+        let .Deref { of } = b.exprs[e].kind else { continue }
+        if b.exprs[of].ty.kind != .Ptr || !w.lent_by_slot(b.exprs[e].ty) { continue }
+        let from = raw_of(b, of)
+        let .Var { id } = b.exprs[from].kind else { continue }
+        if (b.params.any { p => p.pat.kind is .Bind { id: own, .. } && own == id && is_context(p.ty) }) { found.push((e, from)) }
+    }
+    // Two borrows at once would wait for each other.
+    if found.len() != 1 { return }
+    let (e, from) = found[0]
+    // The borrow lasts as long as the call, so its guard is a local before the statement that takes it.
+    let .Block { id: root } = b.exprs[strip(b, size - 1)].kind else { return }
+    let at_stmt = first_running(b, b.blocks[root].stmts, e) ?? return
+    let held: bloodclaat.thir.Ty = b.exprs[e].ty.clone()
+    let slot = bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [held.clone()] }
+    let guard = bloodclaat.thir.Ty { kind: .Adt, name: "std::GuardMut", args: [held.clone()] }
+    let at = context_node(mut b, e, .Call { path: "handle::lent_at", targs: [], fun: bloodclaat.thir.NONE, args: [from] }, bloodclaat.thir.Ty { kind: .Ref, args: [slot.clone()] })
+    let cell = context_node(mut b, e, .Deref { of: at }, slot)
+    let taken = context_node(mut b, e, .Call { path: "slab::borrow_mut", targs: [], fun: bloodclaat.thir.NONE, args: [cell] }, guard.clone())
+    let name = (1u64 << 45) + e
+    let held_first = named_let(mut b, taken, "lent", name)
+    b.blocks[root].stmts = placed_before(b.blocks[root].stmts, at_stmt, held_first)
+    let kept = context_node(mut b, e, .Var { id: name }, guard.clone())
+    let through = context_node(mut b, e, .Borrow { unique: true, of: kept }, bloodclaat.thir.Ty { kind: .RefMut, args: [guard] })
+    let reached = context_node(mut b, e, .Call { path: "core::ops::deref::DerefMut::deref_mut", targs: [], fun: bloodclaat.thir.NONE, args: [through] }, bloodclaat.thir.Ty { kind: .RefMut, args: [held] })
+    b.exprs[e].kind = .Deref { of: reached }
+}
+
+/// `handle::lent_word`, the number C is given for a slot, never 0, and `handle::lent_at`, the slot again.
+pub fn World.lent_context(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, arg: u64) -> Out {
+    let o = w.expr(b, mut c, arg, false)
+    let s = if path == "handle::lent_word" { "${c.rt(w, "Ptr")} { addr: ${o.under(ATOM)}.at + 1 }" } else { "${c.rt(w, "Handle")} { at: ${o.under(ATOM)}.addr - 1 }" }
+    Out { pre: o.pre.clone(), s, p: ATOM }
+}
+
+/// Whether a value of `t` is lent to a callback in a slot.
+pub fn World.lent_by_slot(w: World, t: bloodclaat.thir.Ty) -> bool {
+    if !(t.kind is .Adt | .Tuple) || is_generic(t) || is_handle(t) || is_guard(t) || t.is_std("MaybeUninit") || w.holds_interior(t, mut Set.new()) || w.holds_view(t, mut Set.new()) { return false }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    i == bloodclaat.thir.NONE || !(w.c_given(i) || w.krate.types[i].repr.kind != "rust" || w.kept_at_address(bloodclaat.thir.Ty { kind: .Ptr, name: "mut", args: [t.clone()] }) || w.headers.contains(t.name))
+}
+
+/// Whether a value of `t` holds a reference, a closure or a pointer to a function.
+priv fn World.holds_view(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    if t.kind is .Ref | .RefMut | .Closure | .Dyn | .Param { return true }
+    for a in t.args { if w.holds_view(a, mut seen) { return true } }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || !seen.insert(t.name.clone()) { return false }
+    for v in w.krate.types[i].variants { for f in v.fields { if w.holds_view(f.ty, mut seen) { return true } } }
+    false
+}
+
+/// The place in `stmts` of the statement that always works out `e`.
+pub fn first_running(b: bloodclaat.thir.Body, stmts: Vec<u64>, e: u64) -> Option<u64> {
+    for n in 0..stmts.len() { if always_runs(b, running(b, stmts[n]), e) { return .Some(n) } }
+    .None
+}
+
+priv fn running(b: bloodclaat.thir.Body, s: u64) -> u64 {
+    match b.stmts[s].kind { .Let { init, .. } => init, .Eval { expr } => expr }
+}
+
+/// Whether working out `at` works out `e`, which is in it, whatever happens: no branch, loop, closure
+/// or earlier statement, which may return, is between.
+priv fn always_runs(b: bloodclaat.thir.Body, at: u64, e: u64) -> bool {
+    if at == e { return true }
+    if at >= b.exprs.len() || b.exprs[at].kind is .If { .. } | .Match { .. } | .Logic { .. } | .Loop { .. } | .Closure { .. } { return false }
+    if b.exprs[at].kind is .Block { id } {
+        let first = if b.blocks[id].stmts.len() > 0 { running(b, b.blocks[id].stmts[0]) } else { b.blocks[id].tail }
+        return always_runs(b, first, e)
+    }
+    let parts: Vec<u64> = []
+    children(b, at, mut parts)
+    parts.any { p => always_runs(b, p, e) }
+}
+
+/// `stmts` with `s` before the one at `at`.
+pub fn placed_before(stmts: Vec<u64>, at: u64, s: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in 0..stmts.len() {
+        if n == at { out.push(s) }
+        out.push(stmts[n])
+    }
+    out
+}
+
+/// Whether struct `i` is written as C lays it out, so that C can be given its address.
+pub fn World.c_laid(w: World, i: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.repr.align != 0 { return false }
+    w.c_fields(i)
+}
+
+/// Whether C can be given the address of struct `i`: also with an alignment of its own of at most
+/// a word's, where that adds nothing to the size, as `siginfo_t` has.
+pub fn World.c_given(w: World, i: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.repr.align == 0 { return w.c_laid(i) }
+    if d.repr.align > 8 || !w.c_fields(i) { return false }
+    let end = 0u64
+    for f in d.variants[0].fields {
+        if f.ty.is_std("PhantomData") { continue }
+        let (size, align) = w.layout(f.ty) ?? return false
+        end = round_up(end, align) + size
+    }
+    end % d.repr.align == 0
+}
+
+/// Whether the fields of struct `i` lie as C has them. One that is no `Copy` is given by its address as
+/// well, unless it has a `Drop` or a place in C memory already.
+pub fn World.c_fields(w: World, i: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || d.generics.len() > 0 || !(d.repr.kind is "c" | "transparent") || d.repr.packed != 0 { return false }
+    if !w.type_copies(i) && (d.derives.contains("std::Copy") || w.droppers.contains(d.path) || w.headers.contains(d.path) || w.resident.contains(d.path) || w.placed.contains(d.path)) { return false }
+    let held = 0u64
+    for f in d.variants[0].fields {
+        if f.ty.is_std("PhantomData") { continue }
+        if !w.c_field(f.ty) { return false }
+        held += 1
+    }
+    held > 0
+}
+
+priv fn World.c_field(w: World, t: bloodclaat.thir.Ty) -> bool {
+    match t.kind {
+        .Prim => !(t.name is "char" | "u128" | "i128" | "str"),
+        .Ptr => !w.unsized(t.args[0]),
+        .Array => w.c_field(t.args[0]),
+        .Adt => {
+            let i = w.type_def(t.name)
+            i != bloodclaat.thir.NONE && w.c_laid(i)
+        }
+        _ => false,
+    }
+}
+
+/// Marks a field that is an `Option` of a C function and is held as the address C has there, 0 for `None`.
+pub const FN_WORD: str = "fn? "
+
+/// `sa_restorer` of `sigaction` and the like: with such a field held as an address, a struct of plain
+/// values has C's layout. One with a raw pointer beside it goes another way, which follows the pointer.
+pub fn Program.word_functions(mut p: Program) {
+    let changed: Vec<(u64, u64)> = []
+    for i in 0..p.krate.types.len() {
+        let d: view bloodclaat.krate.TypeDef = p.krate.types[i]
+        if d.is_enum || d.repr.kind != "c" || d.generics.len() > 0 || !d.derives.contains("std::Copy") { continue }
+        let found: Vec<(u64, u64)> = []
+        for f in 0..d.variants[0].fields.len() {
+            let ty: view bloodclaat.thir.Ty = d.variants[0].fields[f].ty
+            if ty.is_std("Option") && ty.args.len() == 1 && ty.args[0].kind == .FnPtr && ty.args[0].name.len() > 0 { found.push((i, f)) }
+        }
+        if found.len() == 0 || (d.variants[0].fields.any { f => f.ty.kind is .Ptr | .Ref | .RefMut }) { continue }
+        for one in found { changed.push(one) }
+    }
+    for (i, f) in changed { p.krate.types[i].variants[0].fields[f].ty = bloodclaat.thir.Ty { kind: .Prim, name: "usize", told: FN_WORD } }
+}
+
+/// `a.handler = f`, where `a` is no memory reached by pointer.
+pub fn World.word_write(w: World, b: bloodclaat.thir.Body, mut c: Cx, lhs: u64, rhs: u64) -> Option<Out> {
+    let .Field { of, index, .. } = b.exprs[strip(b, lhs)].kind else { return .None }
+    let ty: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
+    if !w.word_field(ty, index) || reached(b, strip(b, lhs)) { return .None }
+    let v = w.word_function(b, mut c, rhs)
+    let o = w.expr(b, mut c, of, false)
+    .Some(Out { pre: "${v.pre}${o.pre}", s: "${o.s}.${field_name(w.krate.types[w.type_def(ty.name)].variants[0], index)} = ${v.s}", p: 0 })
+}
