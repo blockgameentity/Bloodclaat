@@ -15,6 +15,7 @@ pub fn axum_type(t: bloodclaat.thir.Ty) -> str {
     if t.name is "axum::extract::MatchedPath" | "axum::extract::matched_path::MatchedPath" { return "AxumMatched" }
     if axum_next_type(t.name) { return "AxumNext" }
     if t.name is "axum::extract::rejection::JsonRejection" { return "AxumJsonRejection" }
+    if t.name is "axum::extract::rejection::QueryRejection" { return "AxumQueryRejection" }
     if t.name is "tower_http::cors::CorsLayer" { return "AxumCors" }
     if t.name is "tower_http::cors::AllowOrigin" | "tower_http::cors::allow_origin::AllowOrigin" { return "AxumOrigins" }
     if axum_limit_type(t.name) { return "AxumLimit" }
@@ -112,26 +113,40 @@ pub fn axum_root(root: str, uses: Set<str>) -> str {
     text
 }
 
-/// Whether `e` asks for a `Json<T>`: the type inside.
+/// Whether `e` asks for a `Json<T>`, or for the `Query<T>` of a head: the type inside.
 priv fn json_asked(b: bloodclaat.thir.Body, e: u64) -> Option<bloodclaat.thir.Ty> {
     let .Call { path, targs, args, .. } = b.exprs[e].kind.clone() else { return .None }
-    if !path.ends_with("::FromRequest::from_request") || args.len() != 2 || targs.len() == 0 { return .None }
-    if axum_json_type(targs[0].name) && targs[0].args.len() == 1 { .Some(targs[0].args[0].clone()) } else { .None }
+    if args.len() != 2 || targs.len() == 0 || targs[0].args.len() != 1 { return .None }
+    let given = path.ends_with("::FromRequest::from_request") && axum_json_type(targs[0].name) || path.ends_with("::FromRequestParts::from_request_parts") && axum_query_type(targs[0].name)
+    if given { .Some(targs[0].args[0].clone()) } else { .None }
 }
 
+priv fn axum_query_type(name: str) -> bool { name is "axum::extract::Query" | "axum::extract::query::Query" }
+
+/// The types that an extractor of the program is given the inside of.
+priv fn axum_wrapper(name: str) -> bool { axum_json_type(name) || axum_query_type(name) }
+
 /// Writes out each such call in `b` as `axum::json_read` of the request, of `from_slice::<T>` of the body and of
-/// what tells the errors of that apart, so that the reach and the copies of generics see ordinary calls. A body
+/// what tells the errors of that apart, so that the reach and the copies of generics see ordinary calls. A
+/// `Query` is `axum::query_read` of the head and of `serde_urlencoded::from_str::<T>` of its query. A body
 /// that answers with a `Json` too is left as it is, a gap: the two are not one type here.
 pub fn lower_json_read(mut b: bloodclaat.thir.Body) {
     let count = b.exprs.len()
     let asked: Vec<(u64, bloodclaat.thir.Ty)> = []
     for e in 0..count {
         if json_asked(b, e) is .Some(of) { asked.push((e, of)) }
-        if b.exprs[e].kind is .Adt { path, .. } && axum_json_type(path) { return }
+        if b.exprs[e].kind is .Adt { path, .. } && axum_wrapper(path) { return }
     }
     if asked.len() == 0 { return }
     for (e, of) in asked {
-        let .Call { args, .. } = b.exprs[e].kind.clone() else { continue }
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if path.ends_with("_parts") {
+            let text = added_call(mut b, e, bloodclaat.thir.Ty { kind: .Ref, args: [bloodclaat.thir.Ty { kind: .Str }] }, "axum::query_text", [], [])
+            let answer = bloodclaat.thir.Ty { kind: .Adt, name: "std::Result", args: [of.clone(), bloodclaat.thir.Ty { kind: .Adt, name: "serde::de::value::Error" }] }
+            let parsed = added_call(mut b, e, move answer, "serde_urlencoded::de::from_str", [of.clone()], [text])
+            b.exprs[e].kind = .Call { path: "axum::query_read", targs: [], fun: bloodclaat.thir.NONE, args: [args[0], parsed] }
+            continue
+        }
         let bytes = bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [bloodclaat.thir.Ty.prim("u8")] }
         let failed = bloodclaat.thir.Ty { kind: .Adt, name: "serde_json::error::Error" }
         let body = added_call(mut b, e, bytes.clone(), "axum::json_body", [], [])
@@ -165,15 +180,15 @@ priv fn added_borrow(mut b: bloodclaat.thir.Body, e: u64, of: u64) -> u64 {
     made
 }
 
-/// Makes each `Json<T>` in `t` its `T`.
+/// Makes each `Json<T>` and `Query<T>` in `t` its `T`.
 priv fn without_json(mut t: bloodclaat.thir.Ty) {
-    while axum_json_type(t.name) && t.args.len() == 1 { t = t.args[0].clone() }
+    while axum_wrapper(t.name) && t.args.len() == 1 { t = t.args[0].clone() }
     for i in 0..t.args.len() { without_json(mut t.args[i]) }
 }
 
 /// Makes each pattern `Json(x)` in `p` its `x`.
 priv fn json_pattern(mut p: bloodclaat.thir.Pat) {
-    while axum_json_type(p.ty.name) && p.kind.clone() is .Leaf { subs, .. } {
+    while axum_wrapper(p.ty.name) && p.kind.clone() is .Leaf { subs, .. } {
         // One that names nothing takes anything.
         if subs.len() == 1 { p = subs[0].clone() } else { p.kind = .Wild }
     }
@@ -205,8 +220,18 @@ pub fn World.axum_json_read(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64
     atom("{\n${request.pre}let $read: $of = match move ${c.rt(w, "axum_json_request")}($given) {\n.Err($refused) => .Err($refused),\n.Ok(json_body) => match move ${parsed.flat()} {\n.Ok($value) => .Ok(move $value),\n.Err(json_error) => .Err(match ${class.flat()} {\n.Data => .JsonDataError,\n_ => .JsonSyntaxError,\n}),\n},\n}\n$read\n}")
 }
 
-/// The variant of `JsonRejection` at `index` as a pattern: what it carries is not kept, so it may not be named.
+/// `axum::query_read`: what the head asks for after its `?`, or nothing, as a `T`.
+pub fn World.axum_query_read(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, args: Vec<u64>) -> Out {
+    let head = w.expr(b, mut c, args[0], false)
+    let parsed = w.value(b, mut c, args[1], true)
+    let (read, value) = (c.fresh("read"), c.fresh("value"))
+    let of = w.ty(mut c, b.exprs[e].ty)
+    atom("{\n${head.pre}let query_text = ${c.rt(w, "axum_query")}(${head.s})\nlet $read: $of = match move ${parsed.flat()} {\n.Ok($value) => .Ok(move $value),\n.Err(_) => .Err(.FailedToDeserializeQueryString),\n}\n$read\n}")
+}
+
+/// The variant of `JsonRejection` or `QueryRejection` at `index` as a pattern: what it carries is not kept, so it may not be named.
 pub fn json_rejection_variant(path: str, index: u64, subs: Vec<bloodclaat.thir.Pat>) -> Option<str> {
+    if path == "axum::extract::rejection::QueryRejection" && index == 0 && (subs.all { s => s.kind is .Wild }) { return .Some("FailedToDeserializeQueryString") }
     if path != "axum::extract::rejection::JsonRejection" || index > 3 || !(subs.all { s => s.kind is .Wild }) { return .None }
     .Some(["JsonDataError", "JsonSyntaxError", "MissingJsonContentType", "BytesRejection"][index].clone())
 }
