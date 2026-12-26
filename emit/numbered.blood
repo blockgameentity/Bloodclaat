@@ -444,3 +444,115 @@ pub fn Program.copy_stepped(mut p: Program, i: u64, request: str, mut out: Outpu
     p.fn_body.insert(at, body)
     made
 }
+
+// Structs told apart by where they are, as `ptr::eq(a, b)` of two references does. A `&T` is a view or a
+// copy here and has no address of its own, so such a struct carries a number: each value built gets the
+// next one, and what is made of the value for a holder of the reference keeps it. The number is the
+// address wherever one is asked for. It leads to no memory, so a struct is numbered only where nothing
+// reads through a pointer to one, and only where a value and its place stay one: never written over
+// whole, never copied.
+
+/// The field that holds the number.
+pub const NUMBER: str = "number_"
+
+/// The structs that the crate in `o` compares by where they are, if they may carry a number.
+pub fn Program.scan_compared(mut p: Program, o: Open) {
+    let found: Vec<str> = []
+    for path in o.dump.order {
+        if !o.dump.calls_like(path, "::ptr::eq") { continue }
+        let w = p.world(o)
+        let b = w.read_body(path)
+        for x in b.exprs {
+            let .Call { path: how, args, .. } = x.kind else { continue }
+            if short(how) != "core::ptr::eq" { continue }
+            for a in args {
+                let .Some(name) = pointee(b.exprs[a].ty) else { continue }
+                let i = w.type_def(name)
+                if i != bloodclaat.thir.NONE && w.may_carry(i) { found.push(w.krate.types[i].path.clone()) }
+            }
+        }
+    }
+    for name in found { let _ = p.compared.insert(name.clone()) }
+}
+
+/// Whether values of struct `i` are only made by literals and only moved.
+priv fn World.may_carry(w: World, i: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || d.repr.kind != "rust" || d.generics.len() > 0 || d.variants[0].fields.len() == 0 || d.variants[0].shape == .Unit { return false }
+    if w.resident.contains(d.path) || w.placed.contains(d.path) || w.headers.contains(d.path) || w.identities.contains(d.path) { return false }
+    !(["std::Copy", "std::Clone", "std::PartialEq", "std::PartialOrd", "std::Ord", "std::Hash", "std::Default"].any { t => d.derives.contains(t) })
+}
+
+/// Takes from the numbered structs those that some body of the crate in `o` uses as no number can stand for.
+/// `bodies` are the functions of the crate.
+pub fn Program.settle_compared(mut p: Program, o: Open, bodies: Map<u64, str>) {
+    if p.compared.len() == 0 { return }
+    let steady: Set<str> = Set.new()
+    bodies.for_each { i, path => if p.krate.fns[i].is_const { let _ = steady.insert(path.clone()) } }
+    let names: Vec<str> = []
+    for name in p.compared.items_view() { names.push(name.clone()) }
+    let out: Vec<str> = []
+    for path in o.dump.order {
+        let here: Vec<str> = []
+        for n in names { if o.dump.names_word(path, last_name(n)) { here.push(n.clone()) } }
+        if here.len() == 0 { continue }
+        let w = p.world(o)
+        let b = w.read_body(path)
+        for n in here { if w.unnumbered(b, n, steady.contains(path)) { out.push(n.clone()) } }
+    }
+    for n in out { let _ = p.compared.remove(n) }
+}
+
+/// Whether the body `b`, a `const fn` if `steady`, reads a `name` through a raw pointer or hands one to
+/// what may, writes one over, or lends one written on the spot, which Rust may keep as a constant.
+priv fn World.unnumbered(w: World, b: bloodclaat.thir.Body, name: str, steady: bool) -> bool {
+    for x in b.exprs {
+        let bad = match x.kind {
+            .Deref { of } => pointee(b.exprs[of].ty) == Option.Some(name.clone()),
+            .Cast { of } => if pointee(x.ty) == Option.Some(name.clone()) { b.exprs[of].ty.kind != .Ref && b.exprs[of].ty.kind != .RefMut && pointee(b.exprs[of].ty) != Option.Some(name.clone()) } else { pointee(b.exprs[of].ty) == Option.Some(name.clone()) && !opaque_pointer(x.ty) },
+            .Assign { lhs, .. } => is_named(b.exprs[lhs].ty, name),
+            .Borrow { of, .. } => is_named(b.exprs[of].ty, name) && b.exprs[strip(b, of)].kind is .Adt { .. },
+            .Adt { .. } => steady && is_named(x.ty, name),
+            .Call { path: how, targs, args, .. } => {
+                let f = short(how)
+                let own = !(f.starts_with("core::") || f.starts_with("alloc::") || f.starts_with("std::")) && w.has_body(how) && !targs.any({ t => is_named(t, name) })  // a generic body names no `name`
+                let asks = f is "core::ptr::eq" | "core::ptr::from_ref" | "core::ptr::from_mut" | "core::ptr::const_ptr::is_null" | "core::ptr::mut_ptr::is_null"
+                let casts = f is "core::ptr::const_ptr::cast" | "core::ptr::mut_ptr::cast" && opaque_pointer(x.ty)
+                f.starts_with("core::mem::") && !(f is "core::mem::drop" | "core::mem::size_of" | "core::mem::align_of" | "core::mem::forget") && targs.any({ t => is_named(t, name) })
+                    || !own && !asks && !casts && (pointee(x.ty) == Option.Some(name.clone()) || args.any({ a => pointee(b.exprs[a].ty) == Option.Some(name.clone()) }))
+            }
+            _ => false,
+        }
+        if bad { return true }
+    }
+    false
+}
+
+priv fn is_named(t: bloodclaat.thir.Ty, name: str) -> bool { t.kind == .Adt && t.name == name }
+
+/// A number or a `c_void` pointer, which say nothing of what is at the address.
+priv fn opaque_pointer(t: bloodclaat.thir.Ty) -> bool {
+    t.kind == .Prim || t.kind == .Ptr && t.args.len() == 1 && t.args[0].kind == .Adt && last_name(t.args[0].name) == "c_void"
+}
+
+/// Whether struct `i` carries a number.
+pub fn World.carries(w: World, i: u64) -> bool {
+    i != bloodclaat.thir.NONE && w.compared.contains(w.krate.types[i].path)
+}
+
+/// The number of a value of struct `i` that expression `e` of `b` builds: a constant in a static, which
+/// has one value for good.
+pub fn World.next_number(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> str {
+    if w.const_at.contains(b.path) { return "${0x7f00000000000000u64 + (fnv("${b.path} $e") >> 12) * 16}u64" }
+    let shim = w.shim_name("next_number")
+    let code = "/* Shared by the crates of the program. */\n__attribute__((weak)) uint64_t bloodclaat_numbers;\nuint64_t $shim(void) { return 0x7e00000000000000u + 16 * __atomic_add_fetch(&bloodclaat_numbers, 1, __ATOMIC_RELAXED); }\n"
+    "${w.shim(mut c, shim, [], "u64", code)}()"
+}
+
+/// `&raw` of a struct that carries a number.
+pub fn World.numbered_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Option<Out> {
+    let ty: view bloodclaat.thir.Ty = b.exprs[of].ty
+    if ty.kind != .Adt || !w.carries(w.type_def(ty.name)) { return .None }
+    let held = w.expr(b, mut c, of, false)
+    .Some(Out { pre: held.pre.clone(), s: "${c.rt(w, "Ptr")} { addr: ${held.under(ATOM)}.$NUMBER }", p: ATOM })
+}
