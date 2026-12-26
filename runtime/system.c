@@ -231,11 +231,11 @@ int32_t bc_unsetenv(const uint8_t *name, size_t name_len) {
     return failed;
 }
 
-/* The two below answer the length of the path written to `out`, or a negated `errno`. */
-int64_t bc_read_link(int fd, const uint8_t *path, size_t len, uint8_t *out, size_t room) {
+/* The two below answer the length of the path written to `out`, or a negated `errno`. With `flags` it is a `struct stat`. */
+int64_t bc_read_link(int fd, const uint8_t *path, size_t len, uint8_t *out, size_t room, int32_t flags) {
     char *p = terminated(path, len);
     if (!p) return -EINVAL;
-    ssize_t n = readlinkat(fd, p, (char *)out, room);
+    ssize_t n = flags < 0 ? readlinkat(fd, p, (char *)out, room) : fstatat(fd, p, (void *)out, flags);
     int64_t got = n < 0 ? -errno : (size_t)n < room ? n : -ENAMETOOLONG;
     free(p);
     return got;

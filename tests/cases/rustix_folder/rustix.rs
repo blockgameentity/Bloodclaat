@@ -37,13 +37,58 @@ pub mod backend {
     }
 
     pub mod fs {
+        pub mod types {
+            #[repr(transparent)]
+            #[derive(Copy, Clone)]
+            pub struct InternalBitFlags(pub(crate) u32);
+
+            #[repr(transparent)]
+            #[derive(Copy, Clone)]
+            pub struct AtFlags(pub(crate) InternalBitFlags);
+
+            impl AtFlags {
+                pub const SYMLINK_NOFOLLOW: Self = AtFlags(InternalBitFlags(0x100));
+
+                pub fn bits(self) -> u32 {
+                    self.0.0
+                }
+            }
+
+            #[repr(C)]
+            #[derive(Debug, Copy, Clone)]
+            #[allow(missing_docs)]
+            pub struct Stat {
+                pub st_dev: u64,
+                pub st_ino: u64,
+                pub st_nlink: u64,
+                pub st_mode: u32,
+                pub st_uid: u32,
+                pub st_gid: u32,
+                pub __pad0: u32,
+                pub st_rdev: u64,
+                pub st_size: i64,
+                pub st_blksize: i64,
+                pub st_blocks: i64,
+                pub st_atime: i64,
+                pub st_atime_nsec: u64,
+                pub st_mtime: i64,
+                pub st_mtime_nsec: u64,
+                pub st_ctime: i64,
+                pub st_ctime_nsec: u64,
+                pub __unused: [i64; 3],
+            }
+        }
+
         pub mod syscalls {
+            use crate::backend::fs::types::{AtFlags, Stat};
+            use std::mem::MaybeUninit;
             use crate::backend::io::errno::Errno;
             use std::ffi::CStr;
             use std::os::fd::{AsRawFd, BorrowedFd};
 
             unsafe extern "C" {
                 fn getdents64(fd: i32, to: *mut u8, len: usize) -> isize;
+                fn fstatat(fd: i32, path: *const i8, to: *mut Stat, flags: i32) -> i32;
                 #[link_name = "readlinkat"]
                 fn c_readlinkat(fd: i32, path: *const i8, to: *mut u8, len: usize) -> isize;
             }
@@ -58,6 +103,22 @@ pub mod backend {
 
             pub(crate) fn getdents(fd: BorrowedFd<'_>, dirent: &mut [u8]) -> Result<usize, Errno> {
                 unsafe { ret(getdents64(fd.as_raw_fd(), dirent.as_mut_ptr(), dirent.len())) }
+            }
+
+            pub(crate) fn fstat(fd: BorrowedFd<'_>) -> Result<Stat, Errno> {
+                let mut result = MaybeUninit::<Stat>::uninit();
+                unsafe {
+                    ret(fstatat(fd.as_raw_fd(), c"".as_ptr(), result.as_mut_ptr(), 0x1000) as isize)?;
+                    Ok(result.assume_init())
+                }
+            }
+
+            pub(crate) fn statat(fd: BorrowedFd<'_>, path: &CStr, flags: AtFlags) -> Result<Stat, Errno> {
+                let mut result = MaybeUninit::<Stat>::uninit();
+                unsafe {
+                    ret(fstatat(fd.as_raw_fd(), path.as_ptr(), result.as_mut_ptr(), flags.bits() as i32) as isize)?;
+                    Ok(result.assume_init())
+                }
             }
 
             pub(crate) unsafe fn readlinkat(
@@ -171,15 +232,27 @@ pub mod backend {
 
 pub mod fs {
     pub use crate::backend::fs::dir::{Dir, DirEntry};
-    pub use at::readlinkat;
+    pub use crate::backend::fs::types::{AtFlags, Stat};
+    pub use at::{fstat, readlinkat, statat};
 
     pub mod at {
         use crate::backend::io::errno::Errno;
         use std::ffi::{CStr, CString};
+        use crate::backend::fs::syscalls;
+        use crate::fs::{AtFlags, Stat};
+        use crate::path;
         use std::os::fd::{AsFd, BorrowedFd};
 
-        pub fn readlinkat<Fd: AsFd, B: Into<Vec<u8>>>(dirfd: Fd, path: &CStr, reuse: B) -> Result<CString, Errno> {
-            _readlinkat(dirfd.as_fd(), path, reuse.into())
+        pub fn fstat<Fd: AsFd>(fd: Fd) -> Result<Stat, Errno> {
+            syscalls::fstat(fd.as_fd())
+        }
+
+        pub fn statat<P: path::arg::Arg, Fd: AsFd>(dirfd: Fd, path: P, flags: AtFlags) -> Result<Stat, Errno> {
+            path.into_with_c_str(|path| syscalls::statat(dirfd.as_fd(), path, flags))
+        }
+
+        pub fn readlinkat<P: path::arg::Arg, Fd: AsFd, B: Into<Vec<u8>>>(dirfd: Fd, path: P, reuse: B) -> Result<CString, Errno> {
+            path.into_with_c_str(|path| _readlinkat(dirfd.as_fd(), path, reuse.into()))
         }
 
         fn _readlinkat(dirfd: BorrowedFd<'_>, path: &CStr, mut buffer: Vec<u8>) -> Result<CString, Errno> {
@@ -198,6 +271,89 @@ pub mod fs {
                 }
                 buffer.reserve(buffer.capacity() + 1);
             }
+        }
+    }
+}
+
+pub mod path {
+    pub mod arg {
+        use crate::backend::io::errno::Errno;
+        use std::ffi::{CStr, CString, OsStr, OsString};
+        use std::mem::MaybeUninit;
+        use std::os::unix::ffi::OsStrExt;
+        use std::{ptr, slice};
+
+        pub trait Arg {
+            fn as_str(&self) -> Result<&str, Errno>;
+            fn into_with_c_str<T, F>(self, f: F) -> Result<T, Errno>
+            where
+                Self: Sized,
+                F: FnOnce(&CStr) -> Result<T, Errno>;
+        }
+
+        impl Arg for &str {
+            fn as_str(&self) -> Result<&str, Errno> {
+                Ok(self)
+            }
+            fn into_with_c_str<T, F: FnOnce(&CStr) -> Result<T, Errno>>(self, f: F) -> Result<T, Errno> {
+                with_c_str(self.as_bytes(), f)
+            }
+        }
+
+        impl Arg for &OsString {
+            fn as_str(&self) -> Result<&str, Errno> {
+                self.to_str().ok_or(Errno(0xffea))
+            }
+            fn into_with_c_str<T, F: FnOnce(&CStr) -> Result<T, Errno>>(self, f: F) -> Result<T, Errno> {
+                with_c_str(self.as_bytes(), f)
+            }
+        }
+
+        impl Arg for &OsStr {
+            fn as_str(&self) -> Result<&str, Errno> {
+                self.to_str().ok_or(Errno(0xffea))
+            }
+            fn into_with_c_str<T, F: FnOnce(&CStr) -> Result<T, Errno>>(self, f: F) -> Result<T, Errno> {
+                with_c_str(self.as_bytes(), f)
+            }
+        }
+
+        impl Arg for &CStr {
+            fn as_str(&self) -> Result<&str, Errno> {
+                self.to_str().map_err(|_| Errno(0xffea))
+            }
+            fn into_with_c_str<T, F: FnOnce(&CStr) -> Result<T, Errno>>(self, f: F) -> Result<T, Errno> {
+                f(self)
+            }
+        }
+
+        impl Arg for CString {
+            fn as_str(&self) -> Result<&str, Errno> {
+                self.to_str().map_err(|_| Errno(0xffea))
+            }
+            fn into_with_c_str<T, F: FnOnce(&CStr) -> Result<T, Errno>>(self, f: F) -> Result<T, Errno> {
+                f(&self)
+            }
+        }
+
+        fn with_c_str<T, F: FnOnce(&CStr) -> Result<T, Errno>>(bytes: &[u8], f: F) -> Result<T, Errno> {
+            if bytes.len() >= 256 {
+                return with_c_str_slow_path(bytes, f);
+            }
+            let mut buf = MaybeUninit::<[u8; 256]>::uninit();
+            let buf_ptr = buf.as_mut_ptr().cast::<u8>();
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, bytes.len());
+                buf_ptr.add(bytes.len()).write(b'\0');
+            }
+            match CStr::from_bytes_with_nul(unsafe { slice::from_raw_parts(buf_ptr, bytes.len() + 1) }) {
+                Ok(s) => f(s),
+                Err(_) => Err(Errno(0xffea)),
+            }
+        }
+
+        fn with_c_str_slow_path<T, F: FnOnce(&CStr) -> Result<T, Errno>>(bytes: &[u8], f: F) -> Result<T, Errno> {
+            f(&CString::new(bytes).map_err(|_| Errno(0xffea))?)
         }
     }
 }
