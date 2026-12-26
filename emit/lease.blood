@@ -453,6 +453,143 @@ pub fn kept_back(kept: str, store: str) -> str {
     "let $kept = true\ndefer { if $kept { $store } }\n"
 }
 
+// A type that derefs to memory it holds by address, as `memmap2::MmapMut` does: `deref` is
+// `slice::from_raw_parts(self.inner.ptr(), self.inner.len())`. Its bytes are not copied out where only their
+// address or their number is asked, and `deref_mut` is written where it is called, as the slice it makes.
+
+/// Notes the `deref` and `deref_mut` of this crate that make such a slice, by the type and the name.
+pub fn Program.find_memory_views(mut p: Program, o: Open, bodies: Map<u64, str>) {
+    let found: Vec<(str, bloodclaat.thir.Body, u64)> = []
+    {
+        let w = p.world(o)
+        for i in 0..p.krate.fns.len() {
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+            if !is_deref_impl(f) || f.on.kind != .Adt || f.on.args.len() > 0 || f.generics.len() > 0 { continue }
+            let .Some(path) = bodies.lookup(i) else { continue }
+            if !w.dump.calls_like(path, "::from_raw_parts") { continue }
+            let g = w.named_body(path)
+            if g.params.len() != 1 || !(g.params[0].pat.kind is .Bind { .. }) || memory_made(g, sole_answer(g)) is .None { continue }
+            found.push(("${f.on.name} ${f.name}", g, i))
+        }
+    }
+    // Nothing asks for the `impl` itself where no bound does.
+    let bound = p.krate.fns.any({ f => f.generics.any(asks_deref_mut) }) || p.krate.trait_impls.any({ i => i.generics.any(asks_deref_mut) })
+    for (key, g, i) in move found {
+        p.memory_views.insert(key, g)
+        if bound || p.krate.fns[i].name != "deref_mut" { continue }
+        p.hand_on(i)
+        for j in 0..p.krate.trait_impls.len() { if p.krate.trait_impls[j].at.id == p.krate.fns[i].block && p.krate.trait_impls[j].module == p.krate.fns[i].module { let _ = p.skipped_blocks.insert(j) } }
+    }
+}
+
+priv fn asks_deref_mut(g: bloodclaat.krate.Generic) -> bool { g.bounds.any { b => b.name == "std::DerefMut" } }
+
+/// The address and the length `e` makes a slice of numbers from.
+priv fn memory_made(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => return memory_made(b, of),
+        .Block { id } => return if b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { memory_made(b, b.blocks[id].tail) } else { .None },
+        _ => {}
+    }
+    let .Call { path, args, .. } = b.exprs[e].kind else { return .None }
+    let of = b.exprs[e].ty.peel().to_owned()
+    if args.len() == 2 && short(path) is "core::slice::raw::from_raw_parts" | "core::slice::raw::from_raw_parts_mut" && of.kind == .Slice && of.args[0].kind == .Prim { .Some((args[0], args[1])) } else { .None }
+}
+
+/// Writes those slices out in `b`.
+pub fn World.lower_memory_views(w: World, mut b: bloodclaat.thir.Body) {
+    if w.memory_views.len() == 0 { return }
+    let n = b.exprs.len()
+    for e in 0..n {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if args.len() != 1 { continue }
+        let asked = short(path)
+        if asked is "core::slice::as_ptr" | "core::slice::as_mut_ptr" | "core::slice::len" {
+            let made = if view_under(b, args[0]) is .Some(call) { w.memory_parts(mut b, call) } else { Option<(u64, u64)>.None }
+            if made is .Some((at, count)) { b.exprs[e].kind = .Wrap { of: if asked == "core::slice::len" { count } else { at } } }
+        }
+    }
+    for e in 0..n {
+        let .Call { path, .. } = b.exprs[e].kind.clone() else { continue }
+        if short(path) != "core::ops::deref::DerefMut::deref_mut" { continue }
+        let .Some((at, count)) = w.memory_parts(mut b, e) else { continue }
+        let of = b.exprs[e].ty.peel().args[0].clone()
+        b.exprs[e].kind = .Call { path: "core::slice::raw::from_raw_parts_mut", targs: [of], fun: bloodclaat.thir.NONE, args: [at, count] }
+    }
+    if b.exprs.len() > n { b.exprs.push(b.exprs[n - 1].clone()) }
+}
+
+/// The call of `deref` or `deref_mut` that `e` borrows again.
+priv fn view_under(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } => view_under(b, of),
+        .Call { path, args, .. } => if args.len() == 1 && short(path) is "core::ops::deref::Deref::deref" | "core::ops::deref::DerefMut::deref_mut" { .Some(e) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The address and the length of the memory that the call `e` of `deref` or `deref_mut` answers, written out in `b`.
+priv fn World.memory_parts(w: World, mut b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
+    let .Call { path, args, .. } = b.exprs[e].kind.clone() else { return .None }
+    let .Some(g) = w.memory_views.get_view("${b.exprs[args[0]].ty.peel().name} ${last_name(path)}") else { return .None }
+    let .Bind { id: me, .. } = g.params[0].pat.kind else { return .None }
+    let (at, count) = memory_made(g, sole_answer(g))?
+    let was = b.clone()
+    let address = written_for(mut b, g, at, me, was, args[0], e)?
+    .Some((address, written_for(mut b, g, count, me, was, args[0], e)?))
+}
+
+/// Expression `e` of `g` as one of `b`, with the place `given` of `was` for its parameter `me`; nothing where it
+/// is more than fields and calls of them.
+priv fn written_for(mut b: bloodclaat.thir.Body, g: bloodclaat.thir.Body, e: u64, me: u64, was: bloodclaat.thir.Body, given: u64, like: u64) -> Option<u64> {
+    let kind: bloodclaat.thir.Kind = match g.exprs[e].kind.clone() {
+        .Wrap { of } => return written_for(mut b, g, of, me, was, given, like),
+        .Var { id } => if id == me && me != bloodclaat.thir.NONE { return written_for(mut b, was, given, bloodclaat.thir.NONE, was, given, like) } else if me == bloodclaat.thir.NONE { .Var { id } } else { return .None },
+        .Field { of, variant, index } => .Field { of: written_for(mut b, g, of, me, was, given, like)?, variant, index },
+        .Borrow { unique, of } => .Borrow { unique, of: written_for(mut b, g, of, me, was, given, like)? },
+        .Deref { of } => .Deref { of: written_for(mut b, g, of, me, was, given, like)? },
+        .Cast { of } => .Cast { of: written_for(mut b, g, of, me, was, given, like)? },
+        .Call { path, targs, args, .. } => {
+            // What is lent is a place, which may be asked twice.
+            if me == bloodclaat.thir.NONE || args.len() != 1 { return .None }
+            .Call { path, targs, fun: bloodclaat.thir.NONE, args: [written_for(mut b, g, args[0], me, was, given, like)?] }
+        }
+        _ => return .None,
+    }
+    .Some(push_node(mut b, like, kind, g.exprs[e].ty.clone()))
+}
+
+/// The calls that make a slice of an address where it is used, each use one of those written out.
+pub fn World.slices_at_once(w: World, b: bloodclaat.thir.Body, above: Map<u64, u64>, held: Set<u64>) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for e in 0..b.exprs.len() { if slices_address(b, e) && w.raw_value(b, e, held) && w.raw_use(b, above, e, held) { let _ = out.insert(e) } }
+    out
+}
+
+priv fn slices_address(b: bloodclaat.thir.Body, e: u64) -> bool { b.exprs[e].kind is .Call { path, .. } && short(path) == "core::slice::raw::from_raw_parts_mut" }
+
+/// Whether `e` is a slice made of an address, by a call of `direct` or as a local of `held` has it.
+pub fn World.raw_from(w: World, b: bloodclaat.thir.Body, e: u64, held: Set<u64>, direct: Set<u64>) -> bool {
+    if !w.raw_value(b, e, held) { return false }
+    let at = e
+    loop {
+        if slices_address(b, at) { return direct.contains(at) }
+        at = if cut_of(b, at) is .Some((of, _)) { of } else {
+            match b.exprs[at].kind {
+                .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => of,
+                .Block { id } => b.blocks[id].tail,
+                _ => return true,
+            }
+        }
+    }
+}
+
+/// `&mut from_raw_parts_mut(p, n)[a..b]`: the part.
+pub fn raw_cut_lent(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    if cut_of(b, e) is .Some((of, _)) { return if raw_slice(b, of) is .Some(_) || raw_cut_lent(b, of) is .Some(_) { .Some(e) } else { .None } }
+    match b.exprs[e].kind { .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => raw_cut_lent(b, of), _ => .None }
+}
+
 /// Notes the pairs with a list in them that a constant of this dump lists, as `&[(&str, &[T])]`. A
 /// constant holds no view, so wherever the program names such a pair, its list is one of its own.
 pub fn Program.note_tables(mut p: Program, o: Open) {
