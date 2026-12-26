@@ -567,3 +567,257 @@ pub fn World.name_item(w: World, mut p: Pass, mut pat: bloodclaat.thir.Pat) -> b
     pat.kind = .Variant { path: path.clone(), index, subs: parts, fields: fields.clone() }
     true
 }
+
+/// regex-syntax's visitors walk a tree with a stack of references on the heap, which Blood ties to
+/// the stack itself, and a stack of copies costs a sub-tree a level. Their walk is written here as
+/// recursion over views, with the same calls in the same order, for the sources it was written from
+/// and no others. `body` is the translated one, made first so that every call is found and copied.
+pub fn World.walked_by_hand(w: World, mut c: Cx, f: bloodclaat.krate.FnDef, path: str, name: str, generics: str, params: Vec<str>, given: Vec<bloodclaat.thir.Param>, result: bloodclaat.thir.Ty) -> Option<str> {
+    let of_ast = f.module == "regex_syntax::ast::visitor" && f.at.file.ends_with("/regex-syntax-0.8.12/src/ast/visitor.rs")
+    let of_hir = f.module == "regex_syntax::hir::visitor" && f.at.file.ends_with("/regex-syntax-0.8.12/src/hir/visitor.rs")
+    if !(of_ast || of_hir) { return .None }
+    // A copy is named for what it was made for, after the function's own name.
+    // What only the replaced walk used: the private steps of it.
+    if name.contains(".induct") || name.contains(".pop") || name.contains(".visit_class") || name.contains(".child") || name.contains(".from_") {
+        c.problems = []
+        return .Some("${w.stops(mut c, "$name: the walk is written by hand", c.answer.starts_with(" -> view "))}\n")
+    }
+    if !(name.starts_with("HeapVisitor.visit") && params.len() == 3 && result.args.len() == 2) { return .None }
+    let after = name["HeapVisitor.visit".len()..].clone()
+    let failure = w.ty(mut c, result.args[1])
+    let visitor = params[2][(params[2].find(": ") ?? 0) + 2..].clone()
+    let row = "${slot("${f.module}::$name")}${w.row(mut c, path)}"
+    let types = if generics.len() == 0 { "" } else { "<V, V_Output, V_Err>" }
+    // Blood takes no impl for a type with a view as its argument: such a visitor's methods are functions.
+    let apart: Map<str, str> = Map.new()
+    if given.len() == 3 {
+        for one in ["start", "finish", "visit_pre", "visit_post", "visit_concat_in", "visit_alternation_in", "visit_class_set_item_pre", "visit_class_set_item_post", "visit_class_set_binary_op_pre", "visit_class_set_binary_op_in", "visit_class_set_binary_op_post"] {
+            if w.left_out_method(mut c, given[2].ty, one) is .Some(f) { apart.insert(one.clone(), f) }
+        }
+    }
+    let walk = HandWalk { after, failure, row, types, head: "$generics(mut this: HeapVisitor", visitor, apart }
+    let node = if of_ast { "regex_syntax.ast.Ast" } else { "regex_syntax.hir.Hir" }
+    let arms = if of_ast {
+        ".ClassBracketed(x) => {\n${walk.down("walk_set", "x.kind")}},\n.Repetition(x) => {\n${walk.down("walk_node", "x.ast")}},\n.Group(x) => {\n${walk.down("walk_node", "x.ast")}},\n.Concat(x) => {\n${walk.each("x.asts", "visit_concat_in")}},\n.Alternation(x) => {\n${walk.each("x.asts", "visit_alternation_in")}},\n"
+    } else {
+        ".Repetition(x) => {\n${walk.down("walk_node", "x.sub")}},\n.Capture(x) => {\n${walk.down("walk_node", "x.sub")}},\n.Concat(x) => {\n${walk.each("x", "visit_concat_in")}},\n.Alternation(x) => {\n${walk.each("x", "visit_alternation_in")}},\n"
+    }
+    let on = if of_ast { "node" } else { "node.kind" }
+    c.lifted_text.push(walk.helper("walk_node", "node: $node", "${walk.told("visit_pre", "node")}match $on {\n${arms}_ => {},\n}\n${walk.told("visit_post", "node")}"))
+    if of_ast {
+        let set = "match set {\n.Item(item) => {\n${walk.down("walk_item", "item")}},\n.BinaryOp(op) => {\n${walk.down("walk_op", "op")}},\n}\n"
+        c.lifted_text.push(walk.helper("walk_set", "set: regex_syntax.ast.ClassSet", set))
+        let item = "${walk.told("visit_class_set_item_pre", "item")}match item {\n.Bracketed(x) => {\n${walk.down("walk_set", "x.kind")}},\n.Union(x) => for i in 0..x.items.len() {\n${walk.down("walk_item", "x.items[i]")}},\n_ => {},\n}\n${walk.told("visit_class_set_item_post", "item")}"
+        c.lifted_text.push(walk.helper("walk_item", "item: regex_syntax.ast.ClassSetItem", item))
+        let op = "${walk.told("visit_class_set_binary_op_pre", "op")}${walk.down("walk_set", "op.lhs")}${walk.told("visit_class_set_binary_op_in", "op")}${walk.down("walk_set", "op.rhs")}${walk.told("visit_class_set_binary_op_post", "op")}"
+        c.lifted_text.push(walk.helper("walk_op", "op: regex_syntax.ast.ClassSetBinaryOp", op))
+    }
+    c.problems = []
+    let start = if walk.apart.lookup("start") is .Some(f) { "$f(mut visitor)" } else { "visitor.start()" }
+    let finish = if walk.apart.lookup("finish") is .Some(f) { "$f(move visitor)" } else { "visitor.finish()" }
+    .Some("$start\n${walk.down("walk_node", params[1][..params[1].find(": ") ?? 0].clone())}$finish\n")
+}
+
+/// What the functions of one such walk share: the suffix of its copy, its error, row and visitor.
+struct HandWalk {
+    after: str
+    failure: str
+    row: str
+    types: str
+    head: str
+    visitor: str
+    apart: Map<str, str>
+}
+
+fn HandWalk.helper(this: HandWalk, what: str, taking: str, body: str) -> str {
+    "fn HeapVisitor.$what${this.after}${this.head}, $taking, mut visitor: ${this.visitor}) -> Result<(), ${this.failure}>${this.row} {\n$body.Ok(())\n}\n"
+}
+
+fn HandWalk.down(this: HandWalk, what: str, node: str) -> str { or_return("this.$what${this.after}${this.types}($node, mut visitor)") }
+
+/// The call of the visitor's method `name`, ending the walk where it fails.
+fn HandWalk.told(this: HandWalk, name: str, of: str) -> str {
+    let call = if this.apart.lookup(name) is .Some(f) { "$f(mut visitor${if of.len() > 0 { ", " } else { "" }}$of)" } else { "visitor.$name($of)" }
+    or_return(call)
+}
+
+/// Every element of `list` in turn, with `between` called before each but the first.
+fn HandWalk.each(this: HandWalk, list: str, between: str) -> str {
+    "for i in 0..$list.len() {\nif i > 0 {\n${this.told(between, "")}}\n${this.down("walk_node", "$list[i]")}}\n"
+}
+
+/// A call that ends the walk where it fails.
+fn or_return(call: str) -> str { "match move $call {\n.Ok(_) => {},\n.Err(e) => return .Err(e),\n}\n" }
+
+/// The methods of the walks written by hand (`walked_by_hand`) among the modules `from..to` that the
+/// program reaches: the runtime stands in for them, and they are not counted as translated.
+pub fn Program.walked_in(p: Program, from: u64, to: u64) -> u64 {
+    let walked = 0u64
+    let left = p.unreached_in(from, to)
+    for m in from..to {
+        let path: view str = p.krate.modules[m].path
+        if path != "regex_syntax::ast::visitor" && path != "regex_syntax::hir::visitor" { continue }
+        for i in p.fns_in.lookup(path) ?? [] {
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+            let version = f.at.file.ends_with("/regex-syntax-0.8.12/src/ast/visitor.rs") || f.at.file.ends_with("/regex-syntax-0.8.12/src/hir/visitor.rs")
+            if version && f.owner.len() > 0 && (["visit", "induct", "pop", "visit_class", "induct_class", "pop_class", "child", "from_bracketed", "from_set"].any { n => n == f.name }) && !(left.any { x => x == i }) { walked += 1 }
+        }
+    }
+    walked
+}
+
+/// A function whose source says it answers `Result<impl Iterator, E>`, as regex-syntax's `ages`,
+/// answers a list: its opaque type has no name in Blood. A `map` in it then collects at once, so
+/// its closures run before anything is taken.
+pub fn World.lower_listed(w: World, path: str, mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        let .Call { path: callee, targs, .. } = b.exprs[e].kind.clone() else { continue }
+        let answered: bloodclaat.thir.Ty = b.exprs[e].ty.clone()
+        if !(answered.is_std("Result") && answered.args.len() == 2 && answered.args[0].name.contains("Opaque")) { continue }
+        let .Some((_, item)) = w.listed_answer(callee, targs, 0) else { continue }
+        swap_everywhere(mut b, defined(answered.args[0].name), list_of(item))
+    }
+    if b.exprs.len() == 0 { return }
+    w.listed_closure(path, mut b)
+    if !(w.fn_at.lookup(path) is .Some(i) && w.answers_listed(i)) { return }
+    let tail: bloodclaat.thir.Ty = b.exprs[b.exprs.len() - 1].ty.clone()
+    if !(tail.is_std("Result") && tail.args.len() == 2) { return }
+    let held: bloodclaat.thir.Ty = tail.args[0].clone()
+    let item: bloodclaat.thir.Ty = w.item_held(b, held) ?? return
+    let value = b.exprs[b.exprs.len() - 1].clone()
+    let maps: Vec<u64> = []
+    for e in 0..b.exprs.len() {
+        if held.is_std("Map") && written(b.exprs[e].ty) == written(held) && (b.exprs[e].kind is .Call { path: called, .. } && called == "core::iter::traits::iterator::Iterator::map") { maps.push(e) }
+    }
+    swap_everywhere(mut b, written(held), list_of(item))
+    let added = 0u64
+    for e in maps {
+        let inner = push_node(mut b, e, b.exprs[e].kind.clone(), held.clone())
+        added += 1
+        b.exprs[e].kind = .Call { path: "core::iter::traits::iterator::Iterator::collect", targs: [held.clone(), list_of(item.clone())], fun: bloodclaat.thir.NONE, args: [inner] }
+    }
+    // The body's value stays the last expression.
+    if added > 0 {
+        let last = value
+        last.ty = b.exprs[b.exprs.len() - 1 - added].ty.clone()
+        b.exprs.push(last)
+    }
+}
+
+priv fn list_of(item: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [item.clone()] } }
+
+priv fn World.answers_listed(w: World, i: u64) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    let head = ""
+    let n = f.at.line
+    while n > 0 && f.at.line - n < 8 {
+        let text = w.line(f.at.file, n).clone()
+        head = "$text $head"
+        if text.contains("fn ") { return head.contains("-> Result<impl Iterator") }
+        n -= 1
+    }
+    false
+}
+
+/// What one of `held`, the iterator's own type, yields: known for `option::IntoIter` and for a `map`.
+priv fn World.item_held(w: World, b: bloodclaat.thir.Body, held: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
+    if held.is_std("IntoIter") && held.args.len() == 1 { return .Some(held.args[0].clone()) }
+    if !held.is_std("Map") { return .None }
+    for x in b.exprs {
+        let .Call { path, args, .. } = x.kind.clone() else { continue }
+        if path != "core::iter::traits::iterator::Iterator::map" || args.len() != 2 || written(x.ty) != written(held) { continue }
+        let closure = closure_at(b, args[1])
+        if closure.len() == 0 { return .None }
+        let body = w.read_body(closure)
+        if body.exprs.len() == 0 { return .None }
+        // A slice that a list is made of is a list itself, as the constants it views are.
+        let made: view bloodclaat.thir.Ty = body.exprs[body.exprs.len() - 1].ty
+        if made.kind == .Ref && made.args.len() == 1 && made.args[0].kind == .Slice && made.args[0].args.len() == 1 { return .Some(list_of(made.args[0].args[0])) }
+        return .Some(made.to_owned())
+    }
+    .None
+}
+
+/// The iterator type and item behind what a call of the function `path` answers, followed through
+/// the calls its body ends with.
+priv fn World.listed_answer(w: World, path: str, targs: Vec<bloodclaat.thir.Ty>, depth: u64) -> Option<(bloodclaat.thir.Ty, bloodclaat.thir.Ty)> {
+    if depth > 4 { return .None }
+    let found: Option<u64> = if w.fn_at.lookup(path) is .Some(n) { .Some(n) } else { w.apart_fn(path, targs) }
+    let i = found ?? return .None
+    if !w.answers_listed(i) { return .None }
+    let where_ = w.fn_body.lookup(i) ?? return .None
+    if !w.has_body(where_) { return .None }
+    let body = w.read_body(where_)
+    if body.exprs.len() == 0 { return .None }
+    let tail: bloodclaat.thir.Ty = body.exprs[body.exprs.len() - 1].ty.clone()
+    if !(tail.is_std("Result") && tail.args.len() == 2) { return .None }
+    if tail.args[0].name.contains("Opaque") {
+        let .Call { path: next, targs: given, .. } = body.exprs[ending(body, body.exprs.len() - 1)].kind.clone() else { return .None }
+        return w.listed_answer(next, given, depth + 1)
+    }
+    let item: bloodclaat.thir.Ty = w.item_held(body, tail.args[0]) ?? return .None
+    .Some((tail.args[0].clone(), item))
+}
+
+/// Every type of `b` that is written `from` is `to`.
+priv fn swap_everywhere(mut b: bloodclaat.thir.Body, from: str, to: bloodclaat.thir.Ty) {
+    for e in 0..b.exprs.len() {
+        swap_ty(mut b.exprs[e].ty, from, to)
+        let kind = b.exprs[e].kind.clone()
+        if kind is .Call { path, targs, fun, args } {
+            let given = targs.clone()
+            for k in 0..given.len() { swap_ty(mut given[k], from, to) }
+            b.exprs[e].kind = .Call { path: path.clone(), targs: given, fun, args: args.clone() }
+        }
+    }
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+        swap_ty(mut pat.ty, from, to)
+        b.stmts[s].kind = .Let { pat, init, otherwise }
+    }
+    for a in 0..b.arms.len() { swap_ty(mut b.arms[a].pat.ty, from, to) }
+}
+
+priv fn swap_ty(mut ty: bloodclaat.thir.Ty, from: str, to: bloodclaat.thir.Ty) {
+    if written(ty) == from || from.starts_with("DefId(") && ty.name.contains(from) {
+        ty = to.clone()
+        return
+    }
+    for i in 0..ty.args.len() { swap_ty(mut ty.args[i], from, to) }
+}
+
+/// The expression whose value `e` is, behind scopes and blocks.
+priv fn ending(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = place_of(b, e)
+    loop {
+        match b.exprs[at].kind {
+            .Block { id } => if b.blocks[id].tail != bloodclaat.thir.NONE { at = place_of(b, b.blocks[id].tail) } else { return at },
+            .Wrap { of } | .Coerce { of, .. } => at = place_of(b, of),
+            _ => return at,
+        }
+    }
+}
+
+/// What names an opaque type however it is printed: its definition.
+priv fn defined(name: str) -> str {
+    let from = name.find("DefId(") ?? return name.clone()
+    let rest: str = name[from..].clone()
+    let to = rest.find(")") ?? return name.clone()
+    rest[..to + 1].clone()
+}
+
+/// A closure of such a function that answers a slice of a constant answers it as a list, which is
+/// what the constants are and what the list it is collected into holds.
+priv fn World.listed_closure(w: World, path: str, mut b: bloodclaat.thir.Body) {
+    let at = path.find("::{closure") ?? return
+    let owner: str = path[..at].clone()
+    if !(w.fn_at.lookup(owner) is .Some(i) && w.answers_listed(i)) { return }
+    let e = b.exprs.len() - 1
+    let made: bloodclaat.thir.Ty = b.exprs[e].ty.clone()
+    if !(made.kind == .Ref && made.args.len() == 1 && made.args[0].kind == .Slice && made.args[0].args.len() == 1) { return }
+    let inner = push_node(mut b, e, b.exprs[e].kind.clone(), list_of(made.args[0].args[0]))
+    let value = b.exprs[e].clone()
+    value.kind = .Call { path: "core::clone::Clone::clone", targs: [list_of(made.args[0].args[0])], fun: bloodclaat.thir.NONE, args: [inner] }
+    value.ty = list_of(made.args[0].args[0])
+    b.exprs.push(value)
+}

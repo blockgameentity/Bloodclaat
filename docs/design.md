@@ -1707,3 +1707,17 @@ A function that takes any iterator is given a list, made before the call. Where 
 closures, that runs them early, which nothing tells only if they change nothing, cannot panic and
 run none of the program's code (regex's `Hir::alternation`, which maps characters to ranges);
 any other chain is reported.
+
+## Walks written by hand
+
+`regex-syntax` walks its `Ast` and `Hir` with a stack of references on the heap, so that a deep
+tree does not end the call stack. Blood ties such a reference to the stack, and a stack of copies
+costs a sub-tree a level, so `HeapVisitor::visit` of both is written by hand (`walked_by_hand`) as
+recursion over views: the visitor gets the same calls in the same order, and an error ends the
+walk. This is done for the sources of 0.8.12 alone; another version has its own body translated,
+with the gaps that has. The methods of the two walks are counted as ones the runtime stands in for.
+
+Known differences: the walk takes a frame of the call stack for each level, where Rust's takes
+none. With the usual 8 MB of stack a walk of a `Hir` gets through about 130,000 levels and ends the
+program with a segmentation fault beyond that. `Parser`'s `nest_limit` (250) stops a pattern long
+before, as in Rust, so this takes a caller that raises the limit or builds such a tree by hand.
