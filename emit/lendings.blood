@@ -1,0 +1,407 @@
+/// What a function lends or is given: the `Option` of a `&mut`, the cell behind a handle and the
+/// parameters themselves; and constants whose type an argument of their trait gives.
+namespace bloodclaat.emit
+
+/// Whether `t`, behind any references, is an `Option` of a `&mut` to a value that is not itself shared.
+pub fn World.optional_mut(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let o: view bloodclaat.thir.Ty = t.peel()
+    o.is_std("Option") && o.args.len() == 1 && o.args[0].kind == .RefMut && !w.shares(o.args[0].peel(), mut Set.new())
+}
+
+/// The parameters of function `n` that are lent this way, by number.
+pub fn World.lent_options(w: World, n: u64) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for k in 0..w.krate.fns[n].params.len() {
+        if w.lent_option(n, k, mut seen) { out.push(k) }
+    }
+    out
+}
+
+/// `seen` holds the functions being asked about: one that hands the parameter to itself may.
+priv fn World.lent_option(w: World, n: u64, k: u64, mut seen: Set<u64>) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.of_trait.len() > 0 || f.foreign || k >= f.params.len() || w.makers.contains(n) { return false }
+    // `&mut Option<&mut T>` is taken the same way.
+    let ty: view bloodclaat.thir.Ty = if f.params[k].kind == .RefMut { f.params[k].args[0] } else { f.params[k] }
+    if ty.kind != .Adt || !w.optional_mut(ty) || w.needs_drop(ty.args[0].peel().to_owned()) { return false }
+    let .Some(path) = w.fn_body.lookup(n) else { return false }
+    if !w.has_body(path) { return false }
+    let b = w.body(path)
+    if k >= b.params.len() { return false }
+    let .Bind { id, by_ref, sub, .. } = b.params[k].pat.kind else { return false }
+    if by_ref || sub.len() > 0 { return false }
+    if seen.contains(n * 64 + k) { return true }
+    seen.insert(n * 64 + k)
+    let held: Set<u64> = Set.new()
+    held.insert(id)
+    w.writes_through(b, mut held, false) && w.only_taken_apart(b, id, mut seen)
+}
+
+/// What `e` is a borrow of, as `as_mut` or `as_deref_mut` also make one.
+priv fn borrowed_option(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Borrow { of, .. } | .Deref { of } => borrowed_option(b, of),
+        .Call { path, args, .. } => if args.len() == 1 && short(path) is "core::option::as_mut" | "core::option::as_deref_mut" { borrowed_option(b, args[0]) } else { at },
+        _ => at,
+    }
+}
+
+priv fn takes_some(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Deref { sub } => takes_some(sub[0]),
+        .Variant { .. } | .Wild => true,
+        _ => false,
+    }
+}
+
+/// Whether `id` is only matched, asked whether it is there, or lent on.
+priv fn World.only_taken_apart(w: World, b: bloodclaat.thir.Body, id: u64, mut seen: Set<u64>) -> bool {
+    let taken: Set<u64> = Set.new()
+    for x in b.exprs {
+        match x.kind {
+            .Is { value, pat } => if takes_some(pat) { taken.insert(borrowed_option(b, value)) },
+            .Match { on, arms, .. } => if (arms.all { a => takes_some(b.arms[a].pat) }) { taken.insert(borrowed_option(b, on)) },
+            .Call { path, args, .. } => {
+                if args.len() == 1 && short(path) is "core::option::is_some" | "core::option::is_none" { taken.insert(borrowed_option(b, args[0])) }
+                if w.fn_at.lookup(path) is .Some(n) {
+                    for k in 0..args.len() { if w.lent_option(n, k, mut seen) { taken.insert(borrowed_option(b, args[k])) } }
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in b.stmts { if s.kind is .Let { pat, init, .. } { if init != bloodclaat.thir.NONE && takes_some(pat) && !(pat.kind is .Wild) { taken.insert(borrowed_option(b, init)) } } }
+    for e in 0..b.exprs.len() { if b.exprs[e].kind is .Var { id: v } && v == id && !taken.contains(e) { return false } }
+    true
+}
+
+/// `p`, borrowing what it takes out as a match on a `&mut Option` does.
+priv fn borrowing(p: bloodclaat.thir.Pat) -> bloodclaat.thir.Pat {
+    let out = p.clone()
+    out.kind = match p.kind.clone() {
+        .Deref { sub } => {
+            let parts: Vec<bloodclaat.thir.Pat> = []
+            for q in sub { parts.push(borrowing(q)) }
+            .Deref { sub: parts }
+        }
+        .Variant { path, index, subs, fields } => {
+            let parts: Vec<bloodclaat.thir.Pat> = []
+            for q in subs { parts.push(borrowing(q)) }
+            .Variant { path, index, subs: parts, fields }
+        }
+        .Bind { name, id, by_ref, mutable, sub } => if p.ty.kind == .RefMut && sub.len() == 0 { .Bind { name, id, by_ref: true, mutable: true, sub } } else { .Bind { name, id, by_ref, mutable, sub } },
+        k => k,
+    }
+    out
+}
+
+/// `join!`, or `try_join!` where `spec` begins with `t`: the futures `args` run are threads of a
+/// scope that are one task, one of them running at a time, begun in the order written. The first
+/// error of a `try_join!` aborts the others, which end where they wait.
+pub fn World.call_join(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, spec: str, args: Vec<u64>) -> Out {
+    let letters: Vec<str> = []
+    for part in spec.split(" ") { letters.push(part.clone()) }
+    let tried = letters[0] == "t"
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    let whole = w.ty(mut c, ty)
+    let turns = c.fresh("turns")
+    let group = c.fresh("group")
+    let open = w.opened(mut c)
+    c.uses.insert(SCOPED.clone())
+    c.need("std.tasks.Tasks")
+    let head = "let $turns = ${c.rt(w, "turn_new")}()\n"
+    let (carry, brought) = w.task_locals_carried(mut c)
+    head = "$head$carry"
+    if tried { head = "${head}let $group = $open(.None)\n" }
+    let forks = ""
+    let joins = ""
+    let parts: Vec<str> = []
+    let values: Vec<str> = []
+    let failed = c.fresh("failed")
+    for i in 0..args.len() {
+        let arm = args[i]
+        let may_fail = letters[i + 1] == "x"
+        // A fork moves nothing in: a local the future is given goes by way of a cell.
+        let takes = ""
+        let inner = match b.exprs[arm].kind.clone() {
+            .Call { path, args: of, .. } if path.starts_with("bc::exits") => of[0],
+            _ => arm,
+        }
+        if b.exprs[inner].kind is .Call { path, args: given, .. } && path != "bc::block" {
+            for a in given {
+                let .Var { id } = b.exprs[strip(b, a)].kind else { continue }
+                let of: view bloodclaat.thir.Ty = b.exprs[a].ty
+                let .Some(name) = c.names.lookup(id) else { continue }
+                if of.kind == .Ref || w.copies(of) { continue }
+                let held = option_of(of)
+                let (put, release) = (w.cell_op(mut c, held, "put"), w.cell_op(mut c, held, "release"))
+                let carried = c.fresh("carried")
+                head = "${head}let $carried = $put(.Some(move $name)).at\n"
+                takes = "${takes}let $name = match $release(${c.rt(w, "Handle")} { at: $carried }) {\n.Some(.Some(given)) => given,\n_ => ${c.rt(w, "panic")}(\"a value given to a future twice\"),\n}\n"
+            }
+        }
+        let lifted = match b.exprs[arm].kind.clone() {
+            .Call { path: "bc::block", fun, .. } => {
+                let path = closure_at(b, fun)
+                let body = w.body(path)
+                let caps: Vec<u64> = []
+                let muts: Vec<bool> = []
+                w.captures(c, body, mut caps, mut muts)
+                // A receiver is a number here: what reading it changes is not in the variable.
+                for i in 0..caps.len() {
+                    let held: view bloodclaat.thir.Ty = (c.tys.lookup(caps[i]) ?? bloodclaat.thir.Ty { kind: .Other }).peel().to_owned()
+                    if muts[i] && held.name != "std::Receiver" && !is_handle(held) { return c.problem("a `join!` future that changes what it borrows") }
+                }
+                returns(body)
+            }
+            .Call { .. } => {
+                if b.exprs[inner].kind is .Call { args: given, .. } {
+                    for a in given { if b.exprs[a].ty.kind == .RefMut { return c.problem("a `join!` future given a `&mut`") } }
+                }
+                false
+            }
+            _ => false,
+        }
+        let answer: view bloodclaat.thir.Ty = if tried { ty.args[0].args[i] } else { ty.args[i] }
+        let out = w.ty(mut c, b.exprs[arm].ty)
+        let made = w.expr(b, mut c, arm, true)
+        let run: str = if lifted && may_fail { "{\n${made.pre}${made.s}?\n}" } else { "{\n${made.pre}${made.s}\n}" }
+        let (ticket, number, task, value) = (c.fresh("ticket"), c.fresh("thread"), c.fresh("future"), c.fresh("value"))
+        let (saved, before) = (c.fresh("saved"), c.fresh("before"))
+        head = "${head}let $ticket = ${c.rt(w, "turn_ticket")}($turns)\nlet $number = $open(.None)\n"
+        let body = if !tried {
+            let ran: str = if may_fail {
+                "try { $run } catch { e => ${c.rt(w, "panic")}<$out>(\"bloodclaat: a future of a `join!` was cancelled; this is a fault of the translator\") }"
+            } else {
+                run
+            }
+            "let answered: $out = $ran\n"
+        } else {
+            let (watch, got, why, yes) = (c.fresh("watch"), c.fresh("got"), c.fresh("why"), c.fresh("yes"))
+            let (begin, end, cancelled) = (c.rt(w, "watch_begin"), c.rt(w, "watch_end"), if may_fail { c.rt(w, "Cancelled") } else { "" })
+            let (abort, aborted) = (c.rt(w, "task_abort"), c.rt(w, "task_aborted"))
+            let ran: str = if may_fail { "try { .Ok($run) } catch { $cancelled => .Err(()) }" } else { ".Ok($run)" }
+            "let $watch = $begin([.Aborted($group)])\nlet $got: Result<$out, ()> = if $aborted($group) { .Err(()) } else { $ran }\nlet _ = $end($watch, $got is .Err(_))\nlet answered: Option<$out> = match $got {\n.Ok(.Ok($yes)) => .Some(.Ok($yes)),\n.Ok(.Err($why)) => if $aborted($group) { .None } else {\n$abort($group)\n.Some(.Err($why))\n},\n.Err(_) => .None,\n}\n"
+        }
+        forks = "${forks}let $task = fork {\nlet $saved = ${w.thread_fn(mut c, "thread_begin")}($number)\nlet $before = ${c.rt(w, "turn_enter")}($turns, $ticket)\n$brought${takes}${body}${c.rt(w, "turn_leave")}($turns, $before)\n${w.thread_fn(mut c, "thread_end")}($number, $saved)\nanswered\n}\n"
+        joins = "${joins}let $value = std.tasks.Task.join_ok(move $task)\n"
+        if tried {
+            let (good, yes, why) = (c.fresh("good"), c.fresh("yes"), c.fresh("why"))
+            let of = w.ty(mut c, answer)
+            joins = "${joins}let $good: Option<$of> = match $value {\n.Some(.Ok($yes)) => .Some($yes),\n.Some(.Err($why)) => {\n$failed.push($why)\n.None\n}\n.None => .None,\n}\n"
+            values.push(good)
+        } else {
+            values.push(value)
+        }
+    }
+    let all = std.text.join(values, ", ")
+    let result: str = if !tried {
+        "($all)"
+    } else {
+        for v in values { parts.push(".Some(${v}_in)") }
+        let names = ""
+        for v in values { names = if names.len() == 0 { "${v}_in" } else { "$names, ${v}_in" } }
+        let why = c.fresh("why")
+        "match (try $failed.pop()).ok() {\n.Some($why) => .Err($why),\n.None => match ($all) {\n(${std.text.join(parts, ", ")}) => .Ok(($names)),\n_ => ${c.rt(w, "panic")}<$whole>(\"bloodclaat: a `try_join!` was left short of a value; this is a fault of the translator\"),\n},\n}"
+    }
+    let errors = if tried { "let $failed: Vec<${w.ty(mut c, ty.args[1])}> = []\n" } else { "" }
+    let answer = c.fresh("joined")
+    atom("{\n${head}scope {\n${forks}${errors}${joins}let $answer: $whole = $result\n$answer\n}\n}")
+}
+
+// `&RefCell<T>` where some `Rc<RefCell<T>>` is held: the handle, so that what is written through
+// it is seen by every holder, and an `Rc` or a struct's own field (a slot) can be lent. A
+// `RefCell<T>` that is neither has no handle to give, and lending one is a gap.
+
+/// The `T` of each handle that `t` names.
+priv fn held_cells(t: bloodclaat.thir.Ty, mut found: Set<str>) {
+    if t.is_std("Handle") && t.args.len() == 1 && !is_generic(t.args[0]) { let _ = found.insert(cell_key(t.args[0])) }
+    for a in t.args { held_cells(a, mut found) }
+}
+
+priv fn is_lent_cell(t: bloodclaat.thir.Ty, held: Set<str>) -> bool { t.is_std("RefCell") && t.args.len() == 1 && held.contains(cell_key(t.args[0])) }
+
+/// Rewrites each `&RefCell<T>` in `t` whose `T` is in `held`, saying whether there was one.
+priv fn lend_ty(mut t: bloodclaat.thir.Ty, held: Set<str>) -> bool {
+    let found = false
+    for i in 0..t.args.len() { if lend_ty(mut t.args[i], held) { found = true } }
+    if (t.kind is .Ref | .RefMut) && t.args.len() == 1 && is_lent_cell(t.args[0], held) {
+        t.args[0] = bloodclaat.thir.Ty { kind: .Adt, name: "std::Handle", args: t.args[0].args.clone() }
+        found = true
+    }
+    found
+}
+
+/// The cell `e` as `name` calls it, and the lines that must run first. Blood writes into no cell it
+/// reaches through a call that lends a view: what the call lends gets a name.
+pub fn World.cell_receiver(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, e: u64) -> (str, str) {
+    let r = w.expr(b, mut c, e, false).under(ATOM)
+    if name != "get" && lending_call(b, e) is .Some(call) {
+        let base = w.expr(b, mut c, call, false).under(ATOM)
+        if r.starts_with(base) { return ("let held_cell = $base\n", "held_cell${r[base.len()..]}") }
+    }
+    ("", r)
+}
+
+/// The call of one of the crate's own that the fields naming `e` are read from.
+fn lending_call(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let at = place_of(b, e)
+    let fields = 0u64
+    while b.exprs[at].kind is .Field { of, .. } {
+        at = place_of(b, of)
+        fields += 1
+    }
+    let .Call { path, .. } = b.exprs[at].kind else { return .None }
+    let how: str = short(path).clone()
+    if fields > 0 && !how.starts_with("core::") && !how.starts_with("alloc::") && !how.starts_with("std::") { .Some(at) } else { .None }
+}
+
+/// Whether a `t` keeps a `Cell` in place, not behind a handle. Blood clones none, so a copy is built part by part.
+pub fn World.keeps_cell(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    if t.shared || t.is_std("Handle") || is_counted(t) || is_weak(t) || !(t.kind is .Adt | .Array | .Tuple) { return false }
+    if t.is_std("Cell") || (w.owned_args(t).any { a => w.keeps_cell(a, mut seen) }) { return true }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    i != bloodclaat.thir.NONE && seen.insert(w.krate.types[i].path.clone()) && w.krate.types[i].variants.any { v => v.fields.any { f => w.keeps_cell(f.ty, mut seen) } }
+}
+
+/// Lines that count the handles in a copy of a `t` just made at `place`, as Rust's `Clone` does.
+///
+/// A generic struct that holds itself would have them written out without end. A type that comes
+/// back as it was ends that at once, and one that grows ends it at 40 within one another. Never is
+/// a handle left uncounted: the outermost count is reported, and the item it is in not translated.
+pub fn World.retains(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> str {
+    if c.retaining.contains("*") { return "" }
+    let outermost = c.retaining.len() == 0
+    let key = whole_type(t)
+    if !c.retaining.contains(key) && c.retaining.len() < 40 {
+        let _ = c.retaining.insert(key.clone())
+        let lines = w.retains_within(mut c, t, place)
+        if !c.retaining.contains("*") {
+            let _ = c.retaining.remove(key)
+            return lines
+        }
+    } else {
+        let _ = c.retaining.insert("*")
+    }
+    if !outermost { return "" }
+    c.retaining = Set.new()
+    c.problem("cloning a ${t.name} that holds shared handles").s.clone()
+}
+
+/// `t` with all its arguments, to tell one type from another.
+priv fn whole_type(t: bloodclaat.thir.Ty) -> str {
+    let out = "${t.name}("
+    for a in t.args { out.push("${whole_type(a.clone())},") }
+    "$out)"
+}
+/// A function's parameter. `first` collects lines the body has to start with.
+pub fn World.param(w: World, mut c: Cx, p: bloodclaat.thir.Param, mut first: str) -> str {
+    let ty: view bloodclaat.thir.Ty = p.ty
+    let bare: view bloodclaat.thir.Ty = if ty.kind == .Ref || ty.kind == .RefMut { ty.args[0] } else { ty }
+    // `&mut W` where a copy's `W` is itself a `&mut` reaches the value, which is what is passed.
+    let bare: view bloodclaat.thir.Ty = if ty.kind == .RefMut && bare.kind == .RefMut { bare.args[0] } else { bare }
+    let bare: view bloodclaat.thir.Ty = if ty.kind is .Ref | .RefMut && !c.answer.contains("view ") { text_under(bare) } else { bare }
+    let spelled = if bare.kind == .Callable { w.fn_ty(mut c, bare.to_owned()) } else { w.ty(mut c, bare) }
+    let mode = w.mode(ty)
+    if p.pat.kind is .Bind { name, id, mutable, .. } {
+        let own = c.declare(id, name, ty)
+        let lent = holds_copy_param(ty)
+        if (mutable || lent) && mode == "" { first.push(if w.copies(ty) && !lent { "let $own: $spelled = $own\n" } else { "let $own = $own.clone()\n" }) }
+        return "$mode$own: $spelled"
+    }
+    if p.pat.kind is .Wild { return "$mode${c.fresh("_unused")}: $spelled" }
+    let arg = c.fresh("arg")
+    if by_place(p.pat) || !native(p.pat) {
+        let (_, lets) = w.take_apart(mut c, arg, p.pat)
+        first.push(lets)
+    } else {
+        first.push(w.let_of(mut c, p.pat, arg))
+    }
+    "$mode$arg: $spelled"
+}
+
+/// The text that `t`, two references or more to it, stands for: a function that lends nothing back
+/// takes the text as it is, whatever number of references its `&T` came to in a copy. So it does a
+/// list or a `Cow<str>` a method of `&Vec<T>` or `&Cow<str>` is given as `&mut self`. A struct keeps one.
+priv fn text_under(t: view bloodclaat.thir.Ty) -> view bloodclaat.thir.Ty {
+    if t.kind != .Ref { return t }
+    let text = t.peel()
+    if text.kind == .Str || text.is_std("String") || text.is_std("Vec") || text.is_std("Cow") && (text.args.any { a => a.kind == .Str || a.kind == .Slice }) { text } else if text.kind == .Adt && t.args[0].kind == .Ref { text_under(t.args[0]) } else { t }
+}
+
+/// `text` with a space for each control character: the translator marks its own text with them.
+pub fn unmarked(text: str) -> str {
+    let at = 0u64
+    while at < text.len() && (text.byte(at) >= 0x20 || text.byte(at) == 0x0a || text.byte(at) == 0x09) { at += 1 }
+    if at == text.len() { return text.clone() }
+    unmarked("${text[..at]} ${text[at + 1..]}")
+}
+
+fn doc_lines(docs: str) -> str {
+    if docs.len() == 0 { return "" }
+    let out = ""
+    for line in std.text.split_views(unmarked(docs), "\n") { out.push(if line.trim().len() == 0 { "///\n" } else { "/// $line\n" }) }
+    out
+}
+
+/// Whether all that trait `path` declares is constants of a type its arguments give: nothing calls
+/// what an impl of it writes.
+pub fn World.only_open_consts(w: World, path: str) -> bool {
+    let t: view bloodclaat.krate.Trait = w.krate.traits[w.trait_at(path) ?? return false]
+    t.consts.len() > 0 && t.methods.len() == 0 && t.types.len() == 0 && (t.consts.all { k => w.depends(t, k.ty) })
+}
+
+/// Constant `name` of trait `i`, whose type an argument of the trait gives, for `targs`, which are all known: what the one
+/// impl for them says, a number or a text. Nothing where an impl over a parameter may be meant.
+pub fn World.open_const(w: World, mut c: Cx, i: u64, name: str, targs: Vec<bloodclaat.thir.Ty>) -> Option<Out> {
+    if !(targs.all { t => closed(t) }) { return .None }
+    let found: Vec<u64> = []
+    for j in w.blocks_of(w.krate.traits[i].path) {
+        let b: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if b.generics.len() > 0 || b.trait_args.len() + 1 != targs.len() { return .None }
+        let same = same_type(b.self_ty, targs[0])
+        for k in 0..b.trait_args.len() { same = same && same_type(b.trait_args[k], targs[k + 1]) }
+        if same { found.push(j) }
+    }
+    if found.len() != 1 { return .None }
+    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[found[0]]
+    for k in w.consts_in.lookup(block.module) ?? [] {
+        let d: view bloodclaat.krate.ConstDef = w.krate.consts[k]
+        if d.block != block.at.id || d.name != name { continue }
+        // Blocks of a macro alike in all but the number are told apart by what rustdoc prints of each.
+        let b = if w.const_body.lookup(k) is .Some(path) && w.has_body(path) { w.body(path) } else { printed_number(d) ?? return .None }
+        if b.exprs.len() == 0 || !(b.exprs[strip(b, b.exprs.len() - 1)].kind is .Int { .. } | .Float { .. } | .Bool { .. } | .Text { .. }) { return .None }
+        return .Some(atom(w.const_value(b, mut c)))
+    }
+    .None
+}
+
+/// Whether `a` and `b` are one type of Rust: `same_in_rust` tells apart those that Blood writes alike.
+priv fn same_type(a: bloodclaat.thir.Ty, b: bloodclaat.thir.Ty) -> bool { written(a) == written(b) && bloodclaat.thir.same_in_rust(a, b) }
+
+/// The body of constant `d` where rustdoc prints it as a plain decimal number.
+priv fn printed_number(d: bloodclaat.krate.ConstDef) -> Option<bloodclaat.thir.Body> {
+    let neg = d.value.starts_with("-")
+    let digits: str = d.value[if neg { 1u64 } else { 0u64 }..].clone()
+    if d.ty.kind != .Prim || digits.len() == 0 || digits.byte(0) < '0' || digits.byte(0) > '9' { return .None }
+    let points = 0u64
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b == '.' { points += 1 } else if b != '_' && (b < '0' || b > '9') { return .None }
+    }
+    let float = d.ty.name is "f32" | "f64"
+    if points > (if float { 1u64 } else { 0u64 }) || !float && !(d.ty.name.starts_with("i") || d.ty.name.starts_with("u")) { return .None }
+    let kind: bloodclaat.thir.Kind = if float { .Float { digits, neg } } else { .Int { digits: digits.replace("_", ""), neg } }
+    let x = bloodclaat.thir.Expr { kind, ty: d.ty.clone(), scope: 0, loc: bloodclaat.thir.Loc { file: d.at.file.clone(), line: d.at.line, col: 0, end_line: d.at.end, end_col: 0, expanded: true, src_line: 0, src_col: 0, src_end_line: 0, src_end_col: 0 } }
+    .Some(bloodclaat.thir.Body { path: "${d.module}::${d.name}", is_const: true, params: [], exprs: [x], stmts: [], arms: [], blocks: [] })
+}
+
+/// Whether `f` is of a block for values of its type's const generics, as `impl Hour<1>`, and takes none itself: the
+/// types it is given are all that its copies differ in.
+pub fn World.for_values(w: World, f: bloodclaat.krate.FnDef) -> bool {
+    if f.on.kind != .Adt || !f.on.name.contains("#") || f.of_trait.len() > 0 || (f.generics.any { g => g.is_const }) { return false }
+    let i = w.declared(f.on.name)
+    i != bloodclaat.thir.NONE && w.is_const_type(i)
+}

@@ -25,6 +25,7 @@ priv fn World.same_value(w: World, text: str, path: str) -> bool {
             let plain = end == text.len() || text.byte(end) is 'u' | 'i'; let says: str = text[..end].clone()
             neg || !plain || digits.replace("_", "") == says.replace("_", "")
         }
+        .Float { digits, neg } => neg || !number || plain_float(digits) == plain_float(text)
         .Text { escaped } => !quoted || escaped.contains("\\") || escaped == text[1..text.len() - 1],
         .Const { path: of, targs } => {
             let cut = text.find(" as ") ?? return true
@@ -36,6 +37,17 @@ priv fn World.same_value(w: World, text: str, path: str) -> bool {
         }
         _ => true,
     }
+}
+
+/// The number a float literal says, one way for `3_600.`, `3600.0` and `3600f64`. One with an exponent stays as written.
+priv fn plain_float(text: str) -> str {
+    let s = text.replace("_", "")
+    for end in ["f32", "f64"] { if s.ends_with(end) { s = s[..s.len() - 3].clone() } }
+    if !s.contains(".") || s.contains("e") || s.contains("E") { return s }
+    let n = s.len()
+    while s.byte(n - 1) == '0' { n -= 1 }
+    if s.byte(n - 1) == '.' { n -= 1 }
+    s[..n].clone()
 }
 
 /// Whether the dump's block `b` has a body for each function of the JSON's block `k`, of its type. A constant's value is always
@@ -243,6 +255,7 @@ pub fn World.join_blocks(w: World, from: u64, to: u64, mut own: Claims) {
         items[n].fits = []
     }
     own.pair_formats(bodies, items, owners)
+    w.pair_named(mut own, bodies, items)
     own.pair_neighbours(bodies, items, owners, done)
     w.pair_empty(mut own, bodies, items)
 }
@@ -390,211 +403,54 @@ priv fn World.is_empty_body(w: World, path: str) -> bool {
     false
 }
 
-/// Whether `t`, behind any references, is an `Option` of a `&mut` to a value that is not itself shared.
-pub fn World.optional_mut(w: World, t: bloodclaat.thir.Ty) -> bool {
-    let o: view bloodclaat.thir.Ty = t.peel()
-    o.is_std("Option") && o.args.len() == 1 && o.args[0].kind == .RefMut && !w.shares(o.args[0].peel(), mut Set.new())
-}
-
-/// The parameters of function `n` that are lent this way, by number.
-pub fn World.lent_options(w: World, n: u64) -> Vec<u64> {
-    let seen: Set<u64> = Set.new()
-    let out: Vec<u64> = []
-    for k in 0..w.krate.fns[n].params.len() {
-        if w.lent_option(n, k, mut seen) { out.push(k) }
-    }
-    out
-}
-
-/// `seen` holds the functions being asked about: one that hands the parameter to itself may.
-priv fn World.lent_option(w: World, n: u64, k: u64, mut seen: Set<u64>) -> bool {
-    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
-    if f.of_trait.len() > 0 || f.foreign || k >= f.params.len() || w.makers.contains(n) { return false }
-    // `&mut Option<&mut T>` is taken the same way.
-    let ty: view bloodclaat.thir.Ty = if f.params[k].kind == .RefMut { f.params[k].args[0] } else { f.params[k] }
-    if ty.kind != .Adt || !w.optional_mut(ty) || w.needs_drop(ty.args[0].peel().to_owned()) { return false }
-    let .Some(path) = w.fn_body.lookup(n) else { return false }
-    if !w.has_body(path) { return false }
-    let b = w.body(path)
-    if k >= b.params.len() { return false }
-    let .Bind { id, by_ref, sub, .. } = b.params[k].pat.kind else { return false }
-    if by_ref || sub.len() > 0 { return false }
-    if seen.contains(n * 64 + k) { return true }
-    seen.insert(n * 64 + k)
-    let held: Set<u64> = Set.new()
-    held.insert(id)
-    w.writes_through(b, mut held, false) && w.only_taken_apart(b, id, mut seen)
-}
-
-/// What `e` is a borrow of, as `as_mut` or `as_deref_mut` also make one.
-priv fn borrowed_option(b: bloodclaat.thir.Body, e: u64) -> u64 {
-    let at = strip(b, e)
-    match b.exprs[at].kind {
-        .Borrow { of, .. } | .Deref { of } => borrowed_option(b, of),
-        .Call { path, args, .. } => if args.len() == 1 && short(path) is "core::option::as_mut" | "core::option::as_deref_mut" { borrowed_option(b, args[0]) } else { at },
-        _ => at,
-    }
-}
-
-priv fn takes_some(p: bloodclaat.thir.Pat) -> bool {
-    match p.kind {
-        .Deref { sub } => takes_some(sub[0]),
-        .Variant { .. } | .Wild => true,
-        _ => false,
-    }
-}
-
-/// Whether `id` is only matched, asked whether it is there, or lent on.
-priv fn World.only_taken_apart(w: World, b: bloodclaat.thir.Body, id: u64, mut seen: Set<u64>) -> bool {
-    let taken: Set<u64> = Set.new()
-    for x in b.exprs {
-        match x.kind {
-            .Is { value, pat } => if takes_some(pat) { taken.insert(borrowed_option(b, value)) },
-            .Match { on, arms, .. } => if (arms.all { a => takes_some(b.arms[a].pat) }) { taken.insert(borrowed_option(b, on)) },
-            .Call { path, args, .. } => {
-                if args.len() == 1 && short(path) is "core::option::is_some" | "core::option::is_none" { taken.insert(borrowed_option(b, args[0])) }
-                if w.fn_at.lookup(path) is .Some(n) {
-                    for k in 0..args.len() { if w.lent_option(n, k, mut seen) { taken.insert(borrowed_option(b, args[k])) } }
+/// Blocks alike in all their signatures but for the bounds, as the `fn per_t(larger: impl MultipleOf<Self, Output>)` of
+/// time_core's units: a body is that of the one block whose bounds give it what it needs, see `lacks_bound`.
+pub fn World.pair_named(w: World, mut own: Claims, bodies: Vec<Block>, items: Vec<Block>) {
+    for i in 0..bodies.len() {
+        if bodies[i].fits.len() < 2 || (bodies[i].paths.any { p => own.fn_at.contains(p) }) { continue }
+        let left: Vec<u64> = []
+        for n in bodies[i].fits {
+            let refused = false
+            for k in 0..bodies[i].names.len() {
+                for j in 0..items[n].names.len() {
+                    if refused || bodies[i].is_const[k] || items[n].is_const[j] || items[n].names[j] != bodies[i].names[k] { continue }
+                    refused = w.lacks_bound(w.krate.fns[items[n].items[j]], bodies[i].paths[k])
                 }
             }
-            _ => {}
+            if !refused { left.push(n) }
         }
+        if left.len() == 1 && !(items[left[0]].items.any { x => own.fn_body.contains(x) }) { own.pair(bodies[i], items[left[0]]) }
     }
-    for s in b.stmts { if s.kind is .Let { pat, init, .. } { if init != bloodclaat.thir.NONE && takes_some(pat) && !(pat.kind is .Wild) { taken.insert(borrowed_option(b, init)) } } }
-    for e in 0..b.exprs.len() { if b.exprs[e].kind is .Var { id: v } && v == id && !taken.contains(e) { return false } }
-    true
 }
 
-/// `p`, borrowing what it takes out as a match on a `&mut Option` does.
-priv fn borrowing(p: bloodclaat.thir.Pat) -> bloodclaat.thir.Pat {
-    let out = p.clone()
-    out.kind = match p.kind.clone() {
-        .Deref { sub } => {
-            let parts: Vec<bloodclaat.thir.Pat> = []
-            for q in sub { parts.push(borrowing(q)) }
-            .Deref { sub: parts }
-        }
-        .Variant { path, index, subs, fields } => {
-            let parts: Vec<bloodclaat.thir.Pat> = []
-            for q in subs { parts.push(borrowing(q)) }
-            .Variant { path, index, subs: parts, fields }
-        }
-        .Bind { name, id, by_ref, mutable, sub } => if p.ty.kind == .RefMut && sub.len() == 0 { .Bind { name, id, by_ref: true, mutable: true, sub } } else { .Bind { name, id, by_ref, mutable, sub } },
-        k => k,
-    }
-    out
-}
-
-/// `join!`, or `try_join!` where `spec` begins with `t`: the futures `args` run are threads of a
-/// scope that are one task, one of them running at a time, begun in the order written. The first
-/// error of a `try_join!` aborts the others, which end where they wait.
-pub fn World.call_join(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, spec: str, args: Vec<u64>) -> Out {
-    let letters: Vec<str> = []
-    for part in spec.split(" ") { letters.push(part.clone()) }
-    let tried = letters[0] == "t"
-    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
-    let whole = w.ty(mut c, ty)
-    let turns = c.fresh("turns")
-    let group = c.fresh("group")
-    let open = w.opened(mut c)
-    c.uses.insert(SCOPED.clone())
-    c.need("std.tasks.Tasks")
-    let head = "let $turns = ${c.rt(w, "turn_new")}()\n"
-    let (carry, brought) = w.task_locals_carried(mut c)
-    head = "$head$carry"
-    if tried { head = "${head}let $group = $open(.None)\n" }
-    let forks = ""
-    let joins = ""
-    let parts: Vec<str> = []
-    let values: Vec<str> = []
-    let failed = c.fresh("failed")
-    for i in 0..args.len() {
-        let arm = args[i]
-        let may_fail = letters[i + 1] == "x"
-        // A fork moves nothing in: a local the future is given goes by way of a cell.
-        let takes = ""
-        let inner = match b.exprs[arm].kind.clone() {
-            .Call { path, args: of, .. } if path.starts_with("bc::exits") => of[0],
-            _ => arm,
-        }
-        if b.exprs[inner].kind is .Call { path, args: given, .. } && path != "bc::block" {
-            for a in given {
-                let .Var { id } = b.exprs[strip(b, a)].kind else { continue }
-                let of: view bloodclaat.thir.Ty = b.exprs[a].ty
-                let .Some(name) = c.names.lookup(id) else { continue }
-                if of.kind == .Ref || w.copies(of) { continue }
-                let held = option_of(of)
-                let (put, release) = (w.cell_op(mut c, held, "put"), w.cell_op(mut c, held, "release"))
-                let carried = c.fresh("carried")
-                head = "${head}let $carried = $put(.Some(move $name)).at\n"
-                takes = "${takes}let $name = match $release(${c.rt(w, "Handle")} { at: $carried }) {\n.Some(.Some(given)) => given,\n_ => ${c.rt(w, "panic")}(\"a value given to a future twice\"),\n}\n"
+/// Whether the body at `path` cannot be that of `f`: it needs `T: Trait<X>` of a parameter, as a call of a function with
+/// that bound does, and all that `f` says of `T` is `T: Trait<Y>`. No impl of the trait is for every type.
+priv fn World.lacks_bound(w: World, f: bloodclaat.krate.FnDef, path: str) -> bool {
+    for x in w.read_body(path).exprs {
+        // Each need: the parameter, the trait and the trait's arguments.
+        let needs: Vec<(bloodclaat.thir.Ty, str, Vec<bloodclaat.thir.Ty>)> = []
+        if x.kind is .Const { path: named, targs } && targs.len() > 1 && w.trait_item(named) is .Some((t, _)) { needs.push((targs[0].clone(), w.krate.traits[t].path.clone(), targs[1..].to_vec())) }
+        if x.kind is .Call { path: callee, targs, .. } {
+            for k in w.fns_named.lookup(last_name(callee)) ?? [] {
+                let g: view bloodclaat.krate.FnDef = w.krate.fns[k]
+                if g.owner.len() > 0 || "${g.module}::${g.name}" != callee || g.generics.len() != targs.len() { continue }
+                let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+                for n in 0..targs.len() { with.insert(g.generics[n].name.clone(), targs[n].clone()) }
+                for n in 0..targs.len() { for b in g.generics[n].bounds { needs.push((targs[n].clone(), b.name.clone(), b.args.map { a => substituted(a.clone(), with) })) } }
             }
         }
-        let lifted = match b.exprs[arm].kind.clone() {
-            .Call { path: "bc::block", fun, .. } => {
-                let path = closure_at(b, fun)
-                let body = w.body(path)
-                let caps: Vec<u64> = []
-                let muts: Vec<bool> = []
-                w.captures(c, body, mut caps, mut muts)
-                // A receiver is a number here: what reading it changes is not in the variable.
-                for i in 0..caps.len() {
-                    let held: view bloodclaat.thir.Ty = (c.tys.lookup(caps[i]) ?? bloodclaat.thir.Ty { kind: .Other }).peel().to_owned()
-                    if muts[i] && held.name != "std::Receiver" && !is_handle(held) { return c.problem("a `join!` future that changes what it borrows") }
-                }
-                returns(body)
+        for (of, asked, args) in needs {
+            if of.kind != .Param || (w.blocks_of(asked).any { b => w.krate.trait_impls[b].self_ty.kind == .Param }) { continue }
+            let name = ident(of.name[..of.name.find("/") ?? of.name.len()].clone())
+            for g in f.generics {
+                // Another bound may bring the trait with it.
+                if ident(g.name) != name || (g.bounds.any { b => w.trait_at(b.name) is .Some(t) && w.krate.traits[t].supers.len() > 0 }) { continue }
+                let same: Vec<bloodclaat.thir.Ty> = []
+                for b in g.bounds { if b.name == asked { same.push(b.clone()) } }
+                if same.len() != 1 || same[0].args.len() != args.len() { continue }
+                for k in 0..args.len() { if closed(args[k]) && closed(same[0].args[k]) && written(args[k]) != written(same[0].args[k]) { return true } }
             }
-            .Call { .. } => {
-                if b.exprs[inner].kind is .Call { args: given, .. } {
-                    for a in given { if b.exprs[a].ty.kind == .RefMut { return c.problem("a `join!` future given a `&mut`") } }
-                }
-                false
-            }
-            _ => false,
-        }
-        let answer: view bloodclaat.thir.Ty = if tried { ty.args[0].args[i] } else { ty.args[i] }
-        let out = w.ty(mut c, b.exprs[arm].ty)
-        let made = w.expr(b, mut c, arm, true)
-        let run: str = if lifted && may_fail { "{\n${made.pre}${made.s}?\n}" } else { "{\n${made.pre}${made.s}\n}" }
-        let (ticket, number, task, value) = (c.fresh("ticket"), c.fresh("thread"), c.fresh("future"), c.fresh("value"))
-        let (saved, before) = (c.fresh("saved"), c.fresh("before"))
-        head = "${head}let $ticket = ${c.rt(w, "turn_ticket")}($turns)\nlet $number = $open(.None)\n"
-        let body = if !tried {
-            let ran: str = if may_fail {
-                "try { $run } catch { e => ${c.rt(w, "panic")}<$out>(\"bloodclaat: a future of a `join!` was cancelled; this is a fault of the translator\") }"
-            } else {
-                run
-            }
-            "let answered: $out = $ran\n"
-        } else {
-            let (watch, got, why, yes) = (c.fresh("watch"), c.fresh("got"), c.fresh("why"), c.fresh("yes"))
-            let (begin, end, cancelled) = (c.rt(w, "watch_begin"), c.rt(w, "watch_end"), if may_fail { c.rt(w, "Cancelled") } else { "" })
-            let (abort, aborted) = (c.rt(w, "task_abort"), c.rt(w, "task_aborted"))
-            let ran: str = if may_fail { "try { .Ok($run) } catch { $cancelled => .Err(()) }" } else { ".Ok($run)" }
-            "let $watch = $begin([.Aborted($group)])\nlet $got: Result<$out, ()> = if $aborted($group) { .Err(()) } else { $ran }\nlet _ = $end($watch, $got is .Err(_))\nlet answered: Option<$out> = match $got {\n.Ok(.Ok($yes)) => .Some(.Ok($yes)),\n.Ok(.Err($why)) => if $aborted($group) { .None } else {\n$abort($group)\n.Some(.Err($why))\n},\n.Err(_) => .None,\n}\n"
-        }
-        forks = "${forks}let $task = fork {\nlet $saved = ${w.thread_fn(mut c, "thread_begin")}($number)\nlet $before = ${c.rt(w, "turn_enter")}($turns, $ticket)\n$brought${takes}${body}${c.rt(w, "turn_leave")}($turns, $before)\n${w.thread_fn(mut c, "thread_end")}($number, $saved)\nanswered\n}\n"
-        joins = "${joins}let $value = std.tasks.Task.join_ok(move $task)\n"
-        if tried {
-            let (good, yes, why) = (c.fresh("good"), c.fresh("yes"), c.fresh("why"))
-            let of = w.ty(mut c, answer)
-            joins = "${joins}let $good: Option<$of> = match $value {\n.Some(.Ok($yes)) => .Some($yes),\n.Some(.Err($why)) => {\n$failed.push($why)\n.None\n}\n.None => .None,\n}\n"
-            values.push(good)
-        } else {
-            values.push(value)
         }
     }
-    let all = std.text.join(values, ", ")
-    let result: str = if !tried {
-        "($all)"
-    } else {
-        for v in values { parts.push(".Some(${v}_in)") }
-        let names = ""
-        for v in values { names = if names.len() == 0 { "${v}_in" } else { "$names, ${v}_in" } }
-        let why = c.fresh("why")
-        "match (try $failed.pop()).ok() {\n.Some($why) => .Err($why),\n.None => match ($all) {\n(${std.text.join(parts, ", ")}) => .Ok(($names)),\n_ => ${c.rt(w, "panic")}<$whole>(\"bloodclaat: a `try_join!` was left short of a value; this is a fault of the translator\"),\n},\n}"
-    }
-    let errors = if tried { "let $failed: Vec<${w.ty(mut c, ty.args[1])}> = []\n" } else { "" }
-    let answer = c.fresh("joined")
-    atom("{\n${head}scope {\n${forks}${errors}${joins}let $answer: $whole = $result\n$answer\n}\n}")
+    false
 }

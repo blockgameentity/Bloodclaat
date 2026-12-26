@@ -187,6 +187,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | `Box::into_raw` of a boxed closure, `&*p` and `drop(Box::from_raw(p))` of that pointer | the `dyn Fn` enum in a slot, the pointer the address of its cell, as a struct behind a handle; reading through it copies the closure, so a call may end the box it was reached by; what the closure owns ends at `from_raw` |
 | `if let Some(p) = v.as_x_mut()`, where the method only answers what one variant of `v` holds | the `if let` of that variant on `v` itself, so what is written through `p` is stored back. The method, which answers a `&mut`, stays a gap for any other use |
 | a `bool` constant of a trait declared in a function, whose initialiser asserts its own value | `true`: rustc has evaluated it wherever it is used |
+| a constant of a trait whose type an argument of the trait gives, as `const VALUE: T` of `MultipleOf<Other, T>` | at a use whose types are all known, the number or text the one impl for them says; a function that uses it for its own parameters is copied per type. Where an impl over a parameter may be meant, a gap (`open_const`) |
 | a `fn` type that names a struct with a field of that very type, as clap's `Command` holds `fn(Command) -> Command` | a number, and a function per type that calls what it stands for, as for a pointer a store keeps (`emit/fnptr.blood`): a value that holds a `fn` value leaves no `&mut` in Blood, so it could not be taken or swapped |
 | a pointer type kept in a shared cell or a store (`static HOOKS: Mutex<Vec<fn(&mut T)>>`), in a static, or in any type the enum of a kept `dyn` has a variant for, made one here or not (`tracing`'s subscriber with its `make_writer`) | a number, also where no function of the program is ever named for it: Blood keeps no `fn` value in shared state (`World.dyn_pointers`). A generic struct a store keeps whose pointer names its parameter (`Event<S>(fn(&mut S))`) is copied per type, as such a pointer is a number for each |
 | `Option<(&str, &S)>` or `(.., &S)` answered from a field of a `match` or closure binding, as clap's `ArgMatches::subcommand` | every borrowed part is a copy and so is the answer's type, since Blood lends no field of a binding inside a pair; a struct with cells or a function value is left borrowed, and Blood refuses it |
@@ -1268,7 +1269,8 @@ itself, lent or taken apart, are walked as lists made at once. `==` and `!=` of 
 
 The JSON names an impl block by an id and the dump by its place in the source, `{impl#4}`. `emit/join.blood` pairs whole blocks: a block's
 bodies belong to the item block whose names, signatures, `Self` type, lines and literal constants all agree. Where two blocks fit equally
-well, the items stay gaps, except for `fmt` blocks on one type, which both sides number in source order,
+well, the items stay gaps, except for `fmt` blocks on one type, which both sides number in source order, Blocks alike in all but the bounds of their methods, as the `per_t` of time-core's units, are told apart
+by what a body needs: it is that of the one block whose bounds do not contradict it (`pair_named`).
 and methods whose candidate bodies are all empty, which are all alike.
 
 rustdoc leaves some blocks out altogether: an external trait's for a type alias, and those inside a body. `emit/unlisted.blood` reads such a
