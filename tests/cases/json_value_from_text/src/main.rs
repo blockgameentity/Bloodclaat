@@ -1,4 +1,4 @@
-//! A `serde_json::Value` read from text with `preserve_order`: nested, with escapes, and what is refused.
+//! A `serde_json::Value` read from text with `preserve_order` and `raw_value`, as `sqlx` turns on: nested, with escapes, and what is refused.
 //@ gaps-in: serde_json
 //@ gaps-in: serde_core
 //@ gaps-in: indexmap

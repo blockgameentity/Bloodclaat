@@ -1,5 +1,6 @@
 //! `serde_json::Value` bound to and read from `jsonb` and `json` columns, alone and as an `Option`.
 //! With `preserve_order`: a `json` column gives its keys back as they were written, a `jsonb` one sorted by PostgreSQL.
+//! No `==` of two: indexmap's is a gap.
 //! No float: writing one is a gap of `serde_json` (`zmij`), with or without a database.
 //@ gaps-in: serde_json serde_core indexmap hashbrown equivalent foldhash memchr itoa zmij core
 use serde_json::{Value, json};
@@ -34,7 +35,7 @@ async fn main() -> Result<(), sqlx::Error> {
         let again = row.try_get::<Option<Value>, _>(0)?;
         println!("{}", again.is_some());
         println!("{} | {}", row.get::<String, _>("bt"), row.get::<String, _>("pt"));
-        println!("{b} | {p} | {}", p == b);
+        println!("{b} | {p}");
     }
     let docs: Vec<Value> = sqlx::query_scalar("SELECT b FROM t ORDER BY n").fetch_all(&pool).await?;
     println!("{}", docs.len());
@@ -48,6 +49,9 @@ async fn main() -> Result<(), sqlx::Error> {
         .fetch_one(&pool)
         .await?;
     println!("{}", odd.is_object());
+    let kept: Value = sqlx::query_scalar(r#"SELECT '{"z":1,"b":{"y":2,"c":3},"a":4}'::json"#).fetch_one(&pool).await?;
+    let sorted: Value = sqlx::query_scalar(r#"SELECT '{"z":1,"b":{"y":2,"c":3},"a":4}'::jsonb"#).fetch_one(&pool).await?;
+    println!("{kept} {sorted}");
     let none: Option<Value> = sqlx::query_scalar("SELECT NULL::jsonb").fetch_one(&pool).await?;
     let some: Value = sqlx::query_scalar("SELECT jsonb_build_object('n', count(*)) FROM t").fetch_one(&pool).await?;
     println!("{none:?} {some}");
