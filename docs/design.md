@@ -1721,3 +1721,10 @@ Known differences: the walk takes a frame of the call stack for each level, wher
 none. With the usual 8 MB of stack a walk of a `Hir` gets through about 130,000 levels and ends the
 program with a segmentation fault beyond that. `Parser`'s `nest_limit` (250) stops a pattern long
 before, as in Rust, so this takes a caller that raises the limit or builds such a tree by hand.
+
+## A list indexed by a type of the program
+
+Blood gives a list no `impl`, so where a `Vec` or a slice is indexed by a type the program has an
+`Index` impl for, as regex-automata's `StateID`, the index is rewritten to the list at the number
+that impl asks the value for: the first call of one argument in its `index` that answers a number.
+`nodes[id]` becomes `nodes[id.as_usize()]`. An impl that does more than pick that element loses it.
