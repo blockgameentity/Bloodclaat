@@ -10,24 +10,24 @@ The result type-checks and gives Rust's answers on every opcode, apart from the 
 
 Two real programs run as translated, with nothing edited by hand:
 
-- A command-line archiver, 13,578 of 13,682 items with its external crates. 126 of 132 checks beside the Rust program gave the
+- A command-line archiver, 13,819 of 13,916 items with its external crates. 126 of 132 checks beside the Rust program gave the
   same; the other six are two runs with a file name that is not UTF-8, which stops the program. It takes about as long as the
   original, but up to three times the processor time.
 - A command-line tool with an HTTP server of its own, 1,166 of 1,166 items without its external crates. All 173 calls that were
   compared gave the same. A panic while a request is served ends the whole program, where Rust ends only that connection.
 
-So does a real library with an HTTP client, 2,980 of 3,101 items with its external crates (counted at an earlier version) and all 171 of its own. Small programs
+So does a real library with an HTTP client, 2,982 of 3,099 items with its external crates and all 171 of its own. Small programs
 that call it, built once with Rust and once translated, gave the same output, byte for byte, and the same 11 results against a
 test server on the same machine; the requests differed only in the order and case of their headers.
 
-The test build is the whole workspace of Bloody with what it reaches of its external crates: 183 crates with 157,692 items.
-Measured at f39770b7 (2026-12-26):
+The test build is the whole workspace of Bloody with what it reaches of its external crates: 183 crates with 157,520 items.
+Measured at a9e376ea (2026-12-26):
 
 | | Items without a reported gap | Left |
 |---|---|---|
-| Bloody's own 26 crates | 32,093 of 33,062 (97.1%) | 969 |
-| 157 external crates | 121,592 of 124,630 (97.6%) | 3,038 |
-| All | 153,685 of 157,692 (97.5%) | 4,007 |
+| Bloody's own 26 crates | 32,098 of 33,062 (97.1%) | 964 |
+| 157 external crates | 121,417 of 124,458 (97.6%) | 3,041 |
+| All | 153,515 of 157,520 (97.5%) | 4,005 |
 
 The runtime stands in for 157 of those left.
 A generic function copied for a type counts as an item for each copy.
