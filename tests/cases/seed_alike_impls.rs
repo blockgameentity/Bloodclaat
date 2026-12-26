@@ -1,5 +1,3 @@
-//@ gap: second implementation of Make for u32
-//@ gap: second implementation of Make for str
 // `T::make` through a bound, where the impls of several types read alike in Blood: `u32` beside
 // `NonZeroU32`, `String` beside `Box<str>`, as serde's `Deserialize` through a `PhantomData<T>`.
 use std::marker::PhantomData;
@@ -64,4 +62,6 @@ fn take<T: Seed>(seed: T) -> T::Value {
 fn main() {
     println!("{}", take(PhantomData::<u32>));
     println!("{}", take(PhantomData::<String>));
+    println!("{}", take(PhantomData::<NonZeroU32>));
+    println!("{}", take(PhantomData::<Box<str>>));
 }
