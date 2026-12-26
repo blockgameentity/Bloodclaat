@@ -30,6 +30,20 @@ async fn main() -> Result<(), sqlx::Error> {
     }
     println!("few left: {}", open <= 3);
 
+    // With no limit a connection at rest stays: the same one answers.
+    for rest in [None, Some(Duration::from_millis(20))] {
+        let pool = PgPoolOptions::new().max_connections(1).max_lifetime(None).idle_timeout(rest).connect(&url).await?;
+        let first: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&pool).await?;
+        tokio::time::sleep(Duration::from_millis(if rest.is_none() { 700 } else { 1500 })).await;
+        let then: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&pool).await?;
+        println!("{:?} {}", rest, first == then || rest.is_some());
+    }
+    let brief = PgPoolOptions::new().max_connections(1).max_lifetime(Some(Duration::from_millis(100))).connect(&url).await?;
+    let first: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&brief).await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let then: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&brief).await?;
+    println!("another: {}", first != then);
+
     let one = PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_millis(100)).connect(&url).await?;
     let held = one.clone();
     let slow = tokio::spawn(async move {
