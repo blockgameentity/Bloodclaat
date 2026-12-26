@@ -1444,6 +1444,11 @@ child gets and ignoring `SIGPIPE` here as a Rust program does, so a child that s
 `output` reads both pipes as either has something. `Child` and its pipes close their descriptors where Rust drops them. `envs`,
 `arg0`, `pre_exec`, `uid`, `Stdio::from` and reading a `Command` back are gaps.
 
+Standard output holds what follows the last line end, 1,024 bytes at most, as Rust's `Stdout` does (`runtime/streams.c`): `print!`, the
+stream and a `BufWriter` over it share it. It leaves with the next line end, a flush, and where the program ends, exits or panics, but not
+at an `abort`. `streams.c` has an `_exit` of its own for that, since Blood ends there on an exit or a panic: a program that calls
+`libc::_exit` itself writes what is held, which Rust would lose.
+
 `BufReader` and `BufWriter` are runtime structs over a descriptor (`runtime/io.blood`), made from a `File`, a standard stream
 or a child's pipe, with Rust's buffer size, or the one `with_capacity` asks for, and its flush points; over anything else (a slice, a `Cursor`, `&File`, the program's own
 reader) they are a gap. A `for` over `lines()` closes the descriptor at the end of the enclosing scope, not of the loop. `bytes`,
@@ -1463,7 +1468,7 @@ over the type's own `write`, with std's answers for a `write` that takes nothing
 reads. A `Cursor` that writes through a borrow (`&mut` of an array, a slice or a `Vec`), and one over anything but bytes, is a gap.
 
 `UnixStream`, `UnixListener`, `TcpStream` and `TcpListener` are runtime structs over a descriptor (`runtime/net.blood`,
-`memory.c`), closed where Rust drops them, with the addresses of their ends as they were when they were made. A `SocketAddr` is
+`streams.c`), closed where Rust drops them, with the addresses of their ends as they were when they were made. A `SocketAddr` is
 its text and port. `SocketAddrV4` and `SocketAddrV6` are structs of their parts, which become a `SocketAddr` by `from`. Gaps:
 `incoming`, the variants `SocketAddr::V4` and `V6` in a pattern or built, a `SocketAddrV4` or `V6` given to `connect` or `bind`; a
 `SocketAddrV6` with a flow stops the program as it becomes a `SocketAddr`.

@@ -315,13 +315,6 @@ void bc_yield(void) { sched_yield(); }
 /* Without Blood's crash report, which Rust does not write. */
 void bc_abort(void) { signal(SIGABRT, SIG_DFL); abort(); }
 
-int32_t bc_flock(int32_t fd, int32_t operation) { return flock(fd, operation) ? errno : 0; }
-
-int32_t bc_set_len(int32_t fd, uint64_t len) { return ftruncate(fd, (off_t)len) ? errno : 0; }
-int32_t bc_fchmod(int32_t fd, uint32_t mode) { return fchmod(fd, (mode_t)mode) ? errno : 0; }
-
-int32_t bc_sync(int32_t fd, _Bool data) { return (data ? fdatasync(fd) : fsync(fd)) ? errno : 0; }
-
 /* A slice header, {data, length}: Blood reads it through a pointer to have a `[T]` over that memory. */
 uint64_t bc_fat(uint64_t at, uint64_t len) {
     static _Thread_local struct { uint64_t at, len; } slot;
@@ -415,104 +408,12 @@ double bc_cbrt(double x) {
 
 float bc_cbrtf(float x) { return (float)bc_cbrt(x); }
 
-/* The mapped HTTP server's waits and sockets (serve.blood). `got` is what happened to each of
- * `want`: 1 to read, 2 to write; a failed or closed one counts as both. */
-int32_t bc_serve_poll(const int32_t *fds, size_t n, const int32_t *want, size_t wanted, int32_t *got, size_t room, int32_t millis) {
-    if (wanted != n) return -EINVAL;
-    struct pollfd *all = malloc((n ? n : 1) * sizeof *all);
-    if (!all) return -ENOMEM;
-    for (size_t i = 0; i < n; i++)
-        all[i] = (struct pollfd){fds[i], (want[i] & 1 ? POLLIN : 0) | (want[i] & 2 ? POLLOUT : 0), 0};
-    int ready;
-    do ready = poll(all, n, millis); while (ready < 0 && errno == EINTR);
-    int failed = ready < 0 ? -errno : 0;
-    for (size_t i = 0; i < n && i < room; i++) {
-        int broken = all[i].revents & (POLLERR | POLLHUP | POLLNVAL);
-        got[i] = failed ? 0 : (all[i].revents & POLLIN || broken ? 1 : 0) | (all[i].revents & POLLOUT || broken ? 2 : 0);
-    }
-    free(all);
-    return failed ? failed : ready;
-}
-
-int32_t bc_serve_accept(int32_t fd) {
-    int got;
-    do got = accept4(fd, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK); while (got < 0 && errno == EINTR);
-    return got < 0 ? -errno : got;
-}
-
-/* The bytes read, 0 at the end, -1 where nothing is there yet and -2 where the socket failed. */
-int64_t bc_serve_recv(int32_t fd, uint8_t *into, size_t room) {
-    ssize_t got;
-    do got = recv(fd, into, room, MSG_DONTWAIT); while (got < 0 && errno == EINTR);
-    return got >= 0 ? got : errno == EAGAIN || errno == EWOULDBLOCK ? -1 : -2;
-}
-
-int64_t bc_serve_send(int32_t fd, const uint8_t *from, size_t len) {
-    ssize_t put;
-    do put = send(fd, from, len, MSG_DONTWAIT | MSG_NOSIGNAL); while (put < 0 && errno == EINTR);
-    return put >= 0 ? put : errno == EAGAIN || errno == EWOULDBLOCK ? -1 : -2;
-}
-
-/* A pipe that wakes a poll: neither end waits. */
-int32_t bc_serve_pipe(int32_t *ends, size_t n) {
-    return n != 2 || pipe2(ends, O_CLOEXEC | O_NONBLOCK) ? -1 : 0;
-}
-
-/* The pipe of this thread that wakes a wait of its for a socket, made once. */
-static _Thread_local int bc_woken[2] = {-1, -1};
-
-int32_t bc_waker(int32_t *ends, size_t n) {
-    if (n != 2 || (bc_woken[0] < 0 && pipe2(bc_woken, O_CLOEXEC | O_NONBLOCK))) return -1;
-    ends[0] = bc_woken[0];
-    ends[1] = bc_woken[1];
-    return 0;
-}
-
-void bc_serve_wake(int32_t fd) {
-    uint8_t one = 1;
-    if (write(fd, &one, 1) < 0) return; /* a full pipe wakes as well */
-}
-
-void bc_serve_drain(int32_t fd) {
-    uint8_t all[256];
-    while (read(fd, all, sizeof all) > 0) {}
-}
-
 /* The lock the running future of a `join!` holds, one more than its number, or 0 (thread.blood). */
 static _Thread_local uint64_t bc_turned;
 
 uint64_t bc_turn(void) { return bc_turned; }
 
 void bc_set_turn(uint64_t n) { bc_turned = n; }
-
-/* Waits until one of the two descriptors has something to read or has ended: bit 0 for the
-   first, bit 1 for the second. A negative descriptor is left out. */
-int32_t bc_ready(int32_t first, int32_t second) {
-    struct pollfd both[2] = {{first, POLLIN, 0}, {second, POLLIN, 0}};
-    int got;
-    do got = poll(both, 2, -1);
-    while (got < 0 && errno == EINTR);
-    if (got < 0) return -errno;
-    return (both[0].revents != 0) | (both[1].revents != 0) << 1;
-}
-
-/* Waits until `fd` can be read, or written when `write` is not 0, for `most_ms` at most. 0 when
- * ready, 1 when the time passed, or the negated errno; a closed or failed socket counts as ready, and
- * the call that follows answers why. */
-static _Thread_local uint64_t bc_polled;
-
-/* How often this thread has slept in a wait for a socket: what an idle wait costs. */
-uint64_t bc_polls(void) { return bc_polled; }
-
-int32_t bc_wait_fd(int32_t fd, int32_t write, int32_t most_ms) {
-    bc_polled++;
-    struct pollfd one = {fd, write ? POLLOUT : POLLIN, 0};
-    int got;
-    do got = poll(&one, 1, most_ms);
-    while (got < 0 && errno == EINTR);
-    return got < 0 ? -errno : got == 0;
-}
-
 
 /* Signals a program listens for: each arrival is counted, and a listener waits for the count to
  * pass the one it saw. */
@@ -542,59 +443,3 @@ static _Thread_local uint64_t bc_watched;
 uint64_t bc_watch(void) { return bc_watched; }
 
 void bc_set_watch(uint64_t id) { bc_watched = id; }
-
-/* All of `n` bytes from the kernel, or its errno: a signal is waited out, a short answer asked on. */
-int32_t bc_getrandom(uint8_t *out, size_t n) {
-    for (size_t at = 0; at < n;) {
-        ssize_t got = getrandom(out + at, n - at, 0);
-        if (got < 0 && errno != EINTR) return errno;
-        if (got > 0) at += (size_t)got;
-    }
-    return 0;
-}
-
-/* When the file was made, in nanoseconds, or INT64_MIN where that is not recorded: `stat` has no
- * field for it. */
-int64_t bc_birth_ns(int32_t fd) {
-    struct statx got;
-    if (statx(fd, "", AT_EMPTY_PATH, STATX_BTIME, &got) != 0 || !(got.stx_mask & STATX_BTIME)) return INT64_MIN;
-    return (int64_t)got.stx_btime.tv_sec * 1000000000 + got.stx_btime.tv_nsec;
-}
-
-/* `connect` to a numeric address that waits no longer than `millis`. */
-int32_t bc_tcp_connect_within(const uint8_t *host, size_t len, uint16_t port, int32_t millis) {
-    char name[64], service[8];
-    if (len >= sizeof name) return -EINVAL;
-    memcpy(name, host, len);
-    name[len] = 0;
-    snprintf(service, sizeof service, "%u", port);
-    struct addrinfo hints = {0}, *found = 0;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_NUMERICHOST;
-    if (getaddrinfo(name, service, &hints, &found)) return -EINVAL;
-    int fd = socket(found->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    int got = fd < 0 ? -errno : fd;
-    if (fd >= 0 && connect(fd, found->ai_addr, found->ai_addrlen)) {
-        int failed = errno;
-        if (failed == EINPROGRESS) {
-            struct pollfd wait = {fd, POLLOUT, 0};
-            struct timespec now, end;
-            clock_gettime(CLOCK_MONOTONIC, &end);
-            int64_t until = (int64_t)end.tv_sec * 1000 + end.tv_nsec / 1000000 + millis, left = millis;
-            int ready;
-            while ((ready = poll(&wait, 1, left)) < 0 && errno == EINTR) {
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                left = until - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
-                if (left < 0) left = 0;
-            }
-            socklen_t size = sizeof failed;
-            if (ready == 0) failed = ETIMEDOUT;
-            else if (ready < 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &failed, &size)) failed = errno;
-        }
-        if (failed) got = -failed;
-    }
-    if (got >= 0) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
-    else if (fd >= 0) close(fd);
-    freeaddrinfo(found);
-    return got;
-}
