@@ -293,6 +293,138 @@ priv fn ends_by_move(c: Cx, id: u64) -> bool {
 // parameter is a `Vec<X>`, a cursor or the `X` in the function, and each caller makes one of what
 // it has.
 
+/// Writes a closure bound to a local where the local is given away, when that happens just once on
+/// every way through the rest of its block: `let job = move || ..; if later { send(Box::new(job)) }
+/// else { spawn(job) }`. What it captures was moved into it, so nothing changes or ends in between.
+pub fn closures_given_once(mut b: bloodclaat.thir.Body) {
+    if b.exprs.len() == 0 { return }
+    let root = b.exprs.len() - 1
+    for block in 0..b.blocks.len() {
+        let k = 0u64
+        while k < b.blocks[block].stmts.len() {
+            let s = b.blocks[block].stmts[k]
+            let uses = given_uses(b, block, k)
+            if uses.len() == 0 { k += 1; continue }
+            let .Let { init, .. } = b.stmts[s].kind.clone() else { return }
+            let made = unscoped(b, init)
+            let .Closure { path, upvars } = b.exprs[made].kind.clone() else { return }
+            for e in uses {
+                let own: Vec<u64> = []
+                for u in upvars {
+                    let copy = b.exprs[unscoped(b, u)].clone()
+                    b.exprs.push(copy)
+                    own.push(b.exprs.len() - 1)
+                }
+                b.exprs[e].kind = .Closure { path: path.clone(), upvars: own }
+            }
+            b.exprs[made].kind = .Tuple { items: [] }
+            b.exprs[made].ty = bloodclaat.thir.Ty { kind: .Tuple }
+            b.stmts[s].kind = .Eval { expr: made }
+            let kept: Vec<u64> = []
+            for i in 0..b.blocks[block].stmts.len() { if i != k { kept.push(b.blocks[block].stmts[i]) } }
+            b.blocks[block].stmts = kept
+        }
+    }
+    if b.exprs.len() > root + 1 {
+        let value = b.exprs[root].clone()
+        b.exprs.push(value)
+    }
+}
+
+/// `e` without the scopes around it.
+priv fn unscoped(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = e
+    while b.exprs[at].kind is .Wrap { of } { at = of }
+    at
+}
+
+/// Where the closure that statement `k` of `block` binds is given away, if that is as
+/// `closures_given_once` wants it.
+priv fn given_uses(b: bloodclaat.thir.Body, block: u64, k: u64) -> Vec<u64> {
+    let none: Vec<u64> = []
+    let .Let { pat, init, otherwise } = b.stmts[b.blocks[block].stmts[k]].kind.clone() else { return none }
+    if init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE { return none }
+    let .Bind { id, by_ref: false, sub, .. } = pat.kind else { return none }
+    let .Closure { upvars, .. } = b.exprs[unscoped(b, init)].kind.clone() else { return none }
+    if sub.len() > 0 { return none }
+    let taken: Set<u64> = Set.new()
+    let whole = false
+    for u in upvars {
+        let of: view bloodclaat.thir.Expr = b.exprs[unscoped(b, u)]
+        let .Var { id: held } = of.kind else { return none }
+        taken.insert(held)
+        if !(of.ty.kind is .Prim | .Ref) { whole = true }
+    }
+    if !whole { return none }
+    let uses: Vec<u64> = []
+    let given: Set<u64> = Set.new()
+    for e in 0..b.exprs.len() {
+        match b.exprs[e].kind {
+            .Var { id: used } => if used == id { uses.push(e) },
+            // What was copied into the closure may be written after that.
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => if b.exprs[place_of(b, lhs)].kind is .Var { id: to } && taken.contains(to) { return none },
+            .Borrow { unique, of } => if unique && b.exprs[place_of(b, of)].kind is .Var { id: to } && taken.contains(to) { return none },
+            .Call { path, args, .. } => if path.len() > 0 && !path.starts_with("core::ops::function::") { for a in args { given.insert(unscoped(b, a)) } },
+            _ => {}
+        }
+    }
+    if uses.len() == 0 || (uses.any { e => !given.contains(e) }) { return none }
+    let rest: Vec<u64> = []
+    for i in k + 1..b.blocks[block].stmts.len() {
+        match b.stmts[b.blocks[block].stmts[i]].kind {
+            .Eval { expr } => rest.push(expr),
+            .Let { init: value, otherwise: other, .. } => {
+                if other != bloodclaat.thir.NONE { return none }
+                if value != bloodclaat.thir.NONE { rest.push(value) }
+            }
+        }
+    }
+    if b.blocks[block].tail != bloodclaat.thir.NONE { rest.push(b.blocks[block].tail) }
+    if first_gives(b, rest, id) { uses } else { none }
+}
+
+/// Whether one of `parts`, run in turn, gives local `id` away on every way through it, and those
+/// before it neither use it nor leave.
+priv fn first_gives(b: bloodclaat.thir.Body, parts: Vec<u64>, id: u64) -> bool {
+    for e in parts {
+        let nodes: Vec<u64> = []
+        if !b.gather(e, mut nodes) || (nodes.any { x => b.exprs[x].kind is .Return { .. } | .Continue { .. } | .Loop { .. } }) { return false }
+        if nodes.any({ x => b.exprs[x].kind is .Var { id: used } && used == id }) { return gives(b, e, id) }
+    }
+    false
+}
+
+/// Whether `e`, which does not leave early, gives local `id` away just once however it runs.
+priv fn gives(b: bloodclaat.thir.Body, e: u64, id: u64) -> bool {
+    let at = unscoped(b, e)
+    let nodes: Vec<u64> = []
+    if !b.gather(at, mut nodes) { return false }
+    let count = nodes.count { x => b.exprs[x].kind is .Var { id: used } && used == id }
+    if count == 0 { return false }
+    match b.exprs[at].kind.clone() {
+        .Var { .. } => true,
+        .If { cond, yes, no } => no != bloodclaat.thir.NONE && !given_within(b, cond, id) && gives(b, yes, id) && gives(b, no, id),
+        .Match { on, arms, .. } => !given_within(b, on, id) && (arms.all { a => b.arms[a].guard == bloodclaat.thir.NONE && gives(b, b.arms[a].body, id) }),
+        .Block { id: inner } => {
+            let parts: Vec<u64> = []
+            for s in b.blocks[inner].stmts {
+                match b.stmts[s].kind {
+                    .Eval { expr } => parts.push(expr),
+                    .Let { init, .. } => if init != bloodclaat.thir.NONE { parts.push(init) },
+                }
+            }
+            if b.blocks[inner].tail != bloodclaat.thir.NONE { parts.push(b.blocks[inner].tail) }
+            first_gives(b, parts, id)
+        }
+        _ => count == 1 && !(nodes.any { x => b.exprs[x].kind is .If { .. } | .Match { .. } | .Logic { .. } | .Closure { .. } }),
+    }
+}
+
+priv fn given_within(b: bloodclaat.thir.Body, e: u64, id: u64) -> bool {
+    let nodes: Vec<u64> = []
+    !b.gather(e, mut nodes) || (nodes.any { x => b.exprs[x].kind is .Var { id: used } && used == id })
+}
+
 /// Whether `path` is one of `wanted`, or the body of something declared inside one.
 priv fn under_wanted(wanted: Set<str>, path: str) -> bool {
     let end = path.len()

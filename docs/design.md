@@ -82,6 +82,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | `cpufeatures` | mapped: `get` and `init` of what `cpufeatures::new!` writes answer that the processor has none of the features, so that `sha2`, `aes`, `chacha20` and the like take their portable backend, the same answers but slower: not all of the intrinsics of the others are translated. A `cpuid` any other code makes is the processor's |
 | `Deref` and `DerefMut` that borrow a field | the field, at every use |
 | any other `Deref` | a method, called where Rust calls it; refused if what it lends can change through a borrow. Such a `DerefMut` is a gap |
+| a `move` closure bound to a local that every way through the rest of its block gives to a call just once, as `if later { send(Box::new(job)) } else { spawn(job) }` (`closures_given_once`) | written out where it is given: what it captures was moved, so nothing changes or ends in between. Only where every capture is a whole local that is never assigned, nothing leaves the block before, and the local is not called itself |
 | closure passed to a call | inline `{ x => .. }`; one bound to a local or returning early becomes a function taking its captures |
 | function that only returns a closure | a function that takes the closure's parameters after its own; the arguments are held where the closure goes |
 | `F: Fn`, `impl Fn`, `&dyn Fn` parameter | parameter of type `(A) -> B`, which can be called and passed on but not stored; a `let` that only renames it is it |
