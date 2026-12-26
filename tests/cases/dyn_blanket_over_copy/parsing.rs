@@ -64,6 +64,7 @@ where
     }
 
     fn parse_typed(&self, word: &str) -> String {
+        println!("parse {word}");
         let value = match Typed::parse_typed(self, word) {
             Some(value) => value,
             None => return format!("no {word}"),

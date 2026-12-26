@@ -52,9 +52,9 @@ fn main() {
     for parser in parsers() {
         println!("{}", parser.count());
         println!("{}", parser.told("green"));
+        println!("{}", parser.parse_typed("large"));
     }
     let direct: EnumParser<Size> = EnumParser(PhantomData);
-    println!("{}", AnyParser::parse_typed(&direct, "small"));
     println!("{}", AnyParser::parse_again(&direct, "large"));
     println!("{direct:?}");
 }
