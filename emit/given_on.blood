@@ -1,0 +1,424 @@
+/// What stands before a call: the implementation it reaches, the list or the walker that is given on to it,
+/// and what `serde_json` writes for `reqwest` and `axum`.
+namespace bloodclaat.emit
+
+/// What `.json` does is written out in the caller's body, so that the reach and the copies of generics
+/// see an ordinary call of `serde_json`: `.json(&x)` is `to_vec(x)` handed to the builder, and
+/// `.json::<T>()` is `from_slice::<T>` of the body. `axum`'s `Json(x)` is `to_vec(&x)`, written where it is
+/// made: what takes it apart again finds no `x`, and is a gap.
+pub fn lower_json(mut b: bloodclaat.thir.Body) {
+    let count = b.exprs.len()
+    for e in 0..count {
+        if b.exprs[e].kind is .Adt { path: of, fields, .. } && axum_json_type(of) && fields.len() == 1 {
+            let of_value = fields[0].value
+            let ty = b.exprs[of_value].ty.clone()
+            let lent = b.exprs.len()
+            b.exprs.push(bloodclaat.thir.Expr { kind: .Borrow { unique: false, of: of_value }, ty: bloodclaat.thir.Ty { kind: .Ref, args: [ty.clone()] }, scope: b.exprs[e].scope, loc: b.exprs[e].loc.clone() })
+            let made = added_call(mut b, e, json_written(), "serde_json::ser::to_vec", [ty], [lent])
+            b.exprs[e].kind = .Call { path: "axum::json_made", targs: [], fun: bloodclaat.thir.NONE, args: [made] }
+            continue
+        }
+        let .Call { path, targs, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if !path.starts_with("reqwest::") || last_name(path) != "json" || targs.len() == 0 { continue }
+        let bytes = bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [bloodclaat.thir.Ty.prim("u8")] }
+        let failed = bloodclaat.thir.Ty { kind: .Adt, name: "serde_json::error::Error" }
+        if args.len() == 2 {
+            let made = added_call(mut b, e, json_written(), "serde_json::ser::to_vec", targs.clone(), [args[1]])
+            b.exprs[e].kind = .Call { path: "reqwest::json_bytes", targs: [], fun: bloodclaat.thir.NONE, args: [args[0], made] }
+        } else if args.len() == 1 {
+            // Before its `.await` the call is a future: what it comes to is told by the type asked for.
+            let body = added_call(mut b, e, bytes.clone(), "reqwest::json_body", [], [args[0]])
+            let lent = bloodclaat.thir.Ty { kind: .Ref, args: [bytes.clone()] }
+            let loc = b.exprs[e].loc.clone()
+            let scope = b.exprs[e].scope
+            let borrowed = b.exprs.len()
+            b.exprs.push(bloodclaat.thir.Expr { kind: .Borrow { unique: false, of: body }, ty: lent, scope, loc })
+            let slice = bloodclaat.thir.Ty { kind: .Ref, args: [bloodclaat.thir.Ty { kind: .Slice, args: [bloodclaat.thir.Ty.prim("u8")] }] }
+            let part = added_call(mut b, e, move slice, "core::ops::deref::Deref::deref", [bytes], [borrowed])
+            let ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::Result", args: [targs[0].clone(), failed] }
+            let parsed = added_call(mut b, e, move ty, "serde_json::de::from_slice", targs.clone(), [part])
+            let refused = bloodclaat.thir.Ty { kind: .Adt, name: "reqwest::error::Error" }
+            b.exprs[e].ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::Result", args: [targs[0].clone(), refused] }
+            b.exprs[e].kind = .Call { path: "reqwest::json_decoded", targs: [], fun: bloodclaat.thir.NONE, args: [parsed] }
+        }
+    }
+    // The last expression is the body's own: it stays last.
+    if b.exprs.len() > count {
+        let root = b.exprs[count - 1].clone()
+        b.exprs[count - 1].kind = .Tuple { items: [] }
+        b.exprs.push(root)
+    }
+}
+
+/// A new call beside `e`, at its place in the source.
+priv fn added_call(mut b: bloodclaat.thir.Body, e: u64, move ty: bloodclaat.thir.Ty, path: str, move targs: Vec<bloodclaat.thir.Ty>, move args: Vec<u64>) -> u64 {
+    let loc = b.exprs[e].loc.clone()
+    let scope = b.exprs[e].scope
+    let made = b.exprs.len()
+    b.exprs.push(bloodclaat.thir.Expr { kind: .Call { path: path.clone(), targs, fun: bloodclaat.thir.NONE, args }, ty, scope, loc })
+    made
+}
+
+/// What `to_vec` answers.
+priv fn json_written() -> bloodclaat.thir.Ty {
+    let bytes = bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [bloodclaat.thir.Ty.prim("u8")] }
+    bloodclaat.thir.Ty { kind: .Adt, name: "std::Result", args: [bytes, bloodclaat.thir.Ty { kind: .Adt, name: "serde_json::error::Error" }] }
+}
+
+/// The answer that `Json(x)` is, given what `to_vec` made of `x`.
+pub fn World.axum_json_made(w: World, b: bloodclaat.thir.Body, mut c: Cx, made: u64) -> Out {
+    let written = w.value(b, mut c, made, true)
+    let error: view bloodclaat.thir.Ty = b.exprs[made].ty.args[1]
+    let (bytes, e, x) = (c.fresh("bytes"), c.fresh("e"), c.fresh("x"))
+    let each = w.write_value(mut c, error, x, "display", "f")
+    let told = "${c.rt(w, "debug_by")}($e, ${c.rt(w, "Spec")} {}) { (mut f: ${c.rt(w, "Formatter")}, $x: ${w.ty(mut c, error)}) -> Result<(), ${c.rt(w, "FmtError")}> => $each }"
+    Out { pre: written.pre.clone(), s: "match move ${written.flat()} {\n.Ok($bytes) => ${c.rt(w, "axum_json")}($bytes),\n.Err($e) => ${c.rt(w, "axum_with_status")}(500u16, ${c.rt(w, "axum_text")}($told)),\n}", p: 0 }
+}
+
+/// What going over `t` itself yields: what it holds, lent as `t` is. A map lends its keys and values in pairs.
+pub fn gone_over(t: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
+    if t.kind == .Slice || t.kind == .Array || t.is_std("Vec") { return if t.args.len() > 0 { .Some(t.args[0].clone()) } else { .None } }
+    if !(t.kind is .Ref | .RefMut) || t.args.len() != 1 { return .None }
+    let of: view bloodclaat.thir.Ty = t.args[0]
+    if (of.is_std("HashMap") || of.is_std("BTreeMap")) && of.args.len() >= 2 {
+        let key = bloodclaat.thir.Ty { kind: .Ref, args: [of.args[0].clone()] }
+        let value = bloodclaat.thir.Ty { kind: t.kind.clone(), args: [of.args[1].clone()] }
+        return .Some(bloodclaat.thir.Ty { kind: .Tuple, args: [key, value] })
+    }
+    if t.kind == .Ref && (of.is_std("HashSet") || of.is_std("BTreeSet") || of.is_std("VecDeque")) && of.args.len() > 0 { return .Some(bloodclaat.thir.Ty { kind: .Ref, args: [of.args[0].clone()] }) }
+    let item = gone_over(of.clone())?
+    .Some(bloodclaat.thir.Ty { kind: t.kind.clone(), args: [item] })
+}
+
+/// The iterator that `into_iter` makes of a `t`, where a cursor stands for it: over what is lent to be
+/// read, or over a list given away.
+pub fn walker_of(t: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
+    if t.is_std("Vec") && t.args.len() > 0 { return .Some(bloodclaat.thir.Ty { kind: .Adt, name: "std::IntoIter", args: [t.args[0].clone()] }) }
+    if t.kind != .Ref || t.args.len() != 1 { return .None }
+    let of: view bloodclaat.thir.Ty = t.args[0]
+    let held = if of.is_std("HashMap") || of.is_std("BTreeMap") { 2u64 } else if of.kind is .Slice | .Array || of.is_std("Vec") || of.is_std("VecDeque") || of.is_std("HashSet") || of.is_std("BTreeSet") { 1u64 } else { return .None }
+    if of.args.len() < held { return .None }
+    .Some(bloodclaat.thir.Ty { kind: .Adt, name: "std::Iter", args: of.args[..held].to_vec() })
+}
+
+/// Adds to `into` the parameters of `f` whose iterator the call of `callee` lends to a function of the
+/// program or asks how much is left: a list that goes by its items cannot say, a copy for the type can.
+pub fn World.lent_walkers(w: World, callee: str, targs: Vec<bloodclaat.thir.Ty>, f: bloodclaat.krate.FnDef, mut into: Vec<str>) {
+    if callee == "core::iter::traits::iterator::Iterator::size_hint" {
+        for t in targs { if t.kind == .Param && !t.name.starts_with("impl ") { params_in(t, f, mut into) } }
+    } else if w.fn_at.lookup(callee).is_some() {
+        for t in targs { if t.kind == .Param && t.name.ends_with("::IntoIter") { params_in(t, f, mut into) } }
+    }
+}
+
+/// The module of the item whose body is `path`, and the name its nested items start with.
+pub fn World.enclosing(w: World, path: str) -> Option<(str, str)> {
+    if w.fn_at.lookup(path) is .Some(i) {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        let owner = if f.owner.len() == 0 { f.name.clone() } else { "${last_name(f.owner)}_${f.name}" }
+        return .Some((f.module.clone(), owner))
+    }
+    // The body a trait gives a method, as serde_json's `write_char_escape` with its `static HEX_DIGITS`.
+    let cut = path.rfind("::") ?? 0
+    if cut > 0 && w.trait_at(path[..cut]) is .Some(n) && w.krate.traits[n].defaults.contains(path[cut + 2..]) {
+        return .Some((w.krate.traits[n].module.clone(), "${w.krate.traits[n].name}_${path[cut + 2..]}"))
+    }
+    let i = w.const_at.lookup(path) ?? return .None
+    let k: view bloodclaat.krate.ConstDef = w.krate.consts[i]
+    let owner = if k.owner.len() == 0 { k.name.clone() } else { "${last_name(k.owner)}_${k.name}" }
+    .Some((k.module.clone(), owner))
+}
+
+/// The block that is written for `i`, a twin: the first one for the same Blood type.
+pub fn World.stands_for(w: World, i: u64) -> u64 {
+    let quiet = Cx.new("", "")
+    let on = w.ty(mut quiet, w.krate.trait_impls[i].self_ty)
+    for j in w.blocks_of(w.krate.trait_impls[i].of_trait) {
+        if j < i && !w.doubled.contains(j) && w.ty(mut quiet, w.krate.trait_impls[j].self_ty) == on { return j }
+    }
+    i
+}
+
+/// Whether method `k` takes `self` by value and never names it, as one that only answers an error.
+pub fn World.leaves_self(w: World, k: u64) -> bool {
+    let b = w.read_body(w.fn_body.lookup(k) ?? return false)
+    if b.params.len() == 0 { return false }
+    let .Bind { id, .. } = b.params[0].pat.kind else { return false }
+    b.exprs.all { x => !(x.kind is .Var { id: named } && named == id) }
+}
+
+/// Whether `e` is a match on what a function of the program answers with an arm that is just what it held,
+/// as `tri!(f(x))`: Blood takes what such a match answers for a view, which a list cannot keep, until it has a name.
+pub fn hands_payload(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    if e >= b.exprs.len() { return false }
+    let .Match { on, arms, .. } = b.exprs[strip(b, e)].kind else { return false }
+    let .Call { path, .. } = b.exprs[strip(b, on)].kind else { return false }
+    let of: view bloodclaat.thir.Ty = b.exprs[on].ty
+    w.fn_at.contains(path) && of.is_std("Result") && (arms.any { n =>
+        let a: view bloodclaat.thir.Arm = b.arms[n]
+        let given = strip(b, a.body)
+        if b.exprs[given].kind is .Moved { of: moved, .. } { given = strip(b, moved) }
+        b.exprs[given].ty.kind == .Adt && a.pat.kind is .Variant { subs, .. } && subs.len() == 1 && subs[0].kind is .Bind { id, by_ref, .. } && !by_ref && !w.copies(subs[0].ty) && b.exprs[given].kind is .Var { id: named } && named == id
+    })
+}
+
+/// What the block's type and the trait's arguments say of the parameters of `k`, a method of block `j`
+/// made a plain function, in a call with `targs`.
+pub fn World.apart_given(w: World, j: u64, k: u64, targs: Vec<bloodclaat.thir.Ty>) -> Option<Vec<bloodclaat.thir.Ty>> {
+    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+    let params: Vec<str> = []
+    for g in block.generics { params.push(g.name.clone()) }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    let on = if targs[0].kind == .RefMut { targs[0].args[0].clone() } else { targs[0].clone() }
+    let _ = w.matches(block.self_ty, on, params.clone(), mut with)
+    for n in 0..block.trait_args.len() { let _ = w.matches(block.trait_args[n], targs[1 + n], params.clone(), mut with) }
+    let given: Vec<bloodclaat.thir.Ty> = []
+    for g in w.krate.fns[k].generics { given.push((with.lookup(g.name) ?? return .None).clone()) }
+    .Some(given)
+}
+
+/// What the methods that `take_by_mut` made plain functions need: `find_needs` ran while they were still
+/// of their traits, whose methods are not copied. One that calls another of them needs what that does.
+pub fn Program.needs_of_taken(mut p: Program, o: Open, here: Set<str>) {
+    let open: Vec<u64> = []
+    for key in p.apart.keys_view() {
+        let i = std.text.parse_u64(key[..key.find("::") ?? 0]) ?? continue
+        let k = p.apart.lookup(key) ?? continue
+        if !here.contains(p.krate.trait_impls[i].module) || p.set_apart_blocks.contains(i) || p.needs.contains(k) { continue }
+        if (p.krate.fns[k].generics.any { g => !g.is_const }) && !p.world(o).is_const_fn(p.krate.fns[k]) { open.push(k) }
+    }
+    open.sort()
+    let found: Vec<(Vec<str>, Vec<(u64, Vec<bloodclaat.thir.Ty>)>)> = []
+    for k in open {
+        let (direct, calls) = p.needs_of(o, k)
+        let w = p.world(o)
+        if w.fn_body.lookup(k) is .Some(path) && o.dump.has(path) {
+            let b = w.read_body(path)
+            for x in b.exprs {
+                let .Call { path: callee, targs, .. } = x.kind else { continue }
+                if targs.len() == 0 || w.fn_at.contains(callee) { continue }
+                let .Some((i, name)) = w.trait_item(callee) else { continue }
+                let j = w.apart_block(i, name, targs) ?? continue
+                let g = w.apart.lookup("$j::$name") ?? continue
+                if w.apart_given(j, g, targs) is .Some(given) { calls.push((g, given)) }
+            }
+        }
+        found.push((direct, calls))
+    }
+    let grew = open.len() > 0
+    while grew {
+        grew = false
+        for n in 0..open.len() {
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[open[n]]
+            let had: Vec<str> = p.needs.lookup(open[n]) ?? []
+            let wanted: Vec<str> = found[n].0.clone()
+            p.spread(found[n].1, f, [], [], mut wanted)
+            let all: Vec<str> = []
+            for g in f.generics { if !g.is_const && (had.contains(g.name) || wanted.contains(g.name)) { all.push(g.name.clone()) } }
+            if all.len() > had.len() {
+                p.needs.insert(open[n], all)
+                grew = true
+            }
+        }
+    }
+}
+
+/// `e` and every expression under it. A macro gives all it writes one place in the source, so what
+/// a guard of a derived function holds cannot be told by where it stands.
+pub fn within_tree(b: bloodclaat.thir.Body, e: u64) -> Vec<u64> {
+    let out: Vec<u64> = [e]
+    let at: u64 = 0
+    while at < out.len() {
+        let under: Vec<u64> = []
+        children(b, out[at], mut under)
+        for x in under { if x != bloodclaat.thir.NONE { out.push(x) } }
+        at += 1
+    }
+    out
+}
+
+/// Gives each `&mut self` method of block `i`, for a type that holds a slice view, a plain function beside
+/// it: Blood refuses a call of the trait method with `mut` on such a value, and takes the function's. The
+/// `impl` stays as it is, and calls whose types are known go to the function.
+pub fn Program.lend_view_selves(mut p: Program, o: Open, i: u64) {
+    let block: view bloodclaat.krate.Impl = p.krate.trait_impls[i]
+    if p.skipped_blocks.contains(i) || block.self_ty.kind != .Adt || !p.world(o).holds_slice_view(block.self_ty, mut Set.new()) { return }
+    let at = bloodclaat.thir.NONE
+    for n in 0..p.krate.traits.len() { if p.krate.traits[n].path == block.of_trait { at = n } }
+    if at == bloodclaat.thir.NONE { return }
+    let t: view bloodclaat.krate.Trait = p.krate.traits[at]
+    if block.trait_args.len() != t.generics.len() { return }
+    for name in t.types { if !block.types.contains(name) { return } }
+    let lent: Set<str> = Set.new()
+    for m in t.methods { if lends_by_mut(m) { let _ = lent.insert(m.name.clone()) } }
+    if lent.len() == 0 { return }
+    let with = standing(block, t)
+    let on = type_word(block.self_ty)
+    let args = ""
+    for a in block.trait_args { args.push("_${type_word(a)}") }
+    let trait_name = t.name.clone()
+    let module = block.module.clone()
+    let made: Vec<u64> = []
+    for k in p.fns_in.lookup(module) ?? [] {
+        let f: view bloodclaat.krate.FnDef = p.krate.fns[k]
+        if f.of_trait != block.of_trait || f.block != block.at.id || p.skipped_fns.contains(k) || f.copied { continue }
+        if !lent.contains(f.name) || is_generic_method(f) || p.apart.contains("$i::${f.name}") { continue }
+        let .Some(path) = p.fn_body.lookup(k) else { continue }
+        let path = path.clone()
+        let own = f.name.clone()
+        let g: bloodclaat.krate.FnDef = p.krate.fns[k].clone()
+        for n in 0..g.params.len() { g.params[n] = substituted(g.params[n].clone(), with) }
+        g.output = substituted(g.output.clone(), with)
+        g.name = "${on}_${trait_name}_${own}${args}_$i"
+        g.owner = ""
+        g.of_trait = ""
+        g.has_self = false
+        g.public = true
+        let next = p.krate.fns.len()
+        p.apart.insert("$i::$own", next)
+        p.fn_body.insert(next, path)
+        p.krate.fns.push(g)
+        made.push(next)
+    }
+    // A default the block takes is called the same way; `apart_defaults` writes it.
+    for m in t.methods {
+        if !lent.contains(m.name) || !t.defaults.contains(m.name) || p.apart.contains("$i::${m.name}") { continue }
+        let f = p.world(o).default_method(block, t, m, on.clone())
+        f.name = "${on}_${trait_name}_${m.name}${args}_$i"
+        f.owner = ""
+        f.of_trait = ""
+        f.has_self = false
+        f.public = true
+        p.apart.insert("$i::${m.name}", p.krate.fns.len())
+        p.krate.fns.push(f)
+    }
+    if made.len() > 0 {
+        let all = p.fns_in.lookup(module) ?? []
+        for n in made { all.push(n) }
+        p.fns_in.insert(module, all)
+    }
+}
+
+/// `o`, what such a match is written as, under a name of its own.
+pub fn World.named_payload(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, o: Out) -> Out {
+    let held = c.fresh("held")
+    Out { pre: "${o.pre}let $held: ${w.ty(mut c, b.exprs[e].ty)} = ${o.s}\n", s: "move $held", p: ATOM }
+}
+
+/// Whether a function answers `impl IntoResponse`, or that in a `Result`, once.
+priv fn answers_response(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind == .Other { return t.name == "impl IntoResponse" }
+    let n = 0u64
+    for a in t.args { if answers_response(a) { n += 1 } }
+    n == 1
+}
+
+/// The type in `had` at the place where `said` has the `impl IntoResponse`.
+priv fn behind_response(said: bloodclaat.thir.Ty, had: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
+    if said.kind == .Other { return if said.name == "impl IntoResponse" && !unread_type(had) { .Some(had.clone()) } else { .None } }
+    if said.args.len() != had.args.len() { return .None }
+    for i in 0..said.args.len() { if behind_response(said.args[i], had.args[i]) is .Some(t) { return .Some(t) } }
+    .None
+}
+
+fn unread_type(t: bloodclaat.thir.Ty) -> bool { t.kind is .Other | .Never | .Param || t.args.any { a => unread_type(a) } }
+
+priv fn with_response(said: bloodclaat.thir.Ty, is_: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    if said.name == "impl IntoResponse" { return is_.clone() }
+    let out = said.clone()
+    for i in 0..out.args.len() { out.args[i] = with_response(said.args[i], is_) }
+    out
+}
+
+/// A function that answers `impl IntoResponse` answers the type its body has, and so does each call of
+/// it: `Names.fix` reads the opaque type by the name noted here. One may answer what another does.
+pub fn Program.name_responses(mut p: Program, o: Open, from: u64, to: u64) {
+    let left: Vec<u64> = []
+    for m in from..to { for i in p.fns_in.lookup(p.krate.modules[m].path) ?? [] { if answers_response(p.krate.fns[i].output) && p.fn_body.contains(i) { left.push(i) } } }
+    let more = left.len() > 0
+    while more {
+        more = false
+        for i in left {
+            let said = p.krate.fns[i].output.clone()
+            if !answers_response(said) { continue }
+            let path = p.fn_body.lookup(i) ?? continue
+            let b = p.world(o).read_body(path)
+            let is_ = behind_response(said, if b.exprs.len() > 0 { b.exprs[b.exprs.len() - 1].ty.clone() } else { said.clone() }) ?? continue
+            // The first opaque type of an `async fn` is its future.
+            let inner = if p.krate.fns[i].asynchronous { "::{opaque#0}" } else { "" }
+            p.names.aliases.insert("$path$inner::{opaque#0}", bloodclaat.krate.Alias { params: [], ty: is_.clone(), defaults: [] })
+            p.krate.fns[i].output = with_response(said, is_)
+            more = true
+        }
+    }
+}
+
+/// Whether `arms` are those of a `?` written as a match, as serde's `tri!`: `Ok(v) => v`, and an `Err` that leaves.
+pub fn tries_by_hand(b: bloodclaat.thir.Body, arms: Vec<u64>) -> bool {
+    if arms.len() != 2 || (arms.any { a => b.arms[a].guard != bloodclaat.thir.NONE }) { return false }
+    let .Variant { path, index: 0u64, subs, .. } = b.arms[arms[0]].pat.kind else { return false }
+    let kept = subs.len() == 1 && subs[0].kind is .Bind { id, .. } && b.exprs[only(b, b.arms[arms[0]].body)].kind is .Var { id: answered } && answered == id
+    path == "std::Result" && kept && b.exprs[only(b, b.arms[arms[1]].body)].ty.kind == .Never
+}
+
+/// The type the arms that answer give, written on a first arm that only panics: Blood takes a
+/// `match`'s type from its first arm.
+pub fn World.answered_by(w: World, b: bloodclaat.thir.Body, mut c: Cx, arms: Vec<u64>) -> str {
+    for n in arms {
+        let t: view bloodclaat.thir.Ty = b.exprs[b.arms[n].body].ty
+        if !t.is_unit() && t.kind != .Never { return "<${w.ty(mut c, t)}>" }
+    }
+    ""
+}
+
+fn message_fields(own: str) -> Vec<str> {
+    match own {
+        "MsgRequest" => ["method", "uri", "headers", "body", "extensions"],
+        "MsgResponse" => ["status", "headers", "body", "extensions"],
+        // In the order `http` declares them: what is not held is named, so that `blood check` refuses it.
+        "MsgRequestParts" => ["method", "uri", "version", "headers", "extensions"],
+        "MsgResponseParts" => ["status", "version", "headers", "extensions"],
+        _ => [],
+    }
+}
+
+/// What a request or an answer of `http` holds is a field of the runtime's struct: the calls that
+/// reach it are made that place, so that it is lent and written as any field is.
+pub fn lower_messages(mut b: bloodclaat.thir.Body) {
+    let count = b.exprs.len()
+    for e in 0..count {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if !path.starts_with("http::") || args.len() != 1 { continue }
+        let held: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+        let fields = message_fields(http_type(held.name))
+        let name = last_name(path)
+        let field = match name { "headers_mut" => "headers", "extensions_mut" => "extensions", "body_mut" | "into_body" => "body", "status_mut" => "status", _ => name }
+        let index = 0u64
+        while index < fields.len() && fields[index] != field { index += 1 }
+        if index == fields.len() { continue }
+        let whole = held.to_owned()
+        let loc = b.exprs[e].loc.clone()
+        let scope = b.exprs[e].scope
+        let of = match b.exprs[strip(b, args[0])].kind.clone() {
+            .Borrow { of, .. } => of,
+            _ => if b.exprs[args[0]].ty.kind == .Ref || b.exprs[args[0]].ty.kind == .RefMut {
+                b.exprs.push(bloodclaat.thir.Expr { kind: .Deref { of: args[0] }, ty: whole, scope, loc: loc.clone() })
+                b.exprs.len() - 1
+            } else { args[0] },
+        }
+        let answered = b.exprs[e].ty.clone()
+        let place: bloodclaat.thir.Kind = .Field { of, variant: 0u64, index }
+        if answered.kind == .Ref || answered.kind == .RefMut {
+            b.exprs.push(bloodclaat.thir.Expr { kind: place, ty: answered.args[0].clone(), scope, loc })
+            b.exprs[e].kind = .Borrow { unique: answered.kind == .RefMut, of: b.exprs.len() - 1 }
+        } else {
+            b.exprs[e].kind = place
+        }
+    }
+    // The last expression is the body's own: it stays last.
+    if b.exprs.len() > count {
+        let root = b.exprs[count - 1].clone()
+        b.exprs[count - 1].kind = .Tuple { items: [] }
+        b.exprs.push(root)
+    }
+}

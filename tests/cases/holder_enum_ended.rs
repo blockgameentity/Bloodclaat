@@ -7,6 +7,8 @@ struct Ser {
 
 enum Part<'a> {
     Map { ser: &'a mut Ser },
+    #[allow(dead_code)]
+    Raw { ser: &'a mut Ser },
 }
 
 trait Start {
@@ -34,11 +36,13 @@ impl End for Part<'_> {
     fn entry(&mut self, n: u8) {
         match self {
             Part::Map { ser } => ser.out.push(b'0' + n),
+            Part::Raw { .. } => unreachable!(),
         }
     }
     fn end(self) -> Result<(), String> {
         match self {
             Part::Map { ser } => ser.out.push(b'}'),
+            Part::Raw { .. } => unreachable!(),
         }
         Ok(())
     }
@@ -48,6 +52,7 @@ impl Part<'_> {
     fn close(self) {
         match self {
             Part::Map { ser } => ser.out.push(b']'),
+            Part::Raw { .. } => unreachable!(),
         }
     }
 }

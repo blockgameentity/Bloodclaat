@@ -477,7 +477,7 @@ generic function given the `&mut T` is copied for it. The trait and its signatur
 of `self`, which Blood refuses to do from a `mut` parameter, so the mode cannot change for them all. In the `impl` the method only
 stops, for a caller that was not copied.
 A struct that holds a `&mut` is treated the same way where such a method answers only `()`, as `serialize_str` of serde_json's
-`MapKeySerializer`: nothing is then moved out of `self`. A generic function that takes by value what such a struct may be keeps
+`MapKeySerializer`, or never names `self`: nothing is then moved out of `self`. A generic function that takes by value what such a struct may be keeps
 its body for the copy that lends it.
 
 Blood refuses a call of a trait method with `mut` on a value that holds a slice view, as serde_json's readers hold their input,
@@ -1206,8 +1206,10 @@ in turn, then the answer as `IntoResponse` makes it), and `axum_dispatch` in the
 `tokio`'s `TcpListener::bind` and `local_addr`; handlers that are `async fn`s of the program, not generic,
 taking `Path` of numbers, `bool`, texts or a tuple of them, `State`, `HeaderMap`, `Method`, `Uri`, `Extension`, an extractor of the
 program, and last the body as a `String` or the `Request`; answers of `()`, texts,
-bytes, `StatusCode`, `(StatusCode, T)`, `Result`, `Html`, `Response` and the program's own `IntoResponse`. A
+bytes, `StatusCode`, `(StatusCode, T)`, `Result`, `Html`, `Json`, `Response` and the program's own `IntoResponse`. A
 router given anything else is a gap with its whole function: no route is served without what was asked for it.
+`Json(x)` as an answer is the bytes `serde_json::to_vec` of the program itself makes of `x`, or the 500 of `axum` with the error's text; `Json` as an
+extractor is a gap.
 
 A router keeps each state it is given once, and a handler's number says which one its route has. All states are
 variants of the root's `AxumState`, so there is one kind of router. `State<T>` is a copy of the state per request,
