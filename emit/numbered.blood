@@ -459,6 +459,7 @@ pub const NUMBER: str = "number_"
 pub fn Program.scan_compared(mut p: Program, o: Open) needs { std.tasks.Tasks } {
     let found = std.tasks.par_map_dynamic(o.dump.order.clone(), 8) { path => p.world(o).compared_in(path) }
     for here in found { for name in here { let _ = p.compared.insert(name.clone()) } }
+    p.scan_recalled(o)
 }
 
 priv fn World.compared_in(w: World, path: str) -> Vec<str> {
@@ -482,7 +483,7 @@ priv fn World.compared_in(w: World, path: str) -> Vec<str> {
 }
 
 /// Whether values of struct `i` are only made by literals and only moved.
-priv fn World.may_carry(w: World, i: u64) -> bool {
+pub fn World.may_carry(w: World, i: u64) -> bool {
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     if d.is_enum || d.repr.kind != "rust" || d.generics.len() > 0 || d.variants[0].fields.len() == 0 || d.variants[0].shape == .Unit { return false }
     if w.resident.contains(d.path) || w.placed.contains(d.path) || w.headers.contains(d.path) || w.identities.contains(d.path) { return false }
@@ -506,18 +507,20 @@ pub fn Program.settle_compared(mut p: Program, o: Open, bodies: Map<u64, str>) {
         let b = w.read_body(path)
         for n in here { if w.unnumbered(b, n, steady.contains(path)) { out.push(n.clone()) } }
     }
-    for n in out { let _ = p.compared.remove(n) }
+    for n in out { let _ = p.compared.remove(n); let _ = p.recalled.remove(n) }
 }
 
 /// Whether the body `b`, a `const fn` if `steady`, reads a `name` through a raw pointer or hands one to
 /// what may, writes one over, reckons with its address, or lends one written on the spot, which Rust may keep as a constant.
 priv fn World.unnumbered(w: World, b: bloodclaat.thir.Body, name: str, steady: bool) -> bool {
+    let again = w.recalled.contains(name)
+    if again && writes_shared(b, name) { return true }
     // An address that is reckoned with, as for the index of an element, is more than a name.
     let sized = b.exprs.any({ x => x.kind is .Call { path, targs, .. } && last_name(short(path)) == "size_of" && targs.any({ t => is_named(t, name) }) })
     for x in b.exprs {
         let bad = match x.kind {
-            .Deref { of } => pointee(b.exprs[of].ty) == Option.Some(name.clone()),
-            .Cast { of } => if pointee(x.ty) == Option.Some(name.clone()) { b.exprs[of].ty.kind != .Ref && b.exprs[of].ty.kind != .RefMut && pointee(b.exprs[of].ty) != Option.Some(name.clone()) } else { pointee(b.exprs[of].ty) == Option.Some(name.clone()) && (sized || !opaque_pointer(x.ty)) },
+            .Deref { of } => !again && pointee(b.exprs[of].ty) == Option.Some(name.clone()),
+            .Cast { of } => if pointee(x.ty) == Option.Some(name.clone()) { !again && b.exprs[of].ty.kind != .Ref && b.exprs[of].ty.kind != .RefMut && pointee(b.exprs[of].ty) != Option.Some(name.clone()) } else { pointee(b.exprs[of].ty) == Option.Some(name.clone()) && (sized || !opaque_pointer(x.ty)) },
             .Assign { lhs, .. } => is_named(b.exprs[lhs].ty, name),
             .Binary { op, lhs, rhs } => !(op is "Eq" | "Ne") && (pointee(b.exprs[under_casts(b, lhs)].ty) == Option.Some(name.clone()) || pointee(b.exprs[under_casts(b, rhs)].ty) == Option.Some(name.clone())),
             .Borrow { of, .. } => is_named(b.exprs[of].ty, name) && b.exprs[strip(b, of)].kind is .Adt { .. },
@@ -528,7 +531,7 @@ priv fn World.unnumbered(w: World, b: bloodclaat.thir.Body, name: str, steady: b
                 let asks = f is "core::ptr::eq" | "core::ptr::from_ref" | "core::ptr::from_mut" | "core::ptr::const_ptr::is_null" | "core::ptr::mut_ptr::is_null"
                 let casts = f is "core::ptr::const_ptr::cast" | "core::ptr::mut_ptr::cast" && opaque_pointer(x.ty)
                 f.starts_with("core::mem::") && !(f is "core::mem::drop" | "core::mem::size_of" | "core::mem::align_of" | "core::mem::forget") && targs.any({ t => is_named(t, name) })
-                    || !own && !asks && !casts && (pointee(x.ty) == Option.Some(name.clone()) || args.any({ a => pointee(b.exprs[a].ty) == Option.Some(name.clone()) }))
+                    || !own && !asks && !casts && !(again && hands_address(f)) && (pointee(x.ty) == Option.Some(name.clone()) || args.any({ a => pointee(b.exprs[a].ty) == Option.Some(name.clone()) }))
             }
             _ => false,
         }
@@ -540,7 +543,7 @@ priv fn World.unnumbered(w: World, b: bloodclaat.thir.Body, name: str, steady: b
 priv fn is_named(t: bloodclaat.thir.Ty, name: str) -> bool { t.kind == .Adt && t.name == name }
 
 /// A number or a `c_void` pointer, which say nothing of what is at the address.
-priv fn opaque_pointer(t: bloodclaat.thir.Ty) -> bool {
+pub fn opaque_pointer(t: bloodclaat.thir.Ty) -> bool {
     t.kind == .Prim || t.kind == .Ptr && t.args.len() == 1 && t.args[0].kind == .Adt && last_name(t.args[0].name) == "c_void"
 }
 
@@ -562,6 +565,7 @@ pub fn World.next_number(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -
 pub fn World.numbered_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Option<Out> {
     let ty: view bloodclaat.thir.Ty = b.exprs[of].ty
     if ty.kind != .Adt || !w.carries(w.type_def(ty.name)) { return .None }
+    if w.recalled.contains(ty.name) { return w.identity_address(b, mut c, of) }
     let held = w.expr(b, mut c, of, false)
     .Some(Out { pre: held.pre.clone(), s: "${c.rt(w, "Ptr")} { addr: ${held.under(ATOM)}.$NUMBER }", p: ATOM })
 }

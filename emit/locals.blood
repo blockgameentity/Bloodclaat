@@ -562,6 +562,144 @@ pub fn World.settle_params(w: World, mut b: bloodclaat.thir.Body) {
     b.exprs.push(b.exprs[size - 1].clone())
 }
 
+// Structs that are found again by their address, as an import's site that machine code hands to a
+// function, or an object behind a handle in a table of `AtomicPtr`. Such a struct carries a number
+// (`emit/numbered.blood`), and where its address is asked for, `Globals` keeps the value under it. What
+// is read there is a copy, so nothing but a cell in it may change once a reference to one is made.
+
+/// Adds the structs that a body of the crate in `o` reads at an address it was given as a number.
+pub fn Program.scan_recalled(mut p: Program, o: Open) needs { std.tasks.Tasks } {
+    let found = std.tasks.par_map_dynamic(o.dump.order.clone(), 8) { path => p.world(o).recalled_in(path) }
+    for here in found { for name in here { let _ = p.compared.insert(name.clone()); let _ = p.recalled.insert(name.clone()) } }
+    for f in p.krate.fns {
+        if f.abi.len() == 0 || f.foreign { continue }
+        for t in f.params {
+            if t.kind != .Ref || t.args.len() != 1 || t.args[0].kind != .Adt { continue }
+            let name: str = t.args[0].name.clone()
+            if p.recalled.contains(name) || !p.world(o).may_recall(name) { continue }
+            let _ = p.compared.insert(name.clone())
+            let _ = p.recalled.insert(name.clone())
+        }
+    }
+}
+
+priv fn World.recalled_in(w: World, path: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let b = w.read_body(path)
+    for x in b.exprs {
+        let .Deref { of } = x.kind else { continue }
+        let .Some(name) = pointee(b.exprs[of].ty) else { continue }
+        if found.contains(name) || !w.may_recall(name) { continue }
+        // From a number, or out of an `AtomicPtr`.
+        let given = b.exprs.any({ y => match y.kind {
+            .Cast { of: from } => pointee(y.ty) == Option.Some(name.clone()) && opaque_pointer(b.exprs[from].ty),
+            .Call { path: how, .. } => pointee(y.ty) == Option.Some(name.clone()) && short(how).starts_with("core::sync::atomic::"),
+            _ => false,
+        } })
+        if given { found.push(name.clone()) }
+    }
+    found
+}
+
+/// Whether the struct `name` is one a copy of which is as good as the thing itself.
+priv fn World.may_recall(w: World, name: str) -> bool {
+    let i = w.type_def(name)
+    if i == bloodclaat.thir.NONE || !w.may_carry(i) || w.boxed_seen.contains(name) { return false }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if w.krate.trait_impls.any({ t => t.self_ty.kind == .Adt && t.self_ty.name == d.path && last_name(t.of_trait) is "Clone" | "Drop" }) { return false }
+    d.variants[0].fields.all({ f => f.ty.is_std("SharedAtomic") || f.ty.is_std("Slot") || f.ty.is_std("Condvar") || atomic_of(f.ty).len() == 0 && !w.holds_interior(f.ty, mut Set.new()) })
+}
+
+/// The calls that only hand a pointer on.
+pub fn hands_address(f: str) -> bool {
+    f == "handle::get" || f.starts_with("core::sync::atomic::") || f.starts_with("core::ptr::") && last_name(f) is "null" | "null_mut" | "cast_mut" | "cast_const" | "cast" | "addr" | "expose_provenance"
+}
+
+/// A reference to one is the value from here on, as every copy of it is the same object.
+pub fn Program.settle_recalled(mut p: Program) {
+    for name in p.recalled.items_view() { let _ = p.by_value.insert(name.clone()) }
+    for i in 0..p.krate.fns.len() {
+        if p.krate.fns[i].abi.len() == 0 || p.krate.fns[i].foreign { continue }
+        for k in 0..p.krate.fns[i].params.len() {
+            let t = p.krate.fns[i].params[k].clone()
+            if t.kind == .Ref && t.args.len() == 1 && p.recalled.contains(t.args[0].name) { p.krate.fns[i].params[k] = pointer_to(t.args[0]) }
+        }
+    }
+}
+
+/// A function that C calls with a reference to one is given its address: `let site = &*site` first thing.
+pub fn World.lower_recalled(w: World, mut b: bloodclaat.thir.Body) {
+    if w.recalled.len() == 0 { return }
+    w.take_addresses(mut b)
+    w.hand_addresses(mut b)
+}
+
+priv fn World.take_addresses(w: World, mut b: bloodclaat.thir.Body) {
+    let i = w.fn_at.lookup(b.path) ?? return
+    if w.krate.fns[i].abi.len() == 0 { return }
+    let size = b.exprs.len()
+    let .Block { id: whole } = b.exprs[strip(b, size - 1)].kind else { return }
+    let first: Vec<u64> = []
+    for k in 0..b.params.len() {
+        let t = b.params[k].ty.clone()
+        if t.kind != .Ref || t.args.len() != 1 || !w.recalled.contains(t.args[0].name) { continue }
+        let .Bind { mutable, .. } = b.params[k].pat.kind else { continue }
+        let own = (1u64 << 45) + k
+        let at = pointer_to(t.args[0])
+        let pat = b.params[k].pat.clone()
+        b.params[k].ty = at.clone()
+        b.params[k].pat.ty = at.clone()
+        b.params[k].pat.kind = .Bind { name: "at_$k", id: own, by_ref: false, mutable, sub: [] }
+        let loc = b.exprs[size - 1].loc.clone()
+        b.add_like(size - 1, .Var { id: own }, at)
+        b.add_like(size - 1, .Deref { of: b.exprs.len() - 1 }, t.args[0].clone())
+        b.add_like(size - 1, .Borrow { unique: false, of: b.exprs.len() - 1 }, t)
+        first.push(b.stmts.len())
+        b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat, init: b.exprs.len() - 1, otherwise: bloodclaat.thir.NONE }, loc })
+    }
+    if first.len() == 0 { return }
+    for s in b.blocks[whole].stmts.clone() { first.push(s) }
+    b.blocks[whole].stmts = first
+    b.exprs.push(b.exprs[size - 1].clone())
+}
+
+fn pointer_to(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Ptr, name: "const", args: [t.clone()] } }
+
+/// A call by the program itself of a function for C gives it the address too.
+priv fn World.hand_addresses(w: World, mut b: bloodclaat.thir.Body) {
+    let size = b.exprs.len()
+    let named: Set<u64> = Set.new()
+    for x in b.exprs { if x.kind is .RawBorrow { of } { let _ = named.insert(strip(b, of)) } }
+    for e in 0..size {
+        let .Deref { of } = b.exprs[e].kind else { continue }
+        if b.exprs[of].ty.kind != .Ptr || named.contains(e) || !w.recalled.contains(b.exprs[e].ty.name) || b.exprs[e].ty.kind != .Adt { continue }
+        b.exprs[e].kind = .Call { path: "handle::get", targs: [b.exprs[e].ty.clone()], fun: bloodclaat.thir.NONE, args: [of] }
+    }
+    for e in 0..size {
+        let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { continue }
+        let i = w.fn_at.lookup(path) ?? continue
+        if w.krate.fns[i].abi.len() == 0 || w.krate.fns[i].foreign { continue }
+        let given = args.clone()
+        for k in 0..args.len() {
+            let t = b.exprs[args[k]].ty.clone()
+            if t.kind != .Ref || t.args.len() != 1 || !w.recalled.contains(t.args[0].name) { continue }
+            b.add_like(args[k], .Deref { of: args[k] }, t.args[0].clone())
+            b.add_like(args[k], .RawBorrow { of: b.exprs.len() - 1 }, pointer_to(t.args[0]))
+            given[k] = b.exprs.len() - 1
+        }
+        b.exprs[e].kind = .Call { path, targs, fun, args: given }
+    }
+    if b.exprs.len() > size { b.exprs.push(b.exprs[size - 1].clone()) }
+}
+
+/// Adds an expression at the place of expression `e`.
+fn bloodclaat.thir.Body.add_like(mut b: bloodclaat.thir.Body, e: u64, kind: bloodclaat.thir.Kind, ty: bloodclaat.thir.Ty) {
+    let made = b.exprs[e].clone()
+    made.kind = kind.clone()
+    made.ty = ty.clone()
+    b.exprs.push(made)
+}
+
 /// The element `get_mut`, `first_mut`, `last_mut` or a `find` over `iter_mut` at `e` answers, as a
 /// place to alias.
 pub fn World.slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Option<ElementSlot> {
