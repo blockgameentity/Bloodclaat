@@ -1,0 +1,139 @@
+/// Variants kept in parts, their lent bytes copied, and questions about declarations that files past their
+/// size gave up. See `docs/design.md`.
+namespace bloodclaat.emit
+
+/// A variant that keeps a struct with lent bytes, as webpki's `Borrowed(BorrowedCertRevocationList<'a>)`, in an
+/// enum that a cell or a shared handle holds: a layer keeps nothing with a view in it. The variant has the
+/// parts of the struct, the bytes copied (`kept`), and lends the struct wherever it is bound (`lent`). So a
+/// value is copied once, as it goes into the variant, and the struct is as it was everywhere else.
+pub fn Program.keep_celled_variants(mut p: Program) {
+    let reached: Set<str> = Set.new()
+    for i in 0..p.krate.types.len() {
+        for v in p.krate.types[i].variants { for f in v.fields { p.in_cells(f.ty, false, mut reached) } }
+    }
+    for k in p.krate.consts { if k.is_static { p.in_cells(k.ty, false, mut reached) } }
+    for i in 0..p.krate.types.len() {
+        if !p.krate.types[i].is_enum || p.krate.types[i].repr.kind != "rust" || !reached.contains(p.krate.types[i].path) { continue }
+        for v in 0..p.krate.types[i].variants.len() {
+            if p.krate.types[i].variants[v].shape != .Tuple { continue }
+            for f in 0..p.krate.types[i].variants[v].fields.len() {
+                let was = p.krate.types[i].variants[v].fields[f].ty.clone()
+                if was.kind != .Adt || p.krate.type_at.lookup(was.name) is .None || !p.lends_bytes(was, 0) { continue }
+                let .Some(kept) = p.kept_apart(was, 0) else { continue }
+                p.krate.types[i].variants[v].fields[f].ty = kept
+                p.krate.types[i].variants[v].fields[f].was = was
+                p.krate.types[i].variants[v].fields[f].lent_by = "${p.krate.types[i].name}.lent_${v}_$f"
+            }
+        }
+    }
+}
+
+/// Collects the types of the program that a value of `t` holds within a cell; `inside` says that `t` is in one.
+priv fn Program.in_cells(p: Program, t: bloodclaat.thir.Ty, inside: bool, mut reached: Set<str>) {
+    let cell = inside || t.kind == .Adt && t.name is "std::Slot" | "std::Handle" | "std::WeakHandle" | "std::Counted" | "std::Arc" | "std::Rc" | "std::Mutex" | "std::RwLock" | "std::RefCell" | "std::OnceLock" | "std::OnceCell"
+    for a in t.args { p.in_cells(a, cell, mut reached) }
+    if !cell { return }
+    if t.kind == .Dyn && reached.insert("dyn ${t.name}") {
+        for block in p.krate.trait_impls { if block.of_trait == t.name { p.in_cells(block.self_ty, true, mut reached) } }
+    }
+    if t.kind != .Adt || t.name.starts_with("std::") || !reached.insert(t.name.clone()) { return }
+    let i = p.krate.type_at.lookup(t.name) ?? return
+    for v in p.krate.types[i].variants { for f in v.fields { p.in_cells(f.ty, true, mut reached) } }
+}
+
+/// Whether a value of `t` holds a `&[u8]`, itself or in a field.
+priv fn Program.lends_bytes(p: Program, t: bloodclaat.thir.Ty, depth: u64) -> bool {
+    if depth > 8 { return false }
+    if bytes_view(t) || t.kind == .Adt && (t.args.any { a => p.lends_bytes(a, depth + 1) }) { return true }
+    let i = if t.kind == .Adt { p.krate.type_at.lookup(t.name) ?? return false } else { return false }
+    p.krate.types[i].variants.any { v => v.fields.any { f => p.lends_bytes(f.ty, depth + 1) } }
+}
+
+/// The type of the parts of `t`, its bytes owned: a tuple for a struct, or what its one field is.
+/// None where a part is of a kind that is not taken apart here.
+priv fn Program.kept_apart(p: Program, t: bloodclaat.thir.Ty, depth: u64) -> Option<bloodclaat.thir.Ty> {
+    if depth > 8 { return .None }
+    if bytes_view(t) { return .Some(list_owned(t)) }
+    if t.kind == .Prim { return .Some(t.clone()) }
+    if t.kind != .Adt { return .None }
+    if t.is_std("Option") && t.args.len() == 1 {
+        let of = p.kept_apart(t.args[0], depth + 1) ?? return .None
+        return .Some(bloodclaat.thir.Ty { kind: .Adt, name: t.name.clone(), args: [of] })
+    }
+    if t.is_std("String") || t.is_std("Vec") && t.args[0].kind == .Prim { return .Some(t.clone()) }
+    let i = p.krate.type_at.lookup(t.name) ?? return .None
+    let d: view bloodclaat.krate.TypeDef = p.krate.types[i]
+    if t.args.len() > 0 || d.generics.len() > 0 || d.repr.kind != "rust" { return .None }
+    let parts: Vec<bloodclaat.thir.Ty> = []
+    for v in d.variants { for f in v.fields { if f.lasting && f.ty.kind == .Ref { return .None }; parts.push(p.kept_apart(f.ty, depth + 1) ?? return .None) } }
+    if !p.lends_bytes(t, 0) { return if d.derives.contains("std::Clone") { .Some(t.clone()) } else { .None } }
+    if d.is_enum { return .None }
+    .Some(if parts.len() == 1 { parts[0].clone() } else { bloodclaat.thir.Ty { kind: .Tuple, args: parts } })
+}
+
+/// `s`, a `t`, taken apart as `kept_apart` has it, or such parts put together as a `t` that lends them.
+priv fn World.passed_apart(w: World, mut c: Cx, t: bloodclaat.thir.Ty, s: str, keep: bool) -> str {
+    if bytes_view(t) { return if keep { "$s[..].to_vec()" } else { "$s[..]" } }
+    if t.kind == .Prim { return s.clone() }
+    if t.is_std("Option") {
+        let v = c.fresh("v")
+        return "match $s { .Some($v) => .Some(${w.passed_apart(mut c, t.args[0], v, keep)}), .None => .None }"
+    }
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || w.krate.types[i].variants[0].fields.len() == 0 { return "$s.clone()" }
+    let v = w.krate.types[i].variants[0].clone()
+    if !w.holds_slice_view(t, mut Set.new()) { return "$s.clone()" }
+    let parts: Vec<str> = []
+    for n in 0..v.fields.len() {
+        let name = field_name(v, n)
+        let from = if keep { "$s.$name" } else if v.fields.len() == 1 { s.clone() } else { "$s.$n" }
+        let one = w.passed_apart(mut c, v.fields[n].ty, from, keep)
+        parts.push(if keep { one } else { "$name: $one" })
+    }
+    let all = std.text.join(parts, ", ")
+    if keep { if parts.len() == 1 { all } else { "($all)" } } else { "${w.ty(mut c, t)} { $all }" }
+}
+
+/// The two functions of each such variant of enum `d`, beside it.
+pub fn World.kept_fns(w: World, mut c: Cx, d: bloodclaat.krate.TypeDef) -> str {
+    let text = ""
+    for v in d.variants {
+        for f in v.fields {
+            if f.lent_by.len() == 0 { continue }
+            let was = w.ty(mut c, f.was)
+            let kept = w.ty(mut c, f.ty)
+            text.push("\n/// Lends what `${v.name}` keeps.\npub fn ${f.lent_by}(x: $kept) -> $was {\n${w.passed_apart(mut c, f.was, "x", false)}\n}\n")
+            text.push("\n/// What `${v.name}` keeps of `x`, its bytes copied.\npub fn ${f.lent_by.replace(".lent_", ".kept_")}(x: $was) -> $kept {\n${w.passed_apart(mut c, f.was, "x", true)}\n}\n")
+        }
+    }
+    text
+}
+
+/// The field that `index` and `field` name in the enum `p` matches, where it is kept in parts.
+pub fn World.kept_field(w: World, p: bloodclaat.thir.Pat, index: u64, field: u64) -> Option<bloodclaat.krate.Field> {
+    let v: view bloodclaat.krate.Variant = w.krate.types[w.local_type(p.ty)].variants[index]
+    if field < v.fields.len() && v.fields[field].lent_by.len() > 0 { .Some(v.fields[field].clone()) } else { .None }
+}
+
+/// The value `s` is a copy or a move of.
+pub fn unmoved(s: str) -> str {
+    let out: str = if s.starts_with("move ") { s[5..].clone() } else { s.clone() }
+    if out.ends_with(".clone()") { out[..out.len() - 8].clone() } else { out }
+}
+
+/// The lines that lend a function what such a variant keeps, where its name `raw` stands for it so far.
+pub fn World.lent_apart(w: World, mut c: Cx, f: bloodclaat.krate.Field, id: u64, written: str, held: str, arm: str) -> str {
+    let place = c.names.lookup(id) ?? return ""
+    let raw: str = place[(place.rfind("(") ?? 0) + 1..place.len() - 1].clone()
+    let part = c.fresh("part")
+    let whole = c.fresh(ident(written))
+    c.alias(id, written, whole, f.was)
+    "let $part: Option<view ${w.ty(mut c, f.ty)}> = match $held {\n$arm => .Some($raw),\n_ => .None,\n}\nlet $whole: ${w.ty(mut c, f.was)} = ${place[..place.rfind("(") ?? 0]}(${c.rt(w, "lent_part")}($part))\n"
+}
+
+/// What a value of the program is made of by `b`, an `impl From` of it for another: nothing asks for that
+/// conversion where nothing names the type, as tiny_http's `From<TestRequest> for Request` in a program without tests.
+pub fn converted_from(b: bloodclaat.krate.Impl) -> Option<str> {
+    if !(b.of_trait is "std::From" | "std::TryFrom") || b.trait_args.len() != 1 || b.trait_args[0].kind != .Adt || b.trait_args[0].name.starts_with("std::") || !b.trait_args[0].name.contains("::") { return .None }
+    .Some(b.trait_args[0].name.clone())
+}
