@@ -722,6 +722,12 @@ and on associated types included, `impl Trait` arguments become named parameters
 type aliases are expanded, `PhantomData` is `()`, and a call spells its type arguments only when no
 parameter's type settles them.
 
+Blood counts a copy of a parameter's value as borrowed, since the parameter may stand for a type with a view, so it
+can be neither changed nor answered. A parameter that is given only types that own all they reach also says
+`std.Storable`, and then can (`emit/storable.blood`). That is worked out over the whole program: each call, each
+spelled type and each block's associated types note what they give, a caller's own parameter included, and the
+bound is written at the end. A type not known to own its parts leaves it off, which `blood check` then refuses.
+
 An `impl` whose type does not name a parameter its trait does, as `impl<T> Visit<T> for Total`, is
 written at the trait's default for it, since Blood has nothing that binds one. Where an associated
 type names it, as `impl<E> IntoDeserializer<E> for String` has `type Deserializer =

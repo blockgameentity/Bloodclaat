@@ -1,0 +1,408 @@
+/// Which type parameters may say `std.Storable`: those that are given only what owns all it reaches, in
+/// the whole program. Blood counts a copy of any other's value as borrowed, as it may hold a view.
+/// Every item notes what it gives, by the name of the parameter; the bounds are settled at the end.
+namespace bloodclaat.emit
+
+/// The parameters given something that is not all their own, through callers' own parameters too, by
+/// what `uses` notes of the whole program.
+pub fn lent_params_of(uses: Set<str>) -> Set<str> {
+    let gives: Map<str, Vec<str>> = Map.new()
+    let lent: Set<str> = Set.new()
+    let work: Vec<str> = []
+    for u in uses.items_view() {
+        if !u.starts_with(NODE) { continue }
+        let parts = std.text.split_views(u, NODE.clone())
+        let to: str = parts[1].to_owned()
+        if parts[2].len() == 0 {
+            if lent.insert(to.clone()) { work.push(to) }
+            continue
+        }
+        let from: str = parts[2].to_owned()
+        let list = gives.remove(from) ?? []
+        list.push(to)
+        gives.insert(from, move list)
+    }
+    while work.len() > 0 {
+        let one = work.pop() ?? break
+        for to in gives.lookup(one) ?? [] { if lent.insert(to.clone()) { work.push(to.clone()) } }
+    }
+    lent
+}
+
+/// `text` with the bound of each parameter settled, `lent` being those that own not all they are given.
+pub fn declare_storable(text: str, lent: Set<str>) -> str {
+    let out = std.text.Builder.new()
+    let parts = std.text.split_views(text, NODE.clone())
+    for i in 0..parts.len() {
+        if i % 2 == 0 { out.push_str(parts[i]) } else if !lent.contains(parts[i].to_owned()) { out.push_str(" + std.Storable") }
+    }
+    out.finish()
+}
+
+test "a parameter is storable unless something lent reaches it through the callers" {
+    let uses: Set<str> = Set.new()
+    for u in ["\u{18}a\u{18}", "\u{18}b\u{18}a", "\u{18}c\u{18}b", "\u{18}d\u{18}e", "fn"] { let _ = uses.insert(u.clone()) }
+    let lent = lent_params_of(uses)
+    assert declare_storable("<C: std.Clone\u{18}c\u{18}, D: std.Clone\u{18}d\u{18}>", lent) == "<C: std.Clone, D: std.Clone + std.Storable>"
+}
+
+/// What the blocks of trait `path` bind its type `name` to is gathered under.
+priv fn bound_node(path: str, name: str) -> str { "${plain_node(path)} ${plain_node(name)}" }
+
+/// Notes what each block of trait `t` binds the trait's types to.
+pub fn World.gives_bound(w: World, mut c: Cx, t: bloodclaat.krate.Trait) {
+    if t.types.len() == 0 { return }
+    for j in w.blocks_of(t.path) {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        let of = Cx.new(block.module, "")
+        w.block_nodes(block.self_ty, block.generics, mut of.nodes)
+        for name in t.types {
+            let to = bound_node(t.path, name)
+            if block.types.lookup(name) is .Some(ty) { w.gives(mut of, to, ty) } else { of.uses.insert("$NODE$to$NODE") }
+        }
+        for u in of.uses.items_view() { c.uses.insert(u.clone()) }
+    }
+}
+
+/// Whether a value of `t` may reach something it does not own: a view, a slice, a function. What
+/// that hangs on is added to `from`, the parameters of the item being written. In the field of a type
+/// they are `open`: what they are given is an argument of the type.
+priv fn World.lends_out(w: World, c: Cx, t: bloodclaat.thir.Ty, open: bool, mut from: Vec<str>) -> bool {
+    if is_handle(t) || is_weak(t) || t.is_std("PhantomData") { return false }
+    if is_object(t) || is_boxed_fn(t) || is_any(t) || is_error(t) { return true }
+    match t.kind {
+        .Prim | .Str | .Never | .Const | .Ptr => false,
+        .Array | .Tuple => t.args.any({ a => w.lends_out(c, a, open, mut from) }),
+        .Ref => {
+            if t.args[0].kind == .Str { return false }
+            // Named only to see how it is written, which notes nothing.
+            let seen = Cx.new(c.module, "")
+            seen.ty_depth = 1
+            let spelled = w.ty(mut seen, t)
+            spelled.starts_with("view ") || spelled.starts_with("[") || w.lends_out(c, t.args[0], open, mut from)
+        }
+        .Param => {
+            if open { return false }
+            let node = c.node(w.param_of(t.name)) ?? return true
+            from.push(node)
+            false
+        }
+        .Dyn => {
+            let all = w.implementers(t.name)
+            all.len() == 0 || (all.any { i => w.viewing.contains(i) })
+        }
+        .Adt => {
+            let i = w.type_def(t.name)
+            if if i == bloodclaat.thir.NONE { !owns_parts(t.name) } else { w.viewing.contains(i) } { return true }
+            for k in 0..t.args.len() {
+                if t.args[k].name == "std::Global" || k == 2 && t.is_std("HashMap") || k == 1 && t.is_std("HashSet") { continue }
+                if w.lends_out(c, t.args[k], open, mut from) { return true }
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Whether Rust's own type `path` owns its parts as it is written here.
+priv fn owns_parts(path: str) -> bool {
+    path is "std::Vec" | "std::String" | "std::Option" | "std::Result" | "std::Box" | "std::HashMap" | "std::HashSet" | "std::BTreeMap" | "std::BTreeSet" | "std::VecDeque" | "std::Cow" | "std::Ordering" | "std::Range" | "std::RangeInclusive" | "std::RangeFrom" | "std::RangeTo" | "std::RangeFull" | "std::RangeToInclusive" | "std::Reverse" | "std::Wrapping" | "std::Bound" | "std::ControlFlow" | "std::Infallible" | "std::MaybeUninit"
+}
+
+/// The structs and enums with a field that lends out, which `viewing` does not have yet.
+priv fn World.more_viewing(w: World) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..w.krate.types.len() {
+        let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+        if w.viewing.contains(i) { continue }
+        let c = Cx.new(d.module, "")
+        let lends = false
+        for v in d.variants {
+            for n in 0..v.fields.len() {
+                if lends { break }
+                let f: view bloodclaat.krate.Field = v.fields[n]
+                let own = f.ty.kind == .Ref && (w.by_value.contains(d.path) || w.read_by_copy(f.ty.peel()) || !d.is_enum && w.owned_field(i, n) || f.lasting && w.lasts_as_value(f.ty))
+                let none: Vec<str> = []
+                lends = w.lends_out(c, if own { f.ty.args[0] } else { f.ty }, true, mut none)
+            }
+        }
+        if lends { found.push(i) }
+    }
+    found
+}
+
+/// Finds the types a value of which may hold a view, now that it is settled how each field is kept.
+pub fn Program.find_viewing(mut p: Program, o: Open) {
+    while true {
+        let found = p.world(o).more_viewing()
+        if found.len() == 0 { return }
+        for i in found { let _ = p.viewing.insert(i) }
+    }
+}
+
+/// Around the name of a parameter in a head, where ` + std.Storable` goes when the parameter owns
+/// all it is given: known only once every crate is written.
+priv const NODE: str = "\u{18}"
+
+/// The name that what the program gives the parameters of `f` is gathered under, by the parameter's
+/// own name. One of an `impl` stands for an argument of the type the block is for, and is given what
+/// that argument is given anywhere: a trait's bound chooses a block and shows no arguments.
+pub fn World.nodes_of(w: World, f: bloodclaat.krate.FnDef) -> Map<str, str> {
+    let nodes: Map<str, str> = Map.new()
+    let base = plain_node("${f.at.id} ${f.module} ${f.owner[..f.owner.find("#") ?? f.owner.len()]} ${f.name}")
+    if f.of_trait.len() > 0 { w.block_nodes(f.on, f.generics[..f.outer].to_vec(), mut nodes) }
+    for k in 0..f.generics.len() {
+        let name = param_name(f.generics[k].name)
+        if !nodes.contains(name) && (k >= f.outer || f.of_trait.len() == 0 || f.of_trait.starts_with("std::")) { nodes.insert(name.clone(), "$base ${plain_node(name)}") }
+    }
+    // A parameter added for an associated type is one of the function's own.
+    if f.of_trait.len() == 0 || f.of_trait.starts_with("std::") { nodes.insert("", base) }
+    nodes
+}
+
+/// The same for the parameters `generics` of an `impl` for `on`.
+pub fn World.block_nodes(w: World, on: bloodclaat.thir.Ty, generics: Vec<bloodclaat.krate.Generic>, mut nodes: Map<str, str>) {
+    let of = on.peel()
+    if of.kind != .Adt { return }
+    for g in generics {
+        for k in 0..of.args.len() {
+            if mentions(of.args[k], g.name) { nodes.insert(param_name(g.name), type_node(of.name, k)) }
+        }
+        // What stands for an associated type is given what any block of the trait binds it to.
+        for bound in g.bounds {
+            let all: Vec<u64> = []
+            w.with_supers(bound.name, mut all)
+            for n in all { for t in w.krate.traits[n].types { nodes.insert("${ident(g.name)}_$t", bound_node(w.krate.traits[n].path, t)) } }
+        }
+    }
+}
+
+/// Makes `c` that of `block`: where it stands, and what its parameters are gathered under.
+pub fn World.stands_at(w: World, mut c: Cx, block: bloodclaat.krate.Impl) {
+    c.loc.file = block.at.file.clone()
+    c.loc.line = block.at.line
+    w.block_nodes(block.self_ty, block.generics, mut c.nodes)
+}
+
+/// What argument `k` of type `path` is given is gathered under.
+pub fn type_node(path: str, k: u64) -> str { "${plain_node(path[..path.find("#") ?? path.len()].clone())} $k" }
+
+/// A name that no search of a head for a parameter takes for one.
+priv fn plain_node(name: str) -> str {
+    let out = name.replace(" ", ".")
+    for mark in ["<", ">", ",", ":", "+"] { out = out.replace(mark, "_") }
+    out
+}
+
+/// What parameter `name` of the item being written is gathered under.
+priv fn Cx.node(c: Cx, name: str) -> Option<str> {
+    if name.len() == 0 { return .None }
+    if c.nodes.lookup(name) is .Some(own) { return .Some(own.clone()) }
+    let base = c.nodes.lookup("") ?? return .None
+    .Some("$base ${plain_node(name)}")
+}
+
+/// `std.Clone`, and `std.Storable` where all that parameter `name` is given owns what it reaches: only
+/// of such a one does Blood take a copy for a value of its own.
+pub fn Cx.kept_bound(c: Cx, name: str) -> str {
+    let node = c.node(name) ?? return "std.Clone"
+    "std.Clone$NODE$node$NODE"
+}
+
+/// Notes that `node` is given `t`: what is not sure to own all it reaches, or a parameter that is not.
+priv fn World.gives(w: World, mut c: Cx, node: str, t: bloodclaat.thir.Ty) {
+    let from: Vec<str> = []
+    if w.lends_out(c, t, false, mut from) {
+        c.uses.insert("$NODE$node$NODE")
+        return
+    }
+    for one in from { if one != node { c.uses.insert("$NODE$node$NODE$one") } }
+}
+
+/// Notes what the types that `t` is made of are given.
+pub fn World.gives_types(w: World, mut c: Cx, t: bloodclaat.thir.Ty) {
+    for k in 0..t.args.len() {
+        let a: view bloodclaat.thir.Ty = t.args[k]
+        if a.kind is .Prim | .Str { continue }
+        if t.kind == .Adt && t.name != "std::PhantomData" { w.gives(mut c, type_node(t.name, k), a) }
+        w.gives_types(mut c, a)
+    }
+}
+
+/// Notes what a call gives the parameters of `f`, those `added` for associated types included.
+pub fn World.gives_call(w: World, mut c: Cx, f: bloodclaat.krate.FnDef, targs: Vec<bloodclaat.thir.Ty>, names: Vec<str>, added: Vec<bloodclaat.thir.Ty>) {
+    if f.generics.len() == 0 { return }
+    let of = Cx.new(f.module, "")
+    of.nodes = w.nodes_of(f)
+    for k in 0..f.generics.len() {
+        let g: view bloodclaat.krate.Generic = f.generics[k]
+        if g.closure || g.is_const { continue }
+        let node = of.node(param_name(g.name)) ?? continue
+        if targs.len() == f.generics.len() { w.gives(mut c, node, targs[k]) } else { c.uses.insert("$NODE$node$NODE") }
+    }
+    for i in 0..names.len() { if of.node(names[i]) is .Some(node) { w.gives(mut c, node, added[i]) } }
+}
+
+/// The Blood name of the parameter rustc prints as `T/#0`, or `impl Trait/#1`.
+pub fn param_name(name: str) -> str {
+    // `mark_copies` ends the name of a parameter that is copied with `/c`.
+    if name.ends_with("/c") && !name.starts_with("impl ") { return param_name(name[..name.len() - 2].clone()) }
+    let at = name.find("::") ?? name.len()
+    if !name.starts_with("impl ") && at < name.len() {
+        let on = name[..at].clone()
+        let item = name[at + 2..].clone()
+        let flat = item.replace("::", "_")
+        return if on == "Self" { flat } else { "${on}_$flat" }
+    }
+    if name.starts_with("impl ") { return bloodclaat.thir.impl_name(name) }
+    // The index rustc prints, or the mark of a `Copy` parameter.
+    ident(name[..name.find("/") ?? name.len()].clone())
+}
+
+/// The `<T: ..>` of a function's head, naming `impl Trait` parameters from the body's `params`.
+pub fn World.fn_generics(w: World, mut c: Cx, f: bloodclaat.krate.FnDef, params: Vec<bloodclaat.thir.Param>) -> str {
+    if f.unread_generics { return c.problem("generic function inside a function").s }
+    w.generic_list(mut c, f.generics, params).0
+}
+
+/// The `<..>` for `generics`, and how many parameters associated types added to it.
+pub fn World.generic_list(w: World, mut c: Cx, generics: Vec<bloodclaat.krate.Generic>, params: Vec<bloodclaat.thir.Param>) -> (str, u64) {
+    // A bound may name what another one fixes, as `T: Relocate<R::Offset>` beside `Offset = u64`.
+    let declared = c.declared.clone()
+    if declared.len() == 0 { c.declared = generics.clone() }
+    let hidden: Vec<str> = []
+    for p in params { impl_params(p.ty, mut hidden) }
+    let next: u64 = 0
+    let out: Vec<str> = []
+    let added: Vec<str> = []
+    for g in generics {
+        // Gone from the parameters' types, so it takes no place among the `impl` ones.
+        if listed_type(g).is_some() { continue }
+        let name = ident(g.name)
+        // One that its function stores is gone from the parameters' types, as its `dyn` stands for it.
+        if g.closure && g.synthetic && !(next < hidden.len() && hidden[next].starts_with("impl Fn")) { continue }
+        if g.synthetic {
+            if next >= hidden.len() { return (c.problem("`impl Trait` parameter").s, 0) }
+            name = param_name(hidden[next])
+            next += 1
+        }
+        if g.closure { continue }
+        if g.is_const { return (c.problem("const generic").s, 0) }
+        let bounds: Vec<str> = [c.kept_bound(name)]
+        for b in g.bounds { w.fixes(mut c, name, b) }
+        for b in g.bounds {
+            // One on an associated type goes on the parameter added for it.
+            if b.kind == .Other { continue }
+            let held = bounds.len()
+            w.bound(mut c, b, name, mut bounds, mut added, 0)
+            if w.unsolvable_seed(b.name) { bounds = bounds[..held].to_vec() }
+        }
+        out.push("$name: ${std.text.join(bounds, " + ")}")
+    }
+    for a in added {
+        let bounds: Vec<str> = [c.kept_bound(a)]
+        // A bound on an associated type that has one of its own, as `E::Inner: Error` where `Error` has
+        // `type Inner`, would name a parameter without end: the inner one is taken for its own inner
+        // one, which a call with a type for which that does not hold fails to check.
+        let deeper: Vec<str> = []
+        if c.asked.lookup(a) is .Some(asked) {
+            // One that cannot be written is left off, as all of them were before: a use that
+            // needs it then fails to check, and the rest of the block is not refused for it.
+            for b in asked.clone() {
+                let before = c.problems.len()
+                let held = bounds.len()
+                let asking = deeper.len()
+                w.bound(mut c, b, a, mut bounds, mut deeper, 0)
+                if c.problems.len() > before { c.problems = c.problems[..before].to_vec() }
+                // Only a type that leads back to its own name may stand for the inner one. `Eq: CmpEq`,
+                // whose own is `Mask`, would be bounded by itself as its mask, which no type is.
+                if (deeper[asking..].any { n => !added.contains(n) && !a.ends_with(n[n.rfind("_") ?? 0..].clone()) }) {
+                    bounds = bounds[..held].to_vec()
+                    deeper = deeper[..asking].to_vec()
+                }
+            }
+        }
+        for g in generics {
+            for b in g.bounds {
+                if b.kind == .Other && "${ident(g.name)}_${b.name}" == a { w.fixes(mut c, a, b.args[0]) }
+            }
+        }
+        for g in generics {
+            for b in g.bounds {
+                if b.kind == .Other && "${ident(g.name)}_${b.name}" == a { w.bound(mut c, b.args[0], a, mut bounds, mut deeper, 0) }
+            }
+        }
+        let text = std.text.join(bounds, " + ")
+        for n in deeper {
+            if !added.contains(n) { text = text.replace(n, a) }
+        }
+        out.push("$a: $text")
+    }
+    c.heads = out.clone()
+    c.declared = declared
+    (angled(out), added.len())
+}
+
+/// Whether trait `path` has only methods that are written as functions, and an impl for `PhantomData`
+/// by a parameter that only its arguments name, as `DeserializeSeed`: Blood cannot solve a bound by it
+/// for `()`, so no function asks for it.
+priv fn World.unsolvable_seed(w: World, path: str) -> bool {
+    let .Some(n) = w.trait_at(path) else { return false }
+    w.krate.traits[n].methods.all({ m => is_generic_method(m) }) && (w.blocks_of(path).any { j => w.krate.trait_impls[j].self_ty.is_std("PhantomData") && w.krate.trait_impls[j].generics.len() > 0 })
+}
+
+priv fn angled(heads: Vec<str>) -> str {
+    if heads.len() == 0 { "" } else { "<${std.text.join(heads, ", ")}>" }
+}
+
+/// The head of a function lifted out of the one `c` writes: those of its parameters that `types` name.
+pub fn Cx.heads_of(c: Cx, types: Vec<bloodclaat.thir.Ty>) -> str {
+    let taken: Vec<bool> = []
+    for head in c.heads {
+        let name = head[..head.find(":") ?? head.len()].clone()
+        let named = false
+        for t in types { named = named || names_param(t, name) }
+        taken.push(named)
+    }
+    // A bound of one taken names others, as the `E` of `F: Parser<I, E>`.
+    let more = true
+    while more {
+        more = false
+        for i in 0..c.heads.len() {
+            if taken[i] { continue }
+            let name = c.heads[i][..c.heads[i].find(":") ?? c.heads[i].len()].clone()
+            for j in 0..c.heads.len() {
+                if !taken[j] { continue }
+                let head: view str = c.heads[j]
+                if head.contains("<$name>") || head.contains("<$name,") || head.contains(" $name,") || head.contains(" $name>") {
+                    taken[i] = true
+                    more = true
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..c.heads.len() { if taken[i] { out.push(c.heads[i].clone()) } }
+    angled(out)
+}
+
+pub fn names_param(t: bloodclaat.thir.Ty, name: str) -> bool {
+    if t.kind == .Param && param_name(t.name) == name { return true }
+    for a in t.args { if names_param(a, name) { return true } }
+    false
+}
+
+pub fn impl_params(t: bloodclaat.thir.Ty, mut out: Vec<str>) {
+    if t.kind == .Param && t.name.starts_with("impl ") && !out.contains(t.name) { out.push(t.name.clone()) }
+    for a in t.args { impl_params(a, mut out) }
+}
+
+/// Keeps what bound `b` on `on` says its associated types are, for the same trait met again as a
+/// supertrait.
+priv fn World.fixes(w: World, mut c: Cx, on: str, b: bloodclaat.thir.Ty) {
+    for a in b.args {
+        if a.kind != .Other || a.args.len() != 1 { continue }
+        let fixed = w.ty(mut c, a.args[0])
+        c.bound_as.insert("${on}_${a.name}", fixed)
+    }
+}
