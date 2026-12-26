@@ -656,6 +656,127 @@ pub fn World.answered_atoms(w: World, b: bloodclaat.thir.Body) -> bool {
 
 priv fn names_atomic(t: bloodclaat.thir.Ty) -> bool { t.kind != .FnPtr && t.kind != .Closure && (lent_atomic(t).len() > 0 || t.args.any({ a => names_atomic(a) })) }
 
+/// `code.map(|c| Info::default().code(c))`, whose struct keeps the address of what it is given, as the
+/// `match` it stands for, and a struct in a local `Option` whose address is taken in a local of its own.
+priv fn World.lower_payloads(w: World, mut b: bloodclaat.thir.Body) {
+    let size = b.exprs.len()
+    for e in 0..size {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if short(path) != "core::option::map" || args.len() != 2 || !b.exprs[e].ty.is_std("Option") || b.exprs[e].ty.args.len() != 1 { continue }
+        if w.c_struct(b.exprs[e].ty.args[0]) && w.keeps_pointers(b.exprs[e].ty.args[0]) { w.match_map(mut b, e, args) }
+    }
+    for e in 0..size {
+        let of = match b.exprs[e].kind {
+            .RawBorrow { of } => of,
+            .Call { path, args, .. } => if args.len() == 1 && short(path) == "core::ptr::from_mut" { args[0] } else { continue },
+            _ => continue,
+        }
+        let ty = b.exprs[strip(b, of)].ty.peel().to_owned()
+        if payload_local(b, of) is .Some((id, whole)) && w.c_struct(ty) && w.rust_copy(ty) { hoist_payload(mut b, id, whole, ty) }
+    }
+    if b.exprs.len() > size { b.exprs.push(b.exprs[size - 1].clone()) }
+}
+
+priv fn World.c_struct(w: World, t: bloodclaat.thir.Ty) -> bool { t.kind == .Adt && w.type_def(t.name) != bloodclaat.thir.NONE && w.c_laid(w.type_def(t.name)) }
+
+priv fn World.match_map(w: World, mut b: bloodclaat.thir.Body, e: u64, args: Vec<u64>) {
+    let .Closure { path, upvars } = b.exprs[strip(b, args[1])].kind.clone() else { return }
+    if upvars.len() > 0 || !w.has_body(path) || !b.exprs[args[0]].ty.is_std("Option") { return }
+    let from = w.body(path)
+    if from.exprs.len() == 0 || !only_calls(from, from.exprs.len() - 1) { return }
+    let held: bloodclaat.thir.Ty = b.exprs[args[0]].ty.args[0].clone()
+    let made: bloodclaat.thir.Ty = b.exprs[e].ty.clone()
+    let id = (1u64 << 44) + e
+    let given = push_node(mut b, e, .Var { id }, held.clone())
+    let all: Vec<u64> = []
+    for _ in from.params { all.push(given) }
+    let value = copied(mut b, e, from, from.exprs.len() - 1, all)
+    let some = push_node(mut b, e, .Adt { path: "std::Option", variant: 1, fields: [bloodclaat.thir.FieldInit { field: 0, value }], base: bloodclaat.thir.NONE }, made.clone())
+    let none = push_node(mut b, e, .Adt { path: "std::Option", variant: 0, fields: [], base: bloodclaat.thir.NONE }, made)
+    let on: bloodclaat.thir.Ty = b.exprs[args[0]].ty.clone()
+    let at = bloodclaat.thir.no_loc()
+    let bound = bloodclaat.thir.Pat { kind: .Bind { name: "given", id, by_ref: false, mutable: false, sub: [] }, ty: held, loc: at.clone() }
+    b.arms.push(bloodclaat.thir.Arm { pat: bloodclaat.thir.Pat { kind: .Variant { path: "std::Option", index: 1, subs: [bound], fields: [0] }, ty: on.clone(), loc: at.clone() }, guard: bloodclaat.thir.NONE, body: some, loc: at.clone() })
+    b.arms.push(bloodclaat.thir.Arm { pat: bloodclaat.thir.Pat { kind: .Variant { path: "std::Option", index: 0, subs: [], fields: [] }, ty: on, loc: at.clone() }, guard: bloodclaat.thir.NONE, body: none, loc: at })
+    b.exprs[e].kind = .Match { on: args[0], arms: [b.arms.len() - 2, b.arms.len() - 1], for_loop: false }
+}
+
+/// Whether `e` is made of calls on the closure's one parameter alone, used once, so that it can stand elsewhere.
+priv fn only_calls(b: bloodclaat.thir.Body, e: u64) -> bool {
+    if e == bloodclaat.thir.NONE { return true }
+    match b.exprs[e].kind {
+        .Var { id } => argument(b, id) is .Some(_) && b.params.len() <= 2,
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => only_calls(b, of),
+        .Call { path, args, .. } => path.len() > 0 && args.all({ a => only_calls(b, a) }),
+        _ => false,
+    }
+}
+
+/// For `&raw` of what `Some(x)` binds in a local `Option` that nothing else uses: `x` and that local.
+priv fn payload_local(b: bloodclaat.thir.Body, of: u64) -> Option<(u64, u64)> {
+    let .Var { id } = b.exprs[place_of(b, of)].kind else { return .None }
+    let holder = bloodclaat.thir.NONE
+    for x in b.exprs {
+        let found = match x.kind {
+            .Is { value, pat } => if binds_payload(pat, id) { value } else { continue },
+            .Match { on, arms, .. } => if arms.any({ a => binds_payload(b.arms[a].pat, id) }) { on } else { continue },
+            _ => continue,
+        }
+        if b.exprs[strip(b, found)].kind is .Var { id: whole } && b.exprs[strip(b, found)].ty.is_std("Option") { holder = whole }
+    }
+    if holder == bloodclaat.thir.NONE { return .None }
+    let uses = 0u64
+    for x in b.exprs { if x.kind is .Var { id: whole } && whole == holder { uses += 1 } }
+    if uses == 1 { .Some((id, holder)) } else { .None }
+}
+
+priv fn binds_payload(p: bloodclaat.thir.Pat, id: u64) -> bool {
+    match p.kind {
+        .Variant { path, index, subs, .. } => path == "std::Option" && index == 1 && subs.len() == 1 && (match subs[0].kind { .Bind { id: own, .. } => own == id, _ => false }),
+        .Deref { sub } => sub.any({ s => binds_payload(s, id) }),
+        _ => false,
+    }
+}
+
+/// Declares a local beside `whole` that takes what `id` leads to where it is bound, and stands for it.
+priv fn hoist_payload(mut b: bloodclaat.thir.Body, id: u64, whole: u64, ty: bloodclaat.thir.Ty) {
+    let taken = bloodclaat.thir.NONE
+    for x in b.exprs {
+        if x.kind is .If { cond, yes, .. } && b.exprs[strip(b, cond)].kind is .Is { pat, .. } && binds_payload(pat, id) { taken = yes }
+        if x.kind is .Match { arms, .. } { for a in arms { if binds_payload(b.arms[a].pat, id) { taken = b.arms[a].body } } }
+    }
+    let at = bloodclaat.thir.NONE
+    let place = 0u64
+    for k in 0..b.blocks.len() {
+        for n in 0..b.blocks[k].stmts.len() {
+            if b.stmts[b.blocks[k].stmts[n]].kind is .Let { pat, .. } && pat.kind is .Bind { id: own, .. } && own == whole {
+                at = k
+                place = n + 1
+            }
+        }
+    }
+    if taken == bloodclaat.thir.NONE || at == bloodclaat.thir.NONE { return }
+    let own = (1u64 << 43) + id
+    let size = b.exprs.len()
+    for e in 0..size {
+        if !(b.exprs[e].kind is .Var { id: read } && read == id) { continue }
+        let held = push_node(mut b, e, .Var { id: own }, ty.clone())
+        b.exprs[e].kind = .Borrow { unique: true, of: held }
+    }
+    let nowhere = bloodclaat.thir.no_loc()
+    let pat = bloodclaat.thir.Pat { kind: .Bind { name: "payload", id: own, by_ref: false, mutable: true, sub: [] }, ty: ty.clone(), loc: nowhere.clone() }
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat, init: bloodclaat.thir.NONE, otherwise: bloodclaat.thir.NONE }, loc: nowhere.clone() })
+    b.blocks[at].stmts = placed_before(b.blocks[at].stmts, place, b.stmts.len() - 1)
+    let lent = push_node(mut b, taken, .Var { id }, bloodclaat.thir.Ty { kind: .RefMut, args: [ty.clone()] })
+    let value = push_node(mut b, taken, .Deref { of: lent }, ty.clone())
+    let to = push_node(mut b, taken, .Var { id: own }, ty)
+    let write = push_node(mut b, taken, .Assign { lhs: to, rhs: value }, bloodclaat.thir.Ty { kind: .Tuple })
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: write }, loc: nowhere.clone() })
+    let rest = push_node(mut b, taken, b.exprs[taken].kind.clone(), b.exprs[taken].ty.clone())
+    b.blocks.push(bloodclaat.thir.Block { stmts: [b.stmts.len() - 1], tail: rest, scope: bloodclaat.thir.NONE, labelled: false, loc: nowhere })
+    b.exprs[taken].kind = .Block { id: b.blocks.len() - 1 }
+}
+
 /// The lists the closure `inner` captures whose address it only hands to C: what it captures lasts
 /// as long as each call of it.
 pub fn World.captured_lists(w: World, b: bloodclaat.thir.Body, inner: bloodclaat.thir.Body, upvars: Vec<u64>, mut allowed: Set<str>) {
