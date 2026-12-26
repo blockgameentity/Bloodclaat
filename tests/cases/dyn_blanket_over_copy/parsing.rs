@@ -40,6 +40,7 @@ impl<E: Named> Typed for EnumParser<E> {
 
 pub trait AnyParser {
     fn count(&self) -> usize;
+    fn told(&self, word: &str) -> String;
     fn parse_typed(&self, word: &str) -> String;
     fn parse_again(&self, word: &str) -> String;
 }
@@ -51,6 +52,15 @@ where
 {
     fn count(&self) -> usize {
         1
+    }
+
+    fn told(&self, word: &str) -> String {
+        println!("told {word}");
+        let value = match Typed::parse_typed(self, word) {
+            Some(value) => value,
+            None => return format!("no {word}"),
+        };
+        format!("told {value:?}")
     }
 
     fn parse_typed(&self, word: &str) -> String {

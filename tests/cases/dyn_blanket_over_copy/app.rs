@@ -1,6 +1,6 @@
 //! A generic parser over a type with names, made once per type and kept as a `dyn` of a trait that
 //! a blanket over another trait gives it, as clap's `EnumValueParser` behind `AnyValueParser`: the
-//! two traits name a method alike.
+//! two traits name a method alike, and one of the methods needs effects.
 use parsing::{AnyParser, EnumParser, Named};
 use std::marker::PhantomData;
 
@@ -51,6 +51,7 @@ fn parsers() -> Vec<Box<dyn AnyParser>> {
 fn main() {
     for parser in parsers() {
         println!("{}", parser.count());
+        println!("{}", parser.told("green"));
     }
     let direct: EnumParser<Size> = EnumParser(PhantomData);
     println!("{}", AnyParser::parse_typed(&direct, "small"));
