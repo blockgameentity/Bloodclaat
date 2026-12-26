@@ -418,3 +418,104 @@ pub fn World.depends(w: World, t: bloodclaat.krate.Trait, ty: bloodclaat.thir.Ty
     for name in t.types { if mentions(ty, "Self::$name") { return true } }
     w.keeps_of_self(t, ty)
 }
+
+/// Makes a gap of each guard of a map that does not end before anything else is done: what lives as
+/// long as it does must be the map's own method and `or_insert`, derefs and plain operators, and
+/// what it answers must hold no reference.
+priv fn refuse_overlapping(mut b: bloodclaat.thir.Body, mut guards: Vec<u64>) {
+    let parents: Map<u64, u64> = chain_parents(b)
+    let kept: Vec<u64> = []
+    for g in guards {
+        let of_map = b.exprs[g].ty.args.len() == 1 && b.exprs[g].ty.args[0].is_std("HashMap") && b.exprs[g].kind is .Call { args, .. } && b.exprs[args[0]].ty.peel().is_std("Slot") && maps_method(b, g) != bloodclaat.thir.NONE
+        if !of_map {
+            kept.push(g)
+            continue
+        }
+        let method = maps_method(b, g)
+        let top = g
+        let above = g
+        while parents.lookup(above) is .Some(p) {
+            above = p
+            if !(b.exprs[p].kind is .Borrow { .. } | .Coerce { .. } | .Wrap { .. }) { top = p }
+            if b.exprs[p].kind is .Match { .. } | .If { .. } { break }
+        }
+        if !answers_reference(b.exprs[top].ty) && alone(b, top, method, parents) {
+            kept.push(g)
+            continue
+        }
+        let .Call { path, .. } = b.exprs[method].kind.clone() else { continue }
+        // The whole of `entry(..).or_insert(..)`, so that it is what the gap names.
+        let at = method
+        if parents.lookup(method) is .Some(p) && b.exprs[p].kind is .Call { path: outer, .. } && last_name(outer) == "or_insert" { at = p }
+        b.exprs[at].kind = .Unknown { name: "a guard from `DashMap::${last_name(path)}` that may outlive another use of the map" }
+    }
+    guards = kept
+}
+
+/// What the call noted as `asked` lacks, where no `impl` in the output answers it.
+pub fn Impls.lacks(all: Impls, asked: str) -> Option<str> {
+    if !asked.starts_with("\u{17}") { return .None }
+    let parts = std.text.split(asked[1..].clone(), "\u{17}")
+    let name: str = parts[0].clone()
+    let on: str = parts[parts.len() - 1].clone()
+    if all.written.lookup(name) is .Some(blocks) {
+        for b in blocks {
+            // A block of the trait has at least these: associated types follow the arguments.
+            if b.len() < parts.len() - 1 { continue }
+            let fits = one_impl_head(b[b.len() - 1], on)
+            for k in 1..parts.len() - 1 { fits = fits && one_impl_head(b[k - 1], parts[k]) }
+            if fits { return .None }
+        }
+    }
+    let why = all.refused.lookup("$name for $on") ?? all.refused.lookup("$name for ${head_ending(on)}") ?? ""
+    let said = if why.len() == 0 { "" } else { " ($why)" }
+    let shown: str = if on == "[]" { "a slice" } else if on == "()" { "a tuple" } else { head_ending(on) }
+    .Some("impl $name for $shown$said")
+}
+
+/// A last `&mut self` step that ends a builder's chain, as the `finish()` of h2's `debug_flags(f, n).flag_if(..).finish()`:
+/// it changes the value the chain made, so it is called in the block that names that, and its answer is the block's.
+/// Only where the answer holds nothing of the value, which goes with the block.
+pub fn World.end_chain(w: World, mut b: bloodclaat.thir.Body, e: u64, args: Vec<u64>) {
+    if args.len() == 0 || b.exprs[args[0]].ty.kind != .RefMut || !holds_no_loan(b.exprs[e].ty) { return }
+    let at = strip(b, args[0])
+    while b.exprs[at].kind is .Borrow { of, .. } { at = strip(b, of); if b.exprs[at].kind is .Deref { of: under } { at = strip(b, under) } }
+    let .Block { id } = b.exprs[at].kind else { return }
+    if b.blocks[id].stmts.len() == 0 || declares(b, b.blocks[id].stmts[0]) != "chained" { return }
+    let call = b.exprs[e].clone()
+    let given = args.clone()
+    given[0] = push_node(mut b, e, .Borrow { unique: true, of: b.blocks[id].tail }, b.exprs[args[0]].ty.clone())
+    let .Call { path, targs, fun, .. } = call.kind.clone() else { return }
+    let last = push_node(mut b, e, .Call { path, targs, fun, args: given }, call.ty.clone())
+    b.blocks[id].tail = last
+    b.exprs[e].kind = .Block { id }
+}
+
+priv fn holds_no_loan(t: bloodclaat.thir.Ty) -> bool {
+    (t.kind is .Prim | .Tuple | .Never || t.kind == .Adt && t.name.starts_with("std::")) && t.args.all { a => holds_no_loan(a) }
+}
+
+/// The type arguments that a call of a method written apart from its trait has to spell: those of its
+/// block that no parameter settles, as the `C` of `Payload<C>::read`, which only the answer names.
+pub fn World.apart_turbofish(w: World, mut c: Cx, i: u64, name: str, module: str, inside: str, targs: Vec<bloodclaat.thir.Ty>) -> str {
+    let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+    for k in w.fns_in.lookup(module) ?? [] {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[k]
+        if f.of_trait != t.path || f.name != name || w.fn_name(f) != inside { continue }
+        for j in w.blocks_of(t.path) {
+            let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+            if block.at.id != f.block || block.module != module { continue }
+            let params: Vec<str> = []
+            for g in block.generics { params.push(g.name.clone()) }
+            let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+            if !w.matches(block.self_ty, targs[0], params.clone(), mut with) { continue }
+            for n in 0..t.generics.len() { let _ = w.matches(block.trait_args[n], targs[1 + n], params.clone(), mut with) }
+            let given: Vec<bloodclaat.thir.Ty> = []
+            for g in f.generics {
+                if with.lookup(g.name) is .Some(ty) { given.push(ty.clone()) } else { return "" }
+            }
+            return w.turbofish(mut c, f, given, false)
+        }
+    }
+    ""
+}
