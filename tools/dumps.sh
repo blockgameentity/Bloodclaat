@@ -126,8 +126,8 @@ provenance() {
 # report goes to WORK/report and the translator's messages to WORK/errors. A unit that
 # crashes the translator is tried again without its bodies, and named in WORK/crashed;
 # what it said is in WORK/errors.1, .2 and so on.
-# The library AS_DEPENDENCY names counts as a dependency, of which only what is reached is translated.
-as_dependency() { if [ "$2" = "${AS_DEPENDENCY:-}" ] && grep -qx -- lib "$DUMPS/$1.args"; then echo dependency; fi; }
+# The libraries AS_DEPENDENCY names, with spaces between, count as dependencies, of which only what is reached is translated.
+as_dependency() { if [[ " ${AS_DEPENDENCY:-} " == *" $2 "* ]] && grep -qx -- lib "$DUMPS/$1.args"; then echo dependency; fi; }
 
 # Answers the translator's exit code. TRANSLATE_TIME bounds each try, in seconds (300).
 # DUMPS/unpacked may hold the dumps as UNIT.thir, unpacked once (`tools/unpack DUMPS`), for many runs to read; it is never written to here.
