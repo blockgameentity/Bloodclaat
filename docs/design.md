@@ -432,6 +432,11 @@ a gap.
 
 A writer that is a handle, a `&mut BufWriter<File>`, put into a type-parameter field by a function that answers a `Result` (an archive encoder over the caller's file), is not moved: the field gets a second handle of the same open file (`rt.bufwriter_alias`), which closes nothing, so nothing comes back, whether the making fails, the struct is dropped or it is consumed. The caller's buffer is flushed first, so bytes keep their order, and the second handle holds none. One difference: bytes reach the file earlier than in Rust, so a write error shows at the write and not at the flush, and bytes that Rust would lose at `process::exit` are written. It costs one system call a write. Other writers there stay gaps.
 
+A function that answers `Ok(Holder { w, .. })` for a `&mut W` it was given (`lent_in_ok`), as `EncoderCore::new(&mut out)?`, lends the
+writer to the holder on success, and the caller's local takes it back as for a maker that cannot fail. A `finish(self) -> Result<W>`
+of such a holder, which only reads its fields, is given a copy where its answer is dropped (`keep_finished`). An answer that is kept,
+a writer with drop work, and a maker passed as a function value are gaps.
+
 A method that takes such a struct by value and answers nothing of it is lent it, so the value still goes back, unless
 the struct has drop work of its own.
 
@@ -1365,6 +1370,10 @@ reader and ends it: of a `File` (`read`, `read_to_end`, `read_to_string`), a `Tc
 `BufReader` (`read_to_end`, `read_to_string`). One kept, over a borrow, or over the program's own reader is a gap, but for
 `let mut rest = (&mut *r).take(n); io::copy(&mut rest, w); rest.limit()`, where nothing else reads `rest`: the local is
 the count that is left, and the copy reads `r` up to it.
+
+`write_all` on a type of the program that leaves it to the trait is written out where it is called (`lower_write_all`): the loop
+over the type's own `write`, with std's answers for a `write` that takes nothing (`WriteZero`) or was interrupted (asked again).
+`io::copy` into such a type is the same loop. On a value made for the call it is a gap.
 
 `Cursor` is a runtime struct over bytes (`runtime/io.blood`): over a `Vec<u8>` it is given, or over a copy of a slice it only
 reads. A `Cursor` that writes through a borrow (`&mut` of an array, a slice or a `Vec`), and one over anything but bytes, is a gap.

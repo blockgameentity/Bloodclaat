@@ -598,3 +598,105 @@ pub fn World.apart_by_argument(w: World, j: u64) -> bool {
 pub fn World.method_apart(w: World, f: bloodclaat.krate.FnDef) -> bool {
     f.of_trait.len() > 0 && (w.blocks_of(f.of_trait).any { j => w.krate.trait_impls[j].at.id == f.block && w.krate.trait_impls[j].module == f.module && w.apart_by_argument(j) })
 }
+
+// A writer lent into a struct whose making may fail, as nix-archive's `EncoderCore::new(w, names)?` for a
+// `w: &mut Vec<u8>`: the maker is lent the writer and keeps a copy, so a failing one leaves the owner with
+// what it wrote, and the holder hands its copy back as for any other.
+
+/// The parameters a call answers in a struct inside `Ok`, each a `&mut` given for a type parameter:
+/// the field it ends up in and its place in the call.
+pub fn World.lent_in_ok(w: World, b: bloodclaat.thir.Body, e: u64) -> Vec<(u64, u64)> {
+    let found: Vec<(u64, u64)> = []
+    let .Call { path, targs, args, .. } = b.exprs[e].kind else { return found }
+    let n = w.reached(path, targs) ?? return found
+    if !w.krate.fns[n].output.is_std("Result") { return found }
+    for (field, k) in w.kept_params_of(n) {
+        if k < args.len() && b.exprs[args[k]].ty.kind == .RefMut && !handle_writer(b.exprs[args[k]].ty) { found.push((field, k)) }
+    }
+    found
+}
+
+/// Whether `e`, a struct, is what a body lent a writer answers in `Ok`, with a copy of that writer in it.
+/// One with drop work is no copy: two would end it.
+pub fn World.copies_lent(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64, value: u64) -> bool {
+    if !c.answer.contains("Result<") || made_by(b) != e || !moved_param(b, value) { return false }
+    let .Var { .. } = b.exprs[strip(b, value)].kind else { return false }
+    !w.needs_drop(b.exprs[strip(b, value)].ty.args[0])
+}
+
+/// Gives a copy of such a holder to the method that takes it by value and only reads it, as
+/// `finish(self) -> Result<W>`, where what it answers is dropped: the holder is still there to hand its
+/// writer back. An answer that is kept would be a second writer, and stays a gap.
+pub fn World.keep_finished(w: World, mut b: bloodclaat.thir.Body) {
+    let held: Set<u64> = Set.new()
+    for s in b.stmts {
+        let .Let { pat, init, .. } = s.kind else { continue }
+        let .Bind { id, by_ref: false, .. } = pat.kind else { continue }
+        if init == bloodclaat.thir.NONE { continue }
+        let (at, _) = holder_made(b, init)
+        if b.exprs[at].kind is .Call { .. } && w.lent_in_ok(b, at).len() > 0 && !w.needs_drop(pat.ty) { held.insert(id) }
+    }
+    if held.len() == 0 { return }
+    let root = b.exprs.len() - 1
+    for e in 0..root + 1 {
+        let .Call { path, targs, args, .. } = b.exprs[e].kind.clone() else { continue }
+        for k in 0..args.len() {
+            // Two nodes around the local become the borrow and the clone.
+            let .Wrap { of } = b.exprs[args[k]].kind else { continue }
+            let .Var { id } = b.exprs[strip(b, of)].kind else { continue }
+            if !held.contains(id) || !answer_dropped(b, w, e) { continue }
+            let n = w.reached(path, targs) ?? continue
+            let .Some(at) = w.fn_body.lookup(n) else { continue }
+            if !reads_fields_only(w.body(at), k) { continue }
+            // What `?` opens and drops is no reference that is let out.
+            for s in 0..b.stmts.len() {
+                let from = match b.stmts[s].kind {
+                    .Eval { expr } => expr,
+                    .Let { init, .. } => init,
+                }
+                if from == bloodclaat.thir.NONE || holder_made(b, from).0 != e { continue }
+                let opened = strip(b, only(b, strip(b, from)))
+                if opened != e { b.exprs[opened].ty = b.exprs[opened].ty.peel().to_owned() }
+            }
+            let ty = b.exprs[args[k]].ty.clone()
+            b.exprs[args[k]].kind = .Call { path: "core::clone::Clone::clone", targs: [ty.clone()], fun: bloodclaat.thir.NONE, args: [lent_of(mut b, of, of, false)] }
+        }
+    }
+    // The body's last expression is its value.
+    let like = root
+    if b.exprs.len() > root + 1 { let _ = push_node(mut b, like, .Wrap { of: root }, b.exprs[root].ty.clone()) }
+}
+
+/// Whether nothing keeps what the call `e` answers: `f(x)?;`, `let _ = f(x)` or `f(x).map(|_| ..)`.
+priv fn answer_dropped(b: bloodclaat.thir.Body, w: World, e: u64) -> bool {
+    for s in b.stmts {
+        match s.kind {
+            .Eval { expr } => if holder_made(b, expr).0 == e { return true },
+            .Let { pat, init, .. } => if pat.kind is .Wild && init != bloodclaat.thir.NONE && holder_made(b, init).0 == e { return true },
+        }
+    }
+    for x in b.exprs {
+        let .Call { path, args, .. } = x.kind else { continue }
+        if short(path) != "core::result::map" || args.len() != 2 || strip(b, args[0]) != e { continue }
+        let .Closure { path: inner, .. } = b.exprs[strip(b, args[1])].kind else { continue }
+        let params = closure_params(w.body(inner))
+        if params.len() == 1 && params[0].pat.kind is .Wild { return true }
+    }
+    false
+}
+
+/// Whether a body only reads fields of its parameter `k`: nothing in it is borrowed to be written.
+priv fn reads_fields_only(b: bloodclaat.thir.Body, k: u64) -> bool {
+    if k >= b.params.len() { return false }
+    let .Bind { id, by_ref: false, .. } = b.params[k].pat.kind else { return false }
+    let read: Set<u64> = Set.new()
+    for x in b.exprs {
+        match x.kind {
+            .Borrow { unique: true, .. } | .Assign { .. } | .OpAssign { .. } | .RawBorrow { .. } | .Closure { .. } => return false,
+            .Field { of, .. } => { read.insert(strip(b, of)) }
+            _ => {}
+        }
+    }
+    for i in 0..b.exprs.len() { if b.exprs[i].kind is .Var { id: own } && own == id && !read.contains(i) { return false } }
+    b.exprs.len() > 0
+}
