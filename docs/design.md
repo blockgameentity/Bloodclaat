@@ -1110,6 +1110,10 @@ signature the trait can say: each block has it as a function of its own, called 
 the `impl` panics (`World.signs_copy`). An `eq` over all that converts to the type is Blood's own `eq` with the type itself
 on the right (`itself_compared`); a comparison with anything else is a gap.
 
+A default method whose `where` asks another trait of the program's of `Self` (der's `fn header(&self) where Self: Tagged`)
+is a function with that type for a parameter, `EncodeValue_header<Of: EncodeValue + Tagged>` (`Program.free_defaults`): a
+type that has the trait need not have the other. One that an implementation writes itself stays in the trait.
+
 A type of the program named as a number type of Blood, half's `f16`, is written `f16_` (`type_word`); its `Debug`
 says the name Rust has.
 
