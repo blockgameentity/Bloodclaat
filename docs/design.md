@@ -642,7 +642,7 @@ with its parameters as the function's own.
 A call through `T: Debug` or `dyn Debug` of a moved impl stops the program or is refused by `blood check`.
 
 Blood keeps its traits pure: neither a trait method nor an impl of one can declare `needs`, and no body of a pure method
-reaches a service (0.0.22 refuses a `provide` of an extern service in it, a default layer, and a forward to a function
+reaches a service (0.0.23 refuses a `provide` of an extern service in it, a default layer, and a forward to a function
 with `needs`). So what leaves its trait is every method whose body needs one: a program trait's to `Type.method`,
 `Debug`, `Display` and `Pointer` to a function of the type, `Default` likewise. What stays a gap: such a call on a type
 parameter that no copy was made for, and `Eq`, `Ord` and `Hash` with effects.
@@ -1671,7 +1671,7 @@ rule may go by places. One that compares places of two different bodies may not.
 ## A list without a written type
 
 A list filled after it is made is written with its element type. Where that cannot be written (it is a parameter of the callee),
-it is `Vec.new()` and never `[]`: with Blood 0.0.22 a `loop` with a `break` whose last expression pushes to a `[]` without a type
+it is `Vec.new()` and never `[]`: with Blood 0.0.23 a `loop` with a `break` whose last expression pushes to a `[]` without a type
 ends after one turn, and neither the check nor the run says so. `begun` (`emit/iter.blood`) writes the line.
 
 A parameter that a copied one takes its items to be (`I` of `impl<I> Set<I>` for `new<T: IntoIterator<Item = I>>`, where `T`
