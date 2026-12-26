@@ -1,7 +1,5 @@
 // Structs with type parameters that a macro declares in each function it writes, as serde_core's
-// tuple visitors: nothing here says their `impl`s' parameters, so they are left out, and what is
-// translated still loads.
-//@ gap: Gather
+// tuple visitors: nothing but the function around them says their `impl`s' parameters.
 
 trait Visit {
     fn visit(self) -> u64;
