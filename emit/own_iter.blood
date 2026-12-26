@@ -1,97 +1,6 @@
 /// Iterators held as values: the crate's own, and std's that are kept in a local or a field.
 namespace bloodclaat.emit
 
-/// Whether a value of `t` could write through to what it was made from.
-priv fn lends_mutably(t: bloodclaat.thir.Ty) -> bool {
-    if t.kind == .RefMut || t.name.ends_with("Mut") { return true }
-    for a in t.args { if lends_mutably(a) { return true } }
-    false
-}
-
-/// A stepped iterator as a list and a position. Its items are all made at the `let`, so only a chain
-/// that runs none of the program's code on the way can be one.
-pub fn World.stored_cursor(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, init: u64) -> Option<str> {
-    let step = stepped(b, id)
-    let ty: view bloodclaat.thir.Ty = b.exprs[init].ty
-    if lends_mutably(ty) { return .None }
-    let at = strip(b, init)
-    if b.exprs[at].kind is .Call { path, args, .. } && last_name(short(path)) is "peekable" | "fuse" { at = args[0] }
-    let p = w.pipe(b, mut c, at)
-    if p.bad { return .Some("") }
-    if w.object(b, mut c, id, name, at, p) is .Some(made) { return .Some(made) }
-    // One over a string alone keeps its place in the text.
-    if text_cursor(ty).len() > 0 && p.stages.len() == 0 && b.exprs[at].kind is .Call { .. } {
-        let value = w.expr(b, mut c, at, false)
-        let it = c.declare(id, name, ty)
-        return .Some("${value.pre}let $it = ${value.s}\n")
-    }
-    if step == bloodclaat.thir.NONE { return .None }
-    // Where no closure can be told to have run early, a chain with a stage that a list and a position
-    // cannot step, as `flat_map`, is listed at its `let`.
-    let listed = w.pure_stages(b, p) && !(p.stages.all { s => steps_lazily(s.kind) })
-    if !listed && (p.stages.any { s => runs_code(s.kind) }) { return .Some(w.lazy_cursor(b, mut c, id, name, ty, at, step, move p)) }
-    let of: view bloodclaat.thir.Ty = b.exprs[step].ty.args[0]
-    if w.shares(of, mut Set.new()) { return .Some(c.problem("iterator over items that can change while shared, held as a value").s) }
-    let (pre, items) = w.gather(b, mut c, move p, of)
-    let it = c.declare(id, name, ty)
-    let cursor = mark(mut c)
-    c.chains.insert(id, Pipe { pre: "", mark: cursor.clone(), over: "", item: Item { s: cursor }, len: "", at: Item { s: "" }, pull: "$it.next()" })
-    .Some("${pre}let $it = ${c.rt(w, "cursor")}(move $items)\n")
-}
-
-/// The stages that keep nothing between items.
-priv fn steps_lazily(kind: str) -> bool { kind is "map" | "filter" | "filter_map" | "map_while" | "inspect" | "cloned" }
-
-/// A stepped iterator whose closures run as it is stepped: the source's items make a list and a
-/// position, and each `next` pulls from it through the stages. A stage that counts or remembers
-/// between items would start over at each `next`, so only those that do not are written.
-priv fn World.lazy_cursor(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, ty: view bloodclaat.thir.Ty, at: u64, step: u64, move p: Pipe) -> str {
-    let no = "a stepped iterator that runs closures"
-    // What stands before the first closure is part of the source.
-    let before: Vec<Stage> = []
-    let stages: Vec<Stage> = []
-    for s in p.stages {
-        if stages.len() == 0 && !runs_code(s.kind) { before.push(s.clone()) } else { stages.push(s.clone()) }
-    }
-    let from = strip(b, at)
-    while b.exprs[from].kind is .Call { args, .. } && args.len() > 0 && b.exprs[from].ty.peel().name is "std::Map" | "std::Filter" | "std::FilterMap" | "std::MapWhile" | "std::Inspect" | "std::Cloned" | "std::Copied" { from = strip(b, args[0]) }
-    let stateless = stages.all { s => steps_lazily(s.kind) }
-    let peeked = b.exprs[step].kind is .Call { path, .. } && last_name(short(path)) == "peek" && w.replays(b, p)
-    if !stateless || b.exprs[step].kind is .Call { path, .. } && last_name(short(path)) != "next" && !peeked { return c.problem(no).s }
-    if w.shares(b.exprs[from].ty, mut Set.new()) || w.shares(b.exprs[step].ty.args[0], mut Set.new()) { return c.problem("iterator over items that can change while shared, held as a value").s }
-    let source: view bloodclaat.thir.Ty = b.exprs[from].ty.peel()
-    let of: bloodclaat.thir.Ty = if source.name is "std::Split" | "std::SplitN" | "std::SplitTerminator" | "std::SplitInclusive" | "std::RSplit" | "std::RSplitN" | "std::SplitWhitespace" | "std::SplitAsciiWhitespace" | "std::Lines" | "std::Matches" {
-        bloodclaat.thir.Ty { kind: .Prim, name: "str" }
-    } else if source.name == "std::Chars" {
-        bloodclaat.thir.Ty { kind: .Prim, name: "char" }
-    } else {
-        let taken = w.first_takes(b, stages)
-        let listed = cursor_item(source.to_owned())
-        let found = if listed.is_none() && w.by_number(taken.clone()) { taken } else { listed }
-        let .Some(item) = found else { return c.problem(no).s }
-        item
-    }
-    if w.by_number(w.first_takes(b, stages)) {
-        // Only a list named as it stands can be read again at each step.
-        if before.len() > 0 || !is_name(p.over) { return c.problem("a stepped iterator over elements that hold a function value, of a source that is no list").s }
-        let items = c.fresh("items")
-        let n = c.fresh("at")
-        let it = c.declare(id, name, ty)
-        let cursor = mark(mut c)
-        c.chains.insert(id, Pipe { pre: "", mark: cursor.clone(), over: "", item: Item { s: "${p.over}[$cursor]" }, len: "", at: Item { s: "" }, pull: "$it.next()", stages: anchored_stages(stages, b.path) })
-        return "${p.pre}let $items: Vec<u64> = []\nfor $n in 0..${p.over}.len() { $items.push($n) }\nlet $it = ${c.rt(w, "cursor")}(move $items)\n"
-    }
-    p.stages = before
-    let m = p.mark.clone()
-    let (pre, l) = w.open_loop(b, mut c, move p)
-    let items = c.fresh("items")
-    let filled = close_pipe(mut c, l, "$items.push(${w.kept(l.item, of.peel())})\n", m)
-    let it = c.declare(id, name, ty)
-    let cursor = mark(mut c)
-    c.chains.insert(id, Pipe { pre: "", mark: cursor.clone(), over: "", item: Item { s: cursor }, len: "", at: Item { s: "" }, pull: "$it.next()", stages: anchored_stages(stages, b.path) })
-    "${pre}let $items: Vec<${w.ty(mut c, of.peel())}> = []\n${filled}let $it = ${c.rt(w, "cursor")}(move $items)\n"
-}
-
 /// Whether the list at `from` lends structs of the program that hold a function value, of which
 /// Blood keeps every copy lent: an iterator over it keeps their numbers and reads them in place.
 pub fn World.by_number(w: World, taken: Option<bloodclaat.thir.Ty>) -> bool {
@@ -335,12 +244,12 @@ pub fn World.closure_chain(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: s
 
 /// `p` as it is kept in a local of the body at `path`. A closure that uses it is another body,
 /// whose expressions the stages' arguments are not.
-priv fn anchored(move p: Pipe, path: str) -> Pipe {
+pub fn anchored(move p: Pipe, path: str) -> Pipe {
     p.stages = anchored_stages(p.stages, path)
     p
 }
 
-priv fn anchored_stages(stages: Vec<Stage>, path: str) -> Vec<Stage> {
+pub fn anchored_stages(stages: Vec<Stage>, path: str) -> Vec<Stage> {
     let out: Vec<Stage> = []
     for s in stages {
         let with: Vec<Pipe> = []
@@ -379,7 +288,7 @@ pub fn World.own_method(w: World, t: bloodclaat.thir.Ty, of_trait: str, name: st
 }
 
 /// Records that pulling from a `t` runs the crate's `next`, so that who pulls needs what it needs.
-priv fn World.pulls(w: World, mut c: Cx, t: bloodclaat.thir.Ty) {
+pub fn World.pulls(w: World, mut c: Cx, t: bloodclaat.thir.Ty) {
     if w.own_method(t, "std::Iterator", "next") is .Some(n) { c.called(w.krate.fns[n].module, w.fn_name(w.krate.fns[n])) }
 }
 

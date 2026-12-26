@@ -1,0 +1,420 @@
+/// Iterators held in a local, and what is lent only to be read: when a local is kept as a chain,
+/// when it is a list and a position, and the structs of the program that keep `slice::IterMut`s.
+///
+/// Blood has no `&mut` in a value, and a list and a position hands out copies, which is the same only
+/// while nobody writes. So such a struct is retyped only where all of this holds, and else stays the
+/// gap it is: no other crate can name it; its only methods are those of the iterator traits; no field
+/// and no other function has it; each call of the functions that make one is what a `for` walks; and
+/// what that `for` binds lent is only read, there and in closures (`only_read` refuses a capture).
+namespace bloodclaat.emit
+
+pub fn is_iterator(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind != .Adt || !t.name.starts_with("std::") { return false }
+    t.name[5..] is "Iter" | "IterMut" | "IntoIter" | "Map" | "Filter" | "FilterMap" | "Enumerate" | "Zip" | "Chain" | "Rev" | "Skip" | "Take" | "StepBy" | "TakeWhile" | "SkipWhile" | "MapWhile" | "Inspect" | "FlatMap" | "Flatten" | "Copied" | "Cloned" | "Chunks" | "ChunksExact" | "ChunksMut" | "ChunksExactMut" | "Windows" | "Components" | "CommandArgs" | "Keys" | "Values" | "ValuesMut" | "Chars" | "Bytes" | "Peekable" | "Fuse" | "Split" | "SplitN" | "SplitTerminator" | "SplitInclusive" | "RSplit" | "RSplitN" | "SplitWhitespace" | "SplitAsciiWhitespace" | "Lines" | "Matches" | "MatchIndices" | "CharIndices"
+}
+
+priv fn is_remainder(path: str) -> bool {
+    path is "core::slice::iter::remainder" | "core::slice::iter::into_remainder"
+}
+
+/// Keeps `let it = chain` as a chain, to be written where it is consumed. Rust consumes an iterator
+/// once; a local that is stepped with `next` gets a cursor instead.
+pub fn World.defer(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, init: u64) -> Option<str> {
+    if !is_iterator(b.exprs[init].ty) && !w.walk_written(b, init) {
+        // A range that is lent to be stepped is an iterator as any other.
+        if !b.exprs[init].ty.is_std("Range") || w.lent_on(b, id).len() == 0 { return .None }
+        let p = w.pipe(b, mut c, init)
+        return if p.bad { .None } else { w.object(b, mut c, id, name, init, p) }
+    }
+    if b.exprs[init].ty.name is "std::Peekable" | "std::Fuse" || !consumed_once(b, id) || kept_in_a_value(b, id) { return w.stored_cursor(b, mut c, id, name, init) }
+    c.storing = true
+    let p = w.pipe(b, mut c, init)
+    c.storing = false
+    // An index into the source could move before the loop runs, and so could a count.
+    if p.bad || (p.over.contains("[") || p.len.contains("[")) && !used_next(b, id) { return .None }
+    for s in p.stages {
+        if s.kind is "take" | "skip" | "step_by" && !(b.exprs[place_of(b, s.arg)].kind is .Int { .. }) { return .None }
+    }
+    let pre = std.mem.take(mut p.pre)
+    c.chains.insert(id, anchored(move p, b.path))
+    .Some(pre)
+}
+
+priv fn consumed_once(b: bloodclaat.thir.Body, id: u64) -> bool {
+    let asked: Set<u64> = Set.new()
+    for x in b.exprs {
+        if x.kind is .Call { path, args, .. } && is_remainder(short(path)) {
+            let at = strip(b, args[0])
+            let _ = asked.insert(if b.exprs[at].kind is .Borrow { of, .. } { place_of(b, of) } else { place_of(b, at) })
+        }
+    }
+    let uses: Vec<u64> = []
+    for i in 0..b.exprs.len() {
+        if b.exprs[i].kind is .Var { id: v } && v == id && !asked.contains(i) { uses.push(i) }
+    }
+    if uses.len() != 1 { return false }
+    let borrowed = false
+    for x in b.exprs {
+        if x.kind is .Borrow { of, .. } && place_of(b, of) == uses[0] { borrowed = true }
+    }
+    // `for x in &mut it` runs it to the end, once, if the loop is not itself repeated.
+    !borrowed || loops_beside(b, id, uses[0]) || last_step(b, uses[0])
+}
+
+/// A method stepping it where it is, in a body with no loop: nothing sees what is left.
+priv fn last_step(b: bloodclaat.thir.Body, used: u64) -> bool {
+    !(b.exprs.any { x => x.kind is .Loop { .. } }) && b.exprs.any({ x => x.kind is .Call { path, args, .. } && short(path) is "core::iter::traits::iterator::Iterator::nth" | "core::iter::traits::iterator::Iterator::find" | "core::iter::traits::iterator::Iterator::find_map" | "core::iter::traits::iterator::Iterator::any" | "core::iter::traits::iterator::Iterator::all" | "core::iter::traits::iterator::Iterator::position" && b.exprs[strip(b, args[0])].kind is .Borrow { of, .. } && place_of(b, of) == used })
+}
+
+/// Whether a `for` over `&mut` the use stands in the same block as the local's `let`.
+priv fn loops_beside(b: bloodclaat.thir.Body, id: u64, used: u64) -> bool {
+    for block in b.blocks {
+        let here = false
+        for s in block.stmts {
+            match b.stmts[s].kind {
+                .Let { pat, .. } => if pat.kind is .Bind { id: v, .. } && v == id { here = true },
+                .Eval { expr } => if here && loops_over(b, expr, used) { return true },
+            }
+        }
+        if here && block.tail != bloodclaat.thir.NONE && loops_over(b, block.tail, used) { return true }
+    }
+    false
+}
+
+priv fn loops_over(b: bloodclaat.thir.Body, e: u64, used: u64) -> bool {
+    let .Match { on, for_loop, .. } = b.exprs[strip(b, e)].kind else { return false }
+    if !for_loop { return false }
+    let at = strip(b, on)
+    // `into_iter`, and `by_ref` inside it.
+    while b.exprs[at].kind is .Call { args, .. } && args.len() == 1 { at = strip(b, args[0]) }
+    b.exprs[at].kind is .Borrow { of, .. } && place_of(b, of) == used
+}
+
+/// The `Option` that `next` or `peek` on the local answers somewhere in `b`.
+pub fn stepped(b: bloodclaat.thir.Body, id: u64) -> u64 {
+    for i in 0..b.exprs.len() {
+        if b.exprs[i].kind is .Call { path, args, .. } && args.len() == 1 && last_name(short(path)) is "next" | "next_back" | "peek" {
+            let at = strip(b, args[0])
+            let of = if b.exprs[at].kind is .Borrow { of, .. } { of } else { at }
+            if b.exprs[place_of(b, of)].kind is .Var { id: v } && v == id { return i }
+        }
+    }
+    bloodclaat.thir.NONE
+}
+
+/// Whether a value of `t` could write through to what it was made from.
+priv fn lends_mutably(t: bloodclaat.thir.Ty) -> bool {
+    if t.kind == .RefMut || t.name.ends_with("Mut") { return true }
+    for a in t.args { if lends_mutably(a) { return true } }
+    false
+}
+
+/// A stepped iterator as a list and a position. Its items are all made at the `let`, so only a chain
+/// that runs none of the program's code on the way can be one.
+pub fn World.stored_cursor(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, init: u64) -> Option<str> {
+    let step = stepped(b, id)
+    let ty: view bloodclaat.thir.Ty = b.exprs[init].ty
+    if lends_mutably(ty) { return .None }
+    let at = strip(b, init)
+    if b.exprs[at].kind is .Call { path, args, .. } && last_name(short(path)) is "peekable" | "fuse" { at = args[0] }
+    let p = w.pipe(b, mut c, at)
+    if p.bad { return .Some("") }
+    if w.object(b, mut c, id, name, at, p) is .Some(made) { return .Some(made) }
+    // One over a string alone keeps its place in the text.
+    if text_cursor(ty).len() > 0 && p.stages.len() == 0 && b.exprs[at].kind is .Call { .. } {
+        let value = w.expr(b, mut c, at, false)
+        let it = c.declare(id, name, ty)
+        return .Some("${value.pre}let $it = ${value.s}\n")
+    }
+    if step == bloodclaat.thir.NONE { return .None }
+    // Where no closure can be told to have run early, a chain with a stage that a list and a position
+    // cannot step, as `flat_map`, is listed at its `let`.
+    let listed = w.pure_stages(b, p) && !(p.stages.all { s => steps_lazily(s.kind) })
+    if !listed && (p.stages.any { s => runs_code(s.kind) }) { return .Some(w.lazy_cursor(b, mut c, id, name, ty, at, step, move p)) }
+    let of: view bloodclaat.thir.Ty = b.exprs[step].ty.args[0]
+    if w.shares(of, mut Set.new()) { return .Some(c.problem("iterator over items that can change while shared, held as a value").s) }
+    let (pre, items) = w.gather(b, mut c, move p, of)
+    let it = c.declare(id, name, ty)
+    let cursor = mark(mut c)
+    c.chains.insert(id, Pipe { pre: "", mark: cursor.clone(), over: "", item: Item { s: cursor }, len: "", at: Item { s: "" }, pull: "$it.next()" })
+    .Some("${pre}let $it = ${c.rt(w, "cursor")}(move $items)\n")
+}
+
+/// The stages that keep nothing between items.
+priv fn steps_lazily(kind: str) -> bool { kind is "map" | "filter" | "filter_map" | "map_while" | "inspect" | "cloned" }
+
+/// A stepped iterator whose closures run as it is stepped: the source's items make a list and a
+/// position, and each `next` pulls from it through the stages. A stage that counts or remembers
+/// between items would start over at each `next`, so only those that do not are written.
+priv fn World.lazy_cursor(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, name: str, ty: view bloodclaat.thir.Ty, at: u64, step: u64, move p: Pipe) -> str {
+    let no = "a stepped iterator that runs closures"
+    // What stands before the first closure is part of the source.
+    let before: Vec<Stage> = []
+    let stages: Vec<Stage> = []
+    for s in p.stages {
+        if stages.len() == 0 && !runs_code(s.kind) { before.push(s.clone()) } else { stages.push(s.clone()) }
+    }
+    let from = strip(b, at)
+    while b.exprs[from].kind is .Call { args, .. } && args.len() > 0 && b.exprs[from].ty.peel().name is "std::Map" | "std::Filter" | "std::FilterMap" | "std::MapWhile" | "std::Inspect" | "std::Cloned" | "std::Copied" { from = strip(b, args[0]) }
+    let stateless = stages.all { s => steps_lazily(s.kind) }
+    let peeked = b.exprs[step].kind is .Call { path, .. } && last_name(short(path)) == "peek" && w.replays(b, p)
+    if !stateless || b.exprs[step].kind is .Call { path, .. } && last_name(short(path)) != "next" && !peeked { return c.problem(no).s }
+    if w.shares(b.exprs[from].ty, mut Set.new()) || w.shares(b.exprs[step].ty.args[0], mut Set.new()) { return c.problem("iterator over items that can change while shared, held as a value").s }
+    let source: view bloodclaat.thir.Ty = b.exprs[from].ty.peel()
+    let of: bloodclaat.thir.Ty = if source.name is "std::Split" | "std::SplitN" | "std::SplitTerminator" | "std::SplitInclusive" | "std::RSplit" | "std::RSplitN" | "std::SplitWhitespace" | "std::SplitAsciiWhitespace" | "std::Lines" | "std::Matches" {
+        bloodclaat.thir.Ty { kind: .Prim, name: "str" }
+    } else if source.name == "std::Chars" {
+        bloodclaat.thir.Ty { kind: .Prim, name: "char" }
+    } else {
+        let taken = w.first_takes(b, stages)
+        let listed = cursor_item(source.to_owned())
+        let found = if listed.is_none() && w.by_number(taken.clone()) { taken } else { listed }
+        let .Some(item) = found else { return c.problem(no).s }
+        item
+    }
+    if w.by_number(w.first_takes(b, stages)) {
+        // Only a list named as it stands can be read again at each step.
+        if before.len() > 0 || !is_name(p.over) { return c.problem("a stepped iterator over elements that hold a function value, of a source that is no list").s }
+        let items = c.fresh("items")
+        let n = c.fresh("at")
+        let it = c.declare(id, name, ty)
+        let cursor = mark(mut c)
+        c.chains.insert(id, Pipe { pre: "", mark: cursor.clone(), over: "", item: Item { s: "${p.over}[$cursor]" }, len: "", at: Item { s: "" }, pull: "$it.next()", stages: anchored_stages(stages, b.path) })
+        return "${p.pre}let $items: Vec<u64> = []\nfor $n in 0..${p.over}.len() { $items.push($n) }\nlet $it = ${c.rt(w, "cursor")}(move $items)\n"
+    }
+    p.stages = before
+    let m = p.mark.clone()
+    let (pre, l) = w.open_loop(b, mut c, move p)
+    let items = c.fresh("items")
+    let filled = close_pipe(mut c, l, "$items.push(${w.kept(l.item, of.peel())})\n", m)
+    let it = c.declare(id, name, ty)
+    let cursor = mark(mut c)
+    c.chains.insert(id, Pipe { pre: "", mark: cursor.clone(), over: "", item: Item { s: cursor }, len: "", at: Item { s: "" }, pull: "$it.next()", stages: anchored_stages(stages, b.path) })
+    "${pre}let $items: Vec<${w.ty(mut c, of.peel())}> = []\n${filled}let $it = ${c.rt(w, "cursor")}(move $items)\n"
+}
+
+/// Whether the `&mut` local `id` is only ever read through, which makes it a shared borrow by
+/// another name: a copy of what it points at then answers as it does.
+pub fn only_read(b: bloodclaat.thir.Body, id: u64) -> bool {
+    let through: Set<u64> = Set.new()
+    for x in b.exprs {
+        match x.kind {
+            .Deref { of } => { let _ = through.insert(strip(b, of)) }
+            .Borrow { unique, of } => if unique && starts_from(b, of, id) { return false },
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => if starts_from(b, lhs, id) { return false },
+            _ => {}
+        }
+    }
+    for i in 0..b.exprs.len() {
+        if b.exprs[i].kind is .Var { id: read } && read == id && !through.contains(i) { return false }
+    }
+    true
+}
+
+priv fn starts_from(b: bloodclaat.thir.Body, e: u64, id: u64) -> bool {
+    match b.exprs[place_of(b, e)].kind {
+        .Var { id: read } => read == id,
+        .Field { of, .. } | .Index { of, .. } => starts_from(b, of, id),
+        _ => false,
+    }
+}
+
+/// What a retyped field says of itself.
+const RETYPED: str = "slice::Iter lent "
+
+/// Retypes the structs of the modules `here` whose items are only read, and their methods.
+pub fn Program.note_read_only_lends(mut p: Program, o: Open, here: Set<str>) {
+    for i in 0..p.krate.types.len() {
+        let t: view bloodclaat.krate.TypeDef = p.krate.types[i]
+        if !here.contains(t.module) || t.exported || t.is_enum || t.variants.len() != 1 { continue }
+        let items: Vec<bloodclaat.thir.Ty> = []
+        for f in t.variants[0].fields { if f.ty.kind == .Adt && f.ty.name == "std::IterMut" && f.ty.args.len() == 1 { items.push(f.ty.args[0].clone()) } }
+        if items.len() == 0 { continue }
+        if !p.world(o).only_read_through(i, here) { continue }
+        for k in 0..p.krate.types[i].variants[0].fields.len() {
+            let ty = p.krate.types[i].variants[0].fields[k].ty.clone()
+            p.krate.types[i].variants[0].fields[k].ty = lent_to_read(ty, items)
+        }
+        for n in 0..p.krate.fns.len() {
+            if !p.world(o).has_in_signature(n, i) { continue }
+            let out = p.krate.fns[n].output.clone()
+            p.krate.fns[n].output = lent_to_read(out, items)
+        }
+    }
+}
+
+priv fn World.has_in_signature(w: World, n: u64, i: u64) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    w.mentions(f.output, i) || (f.params.any { t => w.mentions(t, i) }) || w.method_of(f, i)
+}
+
+/// Whether `f` is in an `impl` of a trait for the type at `i`, where its signature says `Self`.
+priv fn World.method_of(w: World, f: bloodclaat.krate.FnDef, i: u64) -> bool {
+    f.of_trait.len() > 0 && (w.krate.trait_impls.any { b => b.of_trait == f.of_trait && b.module == f.module && b.at.id == f.block && w.mentions(b.self_ty, i) })
+}
+
+priv fn World.mentions(w: World, t: bloodclaat.thir.Ty, i: u64) -> bool {
+    t.kind == .Adt && w.type_def(t.name) == i || (t.args.any { a => w.mentions(a, i) })
+}
+
+/// Whether nothing the crate does with the struct at `i` could tell copies from what it lends.
+priv fn World.only_read_through(w: World, i: u64, here: Set<str>) -> bool {
+    let makers: Set<u64> = Set.new()
+    let own: Set<u64> = Set.new()
+    for t in w.krate.types {
+        for v in t.variants { for f in v.fields { if w.mentions(f.ty, i) { return false } } }
+    }
+    for n in 0..w.krate.fns.len() {
+        if !w.has_in_signature(n, i) { continue }
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        let method = f.of_trait is "std::Iterator" | "std::DoubleEndedIterator" | "std::ExactSizeIterator" && f.name is "next" | "next_back" | "size_hint" | "len"
+        if method && f.params.len() == 1 { let _ = own.insert(n) }
+        else if w.type_def(f.output.name) == i && f.of_trait.len() == 0 && !(f.params.any { t => w.mentions(t, i) }) { let _ = makers.insert(n) }
+        else { return false }
+    }
+    for n in 0..w.krate.fns.len() {
+        if own.contains(n) || !here.contains(w.krate.fns[n].module) { continue }
+        let .Some(path) = w.fn_body.lookup(n) else { continue }
+        if !w.body_only_reads(path, i, makers, makers.contains(n)) { return false }
+    }
+    true
+}
+
+priv fn World.body_only_reads(w: World, path: str, i: u64, makers: Set<u64>, maker: bool) -> bool {
+    if !w.dump.has(path) { return false }
+    let b = w.named_body(path)
+    let made: Vec<u64> = []
+    let called: Set<u64> = Set.new()
+    for x in b.exprs { if x.kind is .Call { fun, .. } && fun != bloodclaat.thir.NONE { let _ = called.insert(strip(b, fun)) } }
+    for e in 0..b.exprs.len() {
+        match b.exprs[e].kind.clone() {
+            .Closure { path: inner, .. } => if !w.body_only_reads(inner, i, makers, false) { return false },
+            .Zst { path: named, .. } => if !called.contains(e) && (w.fn_at.lookup(named) is .Some(n) && makers.contains(n)) { return false },
+            .Call { path: callee, .. } => if w.fn_at.lookup(callee) is .Some(n) && makers.contains(n) { made.push(e) },
+            // One is built of its lists only where it is made, and from `iter_mut` alone.
+            .Adt { fields, .. } => if w.mentions(b.exprs[e].ty, i) {
+                if !maker { return false }
+                for f in fields {
+                    let at = strip(b, f.value)
+                    if !(b.exprs[at].kind is .Call { path: callee, .. } && short(callee) == "core::slice::iter_mut") { return false }
+                }
+            }
+            _ => {}
+        }
+    }
+    if maker { return true }
+    // With no call of a maker, no body has one.
+    if made.len() == 0 { return !(b.exprs.any { x => w.mentions(x.ty, i) }) }
+    let walked: Set<u64> = Set.new()
+    for x in b.exprs {
+        let .Match { on, arms, for_loop } = x.kind.clone() else { continue }
+        if !for_loop { continue }
+        let at = strip(b, on)
+        let .Call { args, .. } = b.exprs[at].kind.clone() else { continue }
+        if args.len() != 1 || !made.contains(strip(b, args[0])) { continue }
+        let _ = walked.insert(strip(b, args[0]))
+    }
+    if !(made.all { e => walked.contains(e) }) { return false }
+    // Every name bound to something lent to be written, the loop's among them.
+    let bound: Vec<u64> = []
+    for x in b.exprs { if x.kind is .Is { pat, .. } { lent_names(pat, mut bound) } }
+    for s in b.stmts { if s.kind is .Let { pat, .. } { lent_names(pat, mut bound) } }
+    for a in b.arms { lent_names(a.pat, mut bound) }
+    bound.all { id => only_read(b, id) }
+}
+
+priv fn lent_names(p: bloodclaat.thir.Pat, mut into: Vec<u64>) {
+    match p.kind.clone() {
+        .Bind { id, sub, .. } => {
+            if p.ty.kind == .RefMut { into.push(id) }
+            for s in sub { lent_names(s, mut into) }
+        }
+        .Variant { subs, .. } | .Leaf { subs, .. } => for s in subs { lent_names(s, mut into) },
+        .Or { pats } => for s in pats { lent_names(s, mut into) },
+        .Deref { sub } => for s in sub { lent_names(s, mut into) },
+        .Slice { prefix, rest, suffix } => {
+            for s in prefix { lent_names(s, mut into) }
+            for s in rest { lent_names(s, mut into) }
+            for s in suffix { lent_names(s, mut into) }
+        }
+        _ => {}
+    }
+}
+
+priv fn is_item(t: bloodclaat.thir.Ty, items: Vec<bloodclaat.thir.Ty>) -> bool {
+    items.any { item => t.kind == item.kind && param_word(t.name) == param_word(item.name) && t.args.len() == item.args.len() }
+}
+
+priv fn param_word(name: str) -> str { name[..name.find("/#") ?? name.len()].clone() }
+
+/// `t` with each `slice::IterMut` of an item a `slice::Iter`, and each `&mut` of an item or of a list
+/// of them a `&`.
+priv fn lent_to_read(move t: bloodclaat.thir.Ty, items: Vec<bloodclaat.thir.Ty>) -> bloodclaat.thir.Ty {
+    for i in 0..t.args.len() {
+        let a = t.args[i].clone()
+        t.args[i] = lent_to_read(a, items)
+    }
+    if t.kind == .Adt && t.name == "std::IterMut" && t.args.len() == 1 && is_item(t.args[0], items) {
+        t.name = "std::Iter"
+        t.told = RETYPED
+    }
+    if t.kind == .RefMut && t.args.len() == 1 && (is_item(t.args[0], items) || (t.args[0].kind == .Slice || t.args[0].is_std("Vec")) && t.args[0].args.len() == 1 && is_item(t.args[0].args[0], items)) { t.kind = .Ref }
+    t
+}
+
+/// The items of the retyped struct that `t` is, if it is one.
+priv fn World.retyped_items(w: World, t: bloodclaat.thir.Ty) -> Vec<bloodclaat.thir.Ty> {
+    let on: view bloodclaat.thir.Ty = t.peel()
+    let items: Vec<bloodclaat.thir.Ty> = []
+    let i = if on.kind == .Adt { w.type_def(on.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].variants.len() != 1 { return items }
+    for f in w.krate.types[i].variants[0].fields { if f.ty.told == RETYPED && f.ty.args.len() == 1 { items.push(f.ty.args[0].clone()) } }
+    items
+}
+
+/// Rewrites the body of a method or maker of a retyped struct.
+pub fn World.lower_read_only_lends(w: World, mut b: bloodclaat.thir.Body) {
+    let items: Vec<bloodclaat.thir.Ty> = if b.params.len() > 0 { w.retyped_items(b.params[0].ty) } else { [] }
+    if items.len() == 0 {
+        for e in 0..b.exprs.len() { if b.exprs[e].kind is .Adt { .. } && items.len() == 0 { items = w.retyped_items(b.exprs[e].ty) } }
+    }
+    if items.len() == 0 { return }
+    for e in 0..b.exprs.len() {
+        let was = b.exprs[e].ty.kind == .RefMut
+        let ty = b.exprs[e].ty.clone()
+        b.exprs[e].ty = lent_to_read(ty, items)
+        match b.exprs[e].kind.clone() {
+            .Borrow { unique, of } => if unique && was && b.exprs[e].ty.kind == .Ref { b.exprs[e].kind = .Borrow { unique: false, of } },
+            .Call { path, targs, fun, args } => if short(path) == "core::slice::iter_mut" {
+                b.exprs[e].kind = .Call { path: path.replace("iter_mut", "iter"), targs, fun, args }
+            }
+            _ => {}
+        }
+    }
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+        lend_pattern(mut pat, items)
+        b.stmts[s].kind = .Let { pat, init, otherwise }
+    }
+    for a in 0..b.arms.len() { lend_pattern(mut b.arms[a].pat, items) }
+}
+
+priv fn lend_pattern(mut p: bloodclaat.thir.Pat, items: Vec<bloodclaat.thir.Ty>) {
+    let ty = p.ty.clone()
+    p.ty = lent_to_read(ty, items)
+    match p.kind.clone() {
+        .Bind { name, id, by_ref, mutable, sub } => {
+            for i in 0..sub.len() { lend_pattern(mut sub[i], items) }
+            p.kind = .Bind { name, id, by_ref, mutable, sub }
+        }
+        .Variant { path, index, subs, fields } => {
+            for i in 0..subs.len() { lend_pattern(mut subs[i], items) }
+            p.kind = .Variant { path, index, subs, fields }
+        }
+        .Leaf { subs, fields } => {
+            for i in 0..subs.len() { lend_pattern(mut subs[i], items) }
+            p.kind = .Leaf { subs, fields }
+        }
+        _ => {}
+    }
+}
