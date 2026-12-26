@@ -16,17 +16,18 @@ Two real programs run as translated, with nothing edited by hand:
 - A command-line tool with an HTTP server of its own, 1,166 of 1,166 items without its external crates. All 173 calls that were
   compared gave the same. A panic while a request is served ends the whole program, where Rust ends only that connection.
 
-The test build is the whole workspace of Bloody with what it reaches of its external crates: 183 crates with 155,216 items.
-Measured at 14bc958c (2026-12-25):
+The test build is the whole workspace of Bloody with what it reaches of its external crates: 183 crates with 157,800 items.
+Measured at 6173624c (2026-12-26):
 
 | | Items without a reported gap | Left |
 |---|---|---|
-| Bloody's own 25 crates | 31,615 of 32,645 (96.8%) | 1,030 |
-| 158 external crates | 119,149 of 122,571 (97.2%) | 3,422 |
-| All | 150,764 of 155,216 (97.1%) | 4,452 |
+| Bloody's own 26 crates | 31,935 of 33,062 (96.6%) | 1,127 |
+| 157 external crates | 121,654 of 124,738 (97.5%) | 3,084 |
+| All | 153,589 of 157,800 (97.3%) | 4,211 |
 
+The runtime stands in for 157 of those left.
 A generic function copied for a type counts as an item for each copy.
-Not in the count: 46,135 items that the program does not reach or that are generic and nothing uses (`--all`
+Not in the count: 46,532 items that the program does not reach or that are generic and nothing uses (`--all`
 translates the first too), and the mapped crates below.
 Every function that C calls now runs its translated body; at 15cbee65, 1,433 of them only stopped the program.
 
@@ -35,7 +36,7 @@ those over, so their figures are not to be compared directly with these.
 
 It is an upper bound for what works: Bloody itself does not build yet once translated. The last `blood check` of all of it
 (db4c38c2, 2026-12-25) refused 1,315 definitions (1,235 at 58ef6397, 1,827 at 4b899ef8), about a third of them in Bloody's own crates, and errors of one step can
-hide those of the next. A crate counts as finished only when it also behaves as in Rust. Thirty-eight crates have no gap.
+hide those of the next. A crate counts as finished only when it also behaves as in Rust. Forty-one crates have no gap.
 
 Like `std`, these crates are not translated but mapped onto Blood's parallel loops, channels, cells, locks, maps and runtime:
 `rayon`, `rayon_core`, `crossbeam_channel`, `arc_swap`, `once_cell`'s `Lazy`, `lock_api`, `parking_lot`, `hashbrown`, `smallvec`, `sharded_slab`,
