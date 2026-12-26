@@ -487,3 +487,84 @@ pub fn World.apply_listed(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64,
     let name = c.fresh("f")
     Out { pre: "${o.pre}let $name = ${o.s}\n", s: w.pointer_call(mut c, ty.to_owned(), name, list), p: ATOM }
 }
+
+/// `method_home` where only copies of the block per type are written, and the one for this type may
+/// still be to come: its method goes by the name `block_method_name` gives it then. None for a trait
+/// with arguments.
+pub fn World.home_of_copy(w: World, t: bloodclaat.krate.Trait, name: str, targs: Vec<bloodclaat.thir.Ty>) -> Option<(str, str, str)> {
+    if targs[0].kind != .Adt || t.generics.len() > 0 { return .None }
+    for j in w.type_blocks.lookup(targs[0].name) ?? [] {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if block.of_trait != t.path { continue }
+        let given = w.refs_apart(targs[0].clone())
+        if !closed(given) { return .None }
+        let copy = block.to_owned()
+        copy.self_ty = given.clone()
+        let of: Vec<bloodclaat.krate.FnDef> = []
+        for k in w.fns_in.lookup(block.module) ?? [] {
+            let f: view bloodclaat.krate.FnDef = w.krate.fns[k]
+            if f.of_trait == t.path && f.block == block.at.id && f.name == name { of.push(f.to_owned()) }
+        }
+        if of.len() == 0 && t.defaults.contains(name) { for m in t.methods { if m.name == name { of.push(w.default_method(block, t, m, "")) } } }
+        for f in of {
+            let owner = last_name(w.of_the_copy(f.clone(), given).owner)
+            let inside = "$owner.${ident("${t.name}_${name}_${type_tag(copy)}")}"
+            return .Some((block.module.clone(), inside.clone(), w.apart_name(t, given, name, inside)))
+        }
+    }
+    w.home_of_bound_copy(t, name, targs[0])
+}
+
+/// The `std.Eq` of a generic type whose `eq` is written for two of any parameters, as in
+/// `impl<Z, Z2> PartialEq<At<Z2>> for At<Z>`: Blood's own compares two of one type, and it is what a
+/// derive, an `Option` and a list of such values ask for. Empty for any other function.
+pub fn eq_of_one(c: Cx, f: bloodclaat.krate.FnDef, parts: Head) -> str {
+    if f.of_trait != "std::PartialEq" || f.name != "eq" || f.params.len() != 2 || f.on.kind != .Adt || f.on.args.len() == 0 { return "" }
+    let other: view bloodclaat.thir.Ty = f.params[1].peel()
+    // Parameters by themselves: an impl for two that differ says nothing of two that are the same.
+    if other.kind != .Adt || other.name != f.on.name || !no_param_shared(f.on.args, other.args) || c.effect.needs.len() > 0 { return "" }
+    let head: view str = parts.head
+    // Both types name parameters only, one of Blood's own for each associated type among them.
+    let from = (head.find("(this: ") ?? return "") + "(this: ".len()
+    let to = from + (head[from..].find(">, ") ?? return "") + 1
+    let end = to + (head[to..].find(">)") ?? return "")
+    let second = to + (head[to..end].find("<") ?? return "") + 1
+    let own = head[from..to].clone()
+    let generics: str = parts.generics.clone()
+    let second_params: str = head[second..end].clone()
+    for name in std.text.split_views(second_params, ", ") { generics = without(generics, name.clone()) }
+    let own_name = head["fn ".len()..head.find("<") ?? from].clone()
+    "\nimpl$generics std.Eq for $own {\nfn eq(this: $own, other: $own) -> bool {\n    $own_name(this, other)\n}\n}\n"
+}
+
+/// `f`, an `eq` of a generic type with one of any other parameters that is only written per pair of types, for
+/// two of one type: `impl<S: PartialEq<T>, T> PartialEq<Host<T>> for Host<S>` of url with `S`
+/// for `T`. It is the `std.Eq` that a derive, an `Option` and a list of them ask for (`eq_of_one` is that of an
+/// `eq` which is itself written for any two). None for any other function.
+fn World.eq_over_one(w: World, i: u64, mut out: Output, mut uses: Set<str>) -> Option<Piece> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if !w.is_copied(i) || f.of_trait != "std::PartialEq" || f.name != "eq" || f.params.len() != 2 || f.on.kind != .Adt || f.on.args.len() == 0 { return .None }
+    let path = w.fn_body.lookup(i) ?? return .None
+    let other = f.params[1].peel().to_owned()
+    if other.kind != .Adt || other.name != f.on.name || other.args.len() != f.on.args.len() || !no_param_shared(f.on.args, other.args) { return .None }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    // One parameter given twice would be two types here.
+    for k in 0..other.args.len() {
+        if with.contains(other.args[k].name) { return .None }
+        with.insert(other.args[k].name.clone(), f.on.args[k].clone())
+    }
+    let over: bloodclaat.krate.FnDef = w.krate.fns[i].clone()
+    for i in 0..over.params.len() { over.params[i] = substituted(over.params[i].clone(), with) }
+    for i in 0..over.trait_args.len() { over.trait_args[i] = substituted(over.trait_args[i].clone(), with) }
+    over.generics = f.generics.filter { g => !with.contains(g.name) }
+    for i in 0..over.generics.len() {
+        for n in 0..over.generics[i].bounds.len() { over.generics[i].bounds[n] = substituted(over.generics[i].bounds[n].clone(), with) }
+    }
+    over.outer = f.outer - (f.generics.len() - over.generics.len())
+    // The closures in it have bodies of their own.
+    let inner = w
+    inner.subst = with
+    inner.subst_under = path
+    let b = inner.body(path)
+    .Some(inner.fn_piece(over, path, b, mut out, mut uses))
+}
