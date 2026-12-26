@@ -20,14 +20,14 @@ So does a real library with an HTTP client, 2,980 of 3,101 items with its extern
 that call it, built once with Rust and once translated, gave the same output, byte for byte, and the same 11 results against a
 test server on the same machine; the requests differed only in the order and case of their headers.
 
-The test build is the whole workspace of Bloody with what it reaches of its external crates: 183 crates with 157,760 items.
-Measured at 92722e91 (2026-12-26):
+The test build is the whole workspace of Bloody with what it reaches of its external crates: 183 crates with 157,692 items.
+Measured at f39770b7 (2026-12-26):
 
 | | Items without a reported gap | Left |
 |---|---|---|
-| Bloody's own 26 crates | 32,073 of 33,062 (97.0%) | 989 |
-| 157 external crates | 121,604 of 124,698 (97.5%) | 3,094 |
-| All | 153,677 of 157,760 (97.4%) | 4,083 |
+| Bloody's own 26 crates | 32,093 of 33,062 (97.1%) | 969 |
+| 157 external crates | 121,592 of 124,630 (97.6%) | 3,038 |
+| All | 153,685 of 157,692 (97.5%) | 4,007 |
 
 The runtime stands in for 157 of those left.
 A generic function copied for a type counts as an item for each copy.
@@ -40,7 +40,7 @@ those over, so their figures are not to be compared directly with these.
 
 It is an upper bound for what works: Bloody itself does not build yet once translated. The last `blood check` of all of it
 (db4c38c2, 2026-12-25) refused 1,315 definitions (1,235 at 58ef6397, 1,827 at 4b899ef8), about a third of them in Bloody's own crates, and errors of one step can
-hide those of the next. A crate counts as finished only when it also behaves as in Rust. Forty-one crates have no gap.
+hide those of the next. A crate counts as finished only when it also behaves as in Rust. Forty-two crates have no gap.
 
 Like `std`, these crates are not translated but mapped onto Blood's parallel loops, channels, cells, locks, maps and runtime:
 `rayon`, `rayon_core`, `crossbeam_channel`, `arc_swap`, `once_cell`'s `Lazy`, `lock_api`, `parking_lot`, `hashbrown`, `smallvec`, `sharded_slab`,
