@@ -162,48 +162,6 @@ priv fn calls_closure(path: str) -> bool {
     short(path) is "core::ops::function::Fn::call" | "core::ops::function::FnMut::call_mut" | "core::ops::function::FnOnce::call_once"
 }
 
-/// Whether local `id`, the closure at `path`, answers one chain and is only ever called, where it
-/// stands, so that each call can be written as that chain.
-pub fn World.answers_chain(w: World, b: bloodclaat.thir.Body, id: u64, path: str) -> bool {
-    let body = w.body(path)
-    if body.exprs.len() == 0 { return false }
-    let root = chain_root(body)
-    if !(body.exprs[root].kind is .Call { .. }) || !is_iterator(body.exprs[root].ty) { return false }
-    for p in closure_params(body) { if !(p.pat.kind is .Bind { sub, .. } && sub.len() == 0) { return false } }
-    let called: Set<u64> = Set.new()
-    for x in b.exprs {
-        if x.kind is .Call { path: callee, args, .. } && args.len() == 2 && calls_closure(callee) { let _ = called.insert(place_of(b, args[0])) }
-        // Another closure that calls it is another body.
-        if x.kind is .Closure { upvars, .. } {
-            for u in upvars { if b.exprs[place_of(b, u)].kind is .Var { id: v } && v == id { return false } }
-        }
-    }
-    for i in 0..b.exprs.len() { if b.exprs[i].kind is .Var { id: v } && v == id && !called.contains(i) { return false } }
-    true
-}
-
-/// A call of such a closure, as the chain it answers.
-pub fn World.closure_chain(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, args: Vec<u64>) -> Pipe {
-    let body = w.body(path)
-    let params = closure_params(body)
-    if params.len() != args.len() { return bad(mut c, "call through a closure value") }
-    let pre = ""
-    let values: Vec<str> = []
-    for a in args {
-        let v = w.value(b, mut c, a, true)
-        pre.push(v.pre)
-        values.push(v.s.clone())
-    }
-    for i in 0..params.len() {
-        let .Bind { name, id, .. } = params[i].pat.kind else { continue }
-        pre.push("let ${c.declare(id, name, params[i].ty)} = ${values[i]}\n")
-    }
-    let p = w.pipe(body, mut c, chain_root(body))
-    pre.push(p.pre)
-    p.pre = pre
-    anchored(move p, path)
-}
-
 /// `p` as it is kept in a local of the body at `path`. A closure that uses it is another body,
 /// whose expressions the stages' arguments are not.
 pub fn anchored(move p: Pipe, path: str) -> Pipe {
@@ -450,28 +408,6 @@ pub fn mark(mut c: Cx) -> str {
 /// The crate's own `next` for values of type `t`, if it implements `Iterator`.
 pub fn World.own_next(w: World, t: bloodclaat.thir.Ty) -> bool { w.own_method(t, "std::Iterator", "next").is_some() }
 
-/// Whether the one use of the local `id` is in the statement right after its `let`, or in what the
-/// block answers there: no index on the way to its source can have moved.
-pub fn used_next(b: bloodclaat.thir.Body, id: u64) -> bool {
-    let used: Vec<u64> = []
-    for e in 0..b.exprs.len() { if b.exprs[e].kind is .Var { id: v } && v == id { used.push(e) } }
-    if used.len() != 1 { return false }
-    for block in b.blocks {
-        for k in 0..block.stmts.len() {
-            let .Let { pat, init, .. } = b.stmts[block.stmts[k]].kind else { continue }
-            if !(pat.kind is .Bind { id: v, .. } && v == id) { continue }
-            let next = if k + 1 == block.stmts.len() { block.tail } else {
-                match b.stmts[block.stmts[k + 1]].kind {
-                    .Eval { expr } => expr,
-                    .Let { init: given, .. } => given,
-                }
-            }
-            return next != bloodclaat.thir.NONE && used[0] > init && used[0] <= next
-        }
-    }
-    false
-}
-
 /// Lines that end the cursor at `place`: the items nobody took. What `next` handed out is a copy the
 /// cursor keeps, which is not an owner.
 pub fn World.cursor_dispose(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> str {
@@ -527,40 +463,9 @@ pub fn World.pipe(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Pipe 
     w.source(b, mut c, at)
 }
 
-/// Whether the closures of `p` can run again for an item and nothing tells: they change nothing and
-/// run none of the program's code, and may panic, as they then did the first time.
-pub fn World.replays(w: World, b: bloodclaat.thir.Body, p: Pipe) -> bool {
-    // A chain kept in a local says how it is pulled, which is nothing a closure does.
-    let stages = p.clone()
-    stages.pull = ""
-    w.stages_quiet(b, stages, true)
-}
-
 /// Whether the closures of `p` can run earlier than Rust runs them, or for items Rust never reaches:
 /// they change nothing, cannot panic and run none of the program's code.
 pub fn World.pure_stages(w: World, b: bloodclaat.thir.Body, p: Pipe) -> bool { w.stages_quiet(b, p, false) }
-
-priv fn World.stages_quiet(w: World, b: bloodclaat.thir.Body, p: Pipe, panics: bool) -> bool {
-    if p.pull.len() > 0 || p.item.parts.len() > 0 { return false }
-    for s in p.stages {
-        // A side listed ahead is only read by its position.
-        if s.kind == "zip" && s.with.len() == 1 && s.with[0].stages.len() == 0 && s.with[0].over.starts_with("move ") { continue }
-        if !(s.kind is "map" | "filter" | "filter_map" | "map_while" | "take_while" | "skip_while" | "flat_map" | "flatten" | "cloned" | "copied" | "take" | "skip" | "step_by" | "enumerate") { return false }
-        // These run none of the program's code; a count was worked out where the chain was made.
-        if s.kind is "flatten" | "cloned" | "copied" | "take" | "skip" | "step_by" | "enumerate" { continue }
-        let from = if s.inside.len() > 0 { w.read_body(s.inside) } else { b.clone() }
-        let path = closure_at(from, s.arg)
-        // A closure kept in a local and handed by the local's name is that closure.
-        if path.len() == 0 { path = closure_bound(from, s.arg) }
-        // A function of the crate handed by name is read as a closure would be.
-        let named: view bloodclaat.thir.Expr = from.exprs[place_of(from, s.arg)]
-        if path.len() == 0 && named.ty.kind == .FnDef && w.fn_at.lookup(named.ty.name) is .Some(i) && w.fn_body.lookup(i) is .Some(body) { path = body.clone() }
-        // A constructor, or a method of the standard library that only reads, handed by name.
-        if path.len() == 0 && named.ty.kind == .FnDef && (named.ty.name.ends_with("::{constructor#0}") || only_reads(short(named.ty.name))) { continue }
-        if path.len() == 0 || !w.quiet_body(path, panics) { return false }
-    }
-    true
-}
 
 /// The items of `p`, the iterator at `of`, collected into a list to be walked.
 /// The line that begins a list filled after it: `spelled` is `: Vec<T>`, or nothing where the type
