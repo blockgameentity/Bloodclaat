@@ -33,6 +33,21 @@ struct Node {
     next: Vec<u32>,
 }
 
+struct Groups {
+    ranges: Vec<(u32, u32)>,
+    names: Vec<Vec<usize>>,
+}
+
+impl Groups {
+    fn add<N: AsRef<str>>(&mut self, at: Id, name: Option<N>) {
+        let end = &mut self.ranges[at].1;
+        *end = *end + 2;
+        if let Some(name) = name {
+            self.names[at].push(name.as_ref().len());
+        }
+    }
+}
+
 fn total(of: &[u32], at: Id) -> u32 {
     of[at] * 2
 }
@@ -46,4 +61,9 @@ fn main() {
     nodes[Id(0)].next.push(9);
     println!("{counts:?} {} {}", total(&counts, one), nodes[one].next.len());
     println!("{:?}", nodes[Id(0)].next);
+    let mut groups = Groups { ranges: vec![(0, 1), (2, 3)], names: vec![vec![], vec![]] };
+    groups.add(one, Some("a"));
+    groups.add(Id(0), None::<&str>);
+    groups.add(one, Some(String::from("b")));
+    println!("{:?} {:?}", groups.ranges, groups.names);
 }

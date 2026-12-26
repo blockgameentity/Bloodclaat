@@ -1728,3 +1728,15 @@ Blood gives a list no `impl`, so where a `Vec` or a slice is indexed by a type t
 `Index` impl for, as regex-automata's `StateID`, the index is rewritten to the list at the number
 that impl asks the value for: the first call of one argument in its `index` that answers a number.
 `nodes[id]` becomes `nodes[id.as_usize()]`. An impl that does more than pick that element loses it.
+
+## The cache pool (`regex_automata::util::pool`)
+
+That module alone is mapped, not translated (`emit/pools.blood`): it is a lock free stack on raw pointers that hands
+out the caches of a search.
+
+- A `Pool<T, F>` is a slot of its own, as a `Mutex` is, holding the caches nobody uses, beside its `F`.
+- `get` takes one, or calls `F` outside the lock when there is none, so a search inside another has a cache of its own.
+- A guard holds the cache itself and has drop work: at its end, or with `put`, the cache goes back.
+
+Known difference: the crate keeps the first cache for the thread that first asked, and may drop one that it cannot
+give back at once. Here the last one given back is the next one taken, and none is dropped.
