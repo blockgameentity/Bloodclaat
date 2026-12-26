@@ -1028,10 +1028,13 @@ implementations in the program, and a call is `list = Accumulate.accumulate(move
 other arguments run first. A receiver that cannot be moved out of its place (an element, a capture)
 is a gap, and so is `dyn` of such a trait. Not handled: a method that also answers something.
 
-What a reference reaches that Blood cannot lend. `as_bytes` kept in a `&[u8]` field (anstream's
-`StrippedStr`) is copied to memory that is never freed (`lasting_bytes`): Blood has no view of a
-`str`'s bytes. Gaps: a `&mut` parameter a trait method answers back (`AsLockedWrite`), and a
-reference to a type parameter answered by a method of a pattern binding (`AutoStream::as_inner`).
+The bytes of a text that a `&[u8]` field keeps (anstream's `StrippedStr`, `Input::new` of regex-automata)
+are lent by the text itself (`text_bytes`): Blood takes a `str` for a `[u8]` parameter without a copy,
+where `std.bytes.of_str` makes a list of its own.
+
+What a reference reaches that Blood cannot lend. Gaps: a `&mut` parameter a trait method answers back
+(`AsLockedWrite`), and a reference to a type parameter answered by a method of a pattern binding
+(`AutoStream::as_inner`).
 A bound Blood cannot solve for `PhantomData`, which is `()` (`DeserializeSeed`, whose methods are all
 generic), is left off the functions that ask it.
 Where a function's answer borrows, `as_bytes` of a parameter's text is the text itself, which Blood
