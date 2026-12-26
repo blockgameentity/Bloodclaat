@@ -1,4 +1,6 @@
 //@ gap: the address of a field that lies after Entry.state, whose size in Rust is not known
+//@ gap: Entry.state, before once, told
+//@ gap: size not known: 2 fields
 // A field that C finds by its place, behind one that C cannot hold and whose size only rustc knows.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};

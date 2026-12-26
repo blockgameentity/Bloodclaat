@@ -1626,7 +1626,8 @@ code read more than the first word of some objects; nothing moves out of it but 
   size, so what follows it stays where C looks. `World.rust_room` works that size out. Where it
   cannot (an enum with data, a `OnceLock`, an `Option` of a struct, a size under eight bytes) the field takes
   the eight bytes of its number, and the address of a field after it is a gap that names it
-  (`World.after_unmeasured`). `size_of` of such a struct has no answer. A read by C, or through a pointer
+  (`World.after_unmeasured`). The report names each such field on a line of its own, `size not known: Entry.state, before told`, and
+  counts them: a note, no gap. `size_of` of such a struct has no answer. A read by C, or through a pointer
   cast and counted on from the start of the struct, cannot be seen here. The value leaves the slab once: when the field is
   moved out or written over, or when the struct ends, after `Drop::drop` and in the order of the
   fields.
