@@ -1261,7 +1261,7 @@ extractor with a gap in its body panics when it is reached, so no request passes
 A route holds a chain of numbers: its handler, then each layer round it. `nest` adds a mark that strips its prefix, so what
 is inside sees the path below it. The function `from_fn` is given takes extractors, the `Request` and `Next`; `Next` is a
 function of the request, which runs the rest of the chain. The request's and answer's bodies are read whole. Gaps: any other
-layer, `route_layer`, a middleware that is a closure or takes its request by another type, and `from_fn_with_state` on a
+layer, `route_layer`, a middleware that is a closure over what is around it or takes its request by another type, and `from_fn_with_state` on a
 `MethodRouter` (its state would have no router to be kept in).
 
 `tower-http`'s `CorsLayer` on a `Router` (0.6.11's answers) is a reserved number in the chain and its settings a state of the

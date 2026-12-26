@@ -5,11 +5,16 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 
 use axum::Router;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get};
 use tower_http::catch_panic::CatchPanicLayer;
 
 async fn hello() -> &'static str {
     "hello"
+}
+
+fn panicked(_payload: Box<dyn std::any::Any + Send>) -> Response {
+    "panicked".into_response()
 }
 
 fn ask(address: &SocketAddr, target: &str) -> String {
@@ -23,8 +28,9 @@ fn ask(address: &SocketAddr, target: &str) -> String {
 #[tokio::main]
 async fn main() {
     let one: MethodRouter = get(hello).layer(CatchPanicLayer::new());
+    let shown = CatchPanicLayer::custom(panicked as fn(_) -> _);
     let catch = CatchPanicLayer::new();
-    let app = Router::new().route("/one", one).route("/two", get(hello)).layer(catch);
+    let app = Router::new().route("/one", one).route("/two", get(hello)).layer(catch).layer(shown);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     std::thread::spawn(move || {
