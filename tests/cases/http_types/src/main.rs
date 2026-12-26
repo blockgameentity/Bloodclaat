@@ -54,4 +54,5 @@ fn main() {
     iter::run();
     iter::compare();
     derived::run();
+    derived::shown();
 }

@@ -41,3 +41,15 @@ pub fn run() {
     println!("{}", kept == Kept { value: HeaderValue::from_static("v"), other: Some(HeaderValue::from_static("v")) });
     println!("{}", Source::default().from.position());
 }
+
+#[derive(Default, Debug)]
+struct Answer {
+    head: http::Response<()>,
+}
+
+pub fn shown() {
+    let mut answer = Answer::default();
+    println!("{:?}", http::Response::new("text"));
+    answer.head.headers_mut().insert("x-a", HeaderValue::from_static("1"));
+    println!("{answer:?}");
+}
