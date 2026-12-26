@@ -26,7 +26,8 @@ pub fn World.taken_whole(w: World, b: bloodclaat.thir.Body, c: Cx, p: Pipe, f: b
         if !(g.at.id == f.at.id && g.module == f.module && (g.name == f.name || f.name.starts_with("${g.name}_"))) { continue }
         let .Some(path) = w.fn_body.lookup(i) else { return false }
         let seen: Set<str> = Set.new()
-        if !(w.walks_whole(path, n) && w.reaches_nothing(path, mut seen)) { return false }
+        if !w.walks_whole(path, n) { return false }
+        if !w.reaches_nothing(path, mut seen) { return false }
         found = true
     }
     // What drops between two items runs too.
@@ -40,11 +41,17 @@ pub fn World.taken_whole(w: World, b: bloodclaat.thir.Body, c: Cx, p: Pipe, f: b
 }
 
 /// Whether a std trait's method `name`, called on a value of a type that is not known here, can only
-/// run program code that reaches nothing: every method of the program it could run is looked at.
-priv fn World.generic_reaches_nothing(w: World, name: str, mut seen: Set<str>) -> bool {
+/// run program code that reaches nothing: every method of the program it could run is looked at, a
+/// `From` only of the type `made` where that is known.
+priv fn World.generic_reaches_nothing(w: World, name: str, made: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
     let run = if name == "into" { "from" } else if name == "to_string" { "fmt" } else { name.clone() }
     for i in 0..w.krate.fns.len() {
         if !(w.krate.fns[i].name == run && w.krate.fns[i].of_trait.len() > 0) { continue }
+        // A conversion into a known type runs one of that type's.
+        let on: view bloodclaat.thir.Ty = w.krate.fns[i].on
+        if run == "from" && made.kind == .Adt && on.kind == .Adt && on.name != made.name { continue }
+        let answers: view bloodclaat.thir.Ty = w.krate.fns[i].output.peel()
+        if (answers.kind is .Str | .Slice) && (made.peel().kind is .Str | .Slice) && answers.kind != made.peel().kind { continue }
         let .Some(path) = w.fn_body.lookup(i) else { return false }
         if !w.reaches_nothing(path, mut seen) { return false }
     }
@@ -86,7 +93,8 @@ priv fn World.walks_whole(w: World, path: str, n: u64) -> bool {
 /// another can read, itself or through what it calls of the program.
 priv fn World.reaches_nothing(w: World, path: str, mut seen: Set<str>) -> bool {
     if !seen.insert(path.clone()) { return true }
-    if !w.dump.has(path) { return false }
+    // Of another crate, whose body is not here: what was found of all of them before.
+    if !w.dump.has(path) { return !w.loud.contains(path) }
     let b = w.read_body(path)
     for x in b.exprs {
         match x.kind.clone() {
@@ -95,17 +103,26 @@ priv fn World.reaches_nothing(w: World, path: str, mut seen: Set<str>) -> bool {
             .Call { path: callee, args, .. } => {
                 if callee.len() == 0 || callee.starts_with("core::ops::function::") || is_effect(callee) { return false }
                 if w.fn_at.lookup(callee) is .Some(i) {
+                    for a in args { if !w.steps_quietly(b.exprs[a].ty.peel(), mut seen) { return false } }
                     let .Some(body) = w.fn_body.lookup(i) else { return false }
                     if !w.reaches_nothing(body, mut seen) { return false }
                     continue
                 }
                 let owner = callee[..(callee.rfind("::") ?? 0)].clone()
-                if w.trait_at(owner).is_some() { return false }
+                // A method of a trait of the program runs one of the program's bodies for it.
+                if w.trait_at(owner).is_some() {
+                    if !w.generic_reaches_nothing(last_name(short(callee)), x.ty, mut seen) { return false }
+                    continue
+                }
+                if !(callee.starts_with("core::") || callee.starts_with("alloc::") || callee.starts_with("std::")) { return false }
                 // A method of a std trait on a type of the program is that type's own.
                 if args.len() == 0 { continue }
                 let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
                 if on.kind is .Param | .Other | .Dyn {
-                    if !w.generic_reaches_nothing(last_name(short(callee)), mut seen) { return false }
+                    let name = last_name(short(callee))
+                    // A walk of what the caller handed over is looked at where it was handed.
+                    if name == "into_iter" && own_param(b, args[0]) || name == "next" && on.name.ends_with("::IntoIter") { continue }
+                    if !w.generic_reaches_nothing(name, x.ty, mut seen) { return false }
                     continue
                 }
                 let i = if on.kind == .Adt { w.type_def(on.name) } else { bloodclaat.thir.NONE }
@@ -116,7 +133,7 @@ priv fn World.reaches_nothing(w: World, path: str, mut seen: Set<str>) -> bool {
                     if !w.reaches_nothing(body, mut seen) { return false }
                 }
             }
-            _ => {}
+            _ => if x.ty.kind == .FnDef && w.fn_at.lookup(x.ty.name) is .Some(i) && w.fn_body.lookup(i) is .Some(body) && !w.reaches_nothing(body, mut seen) { return false },
         }
     }
     true
@@ -588,4 +605,22 @@ pub fn World.captured_atoms(w: World, path: str, mut cells: Set<u64>) {
     let given: Set<u64> = Set.new()
     let _ = w.given_locals(b, mut names, mut given)
     for id in given.items() { let _ = cells.insert(id) }
+}
+
+/// Whether `e` is a parameter of `b`.
+priv fn own_param(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let .Var { id } = b.exprs[strip(b, e)].kind else { return false }
+    (b.params.any { p => p.pat.kind is .Bind { id: own, .. } && own == id })
+}
+
+/// Whether walking a value of type `t` reaches nothing, where `t` is a type of the program.
+priv fn World.steps_quietly(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE { return true }
+    for k in w.trait_fns.lookup(w.krate.types[i].path) ?? [] {
+        if !(w.krate.fns[k].name is "next" | "into_iter") { continue }
+        let .Some(body) = w.fn_body.lookup(k) else { return false }
+        if !w.reaches_nothing(body, mut seen) { return false }
+    }
+    true
 }
