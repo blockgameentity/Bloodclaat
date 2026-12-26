@@ -1279,9 +1279,9 @@ four variants; what those carry, and `Display` and `body_text` of a rejection, a
 body. `Query::<T>::from_request_parts(parts, state).await` is
 the same with `serde_urlencoded::from_str`, and its rejection has the one variant; `Query` as an extractor of a handler is a gap too. The pairs of
 `form_urlencoded::parse` are read into a list at once.
-`Multipart`, as a handler's last argument or by `Multipart::from_request`, is read by `multer`'s rules (`runtime/mapped_crates.blood`): `next_field`, and of a field `name`, `file_name`,
-`content_type`, `headers`, `bytes` and `chunk`, which gives all of a part at once, as Rust does where the body is there. So a body over the limit, or cut short, is an error before its first
-field, where Rust may hand on the fields that came before it. `Field::text` is a gap: a part may name any encoding.
+`Multipart`, as a handler's last argument or by `Multipart::from_request`, is read by `multer`'s rules (`runtime/axum_body.blood`): `next_field`, and of a field `name`, `file_name`,
+`content_type`, `headers`, `bytes` and `chunk`, which gives all of a part at once where it is there, and else what has come. A body that says it is over the limit, or that ended early within what is
+read ahead (below), is an error before its first field, where Rust may hand on the fields that came before it. `Field::text` is a gap: a part may name any encoding.
 `Form<T>` as a handler's last argument is `T` by `serde_urlencoded::from_bytes`, of the body or of a `GET`'s query, with `axum`'s refusals; their text begins with the field a value was wrong in, which is not
 kept, so a `T` is a gap unless its `Deserialize` is derived and its fields are `String`s and `Option<String>`s, whose values are never wrong. An extractor generic over what it reads, `ApiJson<T>`, is copied for each type the handlers take.
 
@@ -1300,7 +1300,7 @@ extractor with a gap in its body panics when it is reached, so no request passes
 
 A route holds a chain of numbers: its handler, then each layer round it. `nest` adds a mark that strips its prefix, so what
 is inside sees the path below it. The function `from_fn` is given takes extractors, the `Request` and `Next`; `Next` is a
-function of the request, which runs the rest of the chain. The request's and answer's bodies are read whole. Gaps: any other
+function of the request, which runs the rest of the chain. The answer's body is held whole, and how a request's comes stands below. Gaps: any other
 layer, `route_layer`, a middleware that is a closure over what is around it or takes its request by another type, and `from_fn_with_state` on a
 `MethodRouter` (its state would have no router to be kept in).
 
@@ -1312,11 +1312,19 @@ is one too.
 
 `DefaultBodyLimit` (`max`, `disable`) and `tower-http`'s `RequestBodyLimitLayer`, on a `Router` or a `MethodRouter`, are
 numbers in the chain too, with the bytes where a handler has its state. The server routes a request by its head to learn
-how much to read: the `DefaultBodyLimit` nearest the handler, 2 MiB with none, and no more than any
-`RequestBodyLimitLayer` allows. A longer body is refused by the extractor that reads it, and a `content-length` over a
-`RequestBodyLimitLayer` by the layer, as in Rust. The body is read before anything runs, so under `disable` a request is
-held in memory whole even where a layer goes on to refuse it, which Rust would not have read. A limit of 4 GiB or more
-is one byte less than that.
+these limits: for an extractor the `DefaultBodyLimit` nearest the handler, 2 MiB with none, and for whoever reads the body the
+least `RequestBodyLimitLayer`. A longer body is refused by the extractor that reads it, and a `content-length` over a
+`RequestBodyLimitLayer` by the layer, as in Rust. A limit of 4 GiB or more is one byte less than that.
+
+A `Body` is `rt.AxumBody` (`runtime/axum_body.blood`): what has come of it, and the right to read the rest. Under a limit of 2 MiB or
+less the server reads a request whole before a worker has it, so a slow client costs no thread. Where a route takes more it reads
+64 KiB ahead, and one byte over the limit where a client sends more than that; the rest the handler's own thread reads from the
+socket, when and as far as it is asked for, so a route's own ceiling ends an upload that is still being sent. The server leaves that socket
+alone until the request is answered. Then the right ends (a body carried off to another task reads as broken off), and the
+connection is kept only if the body was read to its end. Differences: a client that sends less than what is read ahead and then
+waits, without closing, is not answered, where a handler in Rust that needs no more would have; each long upload holds one of the threads that
+`wire_workers` counts. `axum::body::to_bytes`, `Body::empty` and `Body::from` of a text, a `Vec`, a slice or `Bytes` are mapped; `Body::new` and
+`Body::from_stream` are gaps. The `Debug` of the error of `to_bytes` is that of a client that stopped, for a broken chunk too.
 
 The server reads requests strictly (`runtime/wirehead.blood`), so some that `axum::serve` takes are refused. It refuses
 each of these with `400`, `content-length: 0` and `connection: close`, save the last:

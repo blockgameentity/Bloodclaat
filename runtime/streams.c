@@ -357,6 +357,94 @@ int64_t bc_serve_send(int32_t fd, const uint8_t *from, size_t len) {
     return put >= 0 ? put : errno == EAGAIN || errno == EWOULDBLOCK ? -1 : -2;
 }
 
+/* The bodies that handlers read from their sockets themselves. A token names one from the time the server hands
+ * the request on until it is answered: whoever still holds it then reads nothing more, so that no byte of what
+ * comes later on that descriptor is taken. `kept` is what `multipart` keeps there meanwhile. */
+struct body { uint64_t token; int fd; bool whole; uint8_t *kept; size_t len; struct body *next; };
+static pthread_mutex_t body_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct body *bodies;
+static uint64_t body_last;
+
+static struct body *body_of(uint64_t token) {
+    struct body *b = bodies;
+    while (b && b->token != token) b = b->next;
+    return b;
+}
+
+/* 0, which names none, where there is no memory: the body then counts as broken off. */
+uint64_t bc_body_open(int32_t fd) {
+    struct body *b = calloc(1, sizeof *b);
+    if (!b) return 0;
+    pthread_mutex_lock(&body_lock);
+    uint64_t token = b->token = ++body_last;
+    b->fd = fd;
+    b->next = bodies;
+    bodies = b;
+    pthread_mutex_unlock(&body_lock);
+    return token;
+}
+
+/* Waits for bytes, as `bc_serve_recv` answers them; with `peek` they stay in the socket. */
+int64_t bc_body_recv(uint64_t token, uint8_t *into, size_t room, bool peek) {
+    for (;;) {
+        pthread_mutex_lock(&body_lock);
+        struct body *b = body_of(token);
+        int fd = b ? b->fd : -1;
+        ssize_t got = -1;
+        int why = EBADF;
+        if (b) {
+            do got = recv(fd, into, room, MSG_DONTWAIT | (peek ? MSG_PEEK : 0)); while (got < 0 && errno == EINTR);
+            why = errno;
+        }
+        pthread_mutex_unlock(&body_lock);
+        if (got >= 0) return got;
+        if (why != EAGAIN && why != EWOULDBLOCK) return -2;
+        /* Looked at again each second: the request may have been answered meanwhile. */
+        poll(&(struct pollfd){fd, POLLIN, 0}, 1, 1000);
+    }
+}
+
+void bc_body_whole(uint64_t token) {
+    pthread_mutex_lock(&body_lock);
+    struct body *b = body_of(token);
+    if (b) b->whole = true;
+    pthread_mutex_unlock(&body_lock);
+}
+
+/* Ends the token, and says whether all of the body was read. */
+bool bc_body_close(uint64_t token) {
+    pthread_mutex_lock(&body_lock);
+    struct body **at = &bodies, *b;
+    while ((b = *at) && b->token != token) at = &b->next;
+    if (b) *at = b->next;
+    pthread_mutex_unlock(&body_lock);
+    bool whole = b && b->whole;
+    if (b) free(b->kept);
+    free(b);
+    return whole;
+}
+
+void bc_body_keep(uint64_t token, const uint8_t *from, size_t len) {
+    uint8_t *copy = malloc(len ? len : 1);
+    if (copy) memcpy(copy, from, len);
+    pthread_mutex_lock(&body_lock);
+    struct body *b = body_of(token);
+    uint8_t *old = b ? b->kept : copy;
+    if (b) b->kept = copy, b->len = copy ? len : 0;
+    pthread_mutex_unlock(&body_lock);
+    free(old);
+}
+
+/* The length of what is kept, and as much of it as fits, or -1 where the token has ended. */
+int64_t bc_body_kept(uint64_t token, uint8_t *into, size_t room) {
+    pthread_mutex_lock(&body_lock);
+    struct body *b = body_of(token);
+    int64_t len = b ? (int64_t)b->len : -1;
+    if (b && b->kept) memcpy(into, b->kept, b->len < room ? b->len : room);
+    pthread_mutex_unlock(&body_lock);
+    return len;
+}
+
 /* A pipe that wakes a poll: neither end waits. */
 int32_t bc_serve_pipe(int32_t *ends, size_t n) {
     return n != 2 || pipe2(ends, O_CLOEXEC | O_NONBLOCK) ? -1 : 0;

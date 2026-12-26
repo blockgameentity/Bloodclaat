@@ -1,0 +1,599 @@
+/// `axum`'s `Body`, and what reads one: the extractors of a text, `Json`, `Form` and `Multipart`, and `to_bytes`.
+/// The server hands a handler a small body whole. Of a larger one it has read the start, and whoever reads the
+/// body takes the rest from the socket as it comes, so what ends the reading early ends the upload.
+namespace bloodclaat.rt
+
+const BODY_MOST: u64 = 18446744073709551615u64;
+
+/// `bytes` has come and is not given on yet, `got` is the length of all that came. No more than `hard` is read
+/// of it, whoever reads.
+pub struct AxumBody { pub bytes: Vec<u8>, failed: Option<WireBodyError>, hard: u64, got: u64, rest: Option<WireRest> }
+
+/// What is still to be read from the socket, by the length left or in chunks. `token` is the right to
+/// read there, which the server takes back when the request is answered.
+pub struct WireRest { token: u64, left: u64, chunks: Option<WireChunks> }
+
+pub fn axum_body_held(move bytes: Vec<u8>) -> AxumBody {
+    let got = bytes.len()
+    AxumBody { bytes: move bytes, failed: .None, hard: BODY_MOST, got, rest: .None }
+}
+
+pub fn axum_body_of(from: [u8]) -> AxumBody { axum_body_held(wire_copy(from)) }
+
+pub fn axum_body_shared(move from: SharedBytes) -> AxumBody needs { std.Unsafe, bloodclaat.rt.Mem } {
+    let out = axum_body_of(sharedbytes_view(from))
+    sharedbytes_close(move from)
+    out
+}
+
+/// A body as the server has it when it hands the request on.
+pub fn axum_body_come(move bytes: Vec<u8>, failed: Option<WireBodyError>, hard: u64, move rest: Option<WireRest>) -> AxumBody {
+    let got = bytes.len()
+    AxumBody { bytes: move bytes, failed, hard, got, rest: move rest }
+}
+
+fn body_fails(mut b: AxumBody, how: WireBodyError) -> bool {
+    b.failed = .Some(how)
+    b.rest = .None
+    false
+}
+
+/// Takes in what comes next, and not more than a byte past the limit. `false`: that was all, or it failed.
+fn body_more(mut b: AxumBody, limit: u64) -> bool needs { bloodclaat.rt.Procs } {
+    if b.failed is .Some(_) { return false }
+    let most = std.num.min(limit, b.hard)
+    if b.got > most { return body_fails(mut b, .TooLarge) }
+    let taken = std.mem.replace(mut b.rest, .None)
+    let .Some(rest) = move taken else { return false }
+    let WireRest { token, left, chunks } = move rest
+    let room = std.num.min(WIRE_READ, most - b.got) + 1
+    let before = b.bytes.len()
+    match move chunks {
+        .None => {
+            room = std.num.min(room, left)
+            let into: Vec<u8> = std.Vec.filled(room, 0u8)
+            let read = bloodclaat.rt.Procs.body_recv(token, mut into.items.slice_mut(0, room), false)
+            if read <= 0 { return body_fails(mut b, .Broken) }
+            wire_add(mut b.bytes, into[0..read.to_u64()])
+            if read.to_u64() == left { bloodclaat.rt.Procs.body_whole(token) } else { b.rest = .Some(WireRest { token, left: left - read.to_u64(), chunks: .None }) }
+        }
+        .Some(chunks) => {
+            // Only looked at first: what stands behind the body is the next request's.
+            let into: Vec<u8> = std.Vec.filled(room, 0u8)
+            let read = bloodclaat.rt.Procs.body_recv(token, mut into.items.slice_mut(0, room), true)
+            if read <= 0 { return body_fails(mut b, .Broken) }
+            let state = chunks
+            match wire_feed(mut state, into[0..read.to_u64()], mut b.bytes) {
+                .More => {
+                    let _ = bloodclaat.rt.Procs.body_recv(token, mut into.items.slice_mut(0, read.to_u64()), false)
+                    b.rest = .Some(WireRest { token, left: 0u64, chunks: .Some(move state) })
+                }
+                .Done(used) => {
+                    let _ = bloodclaat.rt.Procs.body_recv(token, mut into.items.slice_mut(0, used), false)
+                    bloodclaat.rt.Procs.body_whole(token)
+                }
+                .Broken => return body_fails(mut b, .Broken),
+            }
+        }
+    }
+    b.got += b.bytes.len() - before
+    if b.got > most { return body_fails(mut b, .TooLarge) }
+    true
+}
+
+/// Whether the body is over `most`, by what came or by the length it said.
+fn body_over(b: AxumBody, most: u64) -> bool {
+    if b.got > most { return true }
+    if b.rest is .Some(rest) { rest.chunks is .None && rest.left > most - b.got } else { false }
+}
+
+/// All of the body, for one who takes `limit` at most.
+pub fn axum_whole(move body: AxumBody, limit: u64) -> Result<Vec<u8>, WireBodyError> needs { bloodclaat.rt.Procs } {
+    let b = body
+    while body_more(mut b, limit) {}
+    if b.failed is .Some(how) { return .Err(how) }
+    .Ok(b.bytes)
+}
+
+/// The body for an extractor of `axum` under `limit`, the request's `DefaultBodyLimit`. One that says it is longer is not waited for.
+fn body_extracted(move body: AxumBody, limit: Option<u64>) -> Result<Vec<u8>, WireBodyError> needs { bloodclaat.rt.Procs } {
+    let most = limit ?? AXUM_BODY
+    if body.failed is .None && body_over(body, std.num.min(most, body.hard)) { return .Err(.TooLarge) }
+    axum_whole(move body, most)
+}
+
+pub fn axum_taken(mut work: WireWork) -> Result<Vec<u8>, WireBodyError> needs { bloodclaat.rt.Procs } { body_extracted(std.mem.replace(mut work.body, axum_body_held([])), work.extensions.limit) }
+
+/// What `axum::body::to_bytes` answers of a body that did not come, or is too long.
+@derive(Copy, Eq)
+pub struct AxumBodyError { how: WireBodyError }
+
+pub fn axum_to_bytes(move body: AxumBody, limit: u64) -> Result<SharedBytes, AxumBodyError> needs { std.Unsafe, bloodclaat.rt.Mem, bloodclaat.rt.Procs } {
+    match move axum_whole(move body, limit) {
+        .Ok(all) => .Ok(sharedbytes_copy_from_slice(all[0..all.len()])),
+        .Err(how) => .Err(AxumBodyError { how }),
+    }
+}
+
+impl Display for AxumBodyError {
+    fn fmt_display(this: AxumBodyError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { f.write_str(if this.how == .TooLarge { "length limit exceeded" } else { "error reading a body from connection" }) }
+}
+
+/// A client that stopped midway; what is wrong in a chunked body is not kept apart from that.
+impl Debug for AxumBodyError {
+    fn fmt_debug(this: AxumBodyError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { f.write_str(if this.how == .TooLarge { "Error { inner: LengthLimitError }" } else { "Error { inner: Error { inner: hyper::Error(Body, Custom { kind: UnexpectedEof, error: IncompleteBody }) } }" }) }
+}
+
+// While a part is read from the socket, its `Multipart` and its `Field` both go on from where the other
+// stopped: the body is then kept under its token, as bytes, and ends with the request.
+
+fn body_put(mut out: Vec<u8>, n: u64) { for k in 0..8u64 { out.push((n >> (k * 8) & 255).to_u8()) } }
+
+fn body_word(from: [u8], k: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8u64 { n = n | from[k * 8 + i].to_u64() << (i * 8) }
+    n
+}
+
+fn body_keep(token: u64, stage: u8, b: AxumBody) needs { bloodclaat.rt.Procs } {
+    let out: Vec<u8> = Vec.with_capacity(b.bytes.len() + 128)
+    body_put(mut out, stage.to_u64())
+    body_put(mut out, if b.failed is .Some(how) { if how == .TooLarge { 1u64 } else { 2u64 } } else { 0u64 })
+    body_put(mut out, b.hard)
+    body_put(mut out, b.got)
+    let trailer: Vec<u8> = []
+    let words: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64]
+    if b.rest is .Some(rest) {
+        words = [1u64, rest.left, 0u64, 0u64, 0u64]
+        if rest.chunks is .Some(c) {
+            words = [2u64, 0u64, c.state.to_u64(), c.size, c.extensions]
+            trailer = c.trailer.clone()
+        }
+    }
+    for i in 0..words.len() { body_put(mut out, words[i]) }
+    body_put(mut out, trailer.len())
+    wire_add(mut out, trailer[0..trailer.len()])
+    wire_add(mut out, b.bytes[0..b.bytes.len()])
+    bloodclaat.rt.Procs.body_keep(token, out[0..out.len()])
+}
+
+/// The body kept under `token` and how far it was read, or nothing once its request is answered.
+fn body_kept(token: u64) -> Option<(u8, AxumBody)> needs { bloodclaat.rt.Procs } {
+    let none: Vec<u8> = [0u8]
+    let len = bloodclaat.rt.Procs.body_kept(token, mut none.items.slice_mut(0, 1))
+    if len < 80 { return .None }
+    let all: Vec<u8> = std.Vec.filled(len.to_u64(), 0u8)
+    if bloodclaat.rt.Procs.body_kept(token, mut all.items.slice_mut(0, all.len())) != len { return .None }
+    let word = body_word(all[0..80], 1u64)
+    let failed: Option<WireBodyError> = if word == 0 { .None } else if word == 1 { .Some(.TooLarge) } else { .Some(.Broken) }
+    let (hard, got, live, left) = (body_word(all[0..80], 2u64), body_word(all[0..80], 3u64), body_word(all[0..80], 4u64), body_word(all[0..80], 5u64))
+    let from = 80 + body_word(all[0..80], 9u64)
+    let rest: Option<WireRest> = .None
+    if live == 1 { rest = .Some(WireRest { token, left, chunks: .None }) }
+    if live == 2 {
+        let chunks = WireChunks { state: body_word(all[0..80], 6u64).to_u8(), size: body_word(all[0..80], 7u64), extensions: body_word(all[0..80], 8u64), trailer: wire_copy(all[80..from]) }
+        rest = .Some(WireRest { token, left: 0u64, chunks: .Some(move chunks) })
+    }
+    .Some((body_word(all[0..80], 0u64).to_u8(), AxumBody { bytes: wire_copy(all[from..all.len()]), failed, hard, got, rest: move rest }))
+}
+
+/// Why `axum::Json` does not take a request. `LaterAdded` is never made: Rust has every `match` provide for more. Which text goes with it is not kept: Rust's names the place in the value.
+@derive(Copy, Eq)
+pub enum AxumJsonRejection { JsonDataError, JsonSyntaxError, MissingJsonContentType, BytesRejection, LaterAdded }
+
+/// Why `axum::extract::Query` does not take one, as `AxumJsonRejection`.
+@derive(Copy, Eq)
+pub enum AxumQueryRejection { FailedToDeserializeQueryString, LaterAdded }
+
+/// What `axum::extract::Query` reads: an address without a `?` asks for nothing.
+pub fn axum_query(head: MsgRequestParts) -> str { uri_query(head.uri) ?? "" }
+
+/// The body of a request that `axum::Json` reads: one that says it is JSON, and came whole.
+pub fn axum_json_request(move request: MsgRequest<AxumBody>) -> Result<Vec<u8>, AxumJsonRejection> needs { bloodclaat.rt.Procs } {
+    let .Some(given) = headermap_get(request.headers, "content-type") else { return .Err(.MissingJsonContentType) }
+    let .Ok(text) = headervalue_to_str(given) else { return .Err(.MissingJsonContentType) }
+    if !mime_is_json(text) { return .Err(.MissingJsonContentType) }
+    let limit = request.extensions.limit
+    match move body_extracted(request.body, limit) { .Ok(all) => .Ok(all), .Err(_) => .Err(.BytesRejection) }
+}
+
+/// A letter, a digit or a sign that the `mime` crate takes in a name.
+fn mime_token(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '!' || c >= '#' && c <= '\'' || c == '*' || c == '+' || c == '-' || c == '.' || c >= '^' && c <= '`' || c == '|' || c == '~'
+}
+
+/// Whether `mime` reads `s` and finds `application/json`, or `application/` with a suffix `+json`.
+pub fn mime_is_json(s: str) -> bool {
+    let n = s.len()
+    let slash: u64 = 0
+    while slash < n && mime_token(s.byte(slash)) { slash += 1 }
+    if slash == 0 || slash >= n || s.byte(slash) != '/' { return false }
+    let start = slash + 1
+    let end = start
+    let plus: Option<u64> = .None
+    while end < n && mime_token(s.byte(end)) {
+        if s.byte(end) == '+' && end > start { plus = .Some(end) }
+        end += 1
+    }
+    if end < n && (s.byte(end) != ';' || end == start) || !mime_params(s, end + 1) { return false }
+    let kind = std.text.lower(s[0..slash])
+    let named = std.text.lower(s[start..(plus ?? end)])
+    let suffix = match plus { .Some(at) => std.text.lower(s[at + 1..end]), .None => "" }
+    kind == "application" && (named == "json" || suffix == "json")
+}
+
+/// Whether what stands in `s` from `at` on is a list of parameters as `mime` reads one.
+fn mime_params(s: str, at: u64) -> bool {
+    let n = s.len()
+    let i = at
+    while i < n {
+        if s.byte(i) == ' ' {
+            i += 1
+            continue
+        }
+        let name = i
+        while i < n && mime_token(s.byte(i)) { i += 1 }
+        if i == name || i >= n || s.byte(i) != '=' { return false }
+        i += 1
+        if i < n && s.byte(i) == '"' {
+            // Text in quotes, which is not empty: a second quote at once is one of its letters.
+            let open = i + 1
+            i = open
+            while i < n && (s.byte(i) != '"' || i == open) {
+                if s.byte(i) < 32u8 || s.byte(i) == 127u8 { return false }
+                i += 1
+            }
+            if i >= n { return false }
+            i += 1
+            while i < n && s.byte(i) == ' ' { i += 1 }
+            if i < n && s.byte(i) != ';' { return false }
+            i += 1
+            continue
+        }
+        let value = i
+        while i < n && mime_token(s.byte(i)) { i += 1 }
+        if i < n && (s.byte(i) != ';' || i == value) { return false }
+        i += 1
+    }
+    true
+}
+
+test "which content types axum reads as JSON" {
+    for s in ["application/json", "Application/JSON", "application/json;", "application/json; charset=utf-8", "application/problem+json", "application/a+b+json", "application/json+xml", "application/json; a=\"b c\" ; d=e", "application/json;a="] { assert mime_is_json(s) }
+    for s in ["", "json", "text/json", "application/jsonp", "application/json+a+b", "application/json charset=utf-8", "application/json; charset", "application/json; a=\"\"", "application/json ;a=b", "/json", "application/;a=b", "application/+json"] { assert !mime_is_json(s) }
+}
+
+/// `s` as `mime` keeps it, in small letters but for what the parameters are, and what `boundary` is there.
+pub fn mime_text(s: str) -> Option<(str, Option<str>)> {
+    let n = s.len()
+    let slash: u64 = 0
+    while slash < n && mime_token(s.byte(slash)) { slash += 1 }
+    if slash == 0 || slash >= n || s.byte(slash) != '/' { return .None }
+    let end = slash + 1
+    while end < n && mime_token(s.byte(end)) { end += 1 }
+    if end < n && (s.byte(end) != ';' || end == slash + 1) || !mime_params(s, end + 1) { return .None }
+    let boundary: Option<str> = .None
+    let rest = ""
+    let done = end
+    let i = end + 1
+    while i < n {
+        if s.byte(i) == ' ' || s.byte(i) == ';' {
+            i += 1
+            continue
+        }
+        let from = i
+        while s.byte(i) != '=' { i += 1 }
+        let name = std.text.lower(s[from..i])
+        i += 1
+        let quoted = i < n && s.byte(i) == '"'
+        if quoted { i += 1 }
+        let start = i
+        while i < n && (if quoted { s.byte(i) != '"' || i == start } else { s.byte(i) != ';' }) { i += 1 }
+        if name == "boundary" && boundary is .None { boundary = .Some(s[start..i].clone()) }
+        rest = "$rest${s[done..from]}$name${s[from + name.len()..start]}${if name == "charset" { std.text.lower(s[start..i]) } else { s[start..i].clone() }}"
+        done = i
+        if quoted { i += 1 }
+    }
+    if rest.len() > 0 { rest.push(s[done..n]) }
+    .Some(("${std.text.lower(s[0..end])}$rest", boundary))
+}
+
+test "a content type as `mime` keeps it" {
+    for (s, text, boundary) in [("Text/HTML", "text/html", ""), ("a/b;", "a/b", ""), ("Image/PNG; Charset=UTF-8 ", "", ""), ("Multipart/Form-Data; Boundary=\"a B;c\" ; Charset=UTF-8", "multipart/form-data; boundary=\"a B;c\" ; charset=utf-8", "a B;c"), ("a/b;Boundary=X;boundary=y", "a/b;boundary=X;boundary=y", "X")] {
+        if mime_text(s) is .Some(read) {
+            assert read.0 == text
+            assert (read.1 ?? "") == boundary
+        } else {
+            assert text == ""
+        }
+    }
+}
+
+/// What `axum::Form` reads: the query of a `GET`, else a body that says it is a form, and came whole.
+pub fn axum_form(mut work: WireWork) -> Result<Vec<u8>, WireAnswer> needs { bloodclaat.rt.Procs } {
+    if work.head.method == "GET" { return .Ok(std.bytes.of_str(uri_query(Uri { text: work.head.target.clone() }) ?? "")) }
+    let said = false
+    for i in 0..work.head.names.len() {
+        if work.head.names[i] != "content-type" { continue }
+        let value: view Vec<u8> = work.head.values[i]
+        if headervalue_to_str(HeaderValue { bytes: wire_copy(value[0..value.len()]), sensitive: false }) is .Ok(text) { said = text.starts_with("application/x-www-form-urlencoded") }
+        break
+    }
+    if !said { return .Err(axum_refusal(415u16, "Form requests must have `Content-Type: application/x-www-form-urlencoded`")) }
+    axum_body(axum_taken(mut work))
+}
+
+/// The answer where `serde_urlencoded` refuses with `why`. A key that is not known is wrong itself, and named ahead.
+pub fn axum_form_refused(method: str, why: str) -> WireAnswer {
+    let at = if why.starts_with("unknown field `") { "${why[15..15 + (why[15..].find("`, ") ?? 0)]}: " } else { "" }
+    if method is "GET" | "HEAD" { axum_refusal(400u16, "Failed to deserialize form: $at$why") } else { axum_refusal(422u16, "Failed to deserialize form body: $at$why") }
+}
+
+/// `axum`'s `Multipart`, by `multer` 3.1. `at` is how far the body is read. While a part is read from the socket the
+/// body is kept under the token `shared`.
+pub struct AxumMultipart { body: AxumBody, boundary: str, stage: u8, at: u64, name: Option<str>, shared: u64 }
+
+/// A part, with its data or the token it is read by. `failed` says that its end is not there, which who reads its data hears.
+pub struct AxumField { pub headers: HeaderMap, name: Option<str>, file: Option<str>, kind: Option<str>, data: Vec<u8>, taken: bool, failed: Option<AxumMultipartError>, live: u64, boundary: str }
+
+/// `MultipartError`, by the text of the error of `multer` in it.
+@derive(Eq)
+pub struct AxumMultipartError { pub status: u16, source: str }
+
+pub fn axum_multipart_source(e: AxumMultipartError) -> str { e.source.clone() }
+
+/// `LaterAdded` is never made, as in `AxumJsonRejection`.
+@derive(Copy, Eq)
+pub enum AxumMultipartRejection { InvalidBoundary, LaterAdded }
+
+const PART_FIRST: u8 = 0u8;
+const PART_DATA: u8 = 1u8;
+const PART_BOUNDARY: u8 = 2u8;
+const PART_KIND: u8 = 3u8;
+const PART_PADDING: u8 = 4u8;
+const PART_HEADERS: u8 = 5u8;
+const PART_END: u8 = 6u8;
+
+pub fn axummultiparterror_text(e: AxumMultipartError) -> str { if e.status == 413 { "Request payload is too large" } else { e.source.clone() } }
+pub fn axummultipartrejection_text(e: AxumMultipartRejection) -> str { "Invalid `boundary` for `multipart/form-data` request" }
+
+impl Display for AxumMultipartError {
+    fn fmt_display(this: AxumMultipartError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { f.write_str("Error parsing `multipart/form-data` request") }
+}
+impl Display for AxumMultipartRejection {
+    fn fmt_display(this: AxumMultipartRejection, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { f.write_str(axummultipartrejection_text(this)) }
+}
+
+pub fn axum_multipart(move request: MsgRequest<AxumBody>) -> Result<AxumMultipart, AxumMultipartRejection> {
+    let .Some(given) = headermap_get(request.headers, "content-type") else { return .Err(.InvalidBoundary) }
+    let .Ok(text) = headervalue_to_str(given) else { return .Err(.InvalidBoundary) }
+    let .Some((_, boundary)) = mime_text(text) else { return .Err(.InvalidBoundary) }
+    let kind = std.text.lower(text[0..(text.find(";") ?? text.len())])
+    // A suffix, from the last `+` on, is no part of the subtype.
+    if kind.contains("+") { kind = kind[0..kind.rfind("+") ?? 0].clone() }
+    if kind != "multipart/form-data" { return .Err(.InvalidBoundary) }
+    let .Some(boundary) = boundary else { return .Err(.InvalidBoundary) }
+    let body = request.body
+    body.hard = std.num.min(body.hard, request.extensions.limit ?? AXUM_BODY)
+    if body.failed is .None && body_over(body, body.hard) { let _ = body_fails(mut body, .TooLarge) }
+    .Ok(AxumMultipart { body: move body, boundary, stage: PART_FIRST, at: 0u64, name: .None, shared: 0u64 })
+}
+
+/// Where `what` first stands in `b` from `from` on.
+fn part_find(b: [u8], from: u64, what: [u8]) -> Option<u64> {
+    let i = from
+    while i + what.len() <= b.len() {
+        if b[i] == what[0] {
+            let k: u64 = 1
+            while k < what.len() && b[i + k] == what[k] { k += 1 }
+            if k == what.len() { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn part_error(status: u16, source: str) -> AxumMultipartError { AxumMultipartError { status, source: source.clone() } }
+fn part_short() -> AxumMultipartError { part_error(400u16, "incomplete multipart stream") }
+fn part_unended(name: Option<str>) -> AxumMultipartError { part_error(400u16, "field ${debug(name ?? "<unknown>", Spec {})} received with incomplete data") }
+
+fn part_failed(how: WireBodyError) -> AxumMultipartError { part_error(if how == .TooLarge { 413u16 } else { 500u16 }, "failed to read stream") }
+
+/// Reads on, with what is done with thrown away. `false`: the body has ended.
+fn part_more(mut m: AxumMultipart) -> Result<bool, AxumMultipartError> needs { bloodclaat.rt.Procs } {
+    if m.at > 0 {
+        let rest = wire_copy(m.body.bytes[m.at..m.body.bytes.len()])
+        m.body.bytes = move rest
+        m.at = 0
+    }
+    if body_more(mut m.body, BODY_MOST) { return .Ok(true) }
+    if m.body.failed is .Some(how) { return .Err(part_failed(how)) }
+    .Ok(false)
+}
+
+/// Goes to where `mark` stands. The end of what is there may be the start of it, and is kept.
+fn part_reach(mut m: AxumMultipart, mark: [u8]) -> Result<bool, AxumMultipartError> needs { bloodclaat.rt.Procs } {
+    loop {
+        let n = m.body.bytes.len()
+        if part_find(m.body.bytes[0..n], m.at, mark) is .Some(at) {
+            m.at = at
+            return .Ok(true)
+        }
+        if n >= m.at + mark.len() { m.at = n + 1 - mark.len() }
+        if !part_more(mut m)? { return .Ok(false) }
+    }
+}
+
+/// Whether `count` bytes are there to be read.
+fn part_has(mut m: AxumMultipart, count: u64) -> Result<bool, AxumMultipartError> needs { bloodclaat.rt.Procs } {
+    while m.at + count > m.body.bytes.len() { if !part_more(mut m)? { return .Ok(false) } }
+    .Ok(true)
+}
+
+pub fn axum_next_field(mut m: AxumMultipart) -> Result<Option<AxumField>, AxumMultipartError> needs { bloodclaat.rt.Procs } {
+    if m.stage == PART_END { return .Ok(.None) }
+    if m.shared != 0 {
+        let .Some((stage, body)) = body_kept(m.shared) else { return .Err(part_failed(.Broken)) }
+        m.stage = stage
+        m.body = move body
+        m.shared = 0
+        m.at = 0
+    }
+    if m.body.failed is .Some(how) { return .Err(part_failed(how)) }
+    let mark = std.bytes.of_str("--${m.boundary}")
+    let next = std.bytes.of_str("\r\n--${m.boundary}")
+    if m.stage == PART_FIRST {
+        if !part_reach(mut m, mark[0..mark.len()])? { return .Err(part_short()) }
+        m.stage = PART_BOUNDARY
+    }
+    if m.stage == PART_DATA {
+        // The part before was not read to its end.
+        if !part_reach(mut m, next[0..next.len()])? { return .Err(part_unended(m.name)) }
+        m.at += 2
+        m.stage = PART_BOUNDARY
+    }
+    if m.stage == PART_BOUNDARY {
+        if !part_has(mut m, mark.len())? { return .Err(part_short()) }
+        let here = part_find(m.body.bytes[0..m.at + mark.len()], m.at, mark[0..mark.len()]) is .Some(_)
+        m.at += mark.len()
+        if !here { return .Err(part_short()) }
+        m.stage = PART_KIND
+    }
+    if m.stage == PART_KIND {
+        if !part_has(mut m, 2u64)? { return .Err(part_short()) }
+        if m.body.bytes[m.at] == '-' && m.body.bytes[m.at + 1] == '-' {
+            m.stage = PART_END
+            return .Ok(.None)
+        }
+        m.stage = PART_PADDING
+    }
+    if m.stage == PART_PADDING {
+        while part_has(mut m, 1u64)? && (m.body.bytes[m.at] == ' ' || m.body.bytes[m.at] == 9) { m.at += 1 }
+        if !part_has(mut m, 2u64)? { return .Err(part_short()) }
+        m.at += 2
+        if m.body.bytes[m.at - 2] != 13 || m.body.bytes[m.at - 1] != 10 { return .Err(part_short()) }
+        m.stage = PART_HEADERS
+    }
+    let end: Vec<u8> = [13u8, 10u8, 13u8, 10u8]
+    // What of the headers was looked through before more of them came.
+    let seen: u64 = 0
+    let to: u64 = 0
+    loop {
+        let n = m.body.bytes.len()
+        if part_find(m.body.bytes[0..n], m.at + seen, end[0..4]) is .Some(at) {
+            to = at
+            break
+        }
+        if n >= m.at + 4 { seen = n - m.at - 3 }
+        if !part_more(mut m)? { return .Err(part_short()) }
+    }
+    let from = m.at
+    m.at = to + 4
+    let headers = part_headers(m.body.bytes[from..to + 4])?
+    let said: Option<HeaderValue> = headermap_get(headers, "content-disposition")
+    let name: Option<str> = if said is .Some(v) { part_said(v.bytes[0..v.bytes.len()], "name") } else { .None }
+    let file: Option<str> = if said is .Some(v) { part_said(v.bytes[0..v.bytes.len()], "filename") } else { .None }
+    let kind: Option<str> = .None
+    if headermap_get(headers, "content-type") is .Some(v) {
+        if headervalue_to_str(v) is .Ok(text) { if mime_text(text) is .Some(read) { kind = .Some(read.0.clone()) } }
+    }
+    m.name = name.clone()
+    m.stage = PART_DATA
+    let n = m.body.bytes.len()
+    let token = if m.body.rest is .Some(rest) { rest.token } else { 0u64 }
+    let field = AxumField { headers, name: name.clone(), file, kind, data: [], taken: false, failed: .None, live: 0u64, boundary: m.boundary.clone() }
+    if part_find(m.body.bytes[0..n], m.at, next[0..next.len()]) is .Some(at) {
+        field.data = wire_copy(m.body.bytes[m.at..at])
+        m.at = at + 2
+        m.stage = PART_BOUNDARY
+    } else if token != 0 {
+        let body = std.mem.replace(mut m.body, axum_body_held([]))
+        let left = wire_copy(body.bytes[m.at..n])
+        body.bytes = move left
+        field.live = token
+        m.shared = token
+        body_keep(m.shared, PART_DATA, body)
+    } else {
+        field.failed = .Some(part_unended(name))
+    }
+    .Ok(.Some(move field))
+}
+
+fn part_headers(b: [u8]) -> Result<HeaderMap, AxumMultipartError> {
+    let out = headermap_new()
+    let at: u64 = 0
+    let count: u64 = 0
+    loop {
+        match wire_line(b, at) {
+            .Short => return .Err(part_error(400u16, "failed to read field complete headers")),
+            .Bad => return .Err(part_error(400u16, "failed to read headers")),
+            .End(_) => return .Ok(out),
+            .Line(line) => {
+                if count == 32 { return .Err(part_error(400u16, "failed to read headers")) }
+                let _ = headermap_insert(mut out, std.text.lower(std.text.from_utf8_lossy(b[at..line.name_end])), HeaderValue { bytes: wire_copy(b[line.value_from..line.value_to]), sensitive: false })
+                at = line.next
+                count += 1
+            }
+        }
+    }
+}
+
+/// How much of the end of `b` may be the start of `mark`.
+fn part_tail(b: [u8], mark: [u8]) -> u64 {
+    let n = std.num.min(b.len(), mark.len() - 1)
+    while n > 0 {
+        let k: u64 = 0
+        while k < n && b[b.len() - n + k] == mark[k] { k += 1 }
+        if k == n { return n }
+        n -= 1
+    }
+    0
+}
+
+/// The next of the data: of a part that was there whole all of it, and nothing the next time, else what has come.
+pub fn axum_field_chunk(mut f: AxumField) -> Result<Option<SharedBytes>, AxumMultipartError> needs { std.Unsafe, bloodclaat.rt.Mem, bloodclaat.rt.Procs } {
+    if f.failed is .Some(e) { return .Err(part_error(e.status, e.source)) }
+    if f.taken { return .Ok(.None) }
+    if f.live == 0 {
+        f.taken = true
+        return .Ok(.Some(sharedbytes_copy_from_slice(f.data[0..f.data.len()])))
+    }
+    let .Some((_, body)) = body_kept(f.live) else { return .Err(part_failed(.Broken)) }
+    let b = body
+    if b.failed is .Some(how) { return .Err(part_failed(how)) }
+    let next = std.bytes.of_str("\r\n--${f.boundary}")
+    loop {
+        let n = b.bytes.len()
+        let found = part_find(b.bytes[0..n], 0u64, next[0..next.len()])
+        let whole = found is .Some(_)
+        let given = found ?? n - part_tail(b.bytes[0..n], next[0..next.len()])
+        if whole || given > 0 {
+            let out = sharedbytes_copy_from_slice(b.bytes[0..given])
+            let left = wire_copy(b.bytes[(if whole { given + 2 } else { given })..n])
+            b.bytes = move left
+            f.taken = whole
+            body_keep(f.live, if whole { PART_BOUNDARY } else { PART_DATA }, b)
+            return .Ok(.Some(out))
+        }
+        if body_more(mut b, BODY_MOST) { continue }
+        body_keep(f.live, PART_DATA, b)
+        return .Err(if b.failed is .Some(how) { part_failed(how) } else { part_unended(f.name) })
+    }
+}
+
+/// What is left of the data.
+pub fn axum_field_bytes(move f: AxumField) -> Result<SharedBytes, AxumMultipartError> needs { std.Unsafe, bloodclaat.rt.Mem, bloodclaat.rt.Procs } {
+    let field = f
+    if field.live == 0 { return .Ok(axum_field_chunk(mut field)? ?? SharedBytes.new()) }
+    let all: Vec<u8> = []
+    while axum_field_chunk(mut field)? is .Some(piece) {
+        wire_add(mut all, sharedbytes_view(piece))
+        sharedbytes_close(move piece)
+    }
+    .Ok(sharedbytes_copy_from_slice(all[0..all.len()]))
+}
+
+pub fn axum_field_name(f: AxumField) -> Option<str> { f.name.clone() }
+pub fn axum_field_file_name(f: AxumField) -> Option<str> { f.file.clone() }
+pub fn axum_field_content_type(f: AxumField) -> Option<str> { f.kind.clone() }
+pub fn axum_field_headers(f: AxumField) -> HeaderMap { headermap_copy(f.headers) }

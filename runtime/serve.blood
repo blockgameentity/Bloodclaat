@@ -1,6 +1,6 @@
 /// What `axum::serve` does: one task polls the listener and every connection, and reads each
 /// request with its body before a worker runs its handler, so a client that is slow to send or to
-/// read costs memory and no thread. Nothing times out, as under `axum::serve`. Responses are written
+/// read costs memory and no thread. Of a long body on a route that takes one, only the start: the worker reads the rest. Nothing times out, as under `axum::serve`. Responses are written
 /// as `hyper` 1.13 writes them there, with the `connection` headers it adds, and the date. A streamed
 /// body goes a piece at a time: its worker waits until the piece is on the wire, so a slow client
 /// holds it back, and hears that a client has gone, so that it stops.
@@ -90,7 +90,7 @@ const WIRE_CONTINUE: str = "HTTP/1.1 100 Continue\r\n\r\n";
 pub enum WireBodyError { TooLarge, Broken }
 
 /// A request as a handler gets it.
-pub struct WireWork { pub head: WireRequest, pub body: Vec<u8>, pub failed: Option<WireBodyError>, pub extensions: Extensions }
+pub struct WireWork { pub head: WireRequest, pub body: AxumBody, pub extensions: Extensions }
 
 /// What a handler answers. The names are in lower case and checked.
 pub struct WireAnswer { pub status: u16, pub names: Vec<str>, pub values: Vec<Vec<u8>>, pub body: Vec<u8>, pub extensions: Extensions }
@@ -133,8 +133,13 @@ struct WireConn {
     body: Vec<u8>,
     chunks: WireChunks,
     lingered: u64,
-    /// The longest body read for the request whose head this is.
-    limit: u64,
+    /// The limits of the body of the request whose head this is, by its route: an extractor's, and one for all.
+    soft: u64,
+    hard: u64,
+    /// How much of the body is read before a worker has the request.
+    ahead: u64,
+    /// The token by which the worker reads the rest of the body, or 0.
+    lent: u64,
     /// The worker that waits for its piece to be written.
     owes: Option<u64>,
     /// When the last piece came, for a client that has ended its side while a body streams to it.
@@ -142,7 +147,7 @@ struct WireConn {
 }
 
 fn wire_conn(fd: i32, id: u64) -> WireConn {
-    WireConn { fd, id, state: WIRE_HEAD, input: [], seen: 0u64, output: [], sent: 0u64, keep: true, old: false, head: .None, body: [], chunks: wire_chunks(), lingered: 0u64, limit: 0u64, owes: .None, ended: 0u64 }
+    WireConn { fd, id, state: WIRE_HEAD, input: [], seen: 0u64, output: [], sent: 0u64, keep: true, old: false, head: .None, body: [], chunks: wire_chunks(), lingered: 0u64, soft: 0u64, hard: 0u64, ahead: 0u64, lent: 0u64, owes: .None, ended: 0u64 }
 }
 
 fn wire_copy(from: [u8]) -> Vec<u8> {
@@ -191,18 +196,27 @@ fn wire_refuse(mut c: WireConn, status: u16) needs { std.sys.Clock } {
     c.state = WIRE_WRITE
 }
 
-/// Hands the request to a worker.
-fn wire_dispatch(mut c: WireConn, failed: Option<WireBodyError>, mut jobs: Vec<WireJob>) {
+/// Hands the request to a worker, with `live` one whose body is still to be read: the worker does that, and this
+/// side leaves the socket alone until it has answered.
+fn wire_dispatch(mut c: WireConn, failed: Option<WireBodyError>, live: bool, mut jobs: Vec<WireJob>) needs { bloodclaat.rt.Procs } {
     let head = std.mem.take(mut c.head)
     let .Some(request) = move head else { return }
-    let body = std.mem.replace(mut c.body, [])
-    if failed is .Some(_) { c.keep = false }
+    let bytes = std.mem.replace(mut c.body, [])
+    let rest: Option<WireRest> = .None
+    if live {
+        c.lent = bloodclaat.rt.Procs.body_open(c.fd)
+        let chunks = std.mem.replace(mut c.chunks, wire_chunks())
+        rest = .Some(WireRest { token: c.lent, left: if request.chunked { 0u64 } else { request.length - bytes.len() }, chunks: if request.chunked { .Some(move chunks) } else { .None } })
+    }
+    if failed is .Some(_) || live && c.lent == 0 { c.keep = false }
     c.state = WIRE_BUSY
-    jobs.push(WireJob { conn: c.id, work: WireWork { head: move request, body: move body, failed, extensions: extensions_new() } })
+    let extensions = extensions_new()
+    extensions.limit = .Some(c.soft)
+    jobs.push(WireJob { conn: c.id, work: WireWork { head: move request, body: axum_body_come(move bytes, failed, c.hard, move rest), extensions } })
 }
 
 /// Goes as far with what has been read as it can.
-fn wire_advance<S>(mut c: WireConn, router: AxumRouter<S>, mut jobs: Vec<WireJob>) needs { std.sys.Clock } {
+fn wire_advance<S>(mut c: WireConn, router: AxumRouter<S>, mut jobs: Vec<WireJob>) needs { bloodclaat.rt.Procs, std.sys.Clock } {
     if c.state == WIRE_HEAD {
         if c.input.len() == 0 { return }
         // As hyper: the first read is parsed, and later ones only once the head may be whole.
@@ -222,13 +236,16 @@ fn wire_advance<S>(mut c: WireConn, router: AxumRouter<S>, mut jobs: Vec<WireJob
                 c.old = request.minor == 0
                 c.chunks = wire_chunks()
                 c.state = WIRE_BODY
-                c.limit = axum_limit_for(router, request)
-                let large = !request.chunked && request.length > c.limit
+                let (soft, hard) = axum_limit_for(router, request)
+                c.soft = soft
+                c.hard = hard
+                let limit = std.num.min(soft, hard)
+                // One that says it is too long is refused by who reads it, with no wait for the rest.
+                c.ahead = if !request.chunked && request.length > limit { 0u64 } else if limit > AXUM_BODY { WIRE_AHEAD } else { limit }
                 let wanted = request.expect_continue && (request.chunked || request.length > 0)
                 c.head = .Some(move request)
                 // Sent when the body is first read, whether or not some of it is here already.
                 if wanted { wire_add(mut c.output, std.bytes.of_str(WIRE_CONTINUE)) }
-                if large { return wire_dispatch(mut c, .Some(.TooLarge), mut jobs) }
             }
         }
     }
@@ -246,18 +263,19 @@ fn wire_advance<S>(mut c: WireConn, router: AxumRouter<S>, mut jobs: Vec<WireJob
             .Done(used) => {
                 let rest = wire_copy(c.input[used..c.input.len()])
                 c.input = move rest
-                return wire_dispatch(mut c, if c.body.len() > c.limit { .Some(.TooLarge) } else { .None }, mut jobs)
+                return wire_dispatch(mut c, .None, false, mut jobs)
             }
-            .Broken => return wire_dispatch(mut c, .Some(.Broken), mut jobs),
+            .Broken => return wire_dispatch(mut c, .Some(.Broken), false, mut jobs),
         }
-        if c.body.len() > c.limit { wire_dispatch(mut c, .Some(.TooLarge), mut jobs) }
+        if c.body.len() > c.ahead { wire_dispatch(mut c, .None, true, mut jobs) }
         return
     }
+    let limit = std.num.min(c.soft, c.hard)
     let take = std.num.min(length - c.body.len(), c.input.len())
     wire_add(mut c.body, c.input[0..take])
     let rest = wire_copy(c.input[take..c.input.len()])
     c.input = move rest
-    if c.body.len() == length { wire_dispatch(mut c, .None, mut jobs) }
+    if c.body.len() == length || c.body.len() > c.ahead || length > limit { wire_dispatch(mut c, .None, c.body.len() < length, mut jobs) }
 }
 
 /// What the socket has: taken in, or the end of it.
@@ -266,7 +284,7 @@ fn wire_receive<S>(mut c: WireConn, mut into: Vec<u8>, router: AxumRouter<S>, mu
     if got == -1 { return }
     if got <= 0 {
         // A head half sent gets no answer; a body half sent is the handler's to hear of.
-        if c.state == WIRE_BODY && got == 0 { return wire_dispatch(mut c, .Some(.Broken), mut jobs) }
+        if c.state == WIRE_BODY && got == 0 { return wire_dispatch(mut c, .Some(.Broken), false, mut jobs) }
         if c.state == WIRE_FEED && got == 0 {
             c.ended = wire_millis()
             return
@@ -317,7 +335,8 @@ pub fn wire_work(jobs: std.sync.Channel<WireJob>, done: std.sync.Channel<WireDon
                     wire_end(mut out, done, true)
                     continue
                 }
-                let reply = wire_response(WireAsked { minor: asked.minor, head: asked.head, keep_alive: asked.keep_alive, bare: answer.extensions.bare }, answer.status, answer.names, answer.values, answer.body[0..answer.body.len()], false, wire_now())
+                let reply = wire_response(WireAsked { minor: asked.minor, head: asked.head, keep_alive: asked.keep_alive, bare: answer.extensions.bare }, answer.status, answer.names, answer.values, answer.body[0..answer.body.len()], answer.extensions.cut, wire_now())
+                if answer.extensions.cut { reply.keep = false }
                 let _ = done.try_send(WireDone { conn, reply: move reply, more: .None })
                 bloodclaat.rt.Procs.serve_wake(wake)
             }
@@ -350,7 +369,7 @@ pub fn wire_poll<S>(listener: i32, woken: i32, router: AxumRouter<S>, jobs: std.
         let want: Vec<i32> = [1i32, 1i32]
         for c in conns {
             // While a body streams, what the client does is watched for: it may go.
-            let reads = c.state != WIRE_BUSY && c.state != WIRE_WRITE && !(c.state == WIRE_FEED && c.input.len() >= WIRE_AHEAD)
+            let reads = c.state != WIRE_BUSY && c.state != WIRE_WRITE && !(c.state == WIRE_FEED && (c.input.len() >= WIRE_AHEAD || c.lent != 0))
             // A busy connection is not watched: its next request waits in the socket.
             let waits = c.ended > 0 && c.output.len() == 0
             fds.push(if c.state == WIRE_BUSY || waits { -1i32 } else { c.fd })
@@ -410,6 +429,11 @@ fn wire_answered<S>(mut conns: Vec<WireConn>, move answer: WireDone, acks: Vec<s
     for i in 0..conns.len() {
         if conns[i].id != answer.conn || conns[i].state == WIRE_GONE { continue }
         wire_add(mut conns[i].output, answer.reply.bytes[0..answer.reply.bytes.len()])
+        // A body not read to its end stands before any next request.
+        if answer.more is .None && conns[i].lent != 0 {
+            if !bloodclaat.rt.Procs.body_close(conns[i].lent) { conns[i].keep = false }
+            conns[i].lent = 0
+        }
         conns[i].keep = conns[i].keep && (answer.more is .Some(_) || answer.reply.keep)
         conns[i].state = if answer.more is .Some(_) { WIRE_FEED } else { WIRE_WRITE }
         conns[i].owes = answer.more
@@ -421,7 +445,7 @@ fn wire_answered<S>(mut conns: Vec<WireConn>, move answer: WireDone, acks: Vec<s
 }
 
 /// Closes and forgets the connections that are over.
-fn wire_sweep(mut conns: Vec<WireConn>) needs { std.os.Libc } {
+fn wire_sweep(mut conns: Vec<WireConn>) needs { bloodclaat.rt.Procs, std.os.Libc } {
     let i: u64 = 0
     while i < conns.len() {
         if conns[i].state != WIRE_GONE {
@@ -431,160 +455,11 @@ fn wire_sweep(mut conns: Vec<WireConn>) needs { std.os.Libc } {
         let last = conns.len() - 1
         if i != last { conns.swap(i, last) }
         let gone = try conns.pop()
-        if gone is .Ok(c) { close_fd(c.fd) }
+        if gone is .Ok(c) {
+            if c.lent != 0 { let _ = bloodclaat.rt.Procs.body_close(c.lent) }
+            close_fd(c.fd)
+        }
     }
 }
 
 fn wire_shown(reply: WireReply) -> str { std.text.from_utf8_lossy(reply.bytes[0..reply.bytes.len()]) }
-
-/// Why `axum::Json` does not take a request. `LaterAdded` is never made: Rust has every `match` provide for more. Which text goes with it is not kept: Rust's names the place in the value.
-@derive(Copy, Eq)
-pub enum AxumJsonRejection { JsonDataError, JsonSyntaxError, MissingJsonContentType, BytesRejection, LaterAdded }
-
-/// Why `axum::extract::Query` does not take one, as `AxumJsonRejection`.
-@derive(Copy, Eq)
-pub enum AxumQueryRejection { FailedToDeserializeQueryString, LaterAdded }
-
-/// What `axum::extract::Query` reads: an address without a `?` asks for nothing.
-pub fn axum_query(head: MsgRequestParts) -> str { uri_query(head.uri) ?? "" }
-
-/// The body of a request that `axum::Json` reads: one that says it is JSON, and came whole.
-pub fn axum_json_request(move request: MsgRequest<Vec<u8>>) -> Result<Vec<u8>, AxumJsonRejection> {
-    let .Some(given) = headermap_get(request.headers, "content-type") else { return .Err(.MissingJsonContentType) }
-    let .Ok(text) = headervalue_to_str(given) else { return .Err(.MissingJsonContentType) }
-    if !mime_is_json(text) { return .Err(.MissingJsonContentType) }
-    if request.extensions.failed is .Some(_) { return .Err(.BytesRejection) }
-    .Ok(request.body)
-}
-
-/// A letter, a digit or a sign that the `mime` crate takes in a name.
-fn mime_token(c: u8) -> bool {
-    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '!' || c >= '#' && c <= '\'' || c == '*' || c == '+' || c == '-' || c == '.' || c >= '^' && c <= '`' || c == '|' || c == '~'
-}
-
-/// Whether `mime` reads `s` and finds `application/json`, or `application/` with a suffix `+json`.
-pub fn mime_is_json(s: str) -> bool {
-    let n = s.len()
-    let slash: u64 = 0
-    while slash < n && mime_token(s.byte(slash)) { slash += 1 }
-    if slash == 0 || slash >= n || s.byte(slash) != '/' { return false }
-    let start = slash + 1
-    let end = start
-    let plus: Option<u64> = .None
-    while end < n && mime_token(s.byte(end)) {
-        if s.byte(end) == '+' && end > start { plus = .Some(end) }
-        end += 1
-    }
-    if end < n && (s.byte(end) != ';' || end == start) || !mime_params(s, end + 1) { return false }
-    let kind = std.text.lower(s[0..slash])
-    let named = std.text.lower(s[start..(plus ?? end)])
-    let suffix = match plus { .Some(at) => std.text.lower(s[at + 1..end]), .None => "" }
-    kind == "application" && (named == "json" || suffix == "json")
-}
-
-/// Whether what stands in `s` from `at` on is a list of parameters as `mime` reads one.
-fn mime_params(s: str, at: u64) -> bool {
-    let n = s.len()
-    let i = at
-    while i < n {
-        if s.byte(i) == ' ' {
-            i += 1
-            continue
-        }
-        let name = i
-        while i < n && mime_token(s.byte(i)) { i += 1 }
-        if i == name || i >= n || s.byte(i) != '=' { return false }
-        i += 1
-        if i < n && s.byte(i) == '"' {
-            // Text in quotes, which is not empty: a second quote at once is one of its letters.
-            let open = i + 1
-            i = open
-            while i < n && (s.byte(i) != '"' || i == open) {
-                if s.byte(i) < 32u8 || s.byte(i) == 127u8 { return false }
-                i += 1
-            }
-            if i >= n { return false }
-            i += 1
-            while i < n && s.byte(i) == ' ' { i += 1 }
-            if i < n && s.byte(i) != ';' { return false }
-            i += 1
-            continue
-        }
-        let value = i
-        while i < n && mime_token(s.byte(i)) { i += 1 }
-        if i < n && (s.byte(i) != ';' || i == value) { return false }
-        i += 1
-    }
-    true
-}
-
-test "which content types axum reads as JSON" {
-    for s in ["application/json", "Application/JSON", "application/json;", "application/json; charset=utf-8", "application/problem+json", "application/a+b+json", "application/json+xml", "application/json; a=\"b c\" ; d=e", "application/json;a="] { assert mime_is_json(s) }
-    for s in ["", "json", "text/json", "application/jsonp", "application/json+a+b", "application/json charset=utf-8", "application/json; charset", "application/json; a=\"\"", "application/json ;a=b", "/json", "application/;a=b", "application/+json"] { assert !mime_is_json(s) }
-}
-
-/// `s` as `mime` keeps it, in small letters but for what the parameters are, and what `boundary` is there.
-pub fn mime_text(s: str) -> Option<(str, Option<str>)> {
-    let n = s.len()
-    let slash: u64 = 0
-    while slash < n && mime_token(s.byte(slash)) { slash += 1 }
-    if slash == 0 || slash >= n || s.byte(slash) != '/' { return .None }
-    let end = slash + 1
-    while end < n && mime_token(s.byte(end)) { end += 1 }
-    if end < n && (s.byte(end) != ';' || end == slash + 1) || !mime_params(s, end + 1) { return .None }
-    let boundary: Option<str> = .None
-    let rest = ""
-    let done = end
-    let i = end + 1
-    while i < n {
-        if s.byte(i) == ' ' || s.byte(i) == ';' {
-            i += 1
-            continue
-        }
-        let from = i
-        while s.byte(i) != '=' { i += 1 }
-        let name = std.text.lower(s[from..i])
-        i += 1
-        let quoted = i < n && s.byte(i) == '"'
-        if quoted { i += 1 }
-        let start = i
-        while i < n && (if quoted { s.byte(i) != '"' || i == start } else { s.byte(i) != ';' }) { i += 1 }
-        if name == "boundary" && boundary is .None { boundary = .Some(s[start..i].clone()) }
-        rest = "$rest${s[done..from]}$name${s[from + name.len()..start]}${if name == "charset" { std.text.lower(s[start..i]) } else { s[start..i].clone() }}"
-        done = i
-        if quoted { i += 1 }
-    }
-    if rest.len() > 0 { rest.push(s[done..n]) }
-    .Some(("${std.text.lower(s[0..end])}$rest", boundary))
-}
-
-test "a content type as `mime` keeps it" {
-    for (s, text, boundary) in [("Text/HTML", "text/html", ""), ("a/b;", "a/b", ""), ("Image/PNG; Charset=UTF-8 ", "", ""), ("Multipart/Form-Data; Boundary=\"a B;c\" ; Charset=UTF-8", "multipart/form-data; boundary=\"a B;c\" ; charset=utf-8", "a B;c"), ("a/b;Boundary=X;boundary=y", "a/b;boundary=X;boundary=y", "X")] {
-        if mime_text(s) is .Some(read) {
-            assert read.0 == text
-            assert (read.1 ?? "") == boundary
-        } else {
-            assert text == ""
-        }
-    }
-}
-
-/// What `axum::Form` reads: the query of a `GET`, else a body that says it is a form, and came whole.
-pub fn axum_form(work: WireWork) -> Result<Vec<u8>, WireAnswer> {
-    if work.head.method == "GET" { return .Ok(std.bytes.of_str(uri_query(Uri { text: work.head.target.clone() }) ?? "")) }
-    let said = false
-    for i in 0..work.head.names.len() {
-        if work.head.names[i] != "content-type" { continue }
-        let value: view Vec<u8> = work.head.values[i]
-        if headervalue_to_str(HeaderValue { bytes: wire_copy(value[0..value.len()]), sensitive: false }) is .Ok(text) { said = text.starts_with("application/x-www-form-urlencoded") }
-        break
-    }
-    if !said { return .Err(axum_refusal(415u16, "Form requests must have `Content-Type: application/x-www-form-urlencoded`")) }
-    axum_body(work.failed, work.body[0..work.body.len()])
-}
-
-/// The answer where `serde_urlencoded` refuses with `why`. A key that is not known is wrong itself, and named ahead.
-pub fn axum_form_refused(method: str, why: str) -> WireAnswer {
-    let at = if why.starts_with("unknown field `") { "${why[15..15 + (why[15..].find("`, ") ?? 0)]}: " } else { "" }
-    if method is "GET" | "HEAD" { axum_refusal(400u16, "Failed to deserialize form: $at$why") } else { axum_refusal(422u16, "Failed to deserialize form body: $at$why") }
-}
