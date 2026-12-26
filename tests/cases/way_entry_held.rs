@@ -1,4 +1,4 @@
-//@ gap: a struct that holds a `&mut`
+//@ gap: a `&mut` held in a local
 struct Flat {
     values: Vec<u64>,
 }
