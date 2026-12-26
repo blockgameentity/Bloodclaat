@@ -1,6 +1,6 @@
 //! The text of a `RedisError`, of the server, of a pipeline and a transaction, of a reply of another
 //! type and of a server that is not there; and the replies `redis` reads as another type than they
-//! came in. The version is the one examwatcher has.
+//! came in. The version is pinned: later ones read some of these replies otherwise.
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::RedisError;
 

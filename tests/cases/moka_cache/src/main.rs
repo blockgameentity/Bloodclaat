@@ -1,4 +1,4 @@
-// `moka::future::Cache` as examwatcher uses it: a shared, bounded map whose entries expire.
+// `moka::future::Cache` as a web service uses it: a shared, bounded map whose entries expire.
 use moka::future::Cache;
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ async fn look(state: &State, key: (u32, u32)) -> String {
 #[tokio::main]
 async fn main() {
     let state = State {
-        names: Cache::builder().max_capacity(100).time_to_live(Duration::from_millis(300)).build(),
+        names: Cache::builder().max_capacity(100).time_to_live(Duration::from_millis(1500)).build(),
         count: Cache::new(10),
     };
     let other = state.clone();
@@ -33,10 +33,10 @@ async fn main() {
     println!("{}", look(&other, (1, 2)).await);
 
     state.names.insert((3, 3), "old".to_string()).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
     state.names.insert((4, 4), "new".to_string()).await;
     println!("{} {}", look(&state, (3, 3)).await, look(&state, (4, 4)).await);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
     println!("{} {}", look(&state, (3, 3)).await, look(&state, (4, 4)).await);
 
     for n in 0..30u64 {
