@@ -30,7 +30,7 @@ impl Slab {
     }
 
     pub fn remove(&mut self, key: usize) -> Option<String> {
-        self.entries.get_mut(key).and_then(|e| e.take())
+        if key < self.entries.len() { self.entries[key].take() } else { None }
     }
 }
 
