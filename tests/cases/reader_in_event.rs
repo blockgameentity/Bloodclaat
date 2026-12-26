@@ -1,6 +1,7 @@
 //! A visitor given an event whose struct reads through the decoder's own reader and count: the decoder goes on from
 //! where the visitor stopped.
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Write};
 
 pub struct Contents<'a, R: ?Sized> {
     size: u64,
@@ -42,6 +43,18 @@ impl<R: Read + ?Sized> Sink for Contents<'_, R> {
     fn write_to(mut self, out: &mut Vec<u8>) -> io::Result<()> {
         self.copy_to(out).map(drop)
     }
+}
+
+impl Sink for &[u8] {
+    fn write_to(self, out: &mut Vec<u8>) -> io::Result<()> {
+        println!("{} bytes", self.len());
+        out.extend_from_slice(self);
+        Ok(())
+    }
+}
+
+fn store<S: Sink>(from: S, out: &mut Vec<u8>) -> io::Result<()> {
+    from.write_to(out)
 }
 
 struct Cursor<'a, R: ?Sized> {
@@ -87,10 +100,9 @@ where
     Ok(skipped)
 }
 
-fn main() -> io::Result<()> {
-    let mut from = io::Cursor::new(b"\x03a\x03xyzb\x05helloc\x04wxyz-".to_vec());
+fn show<R: Read>(from: &mut R) -> io::Result<()> {
     let mut out: Vec<u8> = Vec::new();
-    let skipped = decode(&mut from, |event| {
+    let skipped = decode(from, |event| {
         match event {
             Event::Start(n) => out.push(b'0' + n),
             Event::File { name, mut contents } => {
@@ -107,6 +119,21 @@ fn main() -> io::Result<()> {
         }
         Ok(())
     })?;
-    println!("{:?} {} {}", skipped, String::from_utf8_lossy(&out), from.position());
+    println!("{:?} {}", skipped, String::from_utf8_lossy(&out));
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let mut from = io::Cursor::new(b"\x03a\x03xyzb\x05helloc\x04wxyz-".to_vec());
+    show(&mut from)?;
+    println!("{}", from.position());
+    // A reader with something to close, which its maker closes and no event does.
+    let mut zeros = BufReader::new(File::open("/dev/zero")?);
+    show(&mut zeros)?;
+    let mut byte = [1u8];
+    zeros.read_exact(&mut byte)?;
+    let mut out = Vec::new();
+    store(&b"slice"[..], &mut out)?;
+    println!("{byte:?} {}", String::from_utf8_lossy(&out));
     Ok(())
 }
