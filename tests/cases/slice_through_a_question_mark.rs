@@ -1,6 +1,7 @@
-//! What Blood cannot say of slices: one lent to be written behind `?`, and an empty one beside another in a tuple.
-//@ gap: a copy into a slice that a call answers behind `?`
+//! What Blood cannot say of slices: one lent to be written behind `?`. An empty one beside a list that
+//! has a name is a part of that one, beside one in a field a gap.
 //@ gap: an empty slice beside another one in a tuple
+//@ gap: a copy into a slice that a call answers behind `?`
 struct SliceWriter<'a> { bytes: &'a mut [u8], position: usize }
 
 impl<'a> SliceWriter<'a> {
@@ -27,10 +28,26 @@ impl<'i> Line<'i> {
     }
 }
 
+// As pem reads its headers and idna splits a label.
+fn headers(input: &[u8]) -> (&[u8], &[u8]) {
+    match input.iter().position(|b| *b == b':') {
+        Some(at) => (&input[..at], &input[at + 1..]),
+        None => (&[], input),
+    }
+}
+
+fn plain(label: &[u8], all: bool) -> Option<(&[u8], &[u8])> {
+    if all { Some((label, &[])) } else { None }
+}
+
 pub fn run() -> String {
     let mut room = [0u8; 5];
     let mut writer = SliceWriter { bytes: &mut room, position: 0 };
     let mut line = Line { remaining: b"abcde" };
-    let got = writer.write(b"abc");
-    format!("{got:?} {:?}", line.take(2))
+    if std::env::args().count() > 100 {
+        writer.write(b"abc").unwrap();
+        line.take(2);
+    }
+    let parts = (headers(b"a:bc"), headers(b"abc"), plain(b"xy", true), plain(b"xy", false));
+    format!("{parts:?}")
 }
