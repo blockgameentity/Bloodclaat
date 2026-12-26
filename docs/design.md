@@ -118,7 +118,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | `&AtomicX` as a parameter, a field or an answer | `rt.Atom`, wherever the atomic is; see Atomic fields |
 | `let t = |a: &AtomicU64| a.load(order)` given an atomic field | each `t(&self.n)` is `self.n.load(order)` |
 | a closure of one `&S` answering `&AtomicX`, `S` with such a field, and a `fn(&S) -> &AtomicX` | answers the field's cell, an `rt.Atom`; a named function or anything else handed on as such a function is a gap |
-| `[AtomicX]`, `Vec<AtomicX>`, `Box<[AtomicX]>` in a program that has such a list in a `OnceLock` or `LazyLock` static | `rt.Atoms`, one block of memory with the atomics side by side; `a[i]` is the `rt.Atom` of that element, and `iter`, `get` and `{:?}` look into the block. It is made from the `Vec` that `collect` or `vec!` answers, and freed where its owner ends; what a static keeps or `leak` answers never is. The other side of a `zip` gives its cells. Arrays stay as they are. `push`, slicing by a range and anything else done to such a list is a gap |
+| `[AtomicX]`, `Vec<AtomicX>`, `Box<[AtomicX]>` in a program that has such a list in a `OnceLock` or `LazyLock` static, or in what a `repr(C)` struct with parameters is given | `rt.Atoms`, one block of memory with the atomics side by side; `a[i]` is the `rt.Atom` of that element, and `iter`, `get` and `{:?}` look into the block. It is made from the `Vec` that `collect` or `vec!` answers, and freed where its owner ends; what a static keeps or `leak` answers never is. The other side of a `zip` gives its cells. Arrays stay as they are. `push`, slicing by a range and anything else done to such a list is a gap |
 | a name for a place reached through a reference that is later pointed elsewhere, or for the first place of a `mut` reference local | the name holds a value of its own, not the path; through a `&mut` it is a gap |
 | A struct with a `&[u8]` or `&str` field whose `&mut self` trait methods answer only success or failure, as serde_json's `PrettyFormatter` with its indent | it keeps its own copy of the bytes, made where the struct is made (`Vec<u8>`, `String`): Blood moves no value that holds a view, and a struct that holds a `&mut` moves the whole. Nothing is handed out of it, so the copy reads alike. A reader answers what it reads and keeps the view |
 | `let x = a.get_mut()` of an atomic | a local of its value, stored back as the block is left, where nothing names the owner of the atomic after it |
@@ -239,6 +239,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | `&raw const *r`, or `r` given where a raw pointer is taken, of a reference `r` bound once to `&*p`, `p` a pointer binding never assigned | `p` itself; a parameter `p` that a later binding of its name hides gets the name `p_address` |
 | `as_ptr` of numbers or pointers nothing ever writes: a constant, an immutable `static`, or what a `&'static` parameter leads to; and the address of one row of such a list of arrays of numbers (`&IIDS[1]`) | the address of a permanent copy in C memory, one for each content |
 | `as_ptr`, `as_mut_ptr` of a list that is then forgotten, or of a `Box::leak` used for nothing else, outside a loop; or of `v.leak()` and `Box::leak(..)` where they are called | the address of a copy in C memory that is never freed |
+| `Box::leak(v.into_boxed_slice())` that is at once a `&[T]` of numbers or pointers | the list itself: each holder has a copy, and `as_ptr` of a `&'static` one is the address of a lasting copy, one for each content |
 | `Box::leak(s.into_boxed_str())`, `String::leak` | the string itself: a `&'static str` is an owned `str` where it is kept, so each holder has a copy of the bytes, which nothing changes |
 | `Box::leak(Box::new(v))` seen as a `&'static`, where the struct has only atomics, locks and plain values, is no generic, derives or implements no `Clone` or `Drop`, and references to it are kept (inside the type of a static, in a field for good, or answered as a `&'static`) | the value: every copy reaches the same cells and slots, so `&T` of it is the struct itself wherever it is kept (`Program.hold_leaked`). Nothing ends it. Its address is that of its first atomic's cell; the address of one of locks alone, one that owns a list or text, and a leaked value used as `&mut` are gaps |
 | `arr.as_ptr()` of `u8` or `i8` handed to `CStr::from_ptr`, directly or through a function that does nothing else with it | the address of a permanent copy of the bytes before the first NUL, one for each content: `from_ptr` reads no further and copies (`rt.text_of_u8`, `text_of_i8`) |
@@ -1634,8 +1635,10 @@ code read more than the first word of some objects; nothing moves out of it but 
   there and frees the memory they came from; a move out does the reverse. `&outer.inner` is the
   outer address and the offset. An inner struct that is plain data elsewhere stays plain data: it is
   read and written whole at the offset, and its address is given only where a raw pointer is made.
-- **With type parameters.** One copy per type it is used with, chosen before the copies of its
-  functions, whose addresses a vtable holds and which C cannot call generic anyway.
+- **With type parameters**, done for types: the struct has a layout for each type it is given (`field_in_place`), and
+  every function that names it with a parameter of its own is copied for that type (`lent_from_pointer`), so a table
+  holds `release::<File>` and `release::<Queue>`. A field of type `T` that C cannot hold lies in a slot like any
+  other. Not yet: a `Drop` of the struct itself, and const parameters.
 - **Fields C cannot hold** (`Vec`, `String`, `Arc`, locks, closures, a `T` that is one of these). A
   number in the field's place names the value in a slab of the field's type; the field keeps its Rust
   size, so what follows it stays where C looks. `World.rust_room` works that size out. Where it
