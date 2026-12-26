@@ -90,18 +90,6 @@ priv fn std_derives(path: str) -> bool {
     of_std && words[words.len() - 1] is "Clone" | "Copy" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "StructuralPartialEq" | "TrivialClone"
 }
 
-/// The id of the type an impl is for, behind any references.
-priv fn self_type(imp: std.json.Value) -> str {
-    let .Some(t) = imp.get_view("for") else { return "" }
-    peeled_id(t)
-}
-
-priv fn peeled_id(t: std.json.Value) -> str {
-    if t.get_view("borrowed_ref") is .Some(r) && r.get_view("type") is .Some(inner) { return peeled_id(inner) }
-    let .Some(p) = t.get_view("resolved_path") else { return "" }
-    num(p, "id")
-}
-
 priv fn is_type(it: std.json.Value) -> bool {
     let .Some(inner) = it.get_view("inner") else { return false }
     inner.get_view("struct") is .Some(_) || inner.get_view("enum") is .Some(_) || inner.get_view("union") is .Some(_)
@@ -291,142 +279,9 @@ priv fn read_fn(it: std.json.Value, f: std.json.Value, module: str, owner: str, 
     }
 }
 
-/// Where `f` takes `&'a x` and answers with something that lives by `'a`: `'a` is written in the
-/// answer, or the answer is `Self` and `'a` is the `impl` block's, which `Self` is made of.
-priv fn tied_params(f: std.json.Value) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let .Some(sig) = f.get_view("sig") else { return out }
-    let .Some(ins) = sig.get_view("inputs") else { return out }
-    let .Some(answer) = sig.get_view("output") else { return out }
-    let kept: Vec<str> = []
-    let whole = false
-    lifetimes_in(answer, mut kept, mut whole)
-    let own: Set<str> = Set.new()
-    if f.get_view("generics") is .Some(g) && g.get_view("params") is .Some(ps) {
-        for i in 0..ps.len() { if ps.at_view(i) is .Some(p) { let _ = own.insert(text(p, "name")) } }
-    }
-    for i in 0..ins.len() {
-        let .Some(pair) = ins.at_view(i) else { continue }
-        let .Some(t) = pair.at_view(1) else { continue }
-        let .Some(r) = t.get_view("borrowed_ref") else { continue }
-        let life = text(r, "lifetime")
-        if life.len() == 0 || life is "'_" | "'static" { continue }
-        if (kept.any { k => k == life }) || whole && !own.contains(life) { out.push(i) }
-    }
-    out
-}
-
-/// Where `f` takes `&'a x` and `'a` is written a second time in its signature. What a lifetime
-/// written once or left out lends cannot be kept past the call, except by an answer that elides it.
-priv fn shared_params(f: std.json.Value) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let .Some(sig) = f.get_view("sig") else { return out }
-    let .Some(ins) = sig.get_view("inputs") else { return out }
-    let all: Vec<str> = []
-    let whole = false
-    lifetimes_in(sig, mut all, mut whole)
-    let bounded = false
-    let own: Set<str> = Set.new()
-    if f.get_view("generics") is .Some(g) && g.get_view("params") is .Some(ps) {
-        for i in 0..ps.len() {
-            let .Some(p) = ps.at_view(i) else { continue }
-            let _ = own.insert(text(p, "name"))
-            if p.get_view("kind") is .Some(k) && k.get_view("lifetime") is .Some(l) && l.get_view("outlives") is .Some(o) && o.len() > 0 { bounded = true }
-        }
-    }
-    for i in 0..ins.len() {
-        let .Some(pair) = ins.at_view(i) else { continue }
-        let .Some(t) = pair.at_view(1) else { continue }
-        let .Some(r) = t.get_view("borrowed_ref") else { continue }
-        let life = text(r, "lifetime")
-        if life.len() == 0 || life == "'_" { continue }
-        let written = 0u64
-        for l in all { if l == life { written += 1 } }
-        // One that is not the function's own is the `impl` block's, which `self` is made of.
-        if written > 1 || bounded || !own.contains(life) { out.push(i) }
-    }
-    out
-}
-
-/// The lifetimes written in the type `v`, and whether it mentions `Self`.
-priv fn lifetimes_in(v: std.json.Value, mut out: Vec<str>, mut whole: bool) {
-    if v is .Object { keys, .. } {
-        for i in 0..keys.len() {
-            let key = keys.get(i).clone()
-            let .Some(inner) = v.get_view(key) else { continue }
-            if inner.as_str() is .Some(s) {
-                if key == "lifetime" { out.push(text(v, "lifetime")) }
-                if key == "generic" && text(v, "generic") == "Self" { whole = true }
-            } else {
-                lifetimes_in(inner, mut out, mut whole)
-            }
-        }
-    } else {
-        for i in 0..v.len() { if v.at_view(i) is .Some(inner) { lifetimes_in(inner, mut out, mut whole) } }
-    }
-}
-
-/// A header's ABI: `"Rust"`, or an object keyed by the ABI's name.
-priv fn abi_of(header: std.json.Value) -> str {
-    let .Some(abi) = header.get_view("abi") else { return "" }
-    if abi is .Object { keys, .. } {
-        for i in 0..keys.len() {
-            let key = keys.get(i).clone()
-            if key != "Other" { return key }
-            if abi.get_view(key) is .Some(v) && v.as_str() is .Some(s) { return s.replace("\"", "") }
-        }
-    }
-    ""
-}
-
-/// The fixed symbol and the libraries an item's attributes name.
-priv fn linkage(it: std.json.Value, name: str) -> (str, Vec<str>) {
-    let symbol = ""
-    let libs: Vec<str> = []
-    let .Some(attrs) = it.get_view("attrs") else { return (symbol, libs) }
-    for i in 0..attrs.len() {
-        let .Some(a) = attrs.at_view(i) else { continue }
-        if a.as_str() is .Some(s) && s == "no_mangle" { symbol = name.clone() }
-        if a.get_view("export_name") is .Some(n) && n.as_str() is .Some(s) { symbol = s.clone() }
-        let other = text(a, "other")
-        if other.starts_with("#[attr = LinkName") { symbol = first_name(other, 0) }
-        if other.starts_with("#[attr = Link(") {
-            let at: u64 = 0
-            loop {
-                let n = other.find_from("name: \"", at) ?? other.len()
-                if n == other.len() { break }
-                libs.push(first_name(other, n))
-                at = n + 7
-            }
-        }
-    }
-    (symbol, libs)
-}
-
-/// The text inside the first `name: "..."` at or after `from`.
-priv fn first_name(s: str, from: u64) -> str {
-    let at = s.find_from("name: \"", from) ?? return ""
-    let end = s.find_from("\"", at + 7) ?? return ""
-    s[at + 7..end].clone()
-}
-
 priv fn ty_under(v: std.json.Value, key: str, x: Index) -> bloodclaat.thir.Ty {
     let .Some(t) = v.get_view(key) else { return bloodclaat.thir.Ty { kind: .Other } }
     ty_of(t, x)
-}
-
-/// `<on as IntoIterator>::IntoIter` where `on` is a std list or a reference to one, as the field type
-/// of serde's deserializers over the items of a list.
-priv fn std_into_iter(on: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
-    if on.kind == .Adt && on.name == "std::Vec" && on.args.len() > 0 {
-        return .Some(bloodclaat.thir.Ty { kind: .Adt, name: "std::IntoIter", args: [on.args[0].clone()] })
-    }
-    if !(on.kind is .Ref | .RefMut) || on.args.len() != 1 { return .None }
-    let list: view bloodclaat.thir.Ty = on.args[0]
-    let listed = list.kind == .Slice || list.kind == .Array || (list.kind == .Adt && list.name == "std::Vec")
-    if !listed || list.args.len() == 0 { return .None }
-    let name: str = if on.kind == .RefMut { "std::slice::IterMut" } else { "std::slice::Iter" }
-    .Some(bloodclaat.thir.Ty { kind: .Adt, name, args: [list.args[0].clone()] })
 }
 
 /// A `{ path, id, args }` object, seen through any alias.
@@ -493,56 +348,6 @@ priv fn named(v: std.json.Value, x: Index) -> bloodclaat.thir.Ty {
     if path == "std::NonZero" && args.len() == 1 { return bloodclaat.thir.nonzero(args[0].clone()) }
     if bloodclaat.thir.nonzero_alias(path) is .Some(int) { return bloodclaat.thir.nonzero(bloodclaat.thir.Ty.prim(int)) }
     if path == "std::SliceIter" { bloodclaat.thir.Ty { kind: .Adt, name: "std::Iter", args, told: "slice::Iter " } } else { bloodclaat.thir.Ty { kind: .Adt, name: path, args } }
-}
-
-/// `std::ffi::c_int` and its kin, as x86-64 Linux defines them.
-priv fn c_alias(path: str) -> Option<str> {
-    let name = path.strip_prefix("std::c_") ?? return .None
-    let rust: str = match name {
-        "char" | "schar" => "i8",
-        "uchar" => "u8",
-        "short" => "i16",
-        "ushort" => "u16",
-        "int" => "i32",
-        "uint" => "u32",
-        "long" | "longlong" => "i64",
-        "ulong" | "ulonglong" => "u64",
-        "float" => "f32",
-        "double" => "f64",
-        _ => return .None,
-    }
-    .Some(rust)
-}
-
-/// Where `f` takes `&'static x`.
-priv fn lasting_params(f: std.json.Value) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let .Some(sig) = f.get_view("sig") else { return out }
-    let .Some(ins) = sig.get_view("inputs") else { return out }
-    for i in 0..ins.len() {
-        let .Some(pair) = ins.at_view(i) else { continue }
-        let .Some(t) = pair.at_view(1) else { continue }
-        let .Some(r) = t.get_view("borrowed_ref") else { continue }
-        if text(r, "lifetime") == "'static" { out.push(i) }
-    }
-    out
-}
-
-/// Whether `v.bounds` has a `?Sized`.
-priv fn may_be_unsized(v: std.json.Value) -> bool {
-    let .Some(list) = v.get_view("bounds") else { return false }
-    for i in 0..list.len() {
-        if list.at_view(i) is .Some(one) && one.get_view("trait_bound") is .Some(b) && text(b, "modifier") == "maybe" { return true }
-    }
-    false
-}
-
-priv fn answers_lasting(f: std.json.Value) -> bool {
-    let .Some(sig) = f.get_view("sig") else { return false }
-    let .Some(out) = sig.get_view("output") else { return false }
-    let .Some(r) = out.get_view("borrowed_ref") else { return false }
-    let changes = match r.get_view("is_mutable") { .Some(m) => m.as_bool() ?? true, .None => false }
-    text(r, "lifetime") == "'static" && !changes
 }
 
 /// Whether the type `it` lists the impl `id` among its own.
