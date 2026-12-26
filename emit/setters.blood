@@ -1,0 +1,600 @@
+/// What a statement of the program is made into ahead of its translation, or by a function made for
+/// it: a setter for a function that answers a `&mut`, the calls behind `.json`, and the `index_mut`
+/// that a call of the trait's is.
+namespace bloodclaat.emit
+
+// Functions that answer a `&mut` into a map's entry, which Blood cannot answer: `*f(k, m) = v` calls
+// `f` made to take `v` first and put it where `f` would have pointed. Only an assignment does.
+/// What the path of a setter's body ends in, after the path of the function it is made of.
+pub const SET_BODY: str = "\u{2}set"
+
+/// The same for one that takes the value out of its place, a constant left there: see [`World.nested_sets`].
+pub const TAKE_BODY: str = "\u{2}take"
+
+/// The id of the local that holds the value in a setter's body, past any rustc gives.
+const GIVEN: u64 = 4000000000
+
+/// The path of the body that `path` is made of: itself, unless it is a setter's.
+pub fn set_base(path: str) -> str {
+    for end in [SET_BODY, TAKE_BODY] { if path.ends_with(end) { return path[..path.len() - end.len()].clone() } }
+    path.clone()
+}
+
+/// Whether function `n` is called only to be assigned through: every answer of it is a map entry's
+/// `or_insert`, or what another such function answers.
+pub fn World.sets_through(w: World, n: u64) -> bool {
+    let .Some(path) = w.fn_body.lookup(n) else { return false }
+    if path.ends_with(SET_BODY) { return false }
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.of_trait.len() > 0 || f.generics.len() > 0 || f.output.kind != .RefMut || f.output.args.len() != 1 || f.output.args[0].kind is .Slice | .Str | .Dyn || !w.has_body(path) { return false }
+    let b = w.thir(path)
+    let calls: Vec<u64> = []
+    let way: Vec<u64> = []
+    if !answer_calls(b, mut calls, mut way) { return false }
+    calls.all { x => w.entry_answer(b, x, n) }
+}
+
+pub fn World.entry_answer(w: World, b: bloodclaat.thir.Body, x: u64, of: u64) -> bool {
+    let .Call { path, args, .. } = b.exprs[x].kind else { return false }
+    if w.fn_at.lookup(path) is .Some(m) { return m != of && w.sets_through(m) }
+    args.len() > 0 && b.exprs[args[0]].ty.name.ends_with("Entry") && (path.ends_with("::or_insert") || path.ends_with("::or_insert_with") || path.ends_with("::or_default"))
+}
+
+/// The calls whose results `b` answers, and the nodes on the way to them. False where it answers
+/// anything else.
+pub fn answer_calls(b: bloodclaat.thir.Body, mut calls: Vec<u64>, mut way: Vec<u64>) -> bool {
+    if b.exprs.len() == 0 || !answer_call(b, b.exprs.len() - 1, mut calls, mut way) { return false }
+    for x in b.exprs {
+        if x.kind is .Return { value } && !answer_call(b, value, mut calls, mut way) { return false }
+    }
+    calls.len() > 0
+}
+
+priv fn answer_call(b: bloodclaat.thir.Body, e: u64, mut calls: Vec<u64>, mut way: Vec<u64>) -> bool {
+    if e == bloodclaat.thir.NONE { return false }
+    match b.exprs[e].kind.clone() {
+        .Return { .. } => true,
+        .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Deref { of } => { way.push(e); answer_call(b, of, mut calls, mut way) }
+        .Block { id } => {
+            way.push(e)
+            b.blocks[id].tail == bloodclaat.thir.NONE || answer_call(b, b.blocks[id].tail, mut calls, mut way)
+        }
+        .If { yes, no, .. } => { way.push(e); answer_call(b, yes, mut calls, mut way) && answer_call(b, no, mut calls, mut way) }
+        .Match { arms, .. } => {
+            way.push(e)
+            arms.all { a => answer_call(b, b.arms[a].body, mut calls, mut way) }
+        }
+        _ => {
+            if b.exprs[e].ty.kind == .Never { return true }
+            if b.exprs[e].kind is .Call { .. } { calls.push(e) }
+            b.exprs[e].kind is .Call { .. }
+        }
+    }
+}
+
+/// Function `n` as its setter: the value first, then what it took.
+pub fn World.setter_of(w: World, n: u64) -> bloodclaat.krate.FnDef {
+    let f = w.krate.fns[n].clone()
+    f.name = "${f.name}_set"
+    // A trait's method has its setter as a function of its own, under the name the method is written by.
+    if f.of_trait.len() > 0 {
+        f.name = "${w.fn_name(w.krate.fns[n])}_set".replace(".", "_")
+        f.of_trait = ""
+        f.owner = ""
+        f.has_self = false
+    }
+    let params: Vec<bloodclaat.thir.Ty> = [f.output.args[0].clone()]
+    for p in f.params { params.push(p.clone()) }
+    f.params = params
+    f.output = bloodclaat.thir.Ty { kind: .Tuple }
+    f
+}
+
+/// The setter `f` as what takes the value out instead.
+priv fn taker_of(f: bloodclaat.krate.FnDef) -> bloodclaat.krate.FnDef {
+    let taker = f.clone()
+    taker.name = "${f.name[..f.name.len() - 4]}_take"
+    taker.output = f.params[0].clone()
+    taker.params = f.params[1..].to_vec()
+    taker
+}
+
+/// The first variant without fields of the enum `t`, which can stand in a place for a moment.
+priv fn World.unit_variant(w: World, t: bloodclaat.thir.Ty) -> Option<(str, u64)> {
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE || !w.krate.types[i].is_enum { return .None }
+    for v in 0..w.krate.types[i].variants.len() { if w.krate.types[i].variants[v].fields.len() == 0 { return .Some((t.name.clone(), v)) } }
+    .None
+}
+
+/// Makes each answer of `b` take the value: `answer` becomes `*answer = given`, or the `insert` of it
+/// where it is an entry of a map of the program.
+pub fn World.set_answers(w: World, mut b: bloodclaat.thir.Body, take: bool) {
+    let leaves: Vec<u64> = []
+    let way: Vec<u64> = []
+    if !answer_calls(b, mut leaves, mut way) { return }
+    let root = b.exprs.len() - 1
+    let value: bloodclaat.thir.Ty = b.exprs[leaves[0]].ty.args[0].clone()
+    for x in leaves {
+        if w.entry_insert(b, x) is .Some((path, map, key, output)) {
+            let least = if b.exprs[x].kind is .Call { args, .. } { args[1] } else { x }
+            let new = if take { push(mut b, b.exprs[strip(b, least)].kind.clone(), value.clone(), x) } else { push(mut b, .Var { id: GIVEN }, value.clone(), x) }
+            let call = push(mut b, .Call { path, targs: [], fun: bloodclaat.thir.NONE, args: [map, key, new] }, output, x)
+            if take {
+                b.exprs[x].kind = .Call { path: "core::option::unwrap_or", targs: [value.clone()], fun: bloodclaat.thir.NONE, args: [call, push(mut b, b.exprs[new].kind.clone(), value.clone(), x)] }
+                b.exprs[x].ty = value.clone()
+                continue
+            }
+            b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: call }, loc: b.exprs[x].loc.clone() })
+            b.blocks.push(bloodclaat.thir.Block { stmts: [b.stmts.len() - 1], tail: bloodclaat.thir.NONE, labelled: false, scope: bloodclaat.thir.NONE, loc: b.exprs[x].loc.clone() })
+            // Nothing is left of the entry: what looks through every node must not find it.
+            if b.exprs[x].kind is .Call { args, .. } {
+                let entry = strip(b, args[0])
+                let fixed = b.exprs[strip(b, args[1])].clone()
+                b.exprs[entry].kind = fixed.kind.clone()
+                b.exprs[entry].ty = fixed.ty.clone()
+            }
+            b.exprs[x].kind = .Block { id: b.blocks.len() - 1 }
+            b.exprs[x].ty = bloodclaat.thir.Ty { kind: .Tuple }
+            continue
+        }
+        let answer = b.exprs[x].clone()
+        b.exprs.push(move answer)
+        let of = b.exprs.len() - 1
+        if take {
+            let (path, variant) = w.unit_variant(value) ?? continue
+            let left = push(mut b, .Adt { path, variant, fields: [], base: bloodclaat.thir.NONE }, value.clone(), x)
+            let id = (10u64 << 44) + b.stmts.len()  // Blood replaces nothing in what a block answers
+            let named = push_let(mut b, of, "place_left", id, b.exprs[of].ty.clone())
+            let taken = push(mut b, .Call { path: "core::mem::replace", targs: [value.clone()], fun: bloodclaat.thir.NONE, args: [push(mut b, .Var { id }, b.exprs[of].ty.clone(), x), left] }, value.clone(), x)
+            b.blocks.push(bloodclaat.thir.Block { stmts: [named], tail: taken, labelled: false, scope: bloodclaat.thir.NONE, loc: b.exprs[x].loc.clone() })
+            b.exprs[x].kind = .Block { id: b.blocks.len() - 1 }
+            b.exprs[x].ty = value.clone()
+            continue
+        }
+        let place = push(mut b, .Deref { of }, value.clone(), x)
+        let given = push(mut b, .Var { id: GIVEN }, value.clone(), x)
+        b.exprs[x].kind = .Assign { lhs: place, rhs: given }
+        b.exprs[x].ty = bloodclaat.thir.Ty { kind: .Tuple }
+    }
+    // A reborrow of what is answered has nothing to borrow now.
+    for x in way {
+        if b.exprs[x].kind is .Borrow { of, .. } { b.exprs[x].kind = .Wrap { of } }
+        if b.exprs[x].kind is .Deref { of } { b.exprs[x].kind = .Wrap { of } }
+        b.exprs[x].ty = if take { value.clone() } else { bloodclaat.thir.Ty { kind: .Tuple } }
+    }
+    if take {
+        let value_of_body = b.exprs[root].clone()
+        b.exprs.push(move value_of_body)
+        return
+    }
+    let pat = bloodclaat.thir.Pat { kind: .Bind { name: "given", id: GIVEN, by_ref: false, mutable: false, sub: [] }, ty: value.clone(), loc: bloodclaat.thir.no_loc() }
+    let first = b.params[0].clone()
+    first.pat = pat
+    first.ty = value
+    let params: Vec<bloodclaat.thir.Param> = [move first]
+    for p in b.params { params.push(p.clone()) }
+    b.params = params
+    // The body's value is its last expression.
+    let value_of_body = b.exprs[root].clone()
+    b.exprs.push(move value_of_body)
+}
+
+/// The setter of function `i`, to be translated.
+pub fn Program.copy_setter(mut p: Program, i: u64, take: bool, mut out: Output) -> Option<OneCopy> {
+    let setter = p.world(Open.none("")).setter_of(i)
+    if take { setter = taker_of(setter) }
+    let at = p.krate.fns.len()
+    let path = p.fn_body.lookup(i) ?? return .None
+    let body = "$path${if take { TAKE_BODY } else { SET_BODY }}"
+    let copy = p.add_copy(i, setter, Map.new(), mut out)
+    p.fn_body.insert(at, body)
+    copy
+}
+
+/// `*f(..) = rhs` where `f` is one that only a setter can stand for.
+pub fn World.set_through(w: World, b: bloodclaat.thir.Body, mut c: Cx, lhs: u64, rhs: u64) -> Option<Out> {
+    let .Deref { of } = b.exprs[strip(b, lhs)].kind else { return .None }
+    let .Call { path, args, .. } = b.exprs[strip(b, of)].kind.clone() else { return .None }
+    let n = w.fn_at.lookup(path) ?? return .None
+    if !w.sets_through(n) { return .None }
+    c.uses.insert("#S $n ")
+    let given: Vec<u64> = [rhs]
+    for a in args { given.push(a) }
+    let none: Vec<bloodclaat.thir.Ty> = []
+    .Some(w.call_def(b, mut c, w.setter_of(n), none, given))
+}
+
+/// Whether every answer of `b`, the body of function `of`, is one that can be set.
+pub fn World.all_answers_set(w: World, b: bloodclaat.thir.Body, of: u64) -> bool {
+    let calls: Vec<u64> = []
+    let way: Vec<u64> = []
+    answer_calls(b, mut calls, mut way) && calls.all { x => w.entry_insert(b, x).is_some() || w.entry_answer(b, x, of) || b.exprs[x].kind is .Call { path, args, .. } && w.opens_or_stops(b, path, args) && w.names_element(b, args[0]) }
+}
+
+/// `*x.index_mut(k) = v` where `index_mut` of a type of the program hands the index on to a trait
+/// method chosen by its type, as `serde_json` does: the setter of the method at the end of that way.
+pub fn World.set_by_index(w: World, b: bloodclaat.thir.Body, mut c: Cx, lhs: u64, rhs: u64) -> Option<Out> {
+    let .Deref { of } = b.exprs[strip(b, lhs)].kind else { return .None }
+    let .Call { args, .. } = b.exprs[strip(b, of)].kind.clone() else { return .None }
+    let (at, given) = w.index_way(b, strip(b, of)) ?? return .None
+    w.by_index(b, mut c, at, given, args, .Some(rhs))
+}
+
+/// What the setter of `at` puts `value` by, or its taker takes, called with `args` in the order `given`.
+priv fn World.by_index(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64, given: Vec<u64>, args: Vec<u64>, value: Option<u64>) -> Option<Out> {
+    // What is written into has to be a place of its own: a `&mut` a call answers would be a copy.
+    let into = if given[0] == 0 { 0 } else { 1 }
+    let container = strip(b, args[given[into]])
+    let .Borrow { of: place, .. } = b.exprs[container].kind else { return .None }
+    let place = place_of(b, place)
+    if !is_place(b, place) || w.slot_of(b, c, place) is .Some(_) || w.part_behind_pointer(b, place) || w.through_pointer(b, place) is .Some(_) { return .None }
+    c.uses.insert("#S $at ${if value is .Some(_) { "" } else { "take" }}")
+    let taken: Vec<u64> = if value is .Some(rhs) { [rhs] } else { [] }
+    let b = b.clone()  // the method only reads its key
+    for k in given { taken.push(if b.exprs[args[k]].ty.kind is .Adt { push_node(mut b, args[k], .Borrow { unique: false, of: args[k] }, bloodclaat.thir.Ty { kind: .Ref, args: [b.exprs[args[k]].ty.clone()] }) } else { args[k] }) }
+    let setter = w.setter_of(at)
+    .Some(w.call_def(b, mut c, if value is .Some(_) { setter } else { taker_of(setter) }, [], taken))
+}
+
+/// `bc::index_take(&mut x, k)`, what [`World.nested_sets`] takes out.
+pub fn World.take_by_index(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Out {
+    let .Call { args, .. } = b.exprs[e].kind.clone() else { return c.problem("index by") }
+    let (at, given) = w.index_way(b, e) ?? return c.problem("index by")
+    w.by_index(b, mut c, at, given, args, .None) ?? c.problem("index by")
+}
+
+/// Whether `e` can stand twice: a constant, or a place reached through nothing that runs.
+priv fn stands_twice(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[e].kind {
+        .Int { .. } | .Text { .. } | .Const { .. } | .Var { .. } => true,
+        .Borrow { of, .. } | .Deref { of } | .Wrap { of } | .Coerce { of, .. } | .Field { of, .. } => stands_twice(b, of),
+        _ => false,
+    }
+}
+
+/// `v[a][b] = x`, where each `[]` goes through such a trait method: Blood holds no `&mut` to what is
+/// between, so that is taken out, written into and set back, from the inside out, and nothing is
+/// copied. Nobody sees what stands in for it: a panic on the way ends the program.
+pub fn World.nested_sets(w: World, mut b: bloodclaat.thir.Body) {
+    let size = b.exprs.len()
+    for e in 0..size {
+        let .Assign { lhs, rhs } = b.exprs[e].kind else { continue }
+        // The calls of `index_mut`, the outer one of the source last.
+        let calls: Vec<u64> = []
+        let at = strip(b, lhs)
+        while b.exprs[at].kind is .Deref { of } {
+            let call = strip(b, of)
+            let .Call { path, args, .. } = b.exprs[call].kind.clone() else { break }
+            if short(path) != "core::ops::index::IndexMut::index_mut" || args.len() != 2 || w.index_way(b, call).is_none() { break }
+            let .Borrow { of: inner, .. } = b.exprs[strip(b, args[0])].kind else { break }
+            calls.push(call)
+            at = strip(b, inner)
+        }
+        if calls.len() < 2 || !stands_twice(b, at) || !(calls.all { x => if b.exprs[x].kind is .Call { args, .. } { !(b.exprs[args[1]].ty.kind is .Adt) && stands_twice(b, args[1]) } else { false } }) { continue }
+        calls.reverse()
+        let value: bloodclaat.thir.Ty = b.exprs[lhs].ty.clone()
+        let lines: Vec<u64> = []
+        let id = (9u64 << 44) + b.stmts.len()
+        lines.push(push_let(mut b, rhs, "value_put", id, b.exprs[rhs].ty.clone()))
+        // The place each call indexes into: `v`, then what was taken out before.
+        let places: Vec<u64> = [at]
+        for n in 0..calls.len() - 1 {
+            let call = index_again(mut b, calls[n], places[n], "bc::index_take", value)
+            let held = (9u64 << 44) + b.stmts.len()
+            lines.push(push_let(mut b, call, "taken_out_$n", held, value.clone()))
+            places.push(push_node(mut b, e, .Var { id: held }, value.clone()))
+        }
+        let put = push_node(mut b, rhs, .Var { id }, b.exprs[rhs].ty.clone())
+        let n = calls.len()
+        while n > 0 {
+            n -= 1
+            let answer = b.exprs[calls[n]].ty.clone()
+            let call = index_again(mut b, calls[n], places[n], "core::ops::index::IndexMut::index_mut", answer)
+            let place = push_node(mut b, lhs, .Deref { of: call }, value.clone())
+            let set = push_node(mut b, e, .Assign { lhs: place, rhs: put }, b.exprs[e].ty.clone())
+            b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: set }, loc: b.exprs[e].loc.clone() })
+            lines.push(b.stmts.len() - 1)
+            put = places[n]
+        }
+        b.blocks.push(bloodclaat.thir.Block { stmts: lines, tail: bloodclaat.thir.NONE, labelled: false, scope: bloodclaat.thir.NONE, loc: b.exprs[e].loc.clone() })
+        b.exprs[e].kind = .Block { id: b.blocks.len() - 1 }
+    }
+    // The body's value stays the last expression.
+    if b.exprs.len() > size {
+        let value = b.exprs[size - 1].clone()
+        b.exprs.push(move value)
+    }
+}
+
+/// The call `e` of `index_mut` made again as one of `path` that indexes into `place`.
+priv fn index_again(mut b: bloodclaat.thir.Body, e: u64, place: u64, path: str, ty: bloodclaat.thir.Ty) -> u64 {
+    let .Call { targs, fun, args, .. } = b.exprs[e].kind.clone() else { return e }
+    let lent = push_node(mut b, args[0], .Borrow { unique: true, of: place }, b.exprs[args[0]].ty.clone())
+    push_node(mut b, e, .Call { path: path.clone(), targs, fun, args: [lent, args[1]] }, ty)
+}
+
+/// Where the call `e` of `index_mut` leads: the function whose setter puts a value there, and which
+/// argument of the call each of its parameters takes.
+priv fn World.index_way(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<(u64, Vec<u64>)> {
+    let .Call { path, args, .. } = b.exprs[e].kind.clone() else { return .None }
+    if !(short(path) is "core::ops::index::IndexMut::index_mut" | "bc::index_take") || args.len() != 2 { return .None }
+    let owner = w.local_type(b.exprs[args[0]].ty.peel())
+    if owner == bloodclaat.thir.NONE { return .None }
+    let found: Vec<u64> = []
+    for n in w.trait_fns.lookup(w.krate.types[owner].path) ?? [] { if w.krate.fns[n].of_trait == "std::IndexMut" { found.push(n) } }
+    if found.len() != 1 { return .None }
+    let at = found[0]
+    // Which argument of the call each parameter of the function reached so far takes, and the key's type.
+    let given: Vec<u64> = [0, 1]
+    let key: bloodclaat.thir.Ty = b.exprs[args[1]].ty.peel().to_owned()
+    let steps: u64 = 0
+    while w.index_forward(at) is .Some((method, from, on)) {
+        // A forwarder for `String` or `&T` calls the method of another type; a generic one says nothing.
+        if on.kind != .Param { key = on }
+        steps += 1
+        if steps > 4 { return .None }
+        let next: Vec<u64> = []
+        for k in from { if k >= given.len() { return .None } else { next.push(given[k]) } }
+        given = next
+        // Where the dump resolved the call, it names the function itself.
+        at = w.fn_at.lookup(method) ?? w.method_for(method, key) ?? return .None
+    }
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[at]
+    if steps == 0 || !w.sets_by_key(at) || f.params.len() != 2 || given.len() != 2 { return .None }
+    .Some((at, given))
+}
+
+/// The impl of trait method `method`, named as a call names it, for a key of type `key`.
+priv fn World.method_for(w: World, method: str, key: bloodclaat.thir.Ty) -> Option<u64> {
+    let parts = method.split("::")
+    if parts.len() < 2 { return .None }
+    let of_trait = parts[parts.len() - 2].clone()
+    let name = parts[parts.len() - 1].clone()
+    let found: Vec<u64> = []
+    for n in 0..w.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        // An impl for `String` beside one for `str` is made a function of its own: Blood has one type.
+        let apart = f.on.is_std("String") && f.name.starts_with("String_${of_trait}_${name}_")
+        if !apart && (f.name != name || f.of_trait.len() == 0 || !(f.of_trait == of_trait || f.of_trait.ends_with("::$of_trait"))) { continue }
+        if f.on.kind == key.kind && (key.kind == .Str || f.on.name == key.name) { found.push(n) }
+    }
+    if found.len() == 1 { .Some(found[0]) } else { .None }
+}
+
+/// Whether all function `n` does is hand its parameters to a trait method: its path, and which
+/// parameter each argument is. `&`, `*` and `[..]` on the way change nothing here.
+pub fn World.index_forward(w: World, n: u64) -> Option<(str, Vec<u64>, bloodclaat.thir.Ty)> {
+    let path = w.fn_body.lookup(n) ?? return .None
+    if !w.has_body(path) { return .None }
+    let b = w.thir(path)
+    if b.exprs.len() == 0 { return .None }
+    let e = b.exprs.len() - 1
+    while true {
+        match b.exprs[e].kind.clone() {
+            .Borrow { of, .. } | .Deref { of } | .Coerce { of, .. } | .Wrap { of } => e = of,
+            .Block { id } => {
+                let blk: view bloodclaat.thir.Block = b.blocks[id]
+                if blk.stmts.len() > 0 || blk.tail == bloodclaat.thir.NONE { return .None }
+                e = blk.tail
+            }
+            _ => break,
+        }
+    }
+    let .Call { path: called, args, .. } = b.exprs[e].kind.clone() else { return .None }
+    let from: Vec<u64> = []
+    for a in args {
+        let at = a
+        let param = loop {
+            match b.exprs[at].kind.clone() {
+                .Borrow { of, .. } | .Deref { of } | .Coerce { of, .. } | .Wrap { of } => at = of,
+                .Block { id } => {
+                    let blk: view bloodclaat.thir.Block = b.blocks[id]
+                    if blk.stmts.len() > 0 || blk.tail == bloodclaat.thir.NONE { return .None }
+                    at = blk.tail
+                }
+                .Call { path: index, args: parts, .. } => {
+                    if short(index) != "core::ops::index::Index::index" || parts.len() != 2 || !b.exprs[parts[1]].ty.is_std("RangeFull") { return .None }
+                    at = parts[0]
+                }
+                .Var { id } => {
+                    let k: u64 = 0
+                    while k < b.params.len() && !(b.params[k].pat.kind is .Bind { id: own, .. } && own == id) { k += 1 }
+                    if k == b.params.len() { return .None }
+                    break k
+                }
+                _ => return .None,
+            }
+        }
+        from.push(param)
+    }
+    if args.len() == 0 { return .None }
+    let on = b.exprs[args[0]].ty.peel().to_owned()
+    .Some((called.clone(), from, on))
+}
+
+/// As [`World.sets_through`], of a trait's method, which `x[k] = v` calls by the key's type: every
+/// answer of `n` is one that can be set.
+pub fn World.sets_by_key(w: World, n: u64) -> bool {
+    let .Some(path) = w.fn_body.lookup(n) else { return false }
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.of_trait.len() == 0 || f.generics.len() > 0 || f.output.kind != .RefMut || f.output.args.len() != 1 || !w.has_body(path) { return false }
+    w.all_answers_set(w.thir(path), n)
+}
+
+/// What `.json` does is written out in the caller's body, so that the reach and the copies of generics
+/// see an ordinary call of `serde_json`: `.json(&x)` is `to_vec(x)` handed to the builder, and
+/// `.json::<T>()` is `from_slice::<T>` of the body.
+pub fn lower_json(mut b: bloodclaat.thir.Body) {
+    let count = b.exprs.len()
+    for e in 0..count {
+        let .Call { path, targs, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if !path.starts_with("reqwest::") || last_name(path) != "json" || targs.len() == 0 { continue }
+        let bytes = bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [bloodclaat.thir.Ty.prim("u8")] }
+        let failed = bloodclaat.thir.Ty { kind: .Adt, name: "serde_json::error::Error" }
+        if args.len() == 2 {
+            let ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::Result", args: [bytes, failed] }
+            let made = added_call(mut b, e, move ty, "serde_json::ser::to_vec", targs.clone(), [args[1]])
+            b.exprs[e].kind = .Call { path: "reqwest::json_bytes", targs: [], fun: bloodclaat.thir.NONE, args: [args[0], made] }
+        } else if args.len() == 1 {
+            // Before its `.await` the call is a future: what it comes to is told by the type asked for.
+            let body = added_call(mut b, e, bytes.clone(), "reqwest::json_body", [], [args[0]])
+            let lent = bloodclaat.thir.Ty { kind: .Ref, args: [bytes.clone()] }
+            let loc = b.exprs[e].loc.clone()
+            let scope = b.exprs[e].scope
+            let borrowed = b.exprs.len()
+            b.exprs.push(bloodclaat.thir.Expr { kind: .Borrow { unique: false, of: body }, ty: lent, scope, loc })
+            let slice = bloodclaat.thir.Ty { kind: .Ref, args: [bloodclaat.thir.Ty { kind: .Slice, args: [bloodclaat.thir.Ty.prim("u8")] }] }
+            let part = added_call(mut b, e, move slice, "core::ops::deref::Deref::deref", [bytes], [borrowed])
+            let ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::Result", args: [targs[0].clone(), failed] }
+            let parsed = added_call(mut b, e, move ty, "serde_json::de::from_slice", targs.clone(), [part])
+            let refused = bloodclaat.thir.Ty { kind: .Adt, name: "reqwest::error::Error" }
+            b.exprs[e].ty = bloodclaat.thir.Ty { kind: .Adt, name: "std::Result", args: [targs[0].clone(), refused] }
+            b.exprs[e].kind = .Call { path: "reqwest::json_decoded", targs: [], fun: bloodclaat.thir.NONE, args: [parsed] }
+        }
+    }
+    // The last expression is the body's own: it stays last.
+    if b.exprs.len() > count {
+        let root = b.exprs[count - 1].clone()
+        b.exprs[count - 1].kind = .Tuple { items: [] }
+        b.exprs.push(root)
+    }
+}
+
+/// A new call beside `e`, at its place in the source.
+priv fn added_call(mut b: bloodclaat.thir.Body, e: u64, move ty: bloodclaat.thir.Ty, path: str, move targs: Vec<bloodclaat.thir.Ty>, move args: Vec<u64>) -> u64 {
+    let loc = b.exprs[e].loc.clone()
+    let scope = b.exprs[e].scope
+    let made = b.exprs.len()
+    b.exprs.push(bloodclaat.thir.Expr { kind: .Call { path: path.clone(), targs, fun: bloodclaat.thir.NONE, args }, ty, scope, loc })
+    made
+}
+
+fn message_fields(own: str) -> Vec<str> {
+    match own {
+        "MsgRequest" => ["method", "uri", "headers", "body", "extensions"],
+        "MsgResponse" => ["status", "headers", "body", "extensions"],
+        // In the order `http` declares them: what is not held is named, so that `blood check` refuses it.
+        "MsgRequestParts" => ["method", "uri", "version", "headers", "extensions"],
+        "MsgResponseParts" => ["status", "version", "headers", "extensions"],
+        _ => [],
+    }
+}
+
+/// What a request or an answer of `http` holds is a field of the runtime's struct: the calls that
+/// reach it are made that place, so that it is lent and written as any field is.
+pub fn lower_messages(mut b: bloodclaat.thir.Body) {
+    let count = b.exprs.len()
+    for e in 0..count {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if !path.starts_with("http::") || args.len() != 1 { continue }
+        let held: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+        let fields = message_fields(http_type(held.name))
+        let name = last_name(path)
+        let field = match name { "headers_mut" => "headers", "extensions_mut" => "extensions", "body_mut" | "into_body" => "body", "status_mut" => "status", _ => name }
+        let index = 0u64
+        while index < fields.len() && fields[index] != field { index += 1 }
+        if index == fields.len() { continue }
+        let whole = held.to_owned()
+        let loc = b.exprs[e].loc.clone()
+        let scope = b.exprs[e].scope
+        let of = match b.exprs[strip(b, args[0])].kind.clone() {
+            .Borrow { of, .. } => of,
+            _ => if b.exprs[args[0]].ty.kind == .Ref || b.exprs[args[0]].ty.kind == .RefMut {
+                b.exprs.push(bloodclaat.thir.Expr { kind: .Deref { of: args[0] }, ty: whole, scope, loc: loc.clone() })
+                b.exprs.len() - 1
+            } else { args[0] },
+        }
+        let answered = b.exprs[e].ty.clone()
+        let place: bloodclaat.thir.Kind = .Field { of, variant: 0u64, index }
+        if answered.kind == .Ref || answered.kind == .RefMut {
+            b.exprs.push(bloodclaat.thir.Expr { kind: place, ty: answered.args[0].clone(), scope, loc })
+            b.exprs[e].kind = .Borrow { unique: answered.kind == .RefMut, of: b.exprs.len() - 1 }
+        } else {
+            b.exprs[e].kind = place
+        }
+    }
+    // The last expression is the body's own: it stays last.
+    if b.exprs.len() > count {
+        let root = b.exprs[count - 1].clone()
+        b.exprs[count - 1].kind = .Tuple { items: [] }
+        b.exprs.push(root)
+    }
+}
+
+/// The `index_mut` or `as_mut` a type of the program implements that a call of the trait's is, where
+/// only one takes what the call gives. `impl IndexMut<Id> for Vec<T>` is found through its index.
+pub fn World.implemented_getter(w: World, b: bloodclaat.thir.Body, path: str, args: Vec<u64>) -> Option<u64> {
+    let trait_name = match short(path) {
+        "core::ops::index::IndexMut::index_mut" => "std::IndexMut",
+        "core::convert::AsMut::as_mut" => "std::AsMut",
+        _ => return .None,
+    }
+    if args.len() == 0 { return .None }
+    let owner = w.local_type(b.exprs[args[0]].ty)
+    let by_index = owner == bloodclaat.thir.NONE && args.len() == 2
+    if by_index { owner = w.local_type(b.exprs[args[1]].ty) }
+    if owner == bloodclaat.thir.NONE { return .None }
+    let found: Vec<u64> = []
+    for n in w.trait_fns.lookup(w.krate.types[owner].path) ?? [] {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        if f.of_trait != trait_name { continue }
+        // `[T]` and `Vec<T>` each have theirs.
+        if by_index && (f.params.len() != 2 || f.on.kind != b.exprs[args[0]].ty.peel().kind || !w.same_ty(f.params[1], b.exprs[args[1]].ty, f.on)) { continue }
+        // Tuples of each length have theirs.
+        if by_index && f.on.kind == .Tuple && f.on.args.len() != b.exprs[args[0]].ty.peel().args.len() { continue }
+        found.push(n)
+    }
+    if found.len() == 1 { .Some(found[0]) } else { .None }
+}
+
+/// The place of a body that only takes its argument apart and answers one of the fields, as an
+/// `index_mut` of a tuple by a type for each position does: `let (_, b, ..) = self; b`.
+pub fn destructured_field(b: bloodclaat.thir.Body) -> Option<Getter> {
+    if b.exprs.len() == 0 { return .None }
+    let at = below_refs(b, b.exprs.len() - 1)
+    while b.exprs[at].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { at = below_refs(b, b.blocks[id].tail) }
+    let .Block { id } = b.exprs[at].kind else { return .None }
+    if b.blocks[id].stmts.len() != 1 || b.blocks[id].tail == bloodclaat.thir.NONE { return .None }
+    let .Let { pat, init, otherwise } = b.stmts[b.blocks[id].stmts[0]].kind.clone() else { return .None }
+    // Through `&mut self` the pattern is reached through a dereference, and binds by reference.
+    let taken = if pat.kind.clone() is .Deref { sub } && sub.len() == 1 { sub[0].clone() } else { pat.clone() }
+    let .Leaf { subs, fields } = taken.kind.clone() else { return .None }
+    if otherwise != bloodclaat.thir.NONE || init == bloodclaat.thir.NONE { return .None }
+    let .Var { id: whole } = b.exprs[below_refs(b, init)].kind else { return .None }
+    let from = argument(b, whole) ?? return .None
+    let .Var { id: answered } = b.exprs[below_refs(b, b.blocks[id].tail)].kind else { return .None }
+    for i in 0..subs.len() {
+        if !(subs[i].kind is .Bind { id: bound, sub, .. } && bound == answered && sub.len() == 0) { continue }
+        let ty = if subs[i].ty.kind == .RefMut { subs[i].ty.args[0].clone() } else { subs[i].ty.clone() }
+        return .Some(Getter { from, parts: [GetterStep { field: .Some((0, fields[i])), index: bloodclaat.thir.NONE, ty }], first: [], choices: [] })
+    }
+    .None
+}
+
+/// What `map.entry(k).or_insert(c)` answered at `x` is put by, where the map is a type of the program
+/// with an `insert` beside its `entry` and `c` is a constant: `map.insert(k, given)`, which keeps the
+/// place of a key that was there. The path of `insert`, the map, the key and what `insert` answers.
+priv fn World.entry_insert(w: World, b: bloodclaat.thir.Body, x: u64) -> Option<(str, u64, u64, bloodclaat.thir.Ty)> {
+    let .Call { path, args, .. } = b.exprs[x].kind.clone() else { return .None }
+    if !path.ends_with("::or_insert") || args.len() != 2 || w.fn_at.lookup(path).is_none() { return .None }
+    let .Call { path: entry, args: parts, .. } = b.exprs[strip(b, args[0])].kind.clone() else { return .None }
+    let fixed = match b.exprs[strip(b, args[1])].kind.clone() {
+        .Adt { fields, .. } => fields.len() == 0,
+        .Int { .. } | .Bool { .. } | .Text { .. } | .Const { .. } => true,
+        _ => false,
+    }
+    if !fixed || parts.len() != 2 || !entry.ends_with("::entry") { return .None }
+    let insert = "${entry[..entry.len() - 5]}insert"
+    let n = w.fn_at.lookup(insert) ?? return .None
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.name != "insert" || !f.has_self || f.params.len() != 3 { return .None }
+    .Some((insert, parts[0], parts[1], f.output.clone()))
+}
+
+/// Whether a key's `x[k] = v` reads the body of `n`: it sets, or it is the `impl` for `String` beside
+/// one for `str` that hands on to it. Bodies of a dependency are kept only for what asks.
+pub fn World.keeps_for_key(w: World, n: u64) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    w.sets_by_key(n) || f.on.is_std("String") && f.name.starts_with("String_") && w.index_forward(n).is_some()
+}
