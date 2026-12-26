@@ -448,7 +448,9 @@ borrows the cell as a `RefCell` is borrowed, and the value comes back at the poi
 type is kept so too where the struct does not stay in a local (`choose_cells`): it has a `Drop` and a method that
 takes it by value, it is an argument of an enum of the program, as a visitor's event, it is read from through
 a `R: Read` of its own, or an `impl` of it has another such struct as an associated type, as serde's `FlatMapSerializer`:
-the one made of the other's field names the same cell (`pass_cells_on`). A function over such a struct is copied per type and its trait methods need effects.
+the one made of the other's field names the same cell (`pass_cells_on`). A `slice::IterMut` in a struct that is no iterator itself is such a field too: the list and how far it is
+walked are in the cell, and the list goes back after the call the struct is made for (`keep_walks`). It can be walked on by a `for`
+that names each item; any other use is a gap. A function over such a struct is copied per type and its trait methods need effects.
 An event that carries one beside a borrow is lent to the visitor, not moved (`lent_event`).
 Refused: a reader that is a plain `&[u8]`, and a pattern that takes the struct's `&mut` fields out. So receivers
 can be nested in one another. A function that only puts its `&mut dyn` parameter into the field of the struct

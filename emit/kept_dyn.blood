@@ -147,70 +147,6 @@ priv fn World.write_field(w: World, n: u64, field: u64) -> Option<bloodclaat.thi
     if kept_dyn(t) && is_write_dyn(t.args[0]) { .Some(t.args[0].clone()) } else { .None }
 }
 
-/// Gives `given` another handle to the cell that field `n` of the writer `var` keeps.
-priv fn lend_on(mut b: bloodclaat.thir.Body, var: u64, given: u64, n: u64, field_ty: bloodclaat.thir.Ty) {
-    let of = kept_node(mut b, var, .Deref { of: var }, b.exprs[var].ty.args[0].clone())
-    // Typed as a number: copying a handle moves nothing and counts nothing.
-    let cell = kept_node(mut b, var, .Field { of, variant: 0, index: n }, bloodclaat.thir.Ty.prim("u64"))
-    b.exprs[given].kind = .Call { path: "bc::same_cell", targs: [], fun: bloodclaat.thir.NONE, args: [cell] }
-    b.exprs[given].ty = kept_handle(field_ty)
-}
-
-/// A parameter that only goes into such a field of the struct the function answers with is the
-/// handle: the caller fills the cell and takes the value back.
-priv fn World.take_handles(w: World, mut b: bloodclaat.thir.Body) {
-    let .Some(n) = w.fn_at.lookup(b.path) else { return }
-    if w.krate.fns[n].of_trait.len() > 0 { return }
-    let .Adt { path, fields, base, .. } = b.exprs[made_by(b)].kind.clone() else { return }
-    let i = w.type_def(path)
-    if i == bloodclaat.thir.NONE || !w.keeps_dyn(i) || w.krate.types[i].is_enum || base != bloodclaat.thir.NONE { return }
-    for f in fields {
-        if !kept_dyn(w.krate.types[i].variants[0].fields[f.field].ty) { continue }
-        let given = strip(b, f.value)
-        let var = place_of(b, given)
-        let .Var { id } = b.exprs[var].kind.clone() else { continue }
-        if is_write_dyn(w.krate.types[i].variants[0].fields[f.field].ty.args[0]) && b.exprs[var].ty.kind == .RefMut && w.reborrowed_field(b.exprs[var].ty) is .Some(n) && (b.params.any { p => p.pat.kind is .Bind { id: bound } && bound == id }) {
-            lend_on(mut b, var, given, n, w.krate.types[i].variants[0].fields[f.field].ty.args[0].clone())
-            continue
-        }
-        let uses: u64 = 0
-        for x in 0..b.exprs.len() { if b.exprs[x].kind is .Var { id: v } && v == id { uses += 1 } }
-        if uses != 1 { continue }
-        for k in 0..b.params.len() {
-            if !(b.params[k].pat.kind is .Bind { id: bound, .. } && bound == id) { continue }
-            let field_ty: bloodclaat.thir.Ty = w.krate.types[i].variants[0].fields[f.field].ty.args[0].clone()
-            // `&mut impl fmt::Write`, or what a copy of the function has for it.
-            if !(kept_dyn(b.params[k].ty) || b.params[k].ty.kind == .RefMut && is_write_dyn(field_ty)) { continue }
-            let handle = kept_handle(field_ty)
-            b.params[k].ty = handle.clone()
-            b.exprs[var].ty = handle.clone()
-            b.exprs[given].kind = .Var { id }
-            b.exprs[given].ty = handle
-        }
-    }
-}
-
-/// A struct with such a field made of another's, as serde's `FlatMapSerializeStruct(self.0)`, names the same cell:
-/// the one who lent the value takes it back from there.
-priv fn World.pass_cells_on(w: World, mut b: bloodclaat.thir.Body) {
-    for e in 0..b.exprs.len() {
-        let .Adt { path, fields, .. } = b.exprs[e].kind.clone() else { continue }
-        if !w.keeps_marked(path) { continue }
-        for f in fields {
-            if !kept_cell(w.krate.types[w.type_def(path)].variants[0].fields[f.field].ty) { continue }
-            let given = strip(b, f.value)
-            let from = given
-            if b.exprs[from].kind is .Borrow { of, .. } && b.exprs[strip(b, of)].kind is .Deref { of: field } { from = strip(b, field) }
-            if !w.cell_field(b, from) || b.exprs[from].ty.kind != .RefMut { continue }
-            let of: bloodclaat.thir.Ty = b.exprs[from].ty.args[0].clone()
-            // Typed as a number, as in `lend_on`.
-            let cell = kept_node(mut b, from, b.exprs[from].kind.clone(), bloodclaat.thir.Ty.prim("u64"))
-            b.exprs[given].kind = .Call { path: "bc::same_cell", targs: [], fun: bloodclaat.thir.NONE, args: [cell] }
-            b.exprs[given].ty = kept_handle(of)
-        }
-    }
-}
-
 /// The variant of the trait's enum that holds a value of type `from`, where one can be taken out and
 /// put back.
 priv fn World.kept_variant(w: World, mut c: Cx, from: bloodclaat.thir.Ty, target: bloodclaat.thir.Ty) -> Option<str> {
@@ -501,36 +437,6 @@ pub fn World.line(w: World, file: str, n: u64) -> str {
     if w.sources.get_view(file) is .Some(lines) { return line_of(lines, n) }
     if w.kept_sources.get_view(file) is .Some(lines) { return line_of(lines, n) }
     ""
-}
-
-/// `bc::lent_cells(call, made.., kept..)`: the call, given structs made for it, each value they hold in a cell for as long.
-pub fn World.lent_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Out {
-    let lines = ""
-    let hinted: Vec<str> = []
-    for x in args[1..] {
-        let .Call { path: "bc::keep_dyn", args: given, .. } = b.exprs[x].kind.clone() else {
-            c.holding.insert(holder_key(b, x))
-            continue
-        }
-        let place = lent_place(b, given[0])
-        let made = w.keep_dyn(b, mut c, x, given[0])
-        let owner = w.expr(b, mut c, place, true)
-        let cell = c.fresh("cell")
-        let slot = bloodclaat.thir.Ty { kind: .RefMut, args: [b.exprs[x].ty.args[0].clone()] }
-        let back = w.unkeep_dyn(b, mut c, place, slot, cell, owner.s.clone()) ?? return c.problem("a `&mut` of a value that no cell can hold, in a struct that is passed on")
-        lines.push("${made.pre}let $cell = ${made.s}\ndefer { $back }\n")
-        hinted.push("lent:$x")
-        c.hints.insert("lent:$x", cell.clone())
-    }
-    let call = w.value(b, mut c, args[0], true)
-    for h in hinted { let _ = c.hints.remove(h) }
-    atom("{\n$lines${call.pre}${call.s}\n}")
-}
-
-/// Whether a cell can hold a value of type `t` as a copy: its type is known, and it has no view in it.
-pub fn World.fits_cell(w: World, t: bloodclaat.thir.Ty) -> bool {
-    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
-    closed(t) && !w.holds_slice_view(t.clone(), mut Set.new()) && !(i != bloodclaat.thir.NONE && w.views_field(i)) && !w.holds_interior(t, mut Set.new())
 }
 
 /// Keeps the default method and constant bodies of the traits in modules `from..to`, with their
