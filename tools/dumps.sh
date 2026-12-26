@@ -140,7 +140,7 @@ translate() {
     dump=$DUMPS/unpacked/$u.thir
     [ "$dump" -nt "$DUMPS/$u.thir.zst" ] || { dump=$work/dumps/$u.thir; zstd -dcqf "$DUMPS/$u.thir.zst" > "$dump"; }
     edition=$(sed -n "s/^--edition=//p" "$DUMPS/$u.args")
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$u" "$name" "$dump" "$OUT/json/$u/$name.json" "$root" "$(externs "$u" | tr "\n" " ")" "${edition:-2015}" "$(as_dependency "$u" "$name")" "$(package_version "$u" "$root")" "$(native_libs "$u")" >> "$work/list"
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$u" "$name" "$dump" "$OUT/json/$u/$name.json" "$root" "$(externs "$u" | tr "\n" " ")" "${edition:-2015}" "$(as_dependency "$u" "$name")" "$(package_version "$u" "$root")" "$(native_libs "$u")" "$(grep -qx -- panic=abort "$DUMPS/$u.args" && echo abort)" >> "$work/list"
   done
   while :; do
     # What an earlier run left is written over, not remade: with nothing changed the translator does nothing.

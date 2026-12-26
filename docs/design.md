@@ -1156,7 +1156,7 @@ form here. `runtime/route.blood` matches paths by `matchit`'s rules, `runtime/ax
 `runtime/serve.blood` speaks HTTP/1 as `hyper` does, one task polling all connections and a worker running each
 handler. A handler is a number. Where a function is made one, its answering function is written (each extractor
 in turn, then the answer as `IntoResponse` makes it), and `axum_dispatch` in the root module calls it.
-**A panic in a request ends the whole program, unlike in Rust.** Mapped so far: `Router::new`, `route`, `merge`,
+**A panic in a request ends the whole program, unlike in Rust.** In a build with `panic=abort` it does in Rust too: there `tower-http`'s `CatchPanicLayer` catches nothing and is left out; in an unwinding build it is a gap. Mapped so far: `Router::new`, `route`, `merge`,
 `nest`, `fallback`, `with_state`, `layer` of `from_fn` and `from_fn_with_state`; `get` and the other methods, `any`,
 `MethodRouter::merge`, `fallback` and `layer`; `serve`, with
 `tokio`'s `TcpListener::bind` and `local_addr`; handlers that are `async fn`s of the program, not generic,
