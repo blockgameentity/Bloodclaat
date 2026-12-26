@@ -1,0 +1,412 @@
+/// Bodies rewritten before they are printed: a list taken out of its local where an address of it is still held, a
+/// holder tested by a branch, a value bound whole that is made again, the rows of an array.
+namespace bloodclaat.emit
+
+/// A list of `b` whose address goes no further than what `b` itself holds, and that `b` then answers with, is
+/// taken out of its local there: the local lives on, empty, and `keep` holds the list to that point on every way.
+pub fn World.lists_taken_out(w: World, mut b: bloodclaat.thir.Body) {
+    let lent: Set<u64> = Set.new()
+    for n in 0..b.exprs.len() { if list_taken(b, n) is .Some(list) && root(b, list) is .Some(id) { let _ = lent.insert(id) } }
+    if lent.len() == 0 { return }
+    let last = b.exprs.len()
+    let leaving: Vec<u64> = []
+    given_back(b, last - 1, mut leaving)
+    for x in b.exprs { if x.kind is .Return { value } && value != bloodclaat.thir.NONE { given_back(b, value, mut leaving) } }
+    let above = bloodclaat.emit.expr_parents(b)
+    for e in leaving {
+        let .Var { id } = b.exprs[e].kind else { continue }
+        if !lent.contains(id) || !b.exprs[e].ty.is_std("Vec") || !bound_whole(b, id) || !w.stays_here(b, above, id) { continue }
+        let ty = b.exprs[e].ty.clone()
+        let place = push_node(mut b, e, .Var { id }, ty.clone())
+        let none = push_node(mut b, e, .Call { path: "alloc::vec::new", targs: [], fun: bloodclaat.thir.NONE, args: [] }, ty)
+        b.exprs[e].kind = .Replace { place, with: none }
+    }
+    value_last(mut b, last)
+}
+
+/// Whether a `let` of `b` makes local `id`.
+priv fn bound_whole(b: bloodclaat.thir.Body, id: u64) -> bool {
+    b.stmts.any { s => s.kind is .Let { pat, init, .. } && init != bloodclaat.thir.NONE && pat.kind is .Bind { id: own, by_ref, .. } && own == id && !by_ref }
+}
+
+/// The expressions that `e`, which `b` answers with, is or holds.
+priv fn given_back(b: bloodclaat.thir.Body, e: u64, mut into: Vec<u64>) {
+    if e >= b.exprs.len() { return }
+    match b.exprs[e].kind {
+        .Wrap { of } => given_back(b, of, mut into),
+        .Block { id } => given_back(b, b.blocks[id].tail, mut into),
+        .If { yes, no, .. } => {
+            given_back(b, yes, mut into)
+            given_back(b, no, mut into)
+        }
+        .Match { arms, .. } => for a in arms { given_back(b, b.arms[a].body, mut into) },
+        .Adt { path, fields, .. } => if path is "std::Option" | "std::Result" { for f in fields { given_back(b, f.value, mut into) } },
+        .Call { path, args, .. } => if path.ends_with("::Ok") || path.ends_with("::Some") { for a in args { given_back(b, a, mut into) } },
+        .Var { .. } => into.push(e),
+        _ => {}
+    }
+}
+
+/// Whether every address taken of list `id` ends with `b`: it is given to calls that answer nothing it could
+/// be in, or put in locals of which the same holds.
+priv fn World.stays_here(w: World, b: bloodclaat.thir.Body, above: Map<u64, u64>, id: u64) -> bool {
+    let held: Vec<u64> = []
+    for n in 0..b.exprs.len() {
+        if list_taken(b, n) is .Some(list) && root(b, list) is .Some(of) && of == id && !w.ends_in(b, above, n, mut held) { return false }
+    }
+    let k = 0u64
+    while k < held.len() {
+        if held[k] == id { return false }
+        for n in 0..b.exprs.len() { if b.exprs[n].kind is .Var { id: v } && v == held[k] && !w.ends_in(b, above, n, mut held) { return false } }
+        k += 1
+    }
+    true
+}
+
+/// Follows what holds an address from `n` up: false where it may leave `b`, else `held` has the locals it is put in.
+priv fn World.ends_in(w: World, b: bloodclaat.thir.Body, above: Map<u64, u64>, n: u64, mut held: Vec<u64>) -> bool {
+    let u = n
+    while above.get_cloned(u) is .Some(p) {
+        match b.exprs[p].kind {
+            .Binary { op, .. } => if !(op is "Add" | "Sub") { return true },
+            .OpAssign { .. } | .Is { .. } | .Loop { .. } => return true,
+            .Wrap { .. } | .Coerce { .. } | .Borrow { .. } | .RawBorrow { .. } | .Deref { .. } | .Tuple { .. } | .Array { .. } | .Adt { .. } | .Repeat { .. } => {}
+            .Field { .. } | .Index { .. } | .Cast { .. } => if w.no_address(b.exprs[p].ty) && !(b.exprs[p].ty.is_int() && b.exprs[p].ty.name is "u64" | "i64" | "usize" | "isize") { return true },
+            .If { cond, .. } => if cond == u { return true },
+            .Match { on, arms, .. } => if on == u {
+                for a in arms { bound_by(b.arms[a].pat, mut held) }
+                return true
+            },
+            .Call { args, .. } => {
+                // What it is lent to write may hold the address after.
+                for a in args {
+                    if a == u || b.exprs[a].ty.kind != .RefMut || w.no_address(b.exprs[a].ty.args[0]) { continue }
+                    if !put_in(b, a, mut held) { return false }
+                }
+                if w.no_address(b.exprs[p].ty) && !(b.exprs[p].ty.is_int() && b.exprs[u].ty.is_int()) { return true }
+            }
+            .Assign { lhs, .. } => return lhs == u || put_in(b, lhs, mut held),
+            .Block { id } => if b.blocks[id].tail != u {
+                for s in b.blocks[id].stmts { if b.stmts[s].kind is .Let { pat, init, .. } && init == u { bound_by(pat, mut held) } }
+                return true
+            },
+            _ => return false,
+        }
+        u = p
+    }
+    false
+}
+
+/// `borrows_nothing`, but for the allocator a list names.
+priv fn World.no_address(w: World, t: bloodclaat.thir.Ty) -> bool { if t.is_std("Vec") { w.borrows_nothing(t.args[0], 0) } else { w.borrows_nothing(t, 0) } }
+
+/// Notes the local that place `e` is or is part of; false where it lies behind an address.
+priv fn put_in(b: bloodclaat.thir.Body, e: u64, mut held: Vec<u64>) -> bool {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Field { of, .. } | .Index { of, .. } => put_in(b, of, mut held),
+        .Deref { of } => if b.exprs[strip(b, of)].kind is .Borrow { .. } { put_in(b, of, mut held) } else { false },
+        .Var { id } => {
+            if (b.params.any { p => p.pat.kind is .Bind { id: own, .. } && own == id }) || b.exprs[e].ty.kind is .Ref | .RefMut { return false }
+            if !held.contains(id) { held.push(id) }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn bound_by(p: bloodclaat.thir.Pat, mut held: Vec<u64>) {
+    match p.kind {
+        .Bind { id, sub, .. } => {
+            if !held.contains(id) { held.push(id) }
+            for s in sub { bound_by(s, mut held) }
+        }
+        .Variant { subs, .. } | .Leaf { subs, .. } | .Deref { sub: subs } => for s in subs { bound_by(s, mut held) },
+        .Or { pats } => for s in pats { bound_by(s, mut held) },
+        _ => {}
+    }
+}
+
+/// Whether `b` ends by answering with local `id`, or a value it is put in, on every way from where the address of a
+/// list in it is taken: that is a later use, up to which Blood keeps the list.
+pub fn answered_after(b: bloodclaat.thir.Body, id: u64) -> bool {
+    let above = bloodclaat.emit.expr_parents(b)
+    let answers: Vec<u64> = []
+    given_back(b, b.exprs.len() - 1, mut answers)
+    if answers.len() != 1 || !(b.exprs[answers[0]].kind is .Var { id: v } && v == id) { return false }
+    let u = answers[0]
+    while above.get_cloned(u) is .Some(p) {
+        if b.exprs[p].kind is .If { .. } | .Match { .. } { return false }
+        u = p
+    }
+    let first = bloodclaat.thir.NONE
+    for e in 0..b.exprs.len() { if list_taken(b, e) is .Some(l) && root(b, l) is .Some(of) && of == id && b.exprs[e].loc.line < first { first = b.exprs[e].loc.line } }
+    !(b.exprs.any { x => x.kind is .Return { .. } | .Break { .. } && x.loc.line >= first })
+}
+
+/// The array of `name` that each literal in `b` keeps in a field, as an expression that makes it.
+pub fn made_rows(b: bloodclaat.thir.Body, name: str) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for x in b.exprs {
+        let .Adt { fields, .. } = x.kind else { continue }
+        for f in fields {
+            if !row_of(b.exprs[f.value].ty, name) { continue }
+            let end = strip(b, f.value)
+            let made = b.exprs[end].kind is .Array { .. } || b.exprs[end].kind is .Call { path, .. } && short(path) == "core::array::from_fn"
+            if !made { continue }
+            let at = f.value
+            while at != end {
+                let _ = out.insert(at)
+                at = match b.exprs[at].kind { .Wrap { of } => of, .Coerce { of, .. } => of, _ => end }
+            }
+            let _ = out.insert(end)
+        }
+    }
+    out
+}
+
+/// Makes the rows that `b` reaches the lists of their items' addresses, and an item the place its address leads to.
+pub fn World.lower_rows(w: World, mut b: bloodclaat.thir.Body) {
+    if w.rowed.len() == 0 { return }
+    let n = b.exprs.len()
+    for e in 0..n {
+        let ty = b.exprs[e].ty.clone()
+        match b.exprs[e].kind.clone() {
+            .Borrow { unique: true, of } => if in_row(b.exprs[of].ty, w.rowed) { b.exprs[e].kind = .Borrow { unique: false, of } },
+            .Call { path, targs, fun, args } => {
+                let given = targs.clone()
+                let read = short(path).starts_with("core::slice::")
+                for i in 0..given.len() {
+                    let t = given[i].clone()
+                    if read && t.kind == .Adt && w.rowed.contains(t.name) { t = bloodclaat.thir.Ty { kind: .Ptr, name: "mut", args: [t.clone()] } }
+                    row_address(mut t, w.rowed)
+                    given[i] = t
+                }
+                let over = short(path) == "core::slice::iter_mut" && targs.len() > 0 && targs[0].kind == .Adt && w.rowed.contains(targs[0].name)
+                b.exprs[e].kind = .Call { path: if over { path.replace("iter_mut", "iter") } else { path.clone() }, targs: given, fun, args }
+            },
+            .Index { of, at } => if ty.kind == .Adt && w.rowed.contains(ty.name) {
+                let there = slab_node(mut b, e, .Index { of, at }, bloodclaat.thir.Ty { kind: .Ptr, name: "mut", args: [ty] })
+                b.exprs[e].kind = .Deref { of: there }
+            },
+            _ => {}
+        }
+    }
+    for e in 0..n {
+        if !in_row(b.exprs[e].ty, w.rowed) || !row_in_place(b, e) { continue }
+        let ty = b.exprs[e].ty.clone()
+        ty.args = [bloodclaat.thir.Ty { kind: .Ptr, name: "mut", args: [ty.args[0].clone()] }]
+        b.exprs[e].ty = ty
+    }
+    value_last(mut b, n)
+}
+
+/// The local that place `e`, under `&raw`, is or lies in as a field, and the place without the borrows around it.
+pub fn kept_place(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
+    let at = strip(b, e)
+    if b.exprs[at].kind is .Deref { of } && b.exprs[strip(b, of)].kind is .Borrow { of: target, .. } { return kept_place(b, target) }
+    let base = at
+    loop {
+        match b.exprs[base].kind {
+            .Var { id } => return .Some((id, at)),
+            // A box is the value it holds.
+            .Field { of, .. } | .Deref { of } => if b.exprs[of].ty.kind is .Ref | .RefMut | .Ptr { return .None } else { base = strip(b, of) },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// New names for the parameters of method `m` that `block` also uses: Rust keeps the two apart,
+/// and the function written for the implementation lists both. Each is a mark `retype` follows.
+pub fn renamed_params(block: bloodclaat.krate.Impl, m: bloodclaat.krate.FnDef) -> Map<str, bloodclaat.thir.Ty> {
+    let taken: Set<str> = Set.new()
+    for g in block.generics { taken.insert(g.name.clone()) }
+    for g in m.generics { taken.insert(g.name.clone()) }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    for g in m.generics {
+        let shared = false
+        for h in block.generics { if h.name == g.name { shared = true } }
+        if !shared { continue }
+        let name = "${g.name}_m"
+        while taken.contains(name) { name.push("_m") }
+        taken.insert(name.clone())
+        with.insert(g.name.clone(), bloodclaat.thir.Ty { kind: .Param, name: "=$name" })
+    }
+    with
+}
+
+/// The `impl Trait` parameters of `fn name` in `head`, as rustc names each by its text, with the
+/// traits. Nothing where a bound has arguments.
+priv fn unnamed_params(head: str, name: str) -> Option<Vec<(str, Vec<str>)>> {
+    let out: Vec<(str, Vec<str>)> = []
+    let at = (head.find("fn $name(") ?? head.find("fn $name<") ?? return .Some(out)) + name.len() + 3
+    let list: str = head[at..head.find(") -> ") ?? head.find(") {") ?? head.len()].clone()
+    let pieces = std.text.split(list, "impl ")
+    for i in 1..pieces.len() {
+        let end = pieces[i].len()
+        for stop in [",", ")", ">"] { if (try pieces[i].find(stop)).ok() is .Some(n) && n < end { end = n } }
+        let said: str = pieces[i][..end].trim()
+        if said.contains("<") || said.contains("(") { return .None }
+        let bounds: Vec<str> = []
+        for bound in said.split("+") {
+            let bound: str = "$bound".trim()
+            if bound != "?Sized" && !bound.starts_with("'") { bounds.push(bound) }
+        }
+        out.push(("impl $said", bounds))
+    }
+    .Some(out)
+}
+
+/// The last statement of `all`, from `n` on, that uses local `local` or what is borrowed through it;
+/// `all.len()` where the tail does, and the lease then ends with the block.
+priv fn last_use(b: bloodclaat.thir.Body, all: Vec<u64>, n: u64, tail: u64, local: u64) -> u64 {
+    let kept: Set<u64> = Set.new()
+    kept.insert(local)
+    let last = n
+    for k in n + 1..all.len() {
+        let (expr, bound) = match b.stmts[all[k]].kind {
+            .Eval { expr } => (expr, bloodclaat.thir.NONE),
+            .Let { pat, init } => (init, if pat.kind is .Bind { id } && lends_back(pat.ty) { id } else { bloodclaat.thir.NONE }),
+        }
+        if names_any(b, expr, kept) {
+            last = k
+            if bound != bloodclaat.thir.NONE { kept.insert(bound) }
+        }
+    }
+    if tail != bloodclaat.thir.NONE && names_any(b, tail, kept) { all.len() } else { last }
+}
+
+/// `let mut w = S { out, seen: false }; ..; if !w.seen { out.push(..) }`: the owner is used in the branch whose
+/// condition is the last to name the struct that borrows it. The condition is read first, by a block that the
+/// struct ends with: `let tested = { let mut w = ..; ..; !w.seen }`. Its value then goes back on every way
+/// out of that block. Only for a struct written there of `&mut`s and numbers, whose end nothing sees.
+pub fn lower_tested_holders(mut b: bloodclaat.thir.Body) {
+    let size = b.exprs.len()
+    for n in 0..b.blocks.len() {
+        // Its statements as expressions, the last one what it answers.
+        let stmts: Vec<u64> = b.blocks[n].stmts.clone()
+        let steps: Vec<u64> = []
+        for s in stmts { steps.push(match b.stmts[s].kind { .Eval { expr } => expr, .Let { init, .. } => init }) }
+        steps.push(b.blocks[n].tail)
+        for i in 0..stmts.len() {
+            let .Let { pat, init, otherwise } = b.stmts[stmts[i]].kind.clone() else { continue }
+            let .Bind { id, by_ref: false, sub, .. } = pat.kind.clone() else { continue }
+            if sub.len() > 0 || init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE { continue }
+            let .Adt { fields, base, .. } = b.exprs[strip(b, init)].kind.clone() else { continue }
+            if base != bloodclaat.thir.NONE || !(fields.any { f => b.exprs[f.value].ty.kind == .RefMut }) || !(fields.all { f => b.exprs[f.value].ty.kind is .RefMut | .Prim }) { continue }
+            let j = i
+            for k in i + 1..steps.len() { if named_under(b, steps[k], id) { j = k } }
+            if j == i || j < stmts.len() && !(b.stmts[stmts[j]].kind is .Eval { .. }) { continue }
+            let .If { cond, yes, no } = b.exprs[strip(b, steps[j])].kind else { continue }
+            if named_under(b, yes, id) || named_under(b, no, id) { continue }
+            let at = strip(b, cond)
+            // What a pattern in the condition binds is for the branch.
+            if b.exprs[at].kind is .Var { .. } || binds_under(b, at) { continue }
+            let used = false
+            for x in 0..size { if b.exprs[x].kind is .Var { id: owner } && named_under(b, init, owner) && (named_under(b, yes, owner) || named_under(b, no, owner)) { used = true } }
+            // A local declared on the way must not be asked for behind the block.
+            let hidden = false
+            for k in i + 1..j {
+                let .Let { pat: other, .. } = b.stmts[stmts[k]].kind else { continue }
+                let ids: Set<u64> = Set.new()
+                bound(other, mut ids)
+                for own in ids.items_view() { for l in j..steps.len() { if named_under(b, steps[l], own) { hidden = true } } }
+            }
+            if !used || hidden { continue }
+            let ty = b.exprs[at].ty.clone()
+            let read = push_node(mut b, at, b.exprs[at].kind.clone(), ty.clone())
+            let loc = b.stmts[stmts[i]].loc.clone()
+            loc.end_line = b.exprs[at].loc.end_line
+            loc.end_col = b.exprs[at].loc.end_col
+            b.blocks.push(bloodclaat.thir.Block { stmts: stmts[i..j].to_vec(), tail: read, scope: bloodclaat.thir.NONE, labelled: false, loc })
+            let inner = push_node(mut b, at, .Block { id: b.blocks.len() - 1 }, ty.clone())
+            let tested = fresh_id(b)
+            let first = push_let(mut b, inner, "tested", tested, ty)
+            b.exprs[at].kind = .Var { id: tested }
+            let after: Vec<u64> = stmts[..i].to_vec()
+            after.push(first)
+            for k in j..stmts.len() { after.push(stmts[k]) }
+            b.blocks[n].stmts = after
+            break
+        }
+    }
+    // The body's value stays the last expression.
+    if b.exprs.len() > size {
+        let value = b.exprs[size - 1].clone()
+        b.exprs.push(value)
+    }
+}
+
+/// `Err(e @ Conflict(_)) => ..` over what a call answers, written as `Err(Conflict(part)) => { let e =
+/// Conflict(part); .. }`: a guard would ask what `e` is, and Blood lends all that the arms of a `match` with a
+/// guard bind, so nothing of the answer could be kept.
+pub fn World.rebuild_bound(w: World, mut b: bloodclaat.thir.Body) {
+    if b.exprs.len() == 0 { return }
+    let root = b.exprs.len() - 1
+    for e in 0..root + 1 {
+        if !(b.exprs[e].kind is .Match { .. }) { continue }
+        let .Match { on, arms, for_loop } = b.exprs[e].kind.clone() else { continue }
+        if for_loop || is_place(b, on) || !(b.exprs[strip(b, on)].kind is .Call { .. }) { continue }
+        for a in arms {
+            if b.arms[a].guard != bloodclaat.thir.NONE { continue }
+            let pat = b.arms[a].pat.clone()
+            let made: Vec<Rebuilt> = []
+            w.opened_whole(mut pat, (1u64 << 46) + b.exprs.len() * 8, mut made)
+            for m in made {
+                let fields: Vec<bloodclaat.thir.FieldInit> = []
+                for k in 0..m.parts.len() { fields.push(bloodclaat.thir.FieldInit { field: k, value: push_node(mut b, e, .Var { id: m.first + k }, m.parts[k]) }) }
+                let whole = push_node(mut b, e, .Adt { path: m.path.clone(), variant: m.variant, fields, base: bloodclaat.thir.NONE }, m.ty)
+                let bound = push_let(mut b, whole, m.name, m.id, m.ty)
+                b.blocks.push(bloodclaat.thir.Block { stmts: [bound], tail: b.arms[a].body, scope: bloodclaat.thir.NONE, labelled: false, loc: bloodclaat.thir.no_loc() })
+                let body = b.arms[a].body
+                b.arms[a].body = push_node(mut b, body, .Block { id: b.blocks.len() - 1 }, b.exprs[body].ty.clone())
+                b.arms[a].pat = pat.clone()
+            }
+        }
+    }
+    if b.exprs.len() > root + 1 {
+        let x = b.exprs[root].clone()
+        b.exprs.push(move x)
+    }
+}
+
+/// A value bound whole beside the pattern of one variant: what it is made of again.
+priv struct Rebuilt {
+    name: str
+    id: u64
+    ty: bloodclaat.thir.Ty
+    path: str
+    variant: u64
+    /// The number of the first part's local, and the types of all.
+    first: u64
+    parts: Vec<bloodclaat.thir.Ty>
+}
+
+/// Opens the one such binding in `p`, whose parts are locals from `first` on.
+priv fn World.opened_whole(w: World, mut p: bloodclaat.thir.Pat, first: u64, mut made: Vec<Rebuilt>) {
+    match p.kind.clone() {
+        .Variant { path, index, subs, fields } => {
+            if subs.len() != 1 { return }
+            let inner = subs[0].clone()
+            w.opened_whole(mut inner, first, mut made)
+            if made.len() > 0 { p.kind = .Variant { path, index, subs: [inner], fields } }
+        },
+        .Bind { name, id, by_ref, mutable, sub } => {
+            if by_ref || sub.len() != 1 || w.copies(p.ty) || w.needs_drop(p.ty) { return }
+            let .Variant { path, index, subs, fields } = sub[0].kind.clone() else { return }
+            let i = w.type_def(p.ty.name)
+            if p.ty.kind != .Adt || i == bloodclaat.thir.NONE || w.krate.types[i].variants[index].fields.len() != subs.len() || subs.len() > 8 { return }
+            let parts: Vec<bloodclaat.thir.Ty> = []
+            let opened: Vec<bloodclaat.thir.Pat> = []
+            for k in 0..subs.len() {
+                if fields[k] != k || !(subs[k].kind is .Wild) { return }
+                parts.push(subs[k].ty.clone())
+                opened.push(bloodclaat.thir.Pat { kind: .Bind { name: "part_$k", id: first + k, by_ref: false, mutable: false, sub: [] }, ty: subs[k].ty.clone(), loc: subs[k].loc.clone() })
+            }
+            let _ = mutable
+            made.push(Rebuilt { name: name.clone(), id, ty: p.ty.clone(), path: path.clone(), variant: index, first, parts })
+            p.kind = .Variant { path, index, subs: opened, fields }
+        },
+        _ => {},
+    }
+}
