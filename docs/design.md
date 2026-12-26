@@ -1651,7 +1651,7 @@ crate's tables, and drops the text. A body is decoded at each ask (`World.thir`)
   it is read back. A variant left out does not compile. A field does not either, as long as it has no
   default, so give the types of `thir/body.blood` none. `Ty` is kept whole.
 - What is asked of a body without reading it is a method of `Dump`, answered when the body was packed
-  (`thir/dump.blood`), from the text (`thir/dump.blood`). Nothing else sees the text.
+  (`thir/dump.blood`), from the text (`thir/raw.blood`). Nothing else sees the text.
 - With `BLOODCLAAT_CHECK_PACK` set, a run traps on a body that does not come back from its bytes as it
   was parsed. `tests/run` sets it.
 
