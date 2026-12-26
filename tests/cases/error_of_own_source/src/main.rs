@@ -37,6 +37,15 @@ enum Error {
     Old(#[source] older::Order),
 }
 
+/// An error over whatever a caller's own function fails with.
+#[derive(Debug, thiserror::Error)]
+enum Resolve<E> {
+    #[error(transparent)]
+    Own(#[from] Error),
+    #[error("cannot resolve {name}: {error}")]
+    Given { name: String, error: E },
+}
+
 fn main() {
     let errors = [
         Error::Parse { at: Place { line: 4 }, source: Unit("ell".to_string()) },
@@ -51,4 +60,10 @@ fn main() {
             None => println!("{e}"),
         }
     }
+    let given: Resolve<u32> = Resolve::Given { name: "yard".to_string(), error: 7 };
+    let own: Resolve<u32> = Error::Bare(Unit("mile".to_string())).into();
+    for e in [given, own] {
+        println!("{e}; {}", e.source().is_some());
+    }
+    println!("{}", Resolve::Given { name: "ell".to_string(), error: Unit("rod".to_string()) });
 }
