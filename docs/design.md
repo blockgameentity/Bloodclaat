@@ -1623,7 +1623,11 @@ code read more than the first word of some objects; nothing moves out of it but 
   functions, whose addresses a vtable holds and which C cannot call generic anyway.
 - **Fields C cannot hold** (`Vec`, `String`, `Arc`, locks, closures, a `T` that is one of these). A
   number in the field's place names the value in a slab of the field's type; the field keeps its Rust
-  size, so what follows it stays where C looks. The value leaves the slab once: when the field is
+  size, so what follows it stays where C looks. `World.rust_room` works that size out. Where it
+  cannot (an enum with data, a `OnceLock`, an `Option` of a struct, a size under eight bytes) the field takes
+  the eight bytes of its number, and the address of a field after it is a gap that names it
+  (`World.after_unmeasured`). `size_of` of such a struct has no answer. A read by C, or through a pointer
+  cast and counted on from the start of the struct, cannot be seen here. The value leaves the slab once: when the field is
   moved out or written over, or when the struct ends, after `Drop::drop` and in the order of the
   fields.
 - **Trait impls**, for a trait that is reached through a bound or called on the type itself: the
