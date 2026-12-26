@@ -1236,7 +1236,7 @@ handler. A handler is a number. Where a function is made one, its answering func
 in turn, then the answer as `IntoResponse` makes it), and `axum_dispatch` in the root module calls it.
 **A panic in a request ends the whole program, unlike in Rust.** In a build with `panic=abort` it does in Rust too: there `tower-http`'s `CatchPanicLayer` catches nothing and is left out; in an unwinding build it is a gap. Mapped so far: `Router::new`, `route`, `merge`,
 `nest`, `fallback`, `method_not_allowed_fallback`, `with_state`, `layer` of `from_fn` and `from_fn_with_state`; `get` and the other methods, `any`,
-`MethodRouter::merge`, `fallback` and `layer`; `serve`, with
+`MethodRouter::merge`, `fallback` and `layer`; `serve` of a router or of its `into_make_service` and `into_make_service_with_connect_info` (a `ConnectInfo` asked for is a gap), with
 `tokio`'s `TcpListener::bind` and `local_addr`; handlers that are `async fn`s of the program, not generic,
 taking `Path` of numbers, `bool`, texts or a tuple of them, `State`, `HeaderMap`, `Method`, `Uri`, `Extension`, an extractor of the
 program, and last the body as a `String` or the `Request`; answers of `()`, texts,
@@ -1358,6 +1358,12 @@ sent, not as it is received, and the oldest is dropped from a queue over the cap
 `mpsc`, `oneshot`, `Mutex` and `RwLock` are `std`'s channels and locks, whose calls wait by blocking the thread (a `RwLock` that need not prefer a waiting writer, as `tokio`'s does). Known differences:
 a panic in a task ends the program, so the only `JoinError` is that of an aborted task; a program's threads are limited by Blood's pool, where `tokio` holds any
 number of tasks; what still runs when `main` returns is ended with the process, not dropped; a `thread_local` is one for each task.
+
+A `task_local!` is a slot per thread holding an `Option`, empty outside a scope (`emit/task_local.blood`): `LOCAL.scope(value, future).await` puts the
+value there, runs the future and puts back what was there. `with`, `try_with` and `get` read it. An `async fn` of the program that only hands its two
+parameters to a `scope` is read as that `scope` at every call (`World.scope_forward`), as no other function may take a future. A spawned task starts
+without a value, and each future of a `join!` gets a copy of the task's. Reported: `sync_scope` and `take_value`, a scope that a `timeout`, a `select!`
+or an `abort` can end, a future given what has to be worked out first, a `join!` beside a value with drop work.
 
 A function of the program that only hands its one parameter to the runtime, as a program with one runtime writes its own `spawn`,
 `spawn_blocking` and `await_sync` (`Handle::current().spawn(f)`, `block_in_place(|| runtime().block_on(f))`), is read as what it

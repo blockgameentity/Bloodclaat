@@ -1,0 +1,179 @@
+/// `tokio`'s `task_local!`: a task is a thread here, so its value is a slot per thread as a `thread_local!`'s
+/// is, empty outside a scope. Also what tasks and thread-locals share: the arms of a `select!`, the wrappers
+/// of a runtime, and the C side of the thread-locals.
+namespace bloodclaat.emit
+
+const SCOPE: str = "tokio::task::task_local::scope"
+
+/// The task-local at `path`, the static at `i`: the slot of each thread holds an `Option` of its value.
+pub fn Program.find_task_local(mut p: Program, i: u64, path: str) {
+    let k: view bloodclaat.krate.ConstDef = p.krate.consts[i]
+    let module: str = k.module.clone()
+    p.locals.insert(path.clone(), ThreadValue { value: optional(k.ty.args[0].clone()), module, cell: true, ends: false, body: "", maker: bloodclaat.thir.NONE })
+}
+
+/// The path of the static that `e` names.
+priv fn named_static(b: bloodclaat.thir.Body, e: u64) -> str {
+    match b.exprs[strip(b, e)].kind.clone() {
+        .Static { path } => path,
+        .Borrow { of, .. } | .Deref { of } | .Coerce { of, .. } => named_static(b, of),
+        _ => "",
+    }
+}
+
+/// The task-local whose `scope` is all that the `async fn` at `path` runs, given its two parameters, the
+/// value and the future: a call of it is read as that `scope`. Otherwise "".
+pub fn World.scope_forward(w: World, path: str) -> str {
+    let raw = w.thir(path)
+    if raw.params.len() != 2 || raw.exprs.len() == 0 { return "" }
+    let given: Vec<str> = []
+    for p in raw.params {
+        let .Bind { name, .. } = p.pat.kind else { return "" }
+        given.push(name.clone())
+    }
+    let inner = closure_at(raw, raw.exprs.len() - 1)
+    if inner.len() == 0 || given[0] == given[1] { return "" }
+    let b = w.thir(inner)
+    // The block takes each parameter under its own name, and says nothing but the `.await`.
+    let names: Map<u64, str> = Map.new()
+    let at = strip(b, b.exprs.len() - 1)
+    while b.exprs[at].kind.clone() is .Block { id } {
+        for s in b.blocks[id].stmts {
+            let .Let { pat, init, .. } = b.stmts[s].kind.clone() else { return "" }
+            let .Bind { name, id: bound, .. } = pat.kind else { return "" }
+            if init == bloodclaat.thir.NONE || !(b.exprs[strip(b, init)].kind is .Var { .. }) || !given.contains(name) { return "" }
+            names.insert(bound, name.clone())
+        }
+        if b.blocks[id].tail == bloodclaat.thir.NONE { return "" }
+        at = strip(b, b.blocks[id].tail)
+    }
+    let .Call { path: "bc::await", args: waited, .. } = b.exprs[at].kind.clone() else { return "" }
+    let .Call { args: of, .. } = b.exprs[strip(b, waited[0])].kind.clone() else { return "" }
+    if of.len() != 1 { return "" }
+    let .Call { path: how, args, .. } = b.exprs[strip(b, of[0])].kind.clone() else { return "" }
+    if short(how) != SCOPE || args.len() != 3 { return "" }
+    for n in 0..2 {
+        let .Var { id } = b.exprs[strip(b, args[n + 1])].kind else { return "" }
+        if (names.lookup(id) ?? "") != given[n] { return "" }
+    }
+    named_static(b, args[0])
+}
+
+/// The task-local, the value and the future where `made` is a `scope` or a call that `scope_forward` knows.
+pub fn World.scope_parts(w: World, b: bloodclaat.thir.Body, made: u64, known: view Set<str>) -> Option<(str, u64, u64)> {
+    let .Call { path, args, .. } = b.exprs[made].kind.clone() else { return .None }
+    if short(path) == SCOPE && args.len() == 3 { return .Some((named_static(b, args[0]), args[1], args[2])) }
+    if args.len() != 2 || !known.contains(path) && !w.is_async(path) { return .None }
+    let at = w.scope_forward(path)
+    if at.len() == 0 { return .None }
+    .Some((at, args[0], args[1]))
+}
+
+/// Whether working `e` out does nothing and reads no task-local, so that when it is done does not matter.
+priv fn World.quiet(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[strip(b, e)].kind.clone() {
+        .Var { .. } | .Const { .. } | .Static { .. } | .Zst { .. } | .Int { .. } | .Bool { .. } => true,
+        .Field { of, .. } | .Borrow { of, .. } | .Deref { of } | .Coerce { of, .. } => w.quiet(b, of),
+        _ => false,
+    }
+}
+
+/// Makes `e`, which awaits the scope `made`, `bc::task_scope` of the value and what runs in it. What the future
+/// is given is worked out before the scope is entered, in Rust, so it may not be anything that runs.
+pub fn World.lower_scope(w: World, mut b: bloodclaat.thir.Body, mut run: Set<u64>, e: u64, made: u64, spare: u64, watched: bool) -> bool {
+    let .Some((at, value, future)) = w.scope_parts(b, made, Set.new()) else { return false }
+    let inner = strip(b, future)
+    let settled = match b.exprs[inner].kind.clone() {
+        .Call { args, .. } => args.all { a => w.quiet(b, a) },
+        _ => true,
+    }
+    let gap = if at.len() == 0 {
+        "a `scope` of a task-local that is not named there"
+    } else if watched {
+        "a `scope` of a task-local that a `timeout`, a `select!` or an `abort` can end"
+    } else if !settled {
+        "a `scope` of a task-local whose future is given what has to be worked out first"
+    } else {
+        ""
+    }
+    if gap.len() > 0 {
+        let _ = run.insert(inner)
+        b.exprs[made].kind = .Unknown { name: gap.clone() }
+        b.exprs[e].kind = .Unknown { name: gap }
+        return true
+    }
+    b.exprs[made].ty = b.exprs[e].ty.clone()
+    w.lower_run(mut b, mut run, made, inner, spare, false)
+    b.exprs[e].kind = plain_call("bc::task_scope $at", [value, made])
+    true
+}
+
+/// What runs in the scope that `e` was made, however deep, or `e`: a call there is what can fail.
+pub fn ran_in_scope(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let .Call { path, args, .. } = b.exprs[e].kind.clone() else { return e }
+    if path.starts_with("bc::task_scope ") { ran_in_scope(b, args[1]) } else { e }
+}
+
+/// The scope itself: the value before it comes back when it ends, and its own is dropped.
+pub fn World.call_task_scope(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, args: Vec<u64>) -> Out {
+    let .Some(l) = w.locals.lookup(path) else { return c.problem("task-local $path") }
+    let given = w.value(b, mut c, args[0], true)
+    let ran = w.expr(b, mut c, args[1], true)
+    let (value, slot, before, result, own) = (c.fresh("value"), c.fresh("slot"), c.fresh("before"), c.fresh("result"), c.fresh("own"))
+    let held = w.local_slot(mut c, path)
+    let replace = w.cell_op(mut c, l.value, "replace")
+    let end = if w.needs_drop(l.value) { w.dispose(mut c, l.value, own) } else { "" }
+    atom("{\n${given.pre}let $value = ${given.s}\nlet $slot = $held\nlet $before = $replace($slot, .Some($value))\nlet $result = {\n${ran.pre}${ran.s}\n}\nlet ${if end.len() > 0 { own } else { "_" }} = $replace($slot, $before)\n${end}$result\n}")
+}
+
+/// `tokio::task::LocalKey`: `with`, `try_with` and `get`. Outside a scope the first and last panic.
+pub fn World.call_task_local(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>, ty: bloodclaat.thir.Ty) -> Out {
+    let path = if args.len() > 0 { named_static(b, args[0]) } else { "" }
+    let .Some(l) = w.locals.lookup(path) else { return c.problem("a task-local that is not named there") }
+    if !(name is "with" | "try_with" | "get") { return c.problem("call to $name on a task-local") }
+    let held = w.local_slot(mut c, path)
+    let (guard, found, result) = (c.fresh("guard"), c.fresh("found"), c.fresh("result"))
+    let body = "$found.clone()"
+    if name != "get" {
+        let closure = closure_at(b, args[1])
+        if closure.len() == 0 { return c.problem("function passed as a value") }
+        let of = w.body(closure)
+        let params = closure_params(of)
+        if params.len() != 1 { return c.problem("pattern on a task-local") }
+        if returns(of) { return c.problem("return inside a task-local closure") }
+        if params[0].pat.kind is .Bind { id, .. } {
+            c.alias(id, found.clone(), found, params[0].pat.ty)
+        } else if !(params[0].pat.kind is .Wild) {
+            return c.problem("pattern on a task-local")
+        }
+        body = w.tail(of, mut c, of.exprs.len() - 1, true)
+    } else if w.needs_drop(ty) {
+        return c.problem("call to get on a task-local of a value with drop work")
+    }
+    let (read, unread) = (w.cell_op(mut c, l.value, "read"), w.cell_op(mut c, l.value, "unread"))
+    let text = w.ty(mut c, ty)
+    let (some, none) = if name == "try_with" {
+        (".Ok({\n$body\n})", ".Err(())")
+    } else {
+        ("{\n$body\n}", "${c.rt(w, "panic")}<$text>(\"cannot access a task-local storage value without setting it first\")")
+    }
+    atom("{\nlet $guard = $read($held)\nlet $result: $text = match $guard.value {\n.Some($found) => $some,\n.None => $none,\n}\n$unread(move $guard)\n$result\n}")
+}
+
+/// The futures of a `join!` are one task, but threads here, which start without a value: what is written before
+/// them, and at the start of each, to give each the value of the task.
+pub fn World.task_locals_carried(w: World, mut c: Cx) -> (str, str) {
+    let paths: Vec<str> = []
+    w.locals.for_each { path, l => if l.body.len() == 0 { paths.push(path.clone()) } }
+    paths.sort()
+    let (before, inside) = ("", "")
+    for path in paths {
+        let .Some(l) = w.locals.lookup(path) else { continue }
+        if w.needs_drop(l.value) { return (c.problem("a `join!` beside a task-local whose value has drop work").s.clone(), "") }
+        let carried = c.fresh("carried")
+        let held = w.local_slot(mut c, path)
+        before = "${before}let $carried = ${w.slot_copy(mut c, l.value, held)}\n"
+        inside = "${inside}let _ = ${w.cell_op(mut c, l.value, "replace")}($held, $carried.clone())\n"
+    }
+    (before, inside)
+}

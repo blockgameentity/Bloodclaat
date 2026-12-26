@@ -84,7 +84,7 @@ async fn main() {
         .layer(middleware::from_fn(request_id));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
     for (method, target) in [("GET", "/"), ("HEAD", "/"), ("GET", "/api"), ("GET", "/api/users/7?q=1"), ("POST", "/api/new"), ("DELETE", "/api/users/7"), ("GET", "/files/a/b"), ("GET", "/other"), ("PUT", "/api/none")] {
         println!("{method} {target}: {}", ask(&address, method, target));
     }
