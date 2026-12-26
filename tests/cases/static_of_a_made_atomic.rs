@@ -61,6 +61,11 @@ pub struct Label {
     pub special: Special,
 }
 
+impl Label {
+    /// A constant is a new one, with an atomic of its own, wherever it is named.
+    pub const EMPTY: Label = Label { name: None, special: Special::new() };
+}
+
 impl Message for Label {
     const NAME: &'static str = "Label";
     fn special(&self) -> &Special {
@@ -80,6 +85,7 @@ impl Message for Label {
 #[derive(Debug, Default)]
 pub struct Metric {
     pub labels: Vec<Label>,
+    pub nested: Vec<Metric>,
     pub value: Option<f64>,
     pub special: Special,
 }
@@ -98,7 +104,7 @@ impl Message for Metric {
         n
     }
     fn default_instance() -> &'static Metric {
-        static instance: Metric = Metric { labels: Vec::new(), value: None, special: Special::new() };
+        static instance: Metric = Metric { labels: Vec::new(), nested: Vec::new(), value: None, special: Special::new() };
         &instance
     }
 }
@@ -113,7 +119,7 @@ fn main() {
     let label = Label { name: Some("host".into()), ..Label::new() };
     println!("{}", told(&label));
     println!("{}", told(&label));
-    let metric = Metric { labels: vec![Label { name: Some("port".into()), ..Label::new() }, Label::new()], value: Some(1.5), special: Special::new() };
+    let metric = Metric { labels: vec![Label { name: Some("port".into()), ..Label::new() }, Label::new()], nested: vec![Metric::new()], value: Some(1.5), special: Special::new() };
     println!("{}", told(&metric));
     println!("{:?}", metric.value);
     println!("{}", metric.labels[1].special().cached_size().get());
@@ -121,5 +127,9 @@ fn main() {
     // The instance is one: what is written into its atomic is seen by the next that asks.
     Label::default_instance().special().cached_size().set(7);
     println!("{} {}", Label::default_instance().special().cached_size().get(), Metric::default_instance().special().cached_size().get());
+    let (one, two) = (Label::EMPTY, Label::EMPTY);
+    one.special().cached_size().set(5);
+    println!("{} {}", one.special().cached_size().get(), two.special().cached_size().get());
+    println!("{}", metric.nested[0].size() + metric.nested.len() as u32);
     println!("{}", Metric::default_instance().labels.len());
 }
