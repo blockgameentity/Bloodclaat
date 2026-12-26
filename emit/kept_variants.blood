@@ -247,15 +247,48 @@ pub fn two_parameters(b: bloodclaat.thir.Body, lhs: u64, rhs: u64) -> bool {
     l.kind == .Param && r.kind == .Param && l.name != r.name
 }
 
+/// Whether a value of `t` keeps a reference that is a view, which Blood's `std.mem.replace` does not store, and whether
+/// it keeps something else a copy is no match for: a `&mut`, whose writes a copy would lose, or what it owns, beside
+/// which Blood lets no view be written over.
+pub fn World.keeps_lent(w: World, t: bloodclaat.thir.Ty) -> (bool, bool) {
+    let lent = false
+    let more = false
+    let seen: Set<str> = Set.new()
+    let todo: Vec<bloodclaat.thir.Ty> = [t.clone()]
+    let next = 0u64
+    let c = Cx.new("", "")
+    while next < todo.len() {
+        let of = todo[next].clone()
+        next += 1
+        // What a reference leads to stays where it is.
+        if of.kind is .Ref | .RefMut {
+            let viewed = w.ty(mut c, of).starts_with("view ")
+            lent = lent || viewed
+            more = more || of.kind == .RefMut || !viewed && !w.copies(of)
+            continue
+        }
+        let i = if of.kind == .Adt { w.type_def(of.name) } else { bloodclaat.thir.NONE }
+        let open = i != bloodclaat.thir.NONE || of.kind == .Tuple || of.is_std("Option")
+        if !open { more = more || !w.copies(of); continue }
+        for a in of.args { todo.push(a.clone()) }
+        if i == bloodclaat.thir.NONE || !seen.insert(of.name.clone()) { continue }
+        for v in w.krate.types[i].variants { for f in v.fields { todo.push(f.ty.clone()) } }
+    }
+    (lent, more || w.needs_drop(t.clone()))
+}
+
 /// `std::mem::replace` of `place`, of type `on`. Blood's takes only what it can store, which a type
 /// parameter or an `Option` of one is not known to be: it is copied out before the new one is put there.
-pub fn replaced(mut c: Cx, on: bloodclaat.thir.Ty, place: str, with: str) -> str {
-    // So is a reference to a type of the program, which is a view and costs nothing to copy.
+pub fn World.replaced(w: World, mut c: Cx, on: bloodclaat.thir.Ty, place: str, with: str) -> str {
+    // So is a reference to a type of the program, which is a view and costs nothing to copy. So is
+    // what keeps one, as an `Option<Node<'a>>` whose node refers to its document.
     let lent = on.is_std("Option") && on.args[0].kind == .Ref && on.args[0].args[0].kind == .Adt && !on.args[0].args[0].name.starts_with("std::")
-    if !(bare_param(on) || lent) || place.contains("(") { return "std.mem.replace(mut $place, $with)" }
+    let (keeps, more) = if place.contains("(") { (false, false) } else { w.keeps_lent(on) }
+    if keeps && more { return c.problem("a value that keeps a reference beside what it owns, or a `&mut`, taken out of its place").s }
+    if !(bare_param(on) || lent || keeps) || place.contains("(") { return "std.mem.replace(mut $place, $with)" }
     let old = c.fresh("old")
     // `.None` does nothing to work out, and bound to a name of its own has no type to go by.
-    if lent || with == ".None" { return "{\nlet $old = $place.clone()\n$place = $with\n$old\n}" }
+    if lent || keeps || with == ".None" { return "{\nlet $old = $place.clone()\n$place = $with\n$old\n}" }
     let new = c.fresh("new")
     "{\nlet $new = $with\nlet $old = $place.clone()\n$place = $new\n$old\n}"
 }
@@ -475,4 +508,16 @@ pub fn World.plain_fields(w: World, i: u64, v: bloodclaat.krate.Variant) -> bool
         if !(w.omitted(i, n) || t.is_unit() || t.is_std("PhantomData") || t.kind == .Array && (t.name == "0" || t.args[0].kind == .Prim)) { return false }
     }
     true
+}
+
+/// The array `to` of the items of the list `arg`, which has as many: Blood keeps the two apart where a parameter asks for one.
+priv fn World.array_of_list(w: World, b: bloodclaat.thir.Body, mut c: Cx, arg: u64, to: bloodclaat.thir.Ty) -> Option<Out> {
+    let n = std.text.parse_u64(to.name) ?? return .None
+    if n == 0 || n > 64 { return .None }
+    let list = w.value(b, mut c, arg, false)
+    let held = c.fresh("list")
+    let copied = if w.copies(to.args[0]) { "" } else { ".clone()" }
+    let items: Vec<str> = []
+    for i in 0..n { items.push("$held[$i]$copied") }
+    .Some(Out { pre: "${list.pre}let $held = ${list.s}\n", s: "[${std.text.join(items, ", ")}]", p: ATOM })
 }
