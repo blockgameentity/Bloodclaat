@@ -8,6 +8,10 @@ The goal is whole codebases with all their external crates, as readable Blood wi
 One crate goes through completely: `victory-isa-ref` from Bloody (no dependencies, no `unsafe`), 199 of 199 items.
 The result type-checks and gives Rust's answers on every opcode, apart from the sign and payload of NaNs.
 
+The first real program that runs is a command-line archiver, 13,578 of 13,682 items with its external crates. Blood
+takes the output as it is, with nothing edited by hand, and 126 of 132 checks beside the Rust program gave the same. The other six
+are two runs with a file name that is not UTF-8, which stops the program. It takes about as long as the original, but up to three times the processor time.
+
 The test build is the whole workspace of Bloody with what it reaches of its external crates: 183 crates with 155,216 items.
 Measured at 14bc958c (2026-12-25):
 
@@ -25,7 +29,7 @@ Every function that C calls now runs its translated body; at 15cbee65, 1,433 of 
 A generic item counts as left when the program uses it and no copy of it was made. Versions before 15cbee65 passed
 those over, so their figures are not to be compared directly with these.
 
-It is an upper bound for what works: the translated program does not build yet. The last `blood check` of all of it
+It is an upper bound for what works: Bloody itself does not build yet once translated. The last `blood check` of all of it
 (db4c38c2, 2026-12-25) refused 1,315 definitions (1,235 at 58ef6397, 1,827 at 4b899ef8), about a third of them in Bloody's own crates, and errors of one step can
 hide those of the next. A crate counts as finished only when it also behaves as in Rust. Thirty-eight crates have no gap.
 
@@ -33,7 +37,7 @@ Like `std`, these crates are not translated but mapped onto Blood's parallel loo
 `rayon`, `rayon_core`, `crossbeam_channel`, `arc_swap`, `once_cell`'s `Lazy`, `lock_api`, `parking_lot`, `hashbrown`, `smallvec`, `sharded_slab`,
 `thread_local`, `dashmap`, `anyhow`, `zerocopy`, `bitvec`, `ahash`, `bytemuck`, `slotmap`, `ringbuf`, `itoa`, `zmij`,
 `cpp_demangle`, `cpufeatures` (no feature of the processor is answered), `getrandom` (the kernel's, nothing else), the text of `uuid`'s `Uuid` (mapped onto the runtime), commands and pipelines of `redis`, `generic_array`, `hybrid_array` and `typenum` (so far only `GenericArray` and the numbers asked of a type), and `rkyv` with its helper crates. Of `tokio` and `futures`, `block_on`, `#[tokio::main]`,
-`tokio::spawn`, its handles, `sleep`, `mpsc`, `oneshot`, `broadcast`, `watch`, `Mutex`, `RwLock`, `timeout` of a receive or a handle, `interval`, `Semaphore`, `Notify`, the runtime `Builder` and `block_on`, `signal` and `ctrl_c`, `select!` of receives, handles, sleeps and ticks are mapped so far, as is the client of `reqwest` over libcurl, and of `sqlx` the PostgreSQL pool, its queries and transactions, over libpq. Of `axum`, a `Router` whose handlers take a `Path` or a `String` body is served by a server of our own; there a panic in a request ends the whole program, unlike in Rust.
+`tokio::spawn`, its handles, `sleep`, `mpsc`, `oneshot`, `broadcast`, `watch`, `Mutex`, `RwLock`, `timeout` of a receive or a handle, `interval`, `Semaphore`, `Notify`, the runtime `Builder` and `block_on`, `signal` and `ctrl_c`, `select!` of receives, handles, sleeps and ticks are mapped so far, as is the client of `reqwest` over libcurl, and of `sqlx` the PostgreSQL pool, its queries and transactions, over libpq. Of `axum`, a `Router` whose handlers take a `Path`, a `String` body or an extractor of the program (which may read a `Json` or a `Query`) is served by a server of our own; there a panic in a request ends the whole program, unlike in Rust.
 
 The largest gaps: generic functions copied for a type Blood has no name for, temporaries and calls that may drop a value with drop
 work, raw addresses, and writes through a `&mut` that a struct holds.
