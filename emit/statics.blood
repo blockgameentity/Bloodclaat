@@ -518,3 +518,56 @@ priv fn Program.bind_computed(mut p: Program, j: u64, name: str, has: Vec<bloodc
         p.krate.trait_impls[j].types.insert(bound, filled)
     }
 }
+
+/// `*(&n as *const _ as *const Ordering)` of a local `i8`: the `Ordering` it is the number of. Read as such,
+/// the local need not lie in memory, whose effects the trait method it stands in could not have.
+pub fn lower_held_orderings(mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        let .Deref { of } = b.exprs[e].kind else { continue }
+        if !(b.exprs[e].ty.name is "std::Ordering" | "core::cmp::Ordering" | "std::cmp::Ordering") || b.exprs[strip(b, of)].ty.kind != .Ptr { continue }
+        let at = strip(b, of)
+        let passed: Vec<u64> = []
+        loop {
+            let next: u64 = match b.exprs[at].kind {
+                .Cast { of: q } => q,
+                .Coerce { of: q, .. } => q,
+                .Borrow { of: q, unique } => if unique { bloodclaat.thir.NONE } else { q },
+                .RawBorrow { of: q } => q,
+                // `&*&n`, as a reference becomes a pointer.
+                .Deref { of: q } => if b.exprs[strip(b, q)].kind is .Borrow { .. } { q } else { bloodclaat.thir.NONE },
+                _ => bloodclaat.thir.NONE,
+            }
+            if next == bloodclaat.thir.NONE { break }
+            passed.push(at)
+            at = strip(b, next)
+        }
+        if !(b.exprs[at].kind is .Var { .. }) || !b.exprs[at].ty.is_prim("i8") { continue }
+        // No address of it is taken any more, by which it would be given memory.
+        for n in passed { b.exprs[n].kind = .Wrap { of: at } }
+        b.exprs[e].kind = .Call { path: "bc::ordering_of", targs: [], fun: bloodclaat.thir.NONE, args: [at] }
+    }
+}
+
+/// Whether the raw pointers of the body at `path` only lead to numbers of its own: `read_volatile(&n)`, as
+/// subtle hides a choice, or an `Ordering` read from an `i8`. Neither is an effect as it is written.
+pub fn reads_its_own(d: bloodclaat.thir.Dump, path: str, calls: Vec<str>) -> bool {
+    let hides = calls.any { c => short(c) == "core::ptr::read_volatile" }
+    if !hides && !d.names_word(path, "Ordering") || (calls.any { c => is_effect(c) && short(c) != "core::ptr::read_volatile" }) { return false }
+    let b = bloodclaat.thir.Body.read(d, path)
+    let raw = 0i64
+    for x in b.exprs {
+        match x.kind {
+            .RawBorrow { .. } | .Static { .. } | .Asm { .. } => raw += 1,
+            .Deref { of } => if b.exprs[strip(b, of)].ty.kind == .Ptr { raw += 1 },
+            .Call { path: callee, args, .. } => if short(callee) == "core::ptr::read_volatile" {
+                if own_number(b, args[0]).is_none() { return false }
+                raw -= 1
+            },
+            _ => {},
+        }
+    }
+    // Of an `Ordering`, the read and the address it reads.
+    lower_held_orderings(mut b)
+    for x in b.exprs { if x.kind is .Call { path: callee, .. } && callee == "bc::ordering_of" { raw -= 2 } }
+    raw == 0
+}

@@ -30,7 +30,29 @@ impl<N: ArrayLength<u8>> Buf<N> {
     }
 }
 
+/// Its declaration names the number by its alias, a body by what that stands for.
+#[derive(Default)]
+struct Held(Buf<U4>);
+
+impl Default for Buf<U4> {
+    fn default() -> Self {
+        Buf::new()
+    }
+}
+
+impl Held {
+    fn put(&mut self, b: u8) {
+        self.0.push(b);
+    }
+    fn end(self) -> GenericArray<u8, U4> {
+        self.0.data
+    }
+}
+
 fn main() {
+    let mut held = Held::default();
+    held.put(7);
+    println!("{} {:?}", held.0.size(), held.end().as_slice());
     println!("{} {}", width::<U4>(), width::<U8>());
     println!("{:?}", zeros::<U4>().as_slice());
     let mut short: Buf<U4> = Buf::new();
