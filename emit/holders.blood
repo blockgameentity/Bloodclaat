@@ -12,7 +12,7 @@ pub fn World.owned_field(w: World, i: u64, n: u64) -> bool {
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     if d.is_enum || n >= d.variants[0].fields.len() || w.c_laid(i) { return false }
     let ty: view bloodclaat.thir.Ty = d.variants[0].fields[n].ty
-    ty.kind == .RefMut && !(ty.args[0].kind is .Str | .Slice | .Dyn | .Param)
+    ty.kind == .RefMut && !kept_cell(ty) && !(ty.args[0].kind is .Str | .Slice | .Dyn | .Param)
 }
 
 /// Whether struct `i` has such a field.
@@ -53,7 +53,8 @@ pub fn World.holder_params(w: World, n: u64, path: str) -> Vec<(u64, u64)> {
     let found: Vec<(u64, u64)> = []
     for x in fields {
         if !held_field_of(w, i, x.field) { continue }
-        let .Some(at) = lender(b, x.value) else { return none }
+        let given = if kept_cell(w.krate.types[i].variants[0].fields[x.field].ty) { keeper_arg(b, x.value) } else { x.value }
+        let .Some(at) = lender(b, given) else { return none }
         let .Var { id } = b.exprs[at].kind else { return none }
         for k in 0..b.params.len() {
             if b.params[k].pat.kind is .Bind { id: bound, .. } && bound == id && (b.params[k].ty.kind == .RefMut || b.params[k].ty.name == "std::Handle") { found.push((x.field, k)) }
@@ -226,7 +227,10 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
     // One that keeps only cells of writers may be given to a call that cannot keep it: the handle is
     // noted first, and the value taken back through that.
     let moved = !stays_home(b, id)
-    if moved && !(given_away(b, id) && (lent.all { one => w.keeps_writer(b.exprs[strip(b, one.1)]) })) { return .Some(c.problem("a struct that holds a `&mut` and is passed on").s) }
+    let marked = w.cell_names(pat.ty)
+    // What is answered may hold no part of one that was moved: its cells end with this block.
+    let travels = lent.all({ one => marked.contains(one.0) }) && !w.lets_out(b.exprs[b.exprs.len() - 1].ty)
+    if moved && !travels && !(given_away(b, id) && (lent.all { one => w.keeps_writer(b.exprs[strip(b, one.1)]) })) { return .Some(c.problem("a struct that holds a `&mut` and is passed on").s) }
     // A holder that shadows its owner is named apart: what is looked for later is read by name.
     let spelled = ident(name)
     let taken = c.names.values().any { other => other == spelled }
@@ -235,6 +239,9 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
     let lifted: Vec<(str, str, str)> = []
     for (field, value) in lent {
         let kept = b.exprs[strip(b, value)].kind is .Call { path: "bc::keep_dyn", .. }
+        // The function that makes the struct is lent the value and puts it in the cell itself.
+        let filled = !kept && marked.contains(field)
+        let moved = moved || filled
         if !kept && kept_dyn(b.exprs[strip(b, value)].ty) { return .Some(c.problem("a `&mut dyn` passed on into a struct that keeps it").s) }
         // A method that makes an enum of its own `&mut` takes the value only when it answers one. A
         // function that makes the struct is lent the value and keeps a copy, so a failing one leaves
@@ -276,8 +283,8 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
         if element is .Some((list, at)) { line = "${c.rt(w, "insert")}(mut $list, $at, move $held)"; let taken = c.fresh("element"); lifted.push((place.s.clone(), taken.clone(), "let $taken = ${c.rt(w, "remove")}(mut $list, $at)\n")) }
         let of_ty: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
         if !kept && !moved && field.len() > 0 && w.holds_slice_view(of_ty, mut Set.new()) { line = w.back_by_field(mut c, of_ty.clone(), place.s.clone(), held.clone()) ?? return .Some(c.problem("a `&mut` held in a struct, of a value with a view in it").s) }
-        if kept {
-            let target: bloodclaat.thir.Ty = b.exprs[strip(b, value)].ty.clone()
+        if kept || filled {
+            let target: bloodclaat.thir.Ty = if kept { b.exprs[strip(b, value)].ty.clone() } else { bloodclaat.thir.Ty { kind: .RefMut, args: [of_ty.to_owned()] } }
             let slot = bloodclaat.thir.Ty { kind: .RefMut, args: [target.args[0].clone()] }
             line = w.unkeep_dyn(b, mut c, of, slot, held.clone(), place.s.clone()) ?? return .Some(c.problem("a `&mut dyn` of a value that no cell can hold and give back").s)
         }
@@ -300,30 +307,9 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
         let name = w.expr(b, mut c, e, true).flat()
         made = bloodclaat.layout.swap(made, "mut $name", "move $name")
     }
-    .Some("${value.pre}${removed}let $own = $made\n$back")
-}
-
-/// Whether the place `e` is in a local of this body, one that leaving it ends.
-priv fn own_local(b: bloodclaat.thir.Body, e: u64) -> bool {
-    match b.exprs[place_of(b, e)].kind {
-        .Field { of, .. } => own_local(b, of),
-        .Var { id } => (b.stmts.any { s => s.kind is .Let { pat } && pat.kind is .Bind { id: bound, by_ref, .. } && bound == id && !by_ref && pat.ty.kind != .RefMut }) && !b.path.contains("{closure"),
-        _ => false,
-    }
-}
-
-/// What `bc::keep_dyn` was given.
-priv fn keeper_arg(b: bloodclaat.thir.Body, e: u64) -> u64 {
-    match b.exprs[strip(b, e)].kind {
-        .Call { args, .. } => args[0],
-        _ => e,
-    }
-}
-
-/// Whether every call that is given local `id` itself answers with nothing that could hold it.
-priv fn given_away(b: bloodclaat.thir.Body, id: u64) -> bool {
-    !(b.exprs.any { x => x.kind is .Call { args, .. } && !holds_nothing(x.ty) && (args.any { a => b.exprs[strip(b, a)].kind is .Var { id: read } && read == id }) })
-        && !(b.exprs.any { x => x.kind is .Adt { fields, .. } && (fields.any { f => b.exprs[strip(b, f.value)].kind is .Var { id: read } && read == id }) })
+    // A cell does not say what it holds, so a parameter only such a field names is written out.
+    let of_type = if marked.len() > 0 && pat.ty.args.len() > 0 { ": ${w.ty(mut c, pat.ty)}" } else { "" }
+    .Some("${value.pre}${removed}let $own$of_type = $made\n$back")
 }
 
 fn holds_nothing(t: bloodclaat.thir.Ty) -> bool {
@@ -428,85 +414,12 @@ priv fn differs(line: str) -> bool {
     line.contains("debug_assertions") || line.starts_with("#[cfg(") && (line.contains("(doc)") || line.contains("(doc,") || line.contains(" doc,") || line.contains(" doc)"))
 }
 
-/// Where the owner is named in the very statement that last uses holder `id`, as in a branch on what
-/// a call of it answered, or past the `?` of that call: the call, and where it ends. It is bound
-/// first and the value handed back behind it. An answer that may borrow cannot be.
-priv fn split_after(b: bloodclaat.thir.Body, c: Cx, of: u64, id: u64, after: bloodclaat.thir.Loc) -> Option<(u64, bloodclaat.thir.Loc)> {
-    let last: Option<bloodclaat.thir.Loc> = .None
-    for x in b.exprs {
-        if !(x.kind is .Var { id: read } && read == id && within(x.loc, after)) { continue }
-        let later = if last is .Some(l) { x.loc.line > l.line || x.loc.line == l.line && x.loc.col > l.col } else { true }
-        if later { last = .Some(x.loc.clone()) }
-    }
-    let .Some(mention) = last else { return .None }
-    // The outermost call around it.
-    let found: Option<u64> = .None
-    for i in 0..b.exprs.len() {
-        let .Call { path } = b.exprs[i].kind else { continue }
-        if path.ends_with("::ops::try_trait::Try::branch") || !within(mention, b.exprs[i].loc) || !within(b.exprs[i].loc, after) { continue }
-        let wider = if found is .Some(f) { within(b.exprs[f].loc, b.exprs[i].loc) } else { true }
-        if wider { found = .Some(i) }
-    }
-    let .Some(call) = found else { return .None }
-    if holds_ref(b.exprs[call].ty) { return .None }
-    let end = b.exprs[call].loc.clone()
-    end.line = end.end_line
-    end.col = end.end_col
-    let .Some(use) = first_mention(b, c, root_name(b, c, of), after, Set.new()) else { return .None }
-    if use.line < end.line || use.line == end.line && use.col < end.col { return .None }
-    .Some((call, end))
-}
-
 /// Whether `t` names no parameter and nothing that only rustc can name.
 pub fn closed(t: bloodclaat.thir.Ty) -> bool {
     if t.kind is .Param | .Closure | .Callable | .Other { return false }
     if t.kind == .Const && !bloodclaat.thir.is_literal(t.name) { return false }
     for a in t.args { if !closed(a) { return false } }
     true
-}
-
-/// The variable `e` is found from, through fields, borrows and the receivers of calls, and whether a
-/// field that is a reference is passed on the way.
-priv fn root_behind(b: bloodclaat.thir.Body, e: u64) -> (Option<u64>, bool) {
-    let at = e
-    let through = false
-    loop {
-        match b.exprs[at].kind {
-            .Var { id } => return (.Some(id), through),
-            .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } | .Index { of, .. } => at = of,
-            .Field { of, .. } => {
-                if b.exprs[at].ty.kind == .Ref { through = true }
-                at = of
-            }
-            .Call { args, .. } => {
-                if args.len() == 0 { return (.None, through) }
-                at = args[0]
-            }
-            _ => return (.None, through),
-        }
-    }
-}
-
-/// Whether the list at `on` is a part of what `&mut self` lends: of an item a walk of it writes, or
-/// of what a pattern took out of an answer got through a reference it holds.
-priv fn lent_through_self(b: bloodclaat.thir.Body, on: u64) -> bool {
-    if b.params.len() == 0 || b.params[0].ty.kind != .RefMut { return false }
-    let .Bind { id: this, .. } = b.params[0].pat.kind else { return false }
-    let list = strip(b, on)
-    if b.exprs[list].kind is .Call { path, args, .. } && args.len() == 1 && short(path) == "core::iter::traits::collect::IntoIterator::into_iter" { list = args[0] }
-    let .Some(of) = root_behind(b, list).0 else { return false }
-    if of != this && b.exprs[place_of(b, list)].kind is .Field { .. } && (b.exprs.any { x => x.kind is .Var { id } && id == of && x.ty.kind == .RefMut })
-        && (b.exprs.any { x => x.kind is .Borrow { unique: true, of: written } && root_behind(b, written).0 == Option.Some(this) }) { return true }
-    for x in b.exprs {
-        let value = match x.kind {
-            .Is { value, pat } => if binds(pat, of) { value } else { continue },
-            .Match { on: value, arms, .. } => if (arms.any { a => binds(b.arms[a].pat, of) }) { value } else { continue },
-            _ => continue,
-        }
-        let at = strip(b, value)
-        if b.exprs[at].kind is .Call { .. } && root_behind(b, at) == (Option.Some(this), true) { return true }
-    }
-    false
 }
 
 /// Whether a trait method with type parameters of its own takes `self` by value and answers nothing
@@ -552,23 +465,6 @@ priv fn through_casts(b: bloodclaat.thir.Body, e: u64) -> u64 {
     }
 }
 
-/// Whether `e` is `as_bytes` of the text a method of the program answers with. Blood hands that
-/// text out as a copy of its own, so its bytes are answered as a list of their own.
-pub fn World.bytes_of_copy(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
-    let .Call { path, args, .. } = b.exprs[e].kind else { return false }
-    if args.len() != 1 || !short(path).ends_with("::as_bytes") { return false }
-    let at = args[0]
-    loop {
-        match b.exprs[at].kind {
-            .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => at = of,
-            _ => break,
-        }
-    }
-    let .Call { args: on, .. } = b.exprs[at].kind else { return false }
-    if on.len() != 1 || w.type_def(b.exprs[on[0]].ty.peel().name) == bloodclaat.thir.NONE { return false }
-    true
-}
-
 /// The name Blood knows an object's struct by.
 pub fn object_name(t: bloodclaat.thir.Ty) -> str { t.name[OBJECT.len()..].clone() }
 
@@ -597,4 +493,21 @@ priv fn reader_of(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
         }
         _ => .None,
     }
+}
+
+/// Whether `e` is `as_bytes` of the text a method of the program answers with. Blood hands that
+/// text out as a copy of its own, so its bytes are answered as a list of their own.
+pub fn World.bytes_of_copy(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let .Call { path, args, .. } = b.exprs[e].kind else { return false }
+    if args.len() != 1 || !short(path).ends_with("::as_bytes") { return false }
+    let at = args[0]
+    loop {
+        match b.exprs[at].kind {
+            .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => at = of,
+            _ => break,
+        }
+    }
+    let .Call { args: on, .. } = b.exprs[at].kind else { return false }
+    if on.len() != 1 || w.type_def(b.exprs[on[0]].ty.peel().name) == bloodclaat.thir.NONE { return false }
+    true
 }

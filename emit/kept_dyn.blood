@@ -3,8 +3,12 @@
 /// value goes in as the struct is made and comes back where `holders` hands a held `&mut` back.
 namespace bloodclaat.emit
 
-/// Whether a field of type `t` is kept so: a `&mut dyn` of a trait of the program's own shape.
+/// What marks the `&mut T` field of a struct that is passed on, so that its value too is in a cell.
+pub const CELL: str = "cell "
+
+/// Whether a field of type `t` is kept so: a `&mut dyn` of a trait of the program's own shape, or one marked.
 pub fn kept_dyn(t: bloodclaat.thir.Ty) -> bool {
+    if kept_cell(t) { return true }
     if t.kind != .RefMut || t.args.len() != 1 || t.args[0].kind != .Dyn { return false }
     let of: view bloodclaat.thir.Ty = t.args[0]
     !is_any(of) && !is_error(of) && fmt_trait(of.name).is_none() && !is_boxed_fn(t)
@@ -25,56 +29,6 @@ priv fn kept_node(mut b: bloodclaat.thir.Body, like: u64, kind: bloodclaat.thir.
     b.exprs.len() - 1
 }
 
-/// A call that answers nothing which could hold a writer, given one made for it from a `&mut`, as
-/// `format_event(.., Writer::new(&mut buf), ..)`: the value goes into its cell around the call and is
-/// back as the call is done.
-priv fn World.lend_temporary(w: World, mut b: bloodclaat.thir.Body, e: u64) {
-    let .Call { path, args } = b.exprs[e].kind.clone() else { return }
-    if path.starts_with("bc::") || !holds_nothing(b.exprs[e].ty) { return }
-    for a in args {
-        if w.temporary_writer(b, a) is .Some((kept, made)) {
-            let call = kept_node(mut b, e, b.exprs[e].kind.clone(), b.exprs[e].ty.clone())
-            b.exprs[e].kind = .Call { path: "bc::lent_for", targs: [], fun: bloodclaat.thir.NONE, args: [kept, made, call] }
-            return
-        }
-    }
-}
-
-/// The `keep_dyn` of a writer and the call that makes the struct around it, where `e` is such a
-/// struct just made, or what its methods made of it.
-priv fn World.temporary_writer(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
-    let at = strip(b, e)
-    let .Call { path, args } = b.exprs[at].kind.clone() else { return .None }
-    if w.fn_at.lookup(path) is .Some(n) && w.holders.contains(n) {
-        for a in args { if w.keeps_writer(b.exprs[strip(b, a)]) { return .Some((strip(b, a), at)) } }
-        return .None
-    }
-    let of: view bloodclaat.thir.Ty = b.exprs[at].ty
-    let i = if of.kind == .Adt { w.type_def(of.name) } else { bloodclaat.thir.NONE }
-    if i == bloodclaat.thir.NONE || !w.keeps_dyn(i) { return .None }
-    for a in args { if w.temporary_writer(b, a) is .Some(found) { return .Some(found) } }
-    .None
-}
-
-/// `bc::lent_for(kept, made, call)`: the call, the writer's value in a cell for as long.
-pub fn World.lent_for(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Out {
-    let kept = args[0]
-    let .Call { args: given } = b.exprs[kept].kind.clone() else { return c.problem("a temporary writer of this shape") }
-    let place = lent_place(b, given[0])
-    let _ = c.hints.remove("lent:$kept")
-    let made = w.keep_dyn(b, mut c, kept, given[0])
-    let owner = w.expr(b, mut c, place, true)
-    let cell = c.fresh("cell")
-    let target: bloodclaat.thir.Ty = b.exprs[kept].ty.args[0].clone()
-    let slot = bloodclaat.thir.Ty { kind: .RefMut, args: [target] }
-    let back = w.unkeep_dyn(b, mut c, place, slot, cell, owner.s.clone()) ?? return c.problem("a `&mut dyn` of a value that no cell can hold and give back")
-    c.hints.insert("lent:$kept", cell.clone())
-    c.holding.insert(holder_key(b, args[1]))
-    let call = w.value(b, mut c, args[2], true)
-    let _ = c.hints.remove("lent:$kept")
-    atom("{\n${made.pre}let $cell = ${made.s}\ndefer { $back }\n${call.pre}${call.s}\n}")
-}
-
 /// Makes `e`, which derefs such a field, the value in its cell.
 priv fn lend_cell(mut b: bloodclaat.thir.Body, e: u64, field: u64) {
     let dyn_ty: bloodclaat.thir.Ty = b.exprs[field].ty.args[0].clone()
@@ -83,8 +37,9 @@ priv fn lend_cell(mut b: bloodclaat.thir.Body, e: u64, field: u64) {
     let guard = bloodclaat.thir.Ty { kind: .Adt, name: "std::GuardMut", args: [dyn_ty.clone()] }
     let lock = kept_node(mut b, e, .Call { path: "bc::borrow_mut", targs: [], fun: bloodclaat.thir.NONE, args: [at] }, guard.clone())
     let lent = kept_node(mut b, e, .Borrow { unique: true, of: lock }, bloodclaat.thir.Ty { kind: .RefMut, args: [guard.clone()] })
+    let held: bloodclaat.thir.Kind = .Call { path: "bc::held", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }
     // The place itself, not a dereference of the guard's `&mut`: a `dyn` behind one is copied.
-    b.exprs[e].kind = .Call { path: "bc::held", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }
+    b.exprs[e].kind = if dyn_ty.kind == .Dyn { held } else { .Deref { of: kept_node(mut b, e, held, bloodclaat.thir.Ty { kind: .RefMut, args: [dyn_ty.clone()] }) } }
 }
 
 /// A `fmt::Write` call on a writer of the program that only forwards goes to the writer in its cell:
@@ -114,7 +69,7 @@ pub fn World.lower_kept_dyn(w: World, mut b: bloodclaat.thir.Body) {
         match b.exprs[e].kind.clone() {
             .Deref { of } => {
                 let field = strip(b, of)
-                if !(b.exprs[field].kind is .Field { .. }) || !kept_dyn(b.exprs[field].ty) { continue }
+                if !(b.exprs[field].kind is .Field { .. }) || !(kept_dyn(b.exprs[field].ty) || w.cell_field(b, field)) { continue }
                 lend_cell(mut b, e, field)
             }
             .Call { path, targs, fun, args } => {
@@ -143,12 +98,20 @@ pub fn World.lower_kept_dyn(w: World, mut b: bloodclaat.thir.Body) {
                 }
                 if changed { b.exprs[e].kind = .Call { path: path.clone(), targs: targs.clone(), fun, args: given } }
             }
-            .Adt { path, fields, .. } => {
+            .Adt { path, variant, fields, base } => {
                 let i = w.type_def(path)
                 if i == bloodclaat.thir.NONE || !w.keeps_dyn(i) || w.krate.types[i].is_enum { continue }
-                for f in fields {
+                let marked = false
+                for k in 0..fields.len() {
+                    let f = fields[k].clone()
                     if !kept_dyn(w.krate.types[i].variants[0].fields[f.field].ty) { continue }
                     let given = strip(b, f.value)
+                    if kept_cell(w.krate.types[i].variants[0].fields[f.field].ty) {
+                        if b.exprs[given].ty.kind != .RefMut { continue }
+                        fields[k].value = kept_node(mut b, given, .Call { path: "bc::keep_dyn", targs: [], fun: bloodclaat.thir.NONE, args: [given] }, kept_handle(b.exprs[given].ty.args[0]))
+                        marked = true
+                        continue
+                    }
                     // What is not a `&mut` of a place coerced here has no owner to take it back.
                     let .Coerce { of } = b.exprs[given].kind.clone() else { continue }
                     if b.exprs[strip(b, of)].kind is .Borrow { .. } {
@@ -157,6 +120,7 @@ pub fn World.lower_kept_dyn(w: World, mut b: bloodclaat.thir.Body) {
                         b.exprs[given].ty = kept_handle(dyn_ty)
                     }
                 }
+                if marked { b.exprs[e].kind = .Adt { path: path.clone(), variant, fields, base } }
             }
             _ => {}
         }
@@ -247,6 +211,12 @@ pub fn World.keep_dyn(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, of: 
     if c.hints.lookup("lent:$e") is .Some(cell) { return atom("${c.rt(w, "Handle")} { at: $cell.at }") }
     let target: bloodclaat.thir.Ty = b.exprs[e].ty.args[0].clone()
     let place = lent_place(b, of)
+    if target.kind != .Dyn {
+        if !w.fits_cell(target) { return c.problem("a `&mut` of a value that no cell can hold, in a struct that is passed on") }
+        let value = w.expr(b, mut c, place, false)
+        let put = w.cell_op(mut c, target, "put")
+        return Out { pre: value.pre.clone(), s: "$put(${value.under(ATOM)}.clone())", p: ATOM }
+    }
     let .Some(variant) = w.kept_variant(mut c, b.exprs[place].ty.peel().to_owned(), target.clone()) else { return c.problem("a `&mut dyn` of a value that no cell can hold and give back") }
     let value = w.expr(b, mut c, place, false)
     let put = w.cell_op(mut c, target.clone(), "put")
@@ -265,10 +235,15 @@ pub fn lent_place(b: bloodclaat.thir.Body, of: u64) -> u64 {
 /// The line that takes the value of `place` back out of the cell `slot` holds.
 pub fn World.unkeep_dyn(w: World, b: bloodclaat.thir.Body, mut c: Cx, place: u64, field_ty: bloodclaat.thir.Ty, slot: str, at: str) -> Option<str> {
     let target: bloodclaat.thir.Ty = field_ty.args[0].clone()
+    if target.kind != .Dyn {
+        if !w.fits_cell(target) { return .None }
+        let release = w.cell_op(mut c, target, "release")
+        return .Some("${c.rt(w, "put_back")}(mut $at, move $release(move $slot))")
+    }
     let variant = w.kept_variant(mut c, b.exprs[place].ty.peel().to_owned(), target.clone()) ?? return .None
     let release = w.cell_op(mut c, target, "release")
     let back = c.fresh("back")
-    .Some("if move $release(move $slot) is .Some(.$variant($back)) { $at = $back }")
+    .Some("if move $release(move $slot) is .Some(.$variant($back)) { $at = move $back }")
 }
 
 // `&mut dyn fmt::Write`: std's trait, so the enum of what can stand behind it is written here. A
@@ -359,133 +334,6 @@ pub fn World.keeps_writer(w: World, x: bloodclaat.thir.Expr) -> bool {
     x.kind is .Call { path: "bc::keep_dyn", .. } && x.ty.args.len() == 1 && is_write_dyn(x.ty.args[0])
 }
 
-/// What names statement `s` of body `b` among those that have lines before them.
-pub fn statement_key(b: bloodclaat.thir.Body, s: u64) -> str { "${b.path}:$s" }
-
-/// The same for the last expression `e` of a block.
-pub fn last_key(b: bloodclaat.thir.Body, e: u64) -> str { "${b.path}!$e" }
-
-/// Where the block of the `let` of `init` next uses the owner of the place `of`, which is after
-/// `after` starts: the key of the statement or last expression to put lines before, and a span
-/// that starts no later than it does. A statement a macro made has the macro's span: the one that
-/// holds the mention is found by the numbers of the expressions, which THIR gives to what a
-/// statement is made of before the statement's own. It then starts, as far as the holder `id` goes,
-/// where the mention is, unless it names the holder too, and else where the one before it ends.
-pub fn used_again(b: bloodclaat.thir.Body, c: Cx, of: u64, id: u64, init: u64, after: bloodclaat.thir.Loc) -> Option<(str, bloodclaat.thir.Loc)> {
-    let root = root_name(b, c, of)
-    let .Some(use) = first_mention(b, c, root, after, elsewhere(b, of, after.clone())) else { return .None }
-    let mention: u64 = 0
-    while mention < b.exprs.len() && !(b.exprs[mention].kind is .Var { .. } && !starts_before(b.exprs[mention].loc, use) && !starts_before(use, b.exprs[mention].loc)) { mention += 1 }
-    for n in 0..b.blocks.len() {
-        let blk: view bloodclaat.thir.Block = b.blocks[n]
-        for k in 0..blk.stmts.len() {
-            if !(b.stmts[blk.stmts[k]].kind is .Let { init: from, .. } && from == init) { continue }
-            // The span from where the last statement read so far ends.
-            let from = after.clone()
-            // The first statement since then that says nothing of where it is.
-            let unplaced = bloodclaat.thir.NONE
-            // The highest expression of the statements walked so far.
-            let walked = init
-            for j in k + 1..blk.stmts.len() {
-                let s: view bloodclaat.thir.Stmt = b.stmts[blk.stmts[j]]
-                let loc = match s.kind {
-                    .Eval { expr } => b.exprs[strip(b, expr)].loc.clone(),
-                    _ => s.loc.clone(),
-                }
-                let whole = last_number(b, blk.stmts[j])
-                if !within(loc, after) && whole != bloodclaat.thir.NONE && walked < mention && mention <= whole {
-                    let shared = false
-                    for x in walked + 1..whole + 1 { if b.exprs[x].kind is .Var { id: v } && v == id { shared = true } }
-                    return .Some((statement_key(b, blk.stmts[j]), if shared { from } else { use }))
-                }
-                if whole != bloodclaat.thir.NONE && whole > walked { walked = whole }
-                if !within(loc, after) {
-                    if unplaced == bloodclaat.thir.NONE { unplaced = blk.stmts[j] }
-                    continue
-                }
-                if unplaced != bloodclaat.thir.NONE && starts_before(use, loc) { return .Some((statement_key(b, unplaced), from)) }
-                if starts_before(use, loc) || within(use, loc) { return .Some((statement_key(b, blk.stmts[j]), loc)) }
-                from.line = loc.end_line
-                from.col = loc.end_col
-                unplaced = bloodclaat.thir.NONE
-            }
-            // Not named in the rest of this block at all.
-            if walked < mention && (blk.tail == bloodclaat.thir.NONE || blk.tail < mention) { return .None }
-            if unplaced != bloodclaat.thir.NONE { return .Some((statement_key(b, unplaced), from)) }
-            if blk.tail == bloodclaat.thir.NONE { return .None }
-            return .Some((last_key(b, blk.tail), from))
-        }
-    }
-    .None
-}
-
-/// The highest expression of statement `s`. A block is read as far as its last statement: one made
-/// by a pass is numbered after everything.
-pub fn last_number(b: bloodclaat.thir.Body, s: u64) -> u64 {
-    let at = s
-    loop {
-        match b.stmts[at].kind {
-            .Let { init } => return init,
-            .Eval { expr } => {
-                let .Block { id } = b.exprs[expr].kind else { return expr }
-                if b.blocks[id].tail != bloodclaat.thir.NONE || b.blocks[id].stmts.len() == 0 { return expr }
-                at = b.blocks[id].stmts[b.blocks[id].stmts.len() - 1]
-            }
-        }
-    }
-    0
-}
-
-priv fn starts_before(a: bloodclaat.thir.Loc, other: bloodclaat.thir.Loc) -> bool {
-    a.line < other.line || a.line == other.line && a.col < other.col
-}
-
-/// The span of the first mention of the local spelled `root` within `arm`.
-pub fn first_mention(b: bloodclaat.thir.Body, c: Cx, root: str, arm: bloodclaat.thir.Loc, apart: Set<u64>) -> Option<bloodclaat.thir.Loc> {
-    let first: Option<bloodclaat.thir.Loc> = .None
-    for i in 0..b.exprs.len() {
-        if !(b.exprs[i].kind is .Var { id } && within(b.exprs[i].loc, arm) && !apart.contains(i) && c.names.lookup(id) is .Some(name) && first_word(name) == root) { continue }
-        let loc = b.exprs[i].loc.clone()
-        let earlier = if first is .Some(f) { starts_before(loc, f) } else { true }
-        if earlier { first = .Some(loc) }
-    }
-    first
-}
-
-/// Whether the holder `id` is last used before the point `at`, and nothing between `after`, the
-/// rest of its block, and that point leaves the block some other way.
-pub fn done_by(b: bloodclaat.thir.Body, id: u64, after: bloodclaat.thir.Loc, at: bloodclaat.thir.Loc) -> bool {
-    for i in 0..b.exprs.len() {
-        let x: view bloodclaat.thir.Expr = b.exprs[i]
-        if !within(x.loc, after) { continue }
-        let later = x.loc.line > at.line || x.loc.line == at.line && x.loc.col >= at.col
-        let bad = match x.kind {
-            .Var { id: read } => later && read == id,
-            .Return { .. } | .Break { .. } | .Continue { .. } => !later,
-            _ => false,
-        }
-        if bad { return false }
-    }
-    true
-}
-
-/// The function a `dyn` enum calls for method `name` of trait `path` on the standard value of
-/// `variant`, where its block is set apart.
-pub fn World.apart_call(w: World, mut c: Cx, path: str, name: str, variant: str) -> Option<str> {
-    let n = w.std_block(path, variant) ?? return .None
-    if !w.set_apart_blocks.contains(n) { return .None }
-    let k = w.apart.lookup("$n::$name") ?? return .None
-    .Some(w.spell(mut c, w.krate.trait_impls[n].module, w.fn_name(w.krate.fns[k])))
-}
-
-/// Whether block `n` is for `&str`, its methods plain functions, and its trait has none for `str`:
-/// a variant then holds its text.
-pub fn World.apart_str_ref(w: World, n: u64) -> bool {
-    let on: view bloodclaat.thir.Ty = w.krate.trait_impls[n].self_ty
-    if !w.set_apart_blocks.contains(n) || on.kind != .Ref || on.args[0].kind != .Str { return false }
-    !(w.blocks_of(w.krate.trait_impls[n].of_trait).any { j => w.krate.trait_impls[j].self_ty.kind == .Str })
-}
-
 /// Whether `m` takes `&self` and the formatter it writes to, as `Display::fmt` does.
 priv fn writes(m: bloodclaat.krate.FnDef) -> bool {
     m.has_self && m.generics.len() == 0 && m.params.len() == 2 && m.params[0].kind == .Ref && m.params[1].kind == .RefMut && m.params[1].args[0].name == "std::Formatter"
@@ -521,6 +369,17 @@ pub fn World.renderer(w: World, path: str) -> Option<(u64, str)> {
         }
     }
     .None
+}
+
+/// Whether `bodies` of `f` are what [`World.renderer`] reads, in this crate or a later one.
+pub fn World.renders_for_all(w: World, f: bloodclaat.krate.FnDef) -> bool {
+    let n = w.trait_at(f.of_trait) ?? return false
+    if !only_writes(w.krate.traits[n]) { return false }
+    for j in w.blocks_of(f.of_trait) {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if block.at.id == f.block && block.module == f.module { return block.self_ty.kind == .Param }
+    }
+    false
 }
 
 /// Notes each `impl Display` or `Debug for dyn Trait` of the open crate whose one call hands the
@@ -575,22 +434,28 @@ pub fn World.write_dyn(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str, h
     .Some("${w.spell(mut c, of.module, of.name)}.${ident(method)}($value, mut $f)")
 }
 
+/// The function a `dyn` enum calls for method `name` of trait `path` on the standard value of
+/// `variant`, where its block is set apart.
+pub fn World.apart_call(w: World, mut c: Cx, path: str, name: str, variant: str) -> Option<str> {
+    let n = w.std_block(path, variant) ?? return .None
+    if !w.set_apart_blocks.contains(n) { return .None }
+    let k = w.apart.lookup("$n::$name") ?? return .None
+    .Some(w.spell(mut c, w.krate.trait_impls[n].module, w.fn_name(w.krate.fns[k])))
+}
+
+/// Whether block `n` is for `&str`, its methods plain functions, and its trait has none for `str`:
+/// a variant then holds its text.
+pub fn World.apart_str_ref(w: World, n: u64) -> bool {
+    let on: view bloodclaat.thir.Ty = w.krate.trait_impls[n].self_ty
+    if !w.set_apart_blocks.contains(n) || on.kind != .Ref || on.args[0].kind != .Str { return false }
+    !(w.blocks_of(w.krate.trait_impls[n].of_trait).any { j => w.krate.trait_impls[j].self_ty.kind == .Str })
+}
+
 /// Whether a block of `path` is written for the type at `of` itself.
 pub fn World.implements(w: World, path: str, of: str) -> bool {
     for n in w.blocks_of(path) {
         let on: view bloodclaat.thir.Ty = w.krate.trait_impls[n].self_ty
         if on.kind == .Adt && on.name == of { return true }
-    }
-    false
-}
-
-/// Whether `bodies` of `f` are what [`World.renderer`] reads, in this crate or a later one.
-pub fn World.renders_for_all(w: World, f: bloodclaat.krate.FnDef) -> bool {
-    let n = w.trait_at(f.of_trait) ?? return false
-    if !only_writes(w.krate.traits[n]) { return false }
-    for j in w.blocks_of(f.of_trait) {
-        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
-        if block.at.id == f.block && block.module == f.module { return block.self_ty.kind == .Param }
     }
     false
 }
