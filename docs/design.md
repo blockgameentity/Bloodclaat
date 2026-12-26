@@ -1732,6 +1732,14 @@ Blood gives a list no `impl`, so where a `Vec` or a slice is indexed by a type t
 that impl asks the value for: the first call of one argument in its `index` that answers a number.
 `nodes[id]` becomes `nodes[id.as_usize()]`. An impl that does more than pick that element loses it.
 
+## An adapter that numbers its items
+
+An adapter of the program that holds an iterator beside `make(it.len())` and steps the two together,
+as regex-automata's `with_state_ids`, is generic over iterators and is not written. A `for` over
+`list.iter()` or `iter_mut()` through one, also under a `zip`, makes the numbers before the loop, where
+Rust asserts how many there may be, and steps them first in each turn (`lower_id_loops`). The adapter is
+known by the shape of its `new` and `next`. Any other use of it is a gap.
+
 ## The cache pool (`regex_automata::util::pool`)
 
 That module alone is mapped, not translated (`emit/system.blood`): it is a lock free stack on raw pointers that hands

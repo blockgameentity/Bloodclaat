@@ -420,6 +420,155 @@ pub fn turn_of(b: bloodclaat.thir.Body, looped: u64) -> Option<u64> {
     if b.exprs[at].kind is .Match { .. } { .Some(at) } else { .None }
 }
 
+/// The arm that has the item of the `for` loop of `arms`, and the body run for it.
+priv fn turn_arm(b: bloodclaat.thir.Body, arms: Vec<u64>) -> Option<(u64, u64)> {
+    let .Loop { body } = b.exprs[strip(b, b.arms[arms[0]].body)].kind else { return .None }
+    let at = strip(b, body)
+    if b.exprs[at].kind is .Block { id } {
+        at = if b.blocks[id].tail != bloodclaat.thir.NONE { b.blocks[id].tail } else if b.stmts[b.blocks[id].stmts[0]].kind is .Eval { expr } { expr } else { at }
+    }
+    let .Match { arms: inner, .. } = b.exprs[strip(b, at)].kind else { return .None }
+    if inner.len() != 2 { return .None }
+    .Some((inner[1], b.arms[inner[1]].body))
+}
+
+/// Whether a call of `path` does what the adapter's `new` does, by itself or as `new(self)`.
+priv fn World.makes_numbered(w: World, path: str, given: Vec<u64>, new: str) -> bool {
+    if given.len() != 1 { return false }
+    if path == new { return true }
+    if !w.has_body(path) { return false }
+    let b = w.thir(path)
+    if b.exprs.len() == 0 { return false }
+    b.exprs[through_wraps(b, b.exprs.len() - 1)].kind is .Call { path: to, args, .. } && to == new && args.len() == 1 && takes_first(b, args[0])
+}
+
+/// Finds the iterator adapters of the program that number what they walk, as `lower_id_loops` reads
+/// them: `next` is `let item = self.it.next()?; let id = self.ids.next().unwrap(); Some((id, item))`
+/// and `new` is `let ids = make(it.len()); W { it, ids }`. Neither is written: a use is read, or a gap.
+pub fn Program.find_numbered(mut p: Program, o: Open, bodies: Map<u64, str>) {
+    let w = p.world(o)
+    let found: Vec<(u64, u64, str, Numbers)> = []
+    for k in 0..p.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = p.krate.fns[k]
+        if f.name != "next" || f.of_trait != "std::Iterator" { continue }
+        let .Some(path) = bodies.lookup(k) else { continue }
+        let .Some((it, ids)) = numbers_next(w.thir(path)) else { continue }
+        for n in 0..p.krate.fns.len() {
+            let g: view bloodclaat.krate.FnDef = p.krate.fns[n]
+            if g.owner != f.owner || g.of_trait.len() > 0 { continue }
+            let .Some(new) = bodies.lookup(n) else { continue }
+            let made = w.named_body(new)
+            if numbers_new(made, it, ids) is .Some((make, ty)) { found.push((k, n, made.exprs[made.exprs.len() - 1].ty.name.clone(), Numbers { new, make, ty })) }
+        }
+    }
+    for (next, new, name, numbers) in found {
+        p.hand_on(next)
+        p.hand_on(new)
+        p.numbered.insert(name.clone(), numbers.clone())
+    }
+}
+
+/// The fields of the iterator and of the numbers that the `next` in `b` steps.
+priv fn numbers_next(b: bloodclaat.thir.Body) -> Option<(u64, u64)> {
+    let (steps, answer) = lets_of(b, 2) ?? return .None
+    let .Match { on, .. } = b.exprs[steps[0].1].kind.clone() else { return .None }
+    let .Call { args: tried, .. } = b.exprs[strip(b, on)].kind.clone() else { return .None }
+    let .Call { path: opened, args: maybe, .. } = b.exprs[steps[1].1].kind.clone() else { return .None }
+    if !is_try(b, on) || short(opened) != "core::option::unwrap" { return .None }
+    let .Adt { variant: 1, fields: some, .. } = b.exprs[answer].kind.clone() else { return .None }
+    if some.len() != 1 { return .None }
+    let .Tuple { items } = b.exprs[strip(b, some[0].value)].kind.clone() else { return .None }
+    if items.len() != 2 || !says_local(b, items[0], steps[1].0) || !says_local(b, items[1], steps[0].0) { return .None }
+    .Some((steps_field(b, tried[0]) ?? return .None, steps_field(b, maybe[0]) ?? return .None))
+}
+
+/// What the `new` in `b` makes field `ids` with, from the length of what it puts in field `it`.
+priv fn numbers_new(b: bloodclaat.thir.Body, it: u64, ids: u64) -> Option<(str, bloodclaat.thir.Ty)> {
+    let (first, built) = lets_of(b, 1) ?? return .None
+    let .Call { path: make, targs, args, .. } = b.exprs[first[0].1].kind.clone() else { return .None }
+    let ty = b.exprs[first[0].1].ty.clone()
+    if b.params.len() != 1 || args.len() != 1 || targs.len() > 0 || ty.kind != .Adt || ty.args.len() > 0 { return .None }
+    let .Call { path: length, args: whose, .. } = b.exprs[strip(b, args[0])].kind.clone() else { return .None }
+    if !length.ends_with("::ExactSizeIterator::len") || !takes_first(b, whose[0]) { return .None }
+    let .Adt { fields, .. } = b.exprs[built].kind.clone() else { return .None }
+    if fields.len() != 2 { return .None }
+    for f in fields {
+        if !(f.field == ids && says_local(b, f.value, first[0].0) || f.field == it && takes_first(b, f.value)) { return .None }
+    }
+    .Some((make, ty))
+}
+
+/// The field `i` where `e` is `Iterator::next(&mut self.i)`.
+priv fn steps_field(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let .Call { path, args, .. } = b.exprs[strip(b, e)].kind.clone() else { return .None }
+    if short(path) != "core::iter::traits::iterator::Iterator::next" || args.len() != 1 || b.params.len() == 0 { return .None }
+    let .Bind { id, .. } = b.params[0].pat.kind else { return .None }
+    let .Borrow { of: lent, .. } = b.exprs[strip(b, args[0])].kind else { return .None }
+    let .Field { of, index, .. } = b.exprs[strip(b, lent)].kind else { return .None }
+    let .Deref { of: me } = b.exprs[strip(b, of)].kind else { return .None }
+    if b.exprs[strip(b, me)].kind is .Var { id: used } && used == id { .Some(index) } else { .None }
+}
+
+/// The locals that a body of `count` plain `let`s and an answer binds, each with what it is made
+/// of, and the answer.
+priv fn lets_of(b: bloodclaat.thir.Body, count: u64) -> Option<(Vec<(u64, u64)>, u64)> {
+    if b.exprs.len() == 0 { return .None }
+    let .Block { id } = b.exprs[strip(b, b.exprs.len() - 1)].kind else { return .None }
+    if b.blocks[id].stmts.len() != count || b.blocks[id].tail == bloodclaat.thir.NONE { return .None }
+    let found: Vec<(u64, u64)> = []
+    for s in b.blocks[id].stmts {
+        let .Let { pat, init, .. } = b.stmts[s].kind.clone() else { return .None }
+        let .Bind { id: local, .. } = pat.kind else { return .None }
+        if init == bloodclaat.thir.NONE { return .None }
+        found.push((local, strip(b, init)))
+    }
+    .Some((found, strip(b, b.blocks[id].tail)))
+}
+
+priv fn says_local(b: bloodclaat.thir.Body, e: u64, id: u64) -> bool { b.exprs[strip(b, e)].kind is .Var { id: used } && used == id }
+
+/// Whether `e` is the first parameter of `b`, or borrows it.
+pub fn takes_first(b: bloodclaat.thir.Body, e: u64) -> bool {
+    if b.params.len() == 0 { return false }
+    let .Bind { id, .. } = b.params[0].pat.kind else { return false }
+    if b.exprs[strip(b, e)].kind is .Borrow { of, .. } { return says_local(b, of, id) }
+    says_local(b, e, id)
+}
+
+/// The list that `iter()` or `iter_mut()` at `e` walks, as a place that can be read again without
+/// running anything, and the function that answers its length.
+pub fn walked_list(mut b: bloodclaat.thir.Body, e: u64) -> Option<(u64, str)> {
+    let .Call { path, args, .. } = b.exprs[strip(b, e)].kind.clone() else { return .None }
+    if !(short(path) is "core::slice::iter" | "core::slice::iter_mut") || args.len() != 1 { return .None }
+    let at = strip(b, args[0])
+    for _ in 0..16 {
+        if b.exprs[at].kind is .Borrow { of, .. } {
+            at = strip(b, of)
+        } else if b.exprs[at].kind is .Deref { of } && b.exprs[strip(b, of)].kind is .Borrow { .. } | .Call { .. } {
+            at = strip(b, of)
+        } else if b.exprs[at].kind is .Call { path: to, args: on, .. } && is_deref(short(to)) && on.len() == 1 && b.exprs[on[0]].ty.peel().is_std("Vec") {
+            at = strip(b, on[0])
+        } else { break }
+    }
+    if !named_place(b, at) { return .None }
+    if b.exprs[at].ty.kind is .Ref | .RefMut {
+        let list = b.exprs[at].ty.args[0].clone()
+        at = push_node(mut b, at, .Deref { of: at }, list)
+    }
+    if b.exprs[at].ty.is_std("Vec") { return .Some((at, "alloc::vec::len")) }
+    if b.exprs[at].ty.kind == .Slice { .Some((at, "core::slice::len")) } else { .None }
+}
+
+/// A local, or fields of one, through references only.
+priv fn named_place(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[strip(b, e)].kind {
+        .Var { .. } => true,
+        .Field { of, .. } => named_place(b, of),
+        .Deref { of } => named_place(b, of),
+        _ => false,
+    }
+}
+
 /// What a body answers with, out of the blocks that hold nothing else.
 priv fn sole_answer(g: bloodclaat.thir.Body) -> u64 {
     let e = strip(g, g.exprs.len() - 1)
