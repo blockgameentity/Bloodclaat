@@ -452,42 +452,118 @@ pub fn World.inline_closure(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64
 }
 
 /// `this.it.next({ .. this.searcher .. })` borrows two fields apart in Rust, and `this` twice in
-/// Blood. A field the closures only read, which nothing can change while they hold it, is copied
-/// into a `let` before the call. `receiver` is the text of the place the method changes, `rest` the
-/// other arguments, which are returned with the copies' names in them.
-pub fn World.apart_from(w: World, b: bloodclaat.thir.Body, mut c: Cx, receiver: str, args: Vec<u64>, move rest: str, mut pre: str) -> str {
+/// Blood. Fields the closures only read, which nothing can change while they hold them, are copied
+/// into a `let` before the call. Where they write one, a copy would lose it, so `lent` lists each
+/// field they name, the name it has there and whether they write it (`lent_beside`). `receiver` is
+/// the text of the place the method changes, `rest` the other arguments, which are returned with
+/// the new names in them.
+pub fn World.apart_from(w: World, b: bloodclaat.thir.Body, mut c: Cx, receiver: str, args: Vec<u64>, move rest: str, mut pre: str, mut lent: Vec<(str, str, bool)>) -> str {
     let cut = receiver.find(".") ?? return rest
     let root = receiver[..cut].clone()
     let changed = field_at(receiver, cut + 1)
-    let out = rest
-    let done: Set<str> = Set.new()
+    let lead = "$root."
+    // What the closures write: the whole of the owner, or fields that have names of their own.
+    let whole = false
+    let closures = false
+    let written: Set<str> = Set.new()
     for i in 1..args.len() {
         let path = closure_at(b, args[i])
         if path.len() == 0 { continue }
+        closures = true
+        let inside = w.body(path)
         let caps: Vec<u64> = []
         let muts: Vec<bool> = []
-        w.captures(c, w.body(path), mut caps, mut muts)
-        let writes = false
-        for k in 0..caps.len() { if muts[k] && c.names.lookup(caps[k]) is .Some(name) && name == root { writes = true } }
-        if writes { continue }
-        let lead = "$root."
-        let from = 0u64
-        let fields: Vec<str> = []
-        while from < out.len() {
-            let .Some(at) = (try out[from..].find(lead)).ok() else { break }
-            let start = from + at + lead.len()
-            let field = field_at(out, start)
-            from = start + field.len()
-            let part_of_name = start - lead.len() > 0 && is_name_byte(out.byte(start - lead.len() - 1))
-            if field.len() > 0 && field != changed && !part_of_name && done.insert(field.clone()) { fields.push(field) }
-        }
-        for field in fields {
-            let held = c.fresh("held")
-            pre.push("let $held = $root.$field.clone()\n")
-            out = renamed_field(out, "$root.$field", held)
+        w.captures(c, inside, mut caps, mut muts)
+        for k in 0..caps.len() {
+            let .Some(name) = c.names.lookup(caps[k]) else { continue }
+            let id = caps[k]
+            // A `&mut` that is only handed on is written by whoever takes it.
+            if !muts[k] && !(inside.exprs.any { x => x.ty.kind == .RefMut && x.kind is .Var { id: used } && used == id }) { continue }
+            if name == root { whole = true }
+            if name.starts_with(lead) { written.insert(field_at(name, lead.len())) }
         }
     }
+    if !closures { return rest }
+    let fields: Vec<str> = []
+    let from = 0u64
+    while from < rest.len() {
+        let .Some(at) = (try rest[from..].find(lead)).ok() else { break }
+        let start = from + at + lead.len()
+        let field = field_at(rest, start)
+        from = start + field.len()
+        let part_of_name = start - lead.len() > 0 && is_name_byte(rest.byte(start - lead.len() - 1))
+        if field.len() > 0 && field != changed && !part_of_name && !fields.contains(field) { fields.push(field) }
+    }
+    let out = rest.clone()
+    let copies = ""
+    for field in fields {
+        let held = c.fresh("held")
+        out = renamed_field(out, "$root.$field", held)
+        if whole || written.len() > 0 {
+            let refers = w.field_told(c, root, field) is .Some(t) && t.kind == .Ref
+            lent.push(("$root.$field", held, !refers && (whole || written.contains(field))))
+        } else {
+            copies.push("let $held = $root.$field.clone()\n")
+        }
+    }
+    // One that uses the owner itself is left to Blood, which refuses it.
+    if lent.len() > 0 && renamed_field(out, root, "") != out {
+        lent.clear()
+        return rest
+    }
+    pre.push(copies)
     out
+}
+
+/// The type of field `field` of the struct that local `root` holds.
+priv fn World.field_told(w: World, c: Cx, root: str, field: str) -> Option<bloodclaat.thir.Ty> {
+    for id in c.names.keys_view() {
+        if c.names.lookup(id) != Option.Some(root.clone()) { continue }
+        let of = (c.tys.lookup(id) ?? return .None).peel().to_owned()
+        let i = if of.kind == .Adt { w.type_def(of.name) } else { bloodclaat.thir.NONE }
+        if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum { return .None }
+        let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+        if d.generics.len() != of.args.len() { return .None }
+        let names: Vec<str> = []
+        for g in d.generics { names.push(g.name.clone()) }
+        let v: view bloodclaat.krate.Variant = d.variants[0]
+        for n in 0..v.fields.len() { if field_name(v, n) == field { return .Some(bloodclaat.thir.substitute(v.fields[n].ty, names, of.args)) } }
+        return .None
+    }
+    .None
+}
+
+/// `call`, a method of the place `on` of type `of`, where a closure it is given writes some of the fields
+/// `lent` of the same struct: Blood lends one struct once, so all are lent to a closure side by
+/// side. The function that lends them says their types, or Blood takes one for a borrower of the next.
+pub fn World.lent_beside(w: World, mut c: Cx, on: str, of: bloodclaat.thir.Ty, lent: Vec<(str, str, bool)>, call: str) -> str {
+    let own = c.fresh("own")
+    let places: Vec<str> = ["mut $on"]
+    let names: Vec<str> = ["mut $own"]
+    let types: Vec<bloodclaat.thir.Ty> = [of.clone()]
+    for (place, name, writes) in lent {
+        let how = if writes { "mut " } else { "" }
+        places.push("$how$place")
+        names.push("$how$name")
+        let dot = place.find(".") ?? continue
+        if w.field_told(c, place[..dot], place[dot + 1..]) is .Some(t) { types.push(t.peel().to_owned()) }
+    }
+    if types.len() != places.len() || c.item.contains("<") { return c.problem("a closure that writes fields beside the one whose method runs it, of a type that is not told").s }
+    let with = "${unraw(c.item.replace(".", "_"))}_${c.fresh("apart")}"
+    let params: Vec<str> = []
+    let given: Vec<str> = []
+    let takes: Vec<str> = []
+    for k in 0..types.len() {
+        let how = if places[k].starts_with("mut ") { "mut " } else { "" }
+        let t = w.ty(mut c, types[k])
+        params.push("${how}p$k: $t")
+        given.push("${how}p$k")
+        takes.push("$how$t")
+    }
+    let heads = c.heads_of(types)
+    let open: str = if heads.len() > 1 { "${heads[..heads.len() - 1]}, R>" } else { "<R>" }
+    c.lifted_text.push("priv fn $with$open(${std.text.join(params, ", ")}, f: (${std.text.join(takes, ", ")}) -> R) -> R { f(${std.text.join(given, ", ")}) }\n")
+    "$with(${std.text.join(places, ", ")}) { ${std.text.join(names, ", ")} => $own.$call }"
 }
 
 priv fn is_name_byte(x: u8) -> bool { x == '_' || x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' || x >= '0' && x <= '9' }
