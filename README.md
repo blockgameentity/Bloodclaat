@@ -8,9 +8,13 @@ The goal is whole codebases with all their external crates, as readable Blood wi
 One crate goes through completely: `victory-isa-ref` from Bloody (no dependencies, no `unsafe`), 199 of 199 items.
 The result type-checks and gives Rust's answers on every opcode, apart from the sign and payload of NaNs.
 
-The first real program that runs is a command-line archiver, 13,578 of 13,682 items with its external crates. Blood
-takes the output as it is, with nothing edited by hand, and 126 of 132 checks beside the Rust program gave the same. The other six
-are two runs with a file name that is not UTF-8, which stops the program. It takes about as long as the original, but up to three times the processor time.
+Two real programs run as translated, with nothing edited by hand:
+
+- A command-line archiver, 13,578 of 13,682 items with its external crates. 126 of 132 checks beside the Rust program gave the
+  same; the other six are two runs with a file name that is not UTF-8, which stops the program. It takes about as long as the
+  original, but up to three times the processor time.
+- A command-line tool with an HTTP server of its own, 1,166 of 1,166 items without its external crates. All 173 calls that were
+  compared gave the same. A panic while a request is served ends the whole program, where Rust ends only that connection.
 
 The test build is the whole workspace of Bloody with what it reaches of its external crates: 183 crates with 155,216 items.
 Measured at 14bc958c (2026-12-25):
