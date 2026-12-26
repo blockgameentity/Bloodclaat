@@ -5,10 +5,7 @@
 #include <sys/socket.h>
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <limits.h>
 #include <malloc.h>
-#include <locale.h>
-#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -342,15 +339,18 @@ uint64_t bc_address(const uint8_t *xs, size_t len) {
 /* Where the compiler must have its memory accesses in order. */
 void bc_volatile_point(void) { __asm__ __volatile__("" ::: "memory"); }
 
+/* Held by all that read or change the environment, as Rust does. */
+pthread_rwlock_t bc_environ_lock = PTHREAD_RWLOCK_INITIALIZER;
 /* The environment as NUL-ended entries, as far as `room` goes; answers the room all of it takes. */
-extern char **environ;
 uint64_t bc_environment(uint8_t *out, size_t room) {
     size_t need = 0;
+    pthread_rwlock_rdlock(&bc_environ_lock);
     for (char **e = environ; e && *e; e++) {
         size_t len = strlen(*e) + 1;
         if (need + len <= room) memcpy(out + need, *e, len);
         need += len;
     }
+    pthread_rwlock_unlock(&bc_environ_lock);
     return need;
 }
 

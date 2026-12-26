@@ -96,6 +96,7 @@ static struct { CURL *curl; CURLM *multi; uint64_t client; } idle[IDLE];
 static size_t idles;
 static pthread_mutex_t held = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
+extern pthread_rwlock_t bc_environ_lock;
 
 static void start_curl(void) { curl_global_init(GLOBAL_DEFAULT); }
 
@@ -148,9 +149,11 @@ static int trust_roots(CURL *curl, const uint8_t *roots, size_t len, int only) {
     struct text all = {0};
     int ok = 1;
     if (!only) {
+        pthread_rwlock_rdlock(&bc_environ_lock);
         const char *path = getenv("SSL_CERT_FILE");
         if (!path) curl_easy_getinfo(curl, INFO_CAINFO, &path);
         FILE *f = path ? fopen(path, "rb") : NULL;
+        pthread_rwlock_unlock(&bc_environ_lock);
         if (f) {
             char buf[4096];
             size_t n;
@@ -240,10 +243,12 @@ int64_t bc_http_perform(uint64_t client, const uint8_t *method, size_t method_le
     curl_easy_setopt(curl, OPT_MAXREDIRS, redirects < 0 ? 0L : (long)redirects);
     curl_easy_setopt(curl, OPT_AUTOREFERER, 1L);
     /* libcurl reads `http_proxy` in lower case only. */
+    pthread_rwlock_rdlock(&bc_environ_lock);
     if (!strncmp(to, "http://", 7) && !getenv("http_proxy")) {
         const char *proxy = getenv("HTTP_PROXY");
         if (proxy && *proxy && !getenv("REQUEST_METHOD")) curl_easy_setopt(curl, OPT_PROXY, proxy);
     }
+    pthread_rwlock_unlock(&bc_environ_lock);
     if (has_body) {
         curl_easy_setopt(curl, OPT_POSTFIELDSIZE_LARGE, (curl_off)body_len);
         curl_easy_setopt(curl, OPT_COPYPOSTFIELDS, body_len ? (const char *)body : "");

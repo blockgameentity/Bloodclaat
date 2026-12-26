@@ -2,7 +2,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdbool.h>
@@ -15,14 +14,10 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <limits.h>
-#include <malloc.h>
 #include <locale.h>
-#include <sched.h>
 #include <stdio.h>
-#include <sys/file.h>
-#include <time.h>
 
-extern char **environ;
+extern pthread_rwlock_t bc_environ_lock;
 
 /* The strings of a buffer that ends each with a NUL, as a list that ends with NULL. */
 static char **listed(char *at, size_t len, size_t *count) {
@@ -91,34 +86,59 @@ static int start(pid_t *pid, const char *program, posix_spawn_file_actions_t *ac
     return failed && denied && (failed == ENOENT || failed == ENOTDIR) ? EACCES : failed;
 }
 
+/* What a program is started with, as C strings. */
+struct asked { char *text, *name, *cwd, **rest, **changed, **argv, **envp; };
+
+/* Answers 0, or ENOMEM. Asked under the lock of the environment, which `forget` lets go of: no
+   other thread changes meanwhile what the child is given. */
+static int ask(struct asked *a, const uint8_t *program, size_t program_len, const uint8_t *args, size_t args_len,
+               const uint8_t *edits, size_t edits_len, const uint8_t *dir, size_t dir_len, int32_t flags) {
+    memset(a, 0, sizeof *a);
+    a->text = malloc(program_len + args_len + edits_len + dir_len + 2);
+    if (!a->text) return ENOMEM;
+    char *argt = a->text + program_len + 1, *envt = argt + args_len;
+    a->name = a->text;
+    a->cwd = envt + edits_len;
+    memcpy(a->name, program, program_len);
+    a->name[program_len] = 0;
+    memcpy(argt, args, args_len);
+    memcpy(envt, edits, edits_len);
+    memcpy(a->cwd, dir, dir_len);
+    a->cwd[dir_len] = 0;
+    size_t argc = 0, envc = 0;
+    a->rest = listed(argt, args_len, &argc);
+    a->changed = listed(envt, edits_len, &envc);
+    a->argv = calloc(argc + 2, sizeof *a->argv);
+    a->envp = a->changed ? environment(flags & 1, a->changed, envc) : NULL;
+    if (!a->rest || !a->argv || !a->envp) return ENOMEM;
+    a->argv[0] = a->name;
+    memcpy(a->argv + 1, a->rest, argc * sizeof *a->rest);
+    return 0;
+}
+
+static void forget(struct asked *a) {
+    pthread_rwlock_unlock(&bc_environ_lock);
+    free(a->envp);
+    free(a->argv);
+    free(a->changed);
+    free(a->rest);
+    free(a->text);
+}
+
 /* Starts `program`. `modes` has two bits for each of the three streams: inherit, null or a pipe
    whose other end goes to `fds`. Answers the process, or a negated `errno`. */
 int32_t bc_spawn(const uint8_t *program, size_t program_len, const uint8_t *args, size_t args_len,
                  const uint8_t *edits, size_t edits_len, const uint8_t *dir, size_t dir_len, int32_t modes,
                  int32_t flags, int32_t group, int32_t *fds, size_t fds_len) {
-    char *text = malloc(program_len + args_len + edits_len + dir_len + 2);
-    if (!text) return -ENOMEM;
-    char *name = text, *argt = name + program_len + 1, *envt = argt + args_len, *cwd = envt + edits_len;
-    memcpy(name, program, program_len);
-    name[program_len] = 0;
-    memcpy(argt, args, args_len);
-    memcpy(envt, edits, edits_len);
-    memcpy(cwd, dir, dir_len);
-    cwd[dir_len] = 0;
-
-    size_t argc = 0, envc = 0;
-    char **rest = listed(argt, args_len, &argc), **changed = listed(envt, edits_len, &envc);
-    char **argv = calloc(argc + 2, sizeof *argv);
-    char **envp = changed ? environment(flags & 1, changed, envc) : NULL;
-    int failed = !rest || !argv || !envp ? ENOMEM : 0;
+    struct asked a;
+    pthread_rwlock_rdlock(&bc_environ_lock);
+    int failed = ask(&a, program, program_len, args, args_len, edits, edits_len, dir, dir_len, flags);
     int pipes[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attr;
     posix_spawn_file_actions_init(&actions);
     posix_spawnattr_init(&attr);
     if (!failed) {
-        argv[0] = name;
-        memcpy(argv + 1, rest, argc * sizeof *rest);
         for (int fd = 0; fd < 3 && !failed; fd++) {
             int mode = modes >> (2 * fd) & 3;
             if (mode == 1) {
@@ -129,7 +149,7 @@ int32_t bc_spawn(const uint8_t *program, size_t program_len, const uint8_t *args
             }
         }
     }
-    if (!failed && (flags & 2)) failed = posix_spawn_file_actions_addchdir_np(&actions, cwd);
+    if (!failed && (flags & 2)) failed = posix_spawn_file_actions_addchdir_np(&actions, a.cwd);
     pid_t pid = 0;
     if (!failed) {
         /* A Rust program ignores SIGPIPE, so a closed pipe is an error; its children do not. */
@@ -146,7 +166,7 @@ int32_t bc_spawn(const uint8_t *program, size_t program_len, const uint8_t *args
             posix_spawnattr_setpgroup(&attr, group);
         }
         posix_spawnattr_setflags(&attr, set);
-        failed = start(&pid, name, &actions, &attr, argv, envp);
+        failed = start(&pid, a.name, &actions, &attr, a.argv, a.envp);
     }
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attr);
@@ -156,11 +176,7 @@ int32_t bc_spawn(const uint8_t *program, size_t program_len, const uint8_t *args
         if (ours >= 0 && failed) close(ours);
         if ((size_t)fd < fds_len) fds[fd] = failed ? -1 : ours;
     }
-    free(envp);
-    free(argv);
-    free(changed);
-    free(rest);
-    free(text);
+    forget(&a);
     return failed ? -failed : pid;
 }
 
@@ -189,7 +205,9 @@ static char *terminated(const uint8_t *at, size_t len) {
 
 int32_t bc_setenv(const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len) {
     char *n = terminated(name, name_len), *v = terminated(value, value_len);
+    pthread_rwlock_wrlock(&bc_environ_lock);
     int32_t failed = !n || !v || setenv(n, v, 1);
+    pthread_rwlock_unlock(&bc_environ_lock);
     free(n);
     free(v);
     return failed;
@@ -206,7 +224,9 @@ int32_t bc_chmod(const uint8_t *path, size_t path_len, uint32_t mode) {
 
 int32_t bc_unsetenv(const uint8_t *name, size_t name_len) {
     char *n = terminated(name, name_len);
+    pthread_rwlock_wrlock(&bc_environ_lock);
     int32_t failed = !n || unsetenv(n);
+    pthread_rwlock_unlock(&bc_environ_lock);
     free(n);
     return failed;
 }
@@ -550,21 +570,9 @@ int64_t bc_udp_receive(int32_t fd, uint8_t *into, size_t size, uint8_t *text, si
 int32_t bc_exec(const uint8_t *program, size_t program_len, const uint8_t *args, size_t args_len,
                 const uint8_t *edits, size_t edits_len, const uint8_t *dir, size_t dir_len, int32_t modes,
                 int32_t flags, int32_t group) {
-    char *text = malloc(program_len + args_len + edits_len + dir_len + 2);
-    if (!text) return ENOMEM;
-    char *name = text, *argt = name + program_len + 1, *envt = argt + args_len, *cwd = envt + edits_len;
-    memcpy(name, program, program_len);
-    name[program_len] = 0;
-    memcpy(argt, args, args_len);
-    memcpy(envt, edits, edits_len);
-    memcpy(cwd, dir, dir_len);
-    cwd[dir_len] = 0;
-
-    size_t argc = 0, envc = 0;
-    char **rest = listed(argt, args_len, &argc), **changed = listed(envt, edits_len, &envc);
-    char **argv = calloc(argc + 2, sizeof *argv);
-    char **envp = changed ? environment(flags & 1, changed, envc) : NULL;
-    int failed = !rest || !argv || !envp ? ENOMEM : 0;
+    struct asked a;
+    pthread_rwlock_wrlock(&bc_environ_lock);
+    int failed = ask(&a, program, program_len, args, args_len, edits, edits_len, dir, dir_len, flags);
     for (int fd = 0; fd < 3 && !failed; fd++) {
         int mode = modes >> (2 * fd) & 3, ends[2] = {-1, -1}, to = -1;
         if (mode == 1) to = open("/dev/null", fd ? O_WRONLY : O_RDONLY);
@@ -572,27 +580,21 @@ int32_t bc_exec(const uint8_t *program, size_t program_len, const uint8_t *args,
         if (mode && (to < 0 || dup2(to, fd) < 0)) failed = errno;
         else if (mode && to != fd) close(to);
     }
-    if (!failed && (flags & 2) && chdir(cwd)) failed = errno;
+    if (!failed && (flags & 2) && chdir(a.cwd)) failed = errno;
     if (!failed && group >= 0 && setpgid(0, group)) failed = errno;
     if (!failed) {
-        argv[0] = name;
-        memcpy(argv + 1, rest, argc * sizeof *rest);
         sigset_t none;
         sigemptyset(&none);
         pthread_sigmask(SIG_SETMASK, &none, NULL);
         void (*was)(int) = signal(SIGPIPE, SIG_DFL);
         /* The search goes over the `PATH` of the new environment. */
         char **ours = environ;
-        environ = envp;
-        execvp(name, argv);
+        environ = a.envp;
+        execvp(a.name, a.argv);
         failed = errno;
         environ = ours;
         signal(SIGPIPE, was);
     }
-    free(envp);
-    free(argv);
-    free(changed);
-    free(rest);
-    free(text);
+    forget(&a);
     return failed;
 }
