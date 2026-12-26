@@ -441,3 +441,89 @@ priv fn param_ty(name: str) -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .
 pub fn uncarried(t: bloodclaat.thir.Ty, with: Map<str, bloodclaat.thir.Ty>) -> bool {
     t.kind == .Param && t.name.contains("::") && !t.name.starts_with("Self::") && !t.name.starts_with("impl ") && !with.contains(t.name) || t.args.any({ a => uncarried(a, with) })
 }
+
+/// The associated types the bounds of `block` fix: the `F::Error` of `F: Parser<I, Error = E>` is `E`.
+pub fn fixed_by_bounds(block: bloodclaat.krate.Impl) -> Map<str, bloodclaat.thir.Ty> {
+    let fixed: Map<str, bloodclaat.thir.Ty> = Map.new()
+    for g in block.generics {
+        for bound in g.bounds {
+            for a in bound.args { if a.kind == .Other && a.args.len() == 1 { fixed.insert("${g.name}::${a.name}", a.args[0].clone()) } }
+        }
+    }
+    fixed
+}
+
+/// Where a generic default method that is only copied is in `Program.default_at`.
+pub fn default_key(block: bloodclaat.krate.Impl, name: str) -> str { "${block.module} ${block.at.id} $name" }
+
+/// `core::ptr` and its pointer methods, and `NonNull`.
+pub fn World.call_ptr(w: World, b: bloodclaat.thir.Body, mut c: Cx, home: str, name: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>, typed: bool) -> Out {
+    let ptr = c.rt(w, "Ptr")
+    if args.len() == 0 {
+        if name is "null" | "null_mut" { return atom("$ptr.null()") }
+        if name == "dangling" || name == "dangling_mut" {
+            if targs.len() > 0 && w.layout(targs[0]) is .Some((_, align)) { return atom("$ptr { addr: $align }") }
+        }
+        return c.problem("call to $home::$name")
+    }
+    let first: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+    if name == "without_provenance" || name == "without_provenance_mut" { return atom("$ptr { addr: ${w.expr(b, mut c, args[0], true).flat()} }") }
+    // Of thin pointers, as the addresses of two statics.
+    if name == "eq" && home == "core::ptr" && args.len() == 2 && args.all({ a => b.exprs[a].ty.kind == .Ptr && b.exprs[a].ty.args.len() == 1 && !w.unsized(b.exprs[a].ty.args[0]) }) {
+        let l = w.expr(b, mut c, args[0], true)
+        let r = w.expr(b, mut c, args[1], true)
+        return Out { pre: "${l.pre}${r.pre}", s: "${l.under(ATOM)}.addr == ${r.under(ATOM)}.addr", p: 0 }
+    }
+    if name == "new_unchecked" || name == "new" && home == "core::ptr::non_null" {
+        let p = w.expr(b, mut c, args[0], typed)
+        return if name == "new" { atom("${p.under(ATOM)}.non_null()") } else { p }
+    }
+    if first.kind != .Ptr && !first.is_std("NonNull") { return c.problem("call to $home::$name on ${first.name}") }
+    let of: view bloodclaat.thir.Ty = first.args[0]
+    if w.unsized(of) { return c.problem("call to $home::$name on an unsized pointer") }
+    if args.len() == 3 && w.list_copy(b, mut c, name, of, args) is .Some(o) { return o }
+    let p = w.expr(b, mut c, args[0], false)
+    let r = p.under(ATOM)
+    if w.access(b, mut c, name, of, r, args) is .Some(o) { return o }
+    match name {
+        "cast" | "cast_mut" | "cast_const" | "as_ptr" => return p,
+        "is_null" => return atom("$r.is_null()"),
+        "is_aligned" => if w.layout(of) is .Some((_, align)) { return Out { pre: p.pre.clone(), s: "$r.addr % $align == 0", p: 0 } },
+        "addr" => return atom("$r.addr"),
+        // A shared borrow of what is there, which nothing may write while it lasts: a copy.
+        "as_ref" => {
+            let place = r.clone()
+            let pre = p.pre.clone()
+            if place.contains("(") || place.contains("{") {
+                place = c.fresh("pointer")
+                pre.push("let $place = $r\n")
+            }
+            let .Some(read) = w.read_value(mut c, of.to_owned(), place) else { return c.problem("read through a raw pointer to ${of.name}") }
+            if home == "core::ptr::non_null" { return Out { pre, s: read, p: ATOM } }
+            let found = c.fresh("found")
+            pre.push("let $found: Option<${w.ty(mut c, of.to_owned())}> = if $place.is_null() {\n.None\n} else {\n.Some($read)\n}\n")
+            return Out { pre, s: found, p: ATOM }
+        }
+        _ => {}
+    }
+    if args.len() != 2 { return c.problem("call to $home::$name") }
+    let (method, bytes) = match name {
+        "add" | "wrapping_add" => ("add", false),
+        "sub" | "wrapping_sub" => ("sub", false),
+        "offset" | "wrapping_offset" => ("offset", false),
+        "byte_add" | "wrapping_byte_add" => ("add", true),
+        "byte_sub" | "wrapping_byte_sub" => ("sub", true),
+        "byte_offset" | "wrapping_byte_offset" => ("offset", true),
+        "offset_from" | "offset_from_unsigned" => ("offset_from", false),
+        "byte_offset_from" | "byte_offset_from_unsigned" => ("offset_from", true),
+        _ => return c.problem("call to $home::$name"),
+    }
+    let size: u64 = 1
+    if !bytes {
+        let .Some((s, _)) = w.layout(of) else { return c.problem("$name on a pointer to ${of.name}, whose layout Rust does not fix") }
+        size = s
+    }
+    let other = w.expr(b, mut c, args[1], true).flat()
+    let call = atom("$r.$method($other, $size)")
+    if name.ends_with("unsigned") { atom("${call.s}.to_u64()") } else { call }
+}

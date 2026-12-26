@@ -19,92 +19,10 @@ pub struct ThreadValue {
 /// What the C variable of a thread-local holds once its value has ended.
 const ENDED: str = "18446744073709551615u64"
 
-/// Whether some thread-local's value has drop work, so that every way a thread ends calls
-/// `locals_end`.
-pub fn World.has_ending(w: World) -> bool {
-    let found = false
-    w.locals.for_each { _, l => if l.ends { found = true } }
-    found
-}
-
 /// The call of `locals_end`, which the caller then needs.
 pub fn World.ends_call(w: World, mut c: Cx) -> str {
     c.called(w.krate.name, "locals_end")
     "${w.spell(mut c, w.krate.name, "locals_end")}()"
-}
-
-/// The thread-locals the program touches whose values end, in the order of their numbers in C.
-pub fn World.ending_locals(w: World, uses: Set<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    for path in w.used_locals(uses) {
-        if w.locals.lookup(path) is .Some(l) { if l.ends { out.push(path.clone()) } }
-    }
-    out
-}
-
-/// `locals_end`, which ends this thread's values, the last made first, until none is left: a
-/// `Drop` may make another. Empty when no thread-local has drop work.
-pub fn World.locals_end(w: World, mut out: Output) -> str {
-    if !w.has_ending() { return "" }
-    let c = w.root_cx("locals_end")
-    let k = w.krate.name
-    let arms = ""
-    let number = 0u64
-    for path in w.ending_locals(out.uses) {
-        let .Some(l) = w.locals.lookup(path) else { continue }
-        number += 1u64
-        let get = w.local_op(mut c, path, "get")
-        let set = w.local_op(mut c, path, "set")
-        let handle = c.rt(w, "Handle")
-        let held = c.fresh("held")
-        let end = w.dispose_cell(mut c, bloodclaat.thir.Ty { kind: .Adt, name: "std::Handle", args: [l.value.clone()] }, held)
-        arms.push("${number}u64 => {\nlet $held = $handle { at: $get() - 1u64 }\n$set($ENDED)\n$end},\n")
-    }
-    let body = if number == 0u64 { "" } else { "loop {\nlet kind = $k.$SERVICE.locals_ending()\nif kind == 0u64 { break }\nmatch kind {\n${arms}_ => {},\n}\n}\n" }
-    out.effects.insert("$k::locals_end", c.effect.clone())
-    for u in c.uses.items_view() { out.uses.insert(u.clone()) }
-    for p in c.problems { out.problems.push(p.clone()) }
-    "\n/// Drops this thread's thread-local values.\npub fn locals_end()${slot("$k::locals_end")} {\n$body}\n"
-}
-
-/// The declarations the `Statics` service has for thread-locals.
-pub fn World.local_decls(w: World, uses: Set<str>) -> str {
-    let out = ""
-    if w.has_own_variables(uses) {
-        out.push("fn enter_own() -> u64 = \"bc_${w.krate.name}_enter_own\"\nfn leave_own(saved: u64) = \"bc_${w.krate.name}_leave_own\"\n")
-    }
-    for path in w.used_locals(uses) {
-        let ends = w.locals.lookup(path) is .Some(l) && l.ends
-        for (op, params, result) in [("get", "", " -> u64"), ("set", "v: u64", ""), ("reap", "", " -> u64")] {
-            if ends && op == "reap" { continue }
-            let name = w.operation(path, op)
-            out.push("fn $name($params)$result = \"bc_${w.krate.name}_$name\"\n")
-        }
-    }
-    if w.ending_locals(uses).len() > 0 { out.push("fn locals_ending() -> u64 = \"bc_${w.krate.name}_locals_ending\"\n") }
-    out
-}
-
-/// The C side of the thread-locals: which slot is this thread's, and the slots of ended threads.
-pub fn World.local_c(w: World, uses: Set<str>) -> str {
-    let out = ""
-    let k = w.krate.name
-    let ending = w.ending_locals(uses)
-    if ending.len() > 0 {
-        // The values this thread has made and not ended, by number. Each is made once.
-        out.push("\nstatic _Thread_local uint32_t bc_${k}_made[${ending.len()}];\nstatic _Thread_local uint32_t bc_${k}_made_len;\nuint64_t bc_${k}_locals_ending(void) { return bc_${k}_made_len ? bc_${k}_made[--bc_${k}_made_len] : 0; }\n")
-    }
-    let number = 0u64
-    for path in w.used_locals(uses) {
-        let id = "bc_${k}_${w.short_name(path)}"
-        if ending.contains(path) {
-            number += 1u64
-            out.push("\nstatic _Thread_local uint64_t $id;\nuint64_t ${id}_get(void) { return $id; }\nvoid ${id}_set(uint64_t v) {\n    if (!$id) bc_${k}_made[bc_${k}_made_len++] = $number;\n    $id = v;\n}\n")
-        } else {
-            out.push(bloodclaat.layout.swap(THREAD_C, "ID", id))
-        }
-    }
-    out
 }
 
 /// The C behind one thread-local, `ID` standing for its name.
@@ -145,29 +63,6 @@ uint64_t ID_reap(void) {
 }
 
 "#
-
-/// The C variables that are each thread's own, and whether each holds the number of a slot.
-pub fn World.own_variables(w: World, uses: Set<str>) -> Vec<(str, bool)> {
-    let out: Vec<(str, bool)> = []
-    for path in w.native_paths() {
-        let .Some(n) = w.natives.lookup(path) else { continue }
-        if n.thread && operations(path, n, uses).len() > 0 { out.push(("bc_${w.krate.name}_${w.short_name(path)}", false)) }
-    }
-    for path in w.used_locals(uses) { out.push(("bc_${w.krate.name}_${w.short_name(path)}", true)) }
-    out
-}
-
-/// Whether a spawned thread has thread-locals to start afresh.
-pub fn World.has_own_variables(w: World, uses: Set<str>) -> bool { threaded(uses) && w.own_variables(uses).len() > 0 }
-
-/// Whether `t` is a struct whose fields are all cells of their own, as [`Program.share_thread_cells`]
-/// leaves one.
-pub fn World.all_cells(w: World, t: bloodclaat.thir.Ty) -> bool {
-    if is_slot(t) || t.is_std("SharedAtomic") || t.is_std("Atoms") { return true }
-    if t.kind == .Array && t.args.len() == 1 { return w.all_cells(t.args[0]) }
-    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
-    i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && !w.droppers.contains(w.krate.types[i].path) && (w.krate.types[i].variants[0].fields.all { f => w.all_cells(f.ty) })
-}
 
 /// Writes the clone of a filtered walk that a local holds as the walk made again. Making one runs
 /// nothing and a copy of it starts where it stands, so the two are one while it has not been stepped
@@ -698,57 +593,4 @@ fn bloodclaat.thir.Body.add_like(mut b: bloodclaat.thir.Body, e: u64, kind: bloo
     made.kind = kind.clone()
     made.ty = ty.clone()
     b.exprs.push(made)
-}
-
-/// The element `get_mut`, `first_mut`, `last_mut` or a `find` over `iter_mut` at `e` answers, as a
-/// place to alias.
-pub fn World.slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Option<ElementSlot> {
-    let at = strip(b, e)
-    if is_found(b, at) { return w.found_slot(b, mut c, at) }
-    if w.payload_slot(b, mut c, at) is .Some(slot) { return .Some(slot) }
-    let .Call { path, args, .. } = b.exprs[at].kind else { return .None }
-    let name = last_name(short(path))
-    if !(name is "get_mut" | "first_mut" | "last_mut" | "front_mut" | "back_mut") || args.len() != (if name == "get_mut" { 2 } else { 1 }) || w.fn_at.lookup(path) is .Some(_) { return .None }
-    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
-    let kind = shape(on)
-    let end = name is "front_mut" | "back_mut"
-    if if end { kind != "deque" } else { !(kind is "list" | "map") } { return .None }
-    let recv = w.expr(b, mut c, args[0], false)
-    let r = recv.bare(ATOM)
-    let pre = recv.pre.clone()
-    if kind == "map" {
-        if on.args.len() < 2 { return .None }
-        w.listed_key(b, mut c, name, args)
-        let key = w.seen(b, mut c, args, 1)
-        let found = c.fresh("slot")
-        let index = c.fresh("at")
-        let values = c.fresh("values")
-        pre.push("let $found = $r.index_of_opt($key)\n")
-        let inside = "let $values: [${w.ty(mut c, on.args[1])}] = $r.values_view_mut()\n"
-        return .Some(ElementSlot { pre, cond: "$found is .Some($index)", inside, place: "$values[$index]" })
-    }
-    if end {
-        let back = name == "back_mut"
-        let half = if back { "back" } else { "front" }
-        pre.push("${c.rt(w, "deque_end")}(mut $r, $back)\n")
-        return .Some(ElementSlot { pre, cond: "$r.len() > 0", inside: "", place: "$r.$half[$r.$half.len() - 1]" })
-    }
-    if name == "first_mut" { return .Some(ElementSlot { pre, cond: "$r.len() > 0", inside: "", place: "$r[0]" }) }
-    if name == "last_mut" { return .Some(ElementSlot { pre, cond: "$r.len() > 0", inside: "", place: "$r[$r.len() - 1]" }) }
-    if !b.exprs[args[1]].ty.is_int() { return w.part_slot(b, mut c, args[1], r, move pre) }
-    let i = w.seen(b, mut c, args, 1)
-    let n = i.clone()
-    if !(b.exprs[place_of(b, args[1])].kind is .Int { .. }) {
-        n = c.fresh("at")
-        pre.push("let $n: u64 = $i\n")
-    }
-    .Some(ElementSlot { pre, cond: "$n < $r.len()", inside: "", place: "$r[$n]" })
-}
-
-/// Whether `e` is `list.iter_mut().find(..)` on a list that is a place.
-pub fn is_found(b: bloodclaat.thir.Body, e: u64) -> bool {
-    let .Call { path, args, .. } = b.exprs[e].kind else { return false }
-    if !path.ends_with("::Iterator::find") || args.len() != 2 { return false }
-    let .Call { path: how, args: of, .. } = b.exprs[place_of(b, args[0])].kind else { return false }
-    short(how) == "core::slice::iter_mut" && is_place(b, of[0])
 }
