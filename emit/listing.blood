@@ -460,3 +460,91 @@ pub fn list_in_place(listed: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
     list.args = [listed.args[0].args[0].clone()]
     bloodclaat.thir.Ty { kind: .RefMut, args: [list] }
 }
+
+/// A call into `reqwest` or `http`.
+pub fn World.call_http(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
+    let reqwest = path.starts_with("reqwest::")
+    if !reqwest && !(path.starts_with("http::") && !w.fn_at.contains(path)) { return .None }
+    // The method's type is the receiver's, or for `Client::new` and its kin the one that is answered.
+    let of: view bloodclaat.thir.Ty = if args.len() > 0 && http_type(b.exprs[args[0]].ty.peel().name).len() > 0 { b.exprs[args[0]].ty.peel() } else { made_type(b.exprs[e].ty) }
+    if http_type(of.name) == "Extensions" { return .Some(w.axum_extensions_call(b, mut c, e, path, args)) }
+    let kind = std.text.lower(http_type(of.name))
+    let name = last_name(path)
+    // The three calls that `lower_json` wrote.
+    let helper = if name is "json_bytes" { "httprequest_json" } else if name is "json_body" { "httpresponse_json_body" } else if name == "json_decoded" { "httpresponse_json_decoded" } else { "${kind}_$name" }
+    // A header given as `http`'s types keeps them.
+    if name == "header" && args.len() == 3 && kind == "httprequest" && http_type(b.exprs[args[2]].ty.peel().name) == "HeaderValue" { helper = "httprequest_header_named" }
+    if kind == "httprequest" && name == "body" && args.len() == 2 && b.exprs[args[1]].ty.peel().is_std("Vec") { helper = "${helper}_bytes" }
+    // A builder takes a text where it takes a value of `http`'s.
+    if (kind is "msgrequestbuilder" | "msgresponsebuilder") && args.len() > 1 {
+        let last: view bloodclaat.thir.Ty = b.exprs[args[args.len() - 1]].ty.peel()
+        if name is "method" | "uri" | "header" && (last.kind == .Str || last.is_std("String")) { helper = "${helper}_text" }
+        if name == "status" && last.is_int() { helper = "${helper}_number" }
+    }
+    if kind.len() == 0 && !name.starts_with("json_") || !w.helpers.contains(helper) { return .Some(c.problem("call to $path")) }
+    // A header is a name and a value given as text.
+    if helper != "httprequest_header_named" && kind.starts_with("http") && name is "header" | "bearer_auth" | "user_agent" {
+        for i in 1..args.len() {
+            let given: view bloodclaat.thir.Ty = b.exprs[args[i]].ty.peel()
+            if !(given.kind == .Str || given.is_std("String")) { return .Some(c.problem("`$name` given ${given.name}")) }
+        }
+    }
+    // `query` and `form` take what serde writes: pairs of texts in a list are what is covered.
+    if name is "query" | "form" && args.len() == 2 && !text_pairs(b.exprs[args[1]].ty.peel()) { return .Some(c.problem("`$name` of what is no list of pairs of texts")) }
+    let pre = ""
+    let parts: Vec<str> = []
+    // What takes `&mut self` is given the value's own place, not a copy of it.
+    let changes = name is "chunk" | "insert" | "append" | "remove" | "clear" | "reserve" | "set_sensitive"
+    // A map is asked by a name or by a text.
+    let keyed = kind == "headermap" && name is "insert" | "append" | "get" | "get_all" | "remove" | "contains_key" || (kind is "msgrequestbuilder" | "msgresponsebuilder") && name == "header"
+    for i in 0..args.len() {
+        let lent = changes && i == 0
+        let value = if lent { w.expr(b, mut c, args[i], true) } else { w.value(b, mut c, args[i], true) }
+        pre.push(value.pre.clone())
+        let named = (keyed || helper == "httprequest_header_named") && i == 1 && http_type(b.exprs[args[i]].ty.peel().name) == "HeaderName"
+        parts.push(if lent { "mut ${value.flat()}" } else if named { "${value.under(ATOM)}.text" } else { value.flat() })
+    }
+    // Under a composite a request is run in steps that ask its watch.
+    let asked = helper == "httprequest_send" && w.asks(mut c, e)
+    if asked { helper = "${helper}_watched" }
+    let answered = if asked { "?" } else { "" }
+    .Some(Out { pre, s: "${c.rt(w, helper)}(${std.text.join(parts, ", ")})$answered", p: ATOM })
+}
+
+priv fn text_pairs(t: bloodclaat.thir.Ty) -> bool {
+    if !(t.kind == .Array || t.kind == .Slice || t.is_std("Vec")) || t.args.len() == 0 { return false }
+    let pair: view bloodclaat.thir.Ty = t.args[0].peel()
+    pair.kind == .Tuple && pair.args.len() == 2 && (pair.args.all { a => a.peel().kind == .Str || a.peel().is_std("String") })
+}
+
+/// The type a call that takes none of `reqwest`'s makes: what it answers, or what its `Result` holds.
+priv fn made_type(t: bloodclaat.thir.Ty) -> view bloodclaat.thir.Ty {
+    if t.is_std("Result") && t.args.len() == 2 { t.args[0].peel() } else { t.peel() }
+}
+
+/// Writes `let (done, last) = (AtomicUsize::new(0), ..)`, a tuple of values made by calls, as a `let`
+/// for each name, so that an atomic among them is a local like any other.
+pub fn split_atom_lets(mut b: bloodclaat.thir.Body) {
+    for k in 0..b.blocks.len() {
+        let stmts: Vec<u64> = []
+        let split = false
+        for s in b.blocks[k].stmts.clone() {
+            stmts.push(s)
+            let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+            let .Leaf { subs, .. } = pat.kind.clone() else { continue }
+            if init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE { continue }
+            let .Tuple { items } = b.exprs[strip(b, init)].kind.clone() else { continue }
+            if items.len() != subs.len() || !(subs.any({ p => p.kind is .Bind { .. } && atomic_of(p.ty).len() > 0 })) { continue }
+            if !(subs.all({ p => p.kind is .Bind { .. } })) || !(items.all({ i => b.exprs[strip(b, i)].kind is .Call { .. } })) { continue }
+            b.stmts[s].kind = .Let { pat: subs[0].clone(), init: items[0], otherwise }
+            for n in 1..subs.len() {
+                let next = b.stmts[s].clone()
+                next.kind = .Let { pat: subs[n].clone(), init: items[n], otherwise }
+                stmts.push(b.stmts.len())
+                b.stmts.push(next)
+            }
+            split = true
+        }
+        if split { b.blocks[k].stmts = stmts }
+    }
+}
