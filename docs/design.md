@@ -401,6 +401,7 @@ A `&mut self` method that answers `self` on every path, as a builder's setter do
 it does, and the receiver stands where the call did: `b.a(1).name("x")` is the two calls, then `b`. A
 receiver made on the spot (`B::new().a(2)`) is first named, in a block that the calls of the chain are
 added to and that answers it. On a place, the call has to be the first thing its statement does.
+One with drop work, a `Drop` or cells, ends with the statement: its steps stand before that (`hoist`).
 
 ## A struct that holds a `&mut`
 
