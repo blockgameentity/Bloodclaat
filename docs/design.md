@@ -216,6 +216,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | a function that only prefetches (`_mm_prefetch`) | left out where it is called, with the local that held its address: a hint changes nothing a program can see |
 | any other union without type parameters, as `memchr`'s `SearcherKind` | an enum with a variant for each field; writing a field makes that variant, reading the one written answers it, and reading another panics, naming both. A union with a field that is read and never written is meant to be reinterpreted, and stays a reported gap |
 | immutable `static` | `const` |
+| a `const` made by a call of a `const fn` that reads or writes memory in Blood (`transmute`, `to_le_bytes`), of this crate or another (`Program.note_run_consts`) | a function without parameters: Blood does neither while it compiles |
 | a `const` or `static` of a slice type whose array is not written out, as `"Alnum".as_bytes()` or another static holding it | a function that answers an owned list, sliced where it is read, since Blood keeps no borrowed slice in a constant |
 | a `&'static` list in a field of a struct | a `Vec` of its own |
 | an item that `find` or `Option::filter` of borrowed items keeps, of a type whose `&T` is written as the value; `find(..).cloned()` | a copy of the item, made once it is found |
