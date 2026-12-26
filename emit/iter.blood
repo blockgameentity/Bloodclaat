@@ -68,15 +68,6 @@ pub fn bad(mut c: Cx, what: str) -> Pipe {
     Pipe { pre: "", mark: "UNSUPPORTED", over: "0..0", item: Item { s: "UNSUPPORTED" }, len: "0", at: Item { s: "UNSUPPORTED" }, bad: true }
 }
 
-/// Puts `s` in a local of its own unless it is already simple enough to repeat.
-priv fn hoist(mut c: Cx, mut pre: str, base: str, ty: str, s: str) -> str {
-    // A stored chain runs later, when a local it names may have changed.
-    if is_simple(s) && !(c.storing && number(s) == .None) { return s.clone() }
-    let name = c.fresh(base)
-    pre.push("let $name: $ty = $s\n")
-    name
-}
-
 /// A name, a field, a number or the length of one of those.
 priv fn is_simple(s: str) -> bool {
     let t = if s.ends_with(".len()") { s[..s.len() - 6].clone() } else { s.clone() }
@@ -238,13 +229,6 @@ pub fn World.read_before(w: World, mut b: bloodclaat.thir.Body, mut c: Cx, after
     .Some("${value.pre}let $old = ${value.s}\n")
 }
 
-/// `t` as a request names it.
-pub fn written(t: bloodclaat.thir.Ty) -> str {
-    let text = ""
-    encode(t, false, mut text)
-    text
-}
-
 /// A constant of a block whose bodies `join_blocks` could not tell from another's, as when a macro
 /// writes it for several types. The impl has to stay complete, so it panics and is a gap.
 pub fn World.unmatched_const(w: World, block: bloodclaat.krate.Impl, name: str, ty: bloodclaat.thir.Ty, mut out: Output, mut uses: Set<str>) -> str {
@@ -282,19 +266,6 @@ pub fn World.answered_const(w: World, mut c: Cx, ty: bloodclaat.thir.Ty) -> str 
 /// enum of boxed iterators of `item` spells a loan: Blood takes neither for the other.
 pub fn World.hands_own_pairs(w: World, mut c: Cx, item: bloodclaat.thir.Ty) -> bool {
     item.kind == .Tuple && (item.args.any { a => a.kind == .Ref && a.peel().kind == .Adt && !w.copies(a.peel()) }) && w.ty(mut c, item) != w.ty(mut c, without_refs(item))
-}
-
-/// Whether block `i` is one that Blood cannot hold beside its trait's others: a blanket of the trait
-/// has other pointers for arguments, and Blood has one pointer type and one impl for a trait and a
-/// `Self`. Its methods are then functions, and so are those of every block of the trait with a
-/// pointer argument, so that no call finds a sibling by the trait.
-pub fn World.crowded(w: World, i: u64) -> bool {
-    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[i]
-    if !(block.trait_args.any({ a => a.kind == .Ptr })) || w.left_const.contains(i) || w.left_const_block(i) is .Some(_) { return false }
-    w.blocks_of(block.of_trait).any { k =>
-        let other: view bloodclaat.krate.Impl = w.krate.trait_impls[k]
-        k != i && other.self_ty.kind == .Param && other.trait_args != block.trait_args && !w.left_const.contains(k) && w.left_const_block(k) is .None
-    }
 }
 
 /// A name of module `here` as every module writes it.
@@ -370,6 +341,7 @@ pub fn find_inner_statics(mut program: bloodclaat.emit.Program, crates: Vec<bloo
                 std.sys.IoError { .. } => "".clone()
                 std.Malformed { .. } => "".clone()
             }
+            let foreign = used_of_std(text)
             let (tested, inside) = (false, false)
             for line in text.split("\n") {
                 // The tests of a file are no part of the program.
@@ -379,6 +351,7 @@ pub fn find_inner_statics(mut program: bloodclaat.emit.Program, crates: Vec<bloo
                 for name in inner_static(line) {
                     let named = known.lookup(name) ?? continue
                     let own = named.any { d => d.1 == file }
+                    if !own && foreign.contains(name) { continue }
                     for d in named { if !own || d.1 == file { let _ = program.krate.inner_statics.insert(d.0.clone()) } }
                 }
             }
@@ -386,7 +359,8 @@ pub fn find_inner_statics(mut program: bloodclaat.emit.Program, crates: Vec<bloo
     }
 }
 
-/// The names in the type of the static or constant that the indented `line` declares.
+/// The names in the type of the static or constant that the indented `line` declares, without those it holds
+/// behind what is made as the program runs, as in `Vec<Arc<Slot>>`, and without std's paths.
 priv fn inner_static(line: str) -> Vec<str> {
     let out: Vec<str> = []
     let start = line.trim()
@@ -394,16 +368,43 @@ priv fn inner_static(line: str) -> Vec<str> {
     let colon = start.find(": ") ?? return out
     let end = start.find(" = ") ?? start.len()
     let name = ""
+    // How many brackets are open inside such a one, from its own on.
+    let behind: u64 = 0
+    let std_path = false
     for i in colon + 1..end {
         let b = start.byte(i)
         if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' {
             name.push(std.text.from_scalar(b.to_u32()))
             continue
         }
-        if name.len() > 0 { out.push(name.clone()) }
+        if name is "std" | "core" | "alloc" && start[i..].starts_with("::") { std_path = true }
+        if name.len() > 0 && behind == 0 && !std_path { out.push(name.clone()) }
+        if b == ':' && std_path { name = ""; continue }
+        std_path = false
+        if b == '<' && (behind > 0 || made_later(name)) { behind += 1 }
+        if b == '>' && behind > 0 { behind -= 1 }
         name = ""
     }
-    if name.len() > 0 { out.push(name) }
+    if name.len() > 0 && behind == 0 && !std_path { out.push(name) }
+    out
+}
+
+/// The words of the `use` lines of `text` that bring something of std in.
+priv fn used_of_std(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let using = false
+    for line in text.split("\n") {
+        let start = line.trim()
+        if start.starts_with("use std::") || start.starts_with("use core::") || start.starts_with("use alloc::") { using = true }
+        if !using { continue }
+        let from: u64 = 0
+        for i in 0..=start.len() {
+            if i < start.len() && (start.byte(i) == '_' || start.byte(i) >= 'a' && start.byte(i) <= 'z' || start.byte(i) >= 'A' && start.byte(i) <= 'Z' || start.byte(i) >= '0' && start.byte(i) <= '9') { continue }
+            if i > from { let _ = out.insert(start[from..i].clone()) }
+            from = i + 1
+        }
+        if start.contains(";") { using = false }
+    }
     out
 }
 
@@ -412,6 +413,11 @@ test "the type of a static inside a function is read off its line" {
     assert inner_static("    const L: CachePadded<SeqLock> = x();") == ["CachePadded", "SeqLock"]
     assert inner_static("static CACHE: FeatureCache = FeatureCache::new();").len() == 0
     assert inner_static("    const fn new() -> Self {").len() == 0
+    assert inner_static("    static MADE: RefCell<Option<Vec<Arc<Tile>>>> = const { RefCell::new(None) };") == ["RefCell", "Option", "Vec"]
+    assert inner_static("    static BOTH: (Box<Rc<Tile>>, Slot) = both();") == ["Box", "Slot"]
+    assert inner_static("    static AT: (std::sync::Arc<Tile>, std::cell::Cell<Slot>) = at();") == ["Slot"]
+    assert used_of_std("use crate::Slot;\nuse std::{\n    cell::Cell,\n};\nuse super::Heap;").contains("Cell")
+    assert !used_of_std("use crate::Slot;\nuse std::{\n    cell::Cell,\n};\nuse super::Heap;").contains("Heap")
 }
 
 /// Whether `f` is a method that only explicit calls can tell from the trait's default, so that it
