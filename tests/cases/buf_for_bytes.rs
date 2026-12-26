@@ -123,6 +123,10 @@ impl<T: Buf + ?Sized> Buf for &mut T {
     deref_forward_buf!();
 }
 
+impl<T: Buf + ?Sized> Buf for Box<T> {
+    deref_forward_buf!();
+}
+
 impl Buf for &[u8] {
     fn remaining(&self) -> usize {
         self.len()
@@ -177,6 +181,8 @@ pub fn run() -> String {
     out.push_str(&format!("{:?}\n", b.try_get_u16()));
     let mut c = Rest::new(vec![9u8, 8, 7, 6]);
     out.push_str(&format!("{} {:?} {:?}\n", c.get_u8(), c.try_get_u16(), c.try_get_u16()));
+    let mut boxed = Box::new(Rest::new(vec![5u8, 4, 3]));
+    out.push_str(&format!("{} {:?}\n", boxed.get_u8(), boxed.try_get_u16()));
     out.push_str(&format!("{}\n", sum(Rest::new(vec![1u8, 2, 3]))));
     out
 }
