@@ -1208,6 +1208,10 @@ with a call of that impl. This is the same program only where all of these hold,
   the call moves nothing that can be seen;
 - the impl is the one rustc resolved: one that names the type before the blanket, of which coherence leaves at most one.
 
+A trait of constants alone for `&str` or `&[u8]` is an `impl` for `str` or `[u8]` where each other block for what Blood
+has as that type, as the one for `String`, says the same (`World.lent_constants`), and `impl<T: Tagged> Tagged for &T`
+that hands each constant on is the one of `T` (`World.hands_constants_on`).
+
 A blanket impl for references to a wrapper of its parameter, whose method only calls a method of the parameter's trait, is
 written at the calls too: clap's `value_parser!` picks a parser for a type by how deep the reference is that it calls on,
 and Blood has no references to tell them by. The receiver is dropped, so it must be one that does nothing.
