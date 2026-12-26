@@ -520,6 +520,8 @@ and stopping early runs no more of them. Nothing proves a closure pure to list a
 - A `map` over a slice, a range or `copied` items, given by value to a function that only steps its `impl Iterator` (`next`, `next_back`, a
   `for`), is taken apart: the copy takes what the chain walks and the closure as two parameters, and calls the closure where it steps
   (`World.call_stepped`, `step_apart`). The closure is a real one then, so it may share cells.
+- An iterator of iterators given to a function copied per type of its items, `f(x.iter().map(|y| y.iter().map(..)))`, is a list of
+  cursors, and the copy is named by what they yield (`lower_chain_items`). Closures that do more than read are a gap.
 - A string's `chars`, `char_indices` and `bytes` are the text and how far into it the next item starts, so `as_str` reads what is left.
   Its `split`s and `lines` are the list of their pieces.
 - An adapter that runs no code (`chain`, `copied`, `flatten`, `rev`, `skip`, `take`, `drain`) held in a field is the list of what it yields.
