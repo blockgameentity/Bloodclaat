@@ -403,3 +403,183 @@ pub fn Program.supertraits(p: Program, i: u64, mut all: Vec<u64>) {
 /// Whether the type of constant `name` of `t` names what only an implementation settles. The
 /// trait without parameters that would hold it has nothing to say that with.
 pub fn World.left_open(w: World, t: bloodclaat.krate.Trait, name: str) -> bool { t.consts.any { k => k.name == name && w.depends(t, k.ty) } }
+
+/// A function named as a value: the crate's own, a constructor, or a conversion.
+pub fn World.named_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, targs: Vec<bloodclaat.thir.Ty>, takes: Vec<bloodclaat.thir.Ty>, binds: Vec<str>, args: str, typed: bool) -> str {
+    if w.fn_at.lookup(path) is .Some(i) {
+        let args: str = w.widened(mut c, i, takes, args)
+        if w.lent_options(i).len() > 0 { let _ = c.problem("a function that writes through an `Option<&mut>`, as a value") }
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        for k in 0..f.params.len() { if w.lends_by(f, k) { let _ = c.problem("a function that lends to a C struct, as a value") } }
+        if w.copies_handles(i, targs) && !w.can_end_for(i, targs) && !w.is_copied(i) { return c.problem("copying a shared handle in a generic function that is not copied per type").s }
+        if w.is_copied(i) || w.ends_for(i, targs) && w.can_end_for(i, targs) {
+            return match w.asked_copy(mut c, i, targs) {
+                .Ok((copy, _)) => {
+                    c.called(copy.module, w.fn_name(copy))
+                    "${w.spell(mut c, copy.module, w.fn_name(copy))}($args)"
+                }
+                .Err(why) => c.problem(why).s,
+            }
+        }
+        c.called(f.module, w.fn_name(f))
+        return "${w.spell(mut c, f.module, w.fn_name(f))}($args)"
+    }
+    if path.ends_with("::{constructor#0}") {
+        let item = path[..path.len() - "::{constructor#0}".len()].clone()
+        let name = last_name(item)
+        if item == "core::num::wrapping::Wrapping" && binds.len() == 1 { return "${c.rt(w, "Wrapping")} { f0: ${binds[0]} }" }
+        if item.starts_with("core::") && name is "Some" | "Ok" | "Err" {
+            return if typed { ".$name($args)" } else { "${if name == "Some" { "Option" } else { "Result" }}.$name($args)" }
+        }
+        // `Cow` is the value it holds; a lent list is copied into a list of its own.
+        if item.ends_with("::Cow::Borrowed") || item.ends_with("::Cow::Owned") {
+            let held = if takes[0].peel().kind == .Slice { "${binds[0]}.to_vec()" } else { "${c.rt(w, "owned")}(${binds[0]})" }
+            return if w.flagged_held(takes[0]) { w.cow_of(mut c, held, item.ends_with("Owned")) } else { held }
+        }
+        let whole = w.type_def(item)
+        if whole != bloodclaat.thir.NONE && !w.krate.types[whole].is_enum {
+            let fields: Vec<str> = []
+            for i in 0..binds.len() { fields.push("f$i: ${if w.copies(takes[i]) { binds[i].clone() } else { "move ${binds[i]}" }}") }
+            return "${w.spell(mut c, w.krate.types[whole].module, w.krate.types[whole].name)} { ${std.text.join(fields, ", ")} }"
+        }
+        let t = w.type_def(item[..item.len() - std.num.min(name.len() + 2, item.len())])
+        if t != bloodclaat.thir.NONE {
+            return "${if typed { "" } else { w.spell(mut c, w.krate.types[t].module, w.krate.types[t].name) }}.$name($args)"
+        }
+    }
+    // `Box::new` handed on: a box is what it holds.
+    if path.starts_with("alloc::boxed::") && path.ends_with("::new") && binds.len() == 1 { return binds[0].clone() }
+    let how = short(path)
+    if binds.len() == 1 {
+        let v: view str = binds[0]
+        // A `Cow` is its owned value, so making one is taking a copy.
+        if path is "alloc::borrow::Cow::Borrowed::{constructor#0}" | "alloc::borrow::Cow::Owned::{constructor#0}" {
+            return if w.copies(takes[0]) { v.to_owned() } else { "${c.rt(w, "owned")}($v)" }
+        }
+        if how == "alloc::string::ToString::to_string" && targs.len() == 1 {
+            let t: view bloodclaat.thir.Ty = targs[0].peel()
+            if t.kind == .Str || t.is_std("String") { return "$v.clone()" }
+            if t.is_int() && !is_wide(t) || t.is_prim("bool") { return "\"$${$v}\"" }
+        }
+        match how {
+            "core::str::trim" => return "$v.trim()",
+            "core::vec::len" | "alloc::vec::len" => return "$v.len()",
+            "core::vec::is_empty" | "alloc::vec::is_empty" => return "$v.is_empty()",
+            "alloc::string::as_str" => return v.to_owned(),
+            "core::convert::AsRef::as_ref" | "core::borrow::Borrow::borrow" => if targs.len() == 2 {
+                if w.same_as_held(mut c, targs[0], targs[1], v) is .Some(held) { return held }
+            },
+            "core::option::is_none" => return "$v.is_none()",
+            "core::option::is_some" => return "$v.is_some()",
+            "alloc::str::to_ascii_lowercase" => return "${c.rt(w, "str_to_ascii_lowercase")}($v)",
+            "alloc::str::to_ascii_uppercase" => return "${c.rt(w, "str_to_ascii_uppercase")}($v)",
+            // What is in `Err` is dropped, which is left out only where it has no drop work.
+            "core::result::ok" => if targs.len() == 2 && !w.needs_drop(targs[1]) {
+                return "{\nlet held: Option<${w.ty(mut c, targs[0])}> = match move $v {\n.Ok(found) => .Some(found),\n.Err(_) => .None,\n}\nheld\n}"
+            },
+            "alloc::borrow::ToOwned::to_owned" => if targs.len() == 0 || !w.holds_handle(targs[0].peel(), mut Set.new()) { return "$v.clone()" },
+            "alloc::string::ToString::to_string" => if targs.len() > 0 {
+                let of = unwrapped(targs[0])
+                if of.kind == .Str || of.is_std("String") { return "$v.clone()" }
+                if of.is_int() && of.bits() <= 64 || of.is_prim("bool") { return "\"$${$v}\"" }
+            },
+            _ => {}
+        }
+    }
+    // The copy a function value makes is counted here: no pass over the body sees it.
+    // The type is in the function item where the caller does not know it, as for an iterator's step.
+    let given = if targs.len() > 0 { targs[0].peel().to_owned() } else if takes.len() > 0 { takes[0].peel().to_owned() } else { bloodclaat.thir.Ty { kind: .Other } }
+    if how is "core::clone::Clone::clone" | "alloc::borrow::ToOwned::to_owned" && binds.len() == 1 && w.holds_handle(given, mut Set.new()) {
+        let made = c.fresh("made")
+        let value = if takes.len() == 1 && w.copies(takes[0]) { binds[0].clone() } else { "${binds[0]}.clone()" }
+        return "{\nlet $made = $value\n${w.retains(mut c, given.clone(), made)}$made\n}"
+    }
+    if how is "alloc::slice::to_vec" | "core::option::cloned" && w.holds_handle(given, mut Set.new()) { return c.problem("function $how of shared handles passed as a value").s }
+    if how == "core::clone::Clone::clone" && binds.len() == 1 { return if w.copies(takes[0]) { binds[0].clone() } else { "${binds[0]}.clone()" } }
+    // `From::<T>::from` names the target first, `Into::<T>::into` the source.
+    if how is "core::convert::From::from" | "core::convert::Into::into" && targs.len() == 2 && binds.len() == 1 {
+        let into = how == "core::convert::Into::into"
+        let from: view bloodclaat.thir.Ty = targs[if into { 0u64 } else { 1u64 }]
+        let to: view bloodclaat.thir.Ty = targs[if into { 1u64 } else { 0u64 }]
+        if to.is_std("String") && from.peel().kind == .Str { return "${binds[0]}.clone()" }
+        if from.kind == .Prim && to.kind == .Prim { return w.cast(mut c, atom(binds[0]), from, to).s.clone() }
+        return w.converted(mut c, from, to, binds[0])
+    }
+    // Anything else is the call a closure around it would make, when the arguments' types are known.
+    // A method of `char` or an ASCII one of `u8` takes what its path says, whatever the caller knows.
+    let known = if how.starts_with("core::char::") { "char" } else if how.starts_with("core::num::is_ascii") { "u8" } else { "" }
+    let takes = takes.clone()
+    for i in 0..takes.len() { if takes[i].kind == .Other && known.len() > 0 { takes[i] = bloodclaat.thir.Ty.prim(known) } }
+    // So does a method of text that only asks: `map(String::len)`.
+    if takes.len() == 1 && takes[0].kind == .Other && how is "core::str::parse" | "core::str::len" | "core::str::is_empty" | "alloc::string::len" | "alloc::string::is_empty" {
+        takes[0] = if how.starts_with("core::str::") { bloodclaat.thir.Ty { kind: .Str } } else { bloodclaat.thir.Ty { kind: .Adt, name: "std::String" } }
+    }
+    // `map(f64::to_string)` over a walk: the function item alone says what it is given.
+    if how == "alloc::string::ToString::to_string" && takes.len() == 1 && takes[0].kind == .Other && targs.len() > 0 { takes[0] = targs[0].clone() }
+    for t in takes { if t.kind == .Other { return c.problem("function $how passed as a value").s } }
+    w.written_call(b, mut c, path, targs, takes, binds, typed)
+}
+
+/// The closure function `n` of this crate returns, when it can be translated that way: it does
+/// nothing else, and only takes what it can be given again at each call.
+pub fn World.maker_closure(w: World, n: u64, path: str) -> str {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.output.kind != .Callable || f.of_trait.len() > 0 { return "" }
+    // What is kept by value is copied for each call, which a value that changes in place would show.
+    for p in f.params { if p.kind == .RefMut || p.kind != .Ref && (p.kind == .Callable || w.shares(p, mut Set.new())) { return "" } }
+    let b = w.body(path)
+    let at = strip(b, b.exprs.len() - 1)
+    let tail = match b.exprs[at].kind {
+        .Block { id } => if b.blocks[id].stmts.len() == 0 && !b.blocks[id].labelled { b.blocks[id].tail } else { bloodclaat.thir.NONE },
+        _ => at,
+    }
+    if tail == bloodclaat.thir.NONE { return "" }
+    let inner = closure_at(b, tail)
+    if inner.len() == 0 { return "" }
+    // A change to a captured value would be lost between two calls.
+    let own: Set<u64> = Set.new()
+    for p in b.params {
+        match p.pat.kind {
+            .Bind { id, .. } => { let _ = own.insert(id) }
+            .Wild => {}
+            _ => return "",
+        }
+    }
+    if writes_any(w.body(inner), own) { "" } else { inner }
+}
+
+/// The function or closure `f` applied to `items`: the lines it needs and its value.
+pub fn World.run_step(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: u64, items: Vec<Item>, keep: bool) -> (str, Out) {
+    let path = closure_at(b, f)
+    // A chain held as an object has no local to call: one kept in a local is written here.
+    // So is one that is given a pair the chain holds as its two parts, which no tuple can be made of.
+    if path.len() == 0 && (c.object || items.len() == 1 && items[0].parts.len() > 0) { path = closure_bound(b, f) }
+    if path.len() == 0 {
+        if items.len() == 2 && items[0].parts.len() == 0 && items[1].parts.len() == 0 && w.named_comparison(b, mut c, f, items[0].s, items[1].s) is .Some(call) { return ("", atom(call)) }
+        // A local closure that takes a tuple: the parts are put together as its parameter names them.
+        let local = closure_bound(b, f)
+        if items.len() == 1 && items[0].parts.len() > 0 && local.len() > 0 {
+            let of = closure_params(w.body(local))[0].ty.clone()
+            return ("", atom(w.apply_step(b, mut c, f, w.item_arg(of, items[0]))))
+        }
+        if items.len() != 1 || items[0].parts.len() > 0 { return ("", c.problem("a whole tuple from an iterator")) }
+        // `Result::ok` moves its argument, which an element the loop lends cannot be.
+        let of: view bloodclaat.thir.Ty = b.exprs[place_of(b, f)].ty
+        let lent = !items[0].value && of.kind == .FnDef && of.name.starts_with("core::result::") && of.name.ends_with("::ok")
+        return ("", atom(w.apply_step(b, mut c, f, if lent { "${items[0].s}.clone()" } else { items[0].s.clone() })))
+    }
+    let body = w.body(path)
+    let params = closure_params(body)
+    // It returns from itself alone, so it cannot be written into the loop.
+    if returns(body) {
+        let args: Vec<str> = []
+        for i in 0..std.num.min(params.len(), items.len()) { args.push(w.item_arg(params[i].ty, items[i])) }
+        return ("", atom(w.call_lifted(mut c, path, std.text.join(args, ", "))))
+    }
+    let text = ""
+    for i in 0..std.num.min(params.len(), items.len()) { text.push(w.bind_item(mut c, params[i].pat, items[i])) }
+    let last = body.exprs.len() - 1
+    let o = if keep { w.value(body, mut c, last, false) } else { w.expr(body, mut c, last, false) }
+    text.push(o.pre)
+    (text, o)
+}
