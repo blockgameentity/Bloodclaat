@@ -16,6 +16,10 @@ Two real programs run as translated, with nothing edited by hand:
 - A command-line tool with an HTTP server of its own, 1,166 of 1,166 items without its external crates. All 173 calls that were
   compared gave the same. A panic while a request is served ends the whole program, where Rust ends only that connection.
 
+So does a real library with an HTTP client, 2,980 of 3,101 items with its external crates (counted at an earlier version) and all 171 of its own. Small programs
+that call it, built once with Rust and once translated, gave the same output, byte for byte, and the same 11 results against a
+test server on the same machine; the requests differed only in the order and case of their headers.
+
 The test build is the whole workspace of Bloody with what it reaches of its external crates: 183 crates with 157,760 items.
 Measured at 92722e91 (2026-12-26):
 
@@ -50,7 +54,7 @@ Anything unsupported is listed with its file and line, and that function's body 
 
 ## Use
 
-Needs Blood, clang and lld (`nix develop` gives the last two, jq, and libcurl, which translated `reqwest` programs link; translated `sqlx` programs link libpq 17 or later), jq 1.8 or later, perl, and a nightly Rust toolchain on `PATH`.
+Needs Blood, clang and lld (`nix develop` gives the last two, jq, and libcurl, which translated `reqwest` programs link, with zlib, brotli or zstd beside it where they decode these; translated `sqlx` programs link libpq 17 or later), jq 1.8 or later, perl, and a nightly Rust toolchain on `PATH`.
 
     tools/translate MANIFEST_DIR OUT_DIR      # a crate and what it reaches of its dependencies -> one Blood package
     tools/closure DUMPS TARGET OUT PATTERN    # the same from dumps tools/rustc-dump already made
