@@ -8,6 +8,9 @@ struct Object {
 }
 
 fn made(kind: u32, out: *mut *const Object) -> u32 {
+    if !out.is_aligned() {
+        return 3;
+    }
     if out.is_null() {
         return 1;
     }
@@ -25,7 +28,7 @@ fn main() {
         let mut slots = [std::ptr::null::<Object>(); 1];
         let code = made(kind, slots.as_mut_ptr());
         let out = slots[0];
-        println!("{code} {}", out.is_null());
+        println!("{code} {} {}", out.is_null(), out.is_aligned());
         if !out.is_null() {
             let object = unsafe { &*out };
             println!("{} {}", object.kind, object.refs.fetch_add(1, Ordering::SeqCst));

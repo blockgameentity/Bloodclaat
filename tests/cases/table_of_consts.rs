@@ -25,16 +25,29 @@ extern "C" fn one(_: *const c_void) -> u32 {
 extern "C" fn two(_: *const c_void) -> u32 {
     2
 }
-extern "C" fn missing<const SLOT: usize>(_: *const c_void) -> u32 {
-    100 + SLOT as u32
+const KIND: usize = 3;
+
+extern "C" fn missing<const OF: usize, const SLOT: usize>(_: *const c_void) -> u32 {
+    OF as u32 * 1000 + 100 + SLOT as u32
 }
 
 const METHODS: [(usize, *const ()); 1] = [(1, one as *const ())];
 const MORE: [(usize, *const ()); 1] = [(2, two as *const ())];
 
-const fn missing_table<const N: usize>() -> [*const (); N] {
-    let mut out = [missing::<0> as *const (); N];
-    out[N - 1] = missing::<9> as *const ();
+const fn named<const N: usize>(mut f: [*const (); N]) -> [*const (); N] {
+    f[0] = two as *const ();
+    f
+}
+
+const fn missing_table<const OF: usize, const N: usize>() -> [*const (); N] {
+    let all = [missing::<OF, 0> as *const (), missing::<OF, 9> as *const (), missing::<OF, 7> as *const (), missing::<OF, 8> as *const ()];
+    assert!(N <= all.len());
+    let mut out = [std::ptr::null(); N];
+    let mut i = 0;
+    while i < N {
+        out[i] = all[i];
+        i += 1;
+    }
     out
 }
 
@@ -43,8 +56,15 @@ const fn newer_slot(slot: usize) -> usize {
 }
 
 const fn list_table(newer: bool) -> [*const (); 4] {
-    let mut f = missing_table::<4>();
+    let mut f = named(missing_table::<KIND, 4>());
     let mut i = 0;
+    // The right side of each is out of bounds or not evaluable where the left one decides.
+    while i < 2 && [true, true][i] {
+        i += 1;
+    }
+    assert!(i == 2 || [true][i] );
+    assert!(!newer || i == 2);
+    i = 0;
     while i < METHODS.len() + MORE.len() {
         let (slot, method) = if i < METHODS.len() { METHODS[i] } else { MORE[i - METHODS.len()] };
         f[if newer { newer_slot(slot) } else { slot }] = method;
