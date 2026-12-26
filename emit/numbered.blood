@@ -445,6 +445,165 @@ pub fn Program.copy_stepped(mut p: Program, i: u64, request: str, mut out: Outpu
     made
 }
 
+/// The `&mut` a function answers together in an `Option`, as regex-syntax's `Seq::cross_preamble`: each what an
+/// `Option` in a `&mut` argument holds, by the argument and the steps to that `Option`. The function answers
+/// whether it has them, and its caller names each place itself.
+pub struct LentPair { pub places: Vec<(u64, Vec<GetterStep>)> }
+
+/// `match place { None => leaves, Some(ref mut l) => l }`: the place, the arm of `Some` and that of `None`.
+priv fn filled_or_left(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64, u64)> {
+    let .Match { on, arms } = b.exprs[strip(b, e)].kind.clone() else { return .None }
+    if arms.len() != 2 || (arms.any { a => b.arms[a].guard != bloodclaat.thir.NONE }) { return .None }
+    let some = if b.arms[arms[0]].pat.kind is .Variant { index: 1, .. } { 0u64 } else { 1u64 }
+    let .Variant { path, index: 1, subs, .. } = b.arms[arms[some]].pat.kind.clone() else { return .None }
+    let .Variant { index: 0, .. } = b.arms[arms[1 - some]].pat.kind.clone() else { return .None }
+    let left = strip(b, b.arms[arms[1 - some]].body)
+    if !path.ends_with("Option") || subs.len() != 1 || b.exprs[left].ty.kind != .Never { return .None }
+    .Some((on, arms[some], arms[1 - some]))
+}
+
+/// Whether `p` is `Some(ref mut l)`, and `l` is `id`.
+priv fn lends_whole(p: bloodclaat.thir.Pat, id: u64) -> bool {
+    p.kind is .Variant { subs, .. } && subs.len() == 1 && subs[0].kind is .Bind { id: held, by_ref: true, .. } && held == id
+}
+
+/// The `let`s of such a body, each by its statement, what it binds and the place.
+priv fn pair_lets(b: bloodclaat.thir.Body) -> Option<(u64, Vec<(u64, u64, u64)>)> {
+    let .Block { id } = b.exprs[below_refs(b, b.exprs.len() - 1)].kind.clone() else { return .None }
+    let blk: view bloodclaat.thir.Block = b.blocks[id]
+    if blk.tail == bloodclaat.thir.NONE { return .None }
+    let .Adt { variant: 1, fields, .. } = b.exprs[strip(b, blk.tail)].kind.clone() else { return .None }
+    let .Tuple { items } = b.exprs[strip(b, fields[0].value)].kind.clone() else { return .None }
+    let found: Vec<(u64, u64, u64)> = []
+    for i in items {
+        let .Var { id: named } = b.exprs[below_refs(b, i)].kind else { return .None }
+        for s in blk.stmts {
+            let .Let { pat, init } = b.stmts[s].kind.clone() else { continue }
+            if init == bloodclaat.thir.NONE || !(pat.kind is .Bind { id: bound, .. } && bound == named) { continue }
+            let (on, some, _) = filled_or_left(b, init) ?? return .None
+            if !(b.exprs[below_refs(b, b.arms[some].body)].kind is .Var { id: given } && lends_whole(b.arms[some].pat, given)) { return .None }
+            found.push((s, named, on))
+        }
+    }
+    if found.len() != items.len() { return .None }
+    .Some((id, found))
+}
+
+pub fn World.pair_getter(w: World, n: u64, path: str) -> Option<LentPair> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if !f.output.is_std("Option") || f.output.args.len() != 1 || f.output.args[0].kind != .Tuple || f.output.args[0].args.len() < 2 || !(f.output.args[0].args.all { a => a.kind == .RefMut }) || !w.has_body(path) { return .None }
+    let b = w.body(path)
+    if b.exprs.len() == 0 { return .None }
+    let (_, lets) = pair_lets(b) ?? return .None
+    for x in b.exprs { if x.kind is .Return { value } && !(value != bloodclaat.thir.NONE && b.exprs[strip(b, value)].kind is .Adt { variant: 0, .. }) { return .None } }
+    let places: Vec<(u64, Vec<GetterStep>)> = []
+    for (_, _, on) in lets {
+        let (k, steps, numbers) = way_shape(b, on) ?? return .None
+        if numbers.len() > 0 || f.params[k].kind != .RefMut || (places.any { p => p.0 == k }) { return .None }
+        places.push((k, steps))
+    }
+    .Some(LentPair { places })
+}
+
+priv fn pair_bool() -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Prim, name: "bool" } }
+
+/// What the `Option` at `place` holds, as the reference `ty` where `like` stands.
+priv fn held_there(mut b: bloodclaat.thir.Body, place: u64, ty: bloodclaat.thir.Ty, like: u64) -> bloodclaat.thir.Kind {
+    let lent = push_node(mut b, like, .Borrow { unique: ty.kind == .RefMut, of: place }, bloodclaat.thir.Ty { kind: ty.kind, args: [b.exprs[place].ty.clone()] })
+    let some = push_node(mut b, like, .Call { path: if ty.kind == .RefMut { "core::option::as_mut" } else { "core::option::as_ref" }, targs: [], fun: bloodclaat.thir.NONE, args: [lent] }, way_option(ty))
+    let taken = push_node(mut b, like, .Call { path: "core::option::unwrap", targs: [], fun: bloodclaat.thir.NONE, args: [some] }, ty.clone())
+    .Borrow { unique: ty.kind == .RefMut, of: push_node(mut b, like, .Deref { of: taken }, ty.args[0].clone()) }
+}
+
+/// Makes the body of such a function answer whether it has them.
+pub fn answer_pair(mut b: bloodclaat.thir.Body) {
+    let (blk, lets) = pair_lets(b) ?? return
+    let count = b.exprs.len()
+    let unit = bloodclaat.thir.Ty { kind: .Tuple }
+    for x in 0..count {
+        let .Return { value } = b.exprs[x].kind.clone() else { continue }
+        b.exprs[value].kind = .Bool { yes: false }
+        b.exprs[value].ty = pair_bool()
+    }
+    let tail = b.blocks[blk].tail
+    b.exprs[tail].kind = .Bool { yes: true }
+    b.exprs[tail].ty = pair_bool()
+    let root = below_refs(b, count - 1)
+    b.exprs[root].ty = pair_bool()
+    if root != count - 1 { b.exprs[count - 1].kind = .Wrap { of: root }; b.exprs[count - 1].ty = pair_bool() }
+    for (s, named, on) in lets {
+        let .Let { init } = b.stmts[s].kind.clone() else { continue }
+        let (_, some, _) = filled_or_left(b, init) ?? continue
+        for x in 0..count {
+            if !(b.exprs[x].kind is .Var { id } && id == named) { continue }
+            let place = written_again(mut b, on, x)
+            lent_where_read(mut b, x)
+            b.exprs[x].kind = held_there(mut b, place, b.exprs[x].ty.clone(), x)
+        }
+        let pat = b.arms[some].pat.clone()
+        let .Variant { path, index, subs, fields } = pat.kind.clone() else { continue }
+        let any = subs[0].clone()
+        any.kind = .Wild
+        pat.kind = .Variant { path: path.clone(), index, subs: [any], fields: fields.clone() }
+        b.arms[some].pat = pat
+        b.arms[some].body = push_node(mut b, init, .Tuple { items: [] }, unit)
+        b.exprs[strip(b, init)].ty = unit.clone()
+        b.stmts[s].kind = .Eval { expr: strip(b, init) }
+    }
+    b.exprs.push(b.exprs[count - 1].clone())
+}
+
+/// `let (x, y) = match f(..) { None => leaves, Some((x, y)) => (x, y) }` for such an `f`: leaves where it
+/// has none, and each mention of `x` and `y` is the place.
+pub fn World.lower_pairs(w: World, mut b: bloodclaat.thir.Body) {
+    let count = b.exprs.len()
+    let done: Set<u64> = Set.new()
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init } = b.stmts[s].kind.clone() else { continue }
+        if init == bloodclaat.thir.NONE { continue }
+        let (on, some, none) = filled_or_left(b, init) ?? continue
+        let call = strip(b, on)
+        let .Call { path, args, .. } = b.exprs[call].kind.clone() else { continue }
+        let .Some(n) = w.fn_at.lookup(path) else { continue }
+        let .Some(g) = w.pairs.lookup(n) else { continue }
+        let .Leaf { subs: names, .. } = pat.kind.clone() else { continue }
+        let .Variant { subs, .. } = b.arms[some].pat.kind.clone() else { continue }
+        let .Leaf { subs: held, .. } = subs[0].kind.clone() else { continue }
+        let .Tuple { items } = b.exprs[strip(b, b.arms[some].body)].kind.clone() else { continue }
+        if names.len() != g.places.len() || held.len() != names.len() || items.len() != names.len() || !(args.all { a => inert(b, a) }) { continue }
+        let same = true
+        for i in 0..names.len() {
+            let given = if held[i].kind is .Bind { id, .. } { id } else { bloodclaat.thir.NONE }
+            if !(b.exprs[below_refs(b, items[i])].kind is .Var { id: put } && put == given) || !(names[i].kind is .Bind { by_ref: false, .. }) { same = false }
+        }
+        if !same { continue }
+        let with = w.given_by(b, n, args)
+        for i in 0..names.len() {
+            let .Bind { id: named, .. } = names[i].kind.clone() else { continue }
+            let (k, steps) = g.places[i]
+            for x in 0..count {
+                if !(b.exprs[x].kind is .Var { id } && id == named) { continue }
+                let at = push_node(mut b, x, .Deref { of: written_again(mut b, args[k], x) }, b.exprs[args[k]].ty.args[0].clone())
+                for p in steps {
+                    let .Some((variant, index)) = p.field else { continue }
+                    at = push_node(mut b, x, .Field { of: at, variant, index }, substituted(p.ty.clone(), with))
+                }
+                lent_where_read(mut b, x)
+                b.exprs[x].kind = held_there(mut b, at, b.exprs[x].ty.clone(), x)
+            }
+        }
+        b.exprs[call].ty = pair_bool()
+        let no = push_node(mut b, init, .Unary { not: true, arg: call }, pair_bool())
+        let left = push_node(mut b, init, .If { cond: no, yes: b.arms[none].body, no: bloodclaat.thir.NONE }, bloodclaat.thir.Ty { kind: .Tuple })
+        b.stmts[s].kind = .Eval { expr: left }
+        let _ = done.insert(call)
+    }
+    for e in 0..count {
+        let .Call { path, .. } = b.exprs[e].kind.clone() else { continue }
+        if w.fn_at.lookup(path) is .Some(n) && w.pairs.contains(n) && !done.contains(e) { b.exprs[e].kind = .Unknown { name: "several `&mut` that a function answers together, used other than by a `let` that names them or leaves" } }
+    }
+}
+
 // Structs told apart by where they are, as `ptr::eq(a, b)` of two references does. A `&T` is a view or a
 // copy here and has no address of its own, so such a struct carries a number: each value built gets the
 // next one, and what is made of the value for a holder of the reference keeps it. The number is the
