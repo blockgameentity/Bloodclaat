@@ -1659,7 +1659,7 @@ code read more than the first word of some objects; nothing moves out of it but 
   the struct (`body_at_address`). One that answers a `&AtomicX` answers the atomic's address, where
   every struct that has the trait lies at a C address (`lend_owned_atoms`); else it is a gap. Behind
   `dyn` such a struct stays a gap.
-- **Without a `repr`, a table first** (`emit/cell_fields.blood`), as a COM object whose first field is a
+- **Without a `repr`, a table first** (`emit/c_objects.blood`), as a COM object whose first field is a
   `&'static Vtbl<5>`: C reads the first word and finds the table, so a handle cannot stand for it. The table
   lies at the start; the fields after it have offsets of ours, which differ from those of `rustc`. Rust leaves that
   layout unspecified, so no right program can tell. One that counts on it all the same, by a cast to another type
