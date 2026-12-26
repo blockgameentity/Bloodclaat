@@ -163,7 +163,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | serde_json's `read::push_wtf8_codepoint` | written by hand (`rt.push_wtf8`, `call_by_hand`): it writes into the spare room of a list through a pointer and then calls `set_len`, which has no translation |
 | memchr's `memchr`, `memchr2`, `memchr3`, `memrchr` and `memchr_iter(..).count()` | written by hand (`call_by_hand`): the crate picks SIMD code through a function pointer at run time, which has no translation. An iterator of `memchr_iter` walked in any other way stays a gap |
 | rustix's `Dir` (its reader of folders) and `readlinkat` | the calls that go below a list are written by hand (`call_rustix`): `getdents` and `_readlinkat` are the runtime's, and in the module of `Dir` alone `capacity` answers a size of the runtime's own, which only says how much one call reads, and the address of a local's field is its offset, as only distances are asked. `RawDir` is a gap |
-| `size_of`, `align_of` | the number Rust gives, only where `repr` or the language fixes it. A function that works out from another `size_of` only how much room to ask for, as serde's `size_hint::cautious`, is not called where its answer goes into `with_capacity` or `reserve` alone (`no_room`): what room a list has cannot be asked |
+| `size_of`, `align_of` | the number Rust gives, where `repr` or the language fixes it, or where the rules by which rustc lays out a type leave one answer (`measured`): structs, enums with a tag or in the spare values of a field, boxes. An enum whose smaller variants may or may not fit beside such a field stays a gap. A function that works out from another `size_of` only how much room to ask for, as serde's `size_hint::cautious`, is not called where its answer goes into `with_capacity` or `reserve` alone (`no_room`): what room a list has cannot be asked |
 | `asm!` | a C function of GNU extended `asm` per block; the translator picks the registers and writes their names into the template; blocks naming `rsp` or `rbp` are gaps. The address of a local number or field (`in(reg) &mut x87`) is that of a list of one the block is given, read back where it may write |
 | `global_asm!`, naked functions | generated `.S`; a naked function is called like a foreign one, and calls into the assembly pass the Rust functions it names, so Blood keeps them |
 | raw pointers across the C boundary | the address, as `u64` |
@@ -517,6 +517,9 @@ and stopping early runs no more of them. Nothing proves a closure pure to list a
 - An object ends without running its closures: `end_object` drops what its source still holds, where it owns items with drop work, and
   the drop pass calls it. A chain that owns such items is an object whatever it runs, also a `map` or an `enumerate` alone, as only
   that keeps what was not taken. One with an adapter that can pass an item over is a gap, as is a `for` over such a chain.
+- A `map` over a slice, a range or `copied` items, given by value to a function that only steps its `impl Iterator` (`next`, `next_back`, a
+  `for`), is taken apart: the copy takes what the chain walks and the closure as two parameters, and calls the closure where it steps
+  (`World.call_stepped`, `step_apart`). The closure is a real one then, so it may share cells.
 - A string's `chars`, `char_indices` and `bytes` are the text and how far into it the next item starts, so `as_str` reads what is left.
   Its `split`s and `lines` are the list of their pieces.
 - An adapter that runs no code (`chain`, `copied`, `flatten`, `rev`, `skip`, `take`, `drain`) held in a field is the list of what it yields.
