@@ -1,0 +1,442 @@
+/// Parts of what a program is made of: the copies of a function per type, the crates and types it
+/// knows, and what it puts in memory of its own.
+namespace bloodclaat.emit
+
+/// Notes what naming a method of an `impl` asks of every block and trait, which it would otherwise
+/// work out again for each use.
+pub fn Program.index_blocks(mut p: Program) {
+    for i in 0..p.krate.traits.len() {
+        let seen: Set<str> = Set.new()
+        for m in p.krate.traits[i].methods { if seen.insert(m.name.clone()) { p.traits_with.push_entry(m.name.clone(), i) } }
+    }
+    for i in 0..p.krate.trait_impls.len() { p.block_tags.push(type_tag(p.krate.trait_impls[i])) }
+}
+
+/// A call of a trait method with type parameters of its own, `targs` being the implementing
+/// type, the trait's arguments and the method's.
+pub fn World.call_generic_method(w: World, b: bloodclaat.thir.Body, mut c: Cx, i: u64, m: bloodclaat.krate.FnDef, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Out {
+    match w.generic_target(i, m, targs) {
+        .Err(why) => c.problem(why),
+        .Ok(target) => {
+            if target.at != bloodclaat.thir.NONE { return w.call_own(b, mut c, target.at, target.targs.clone(), args) }
+            let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+            let block: view bloodclaat.krate.Impl = w.krate.trait_impls[target.block]
+            if w.default_refuses(t, m, targs) is .Some(why) { return c.problem(why) }
+            for k in 0..std.num.min(args.len(), m.params.len()) {
+                let ty: view bloodclaat.thir.Ty = b.exprs[args[k]].ty
+                if m.params[k].kind == .Param && ty.kind == .RefMut && ty.args.len() == 1 && w.holder_type(ty.args[0]) { return c.problem("a struct that holds a `&mut` given to a default method") }
+            }
+            // Only names the function: the block's parameters are not this caller's.
+            let quiet = Cx.new(block.module, "")
+            let on = w.ty(mut quiet, block.self_ty)
+            for u in quiet.uses.items_view() { c.uses.insert(u.clone()) }
+            w.call_def(b, mut c, w.default_method(block, t, m, on), target.targs.clone(), args)
+        }
+    }
+}
+
+/// The associated types the bounds of `block` fix: the `F::Error` of `F: Parser<I, Error = E>` is `E`.
+pub fn fixed_by_bounds(block: bloodclaat.krate.Impl) -> Map<str, bloodclaat.thir.Ty> {
+    let fixed: Map<str, bloodclaat.thir.Ty> = Map.new()
+    for g in block.generics {
+        for bound in g.bounds {
+            for a in bound.args { if a.kind == .Other && a.args.len() == 1 { fixed.insert("${g.name}::${a.name}", a.args[0].clone()) } }
+        }
+    }
+    fixed
+}
+
+/// Puts in the signatures of methods what their `Self::Token` and `F::Error` stand for, which the
+/// `impl` says and the bounds fix. Callers read the same signatures, for the closures they pass.
+pub fn Program.resolve_signatures(mut p: Program) {
+    // The blocks a method can be of, and the traits by path: searching them all for each method
+    // is quadratic.
+    let blocks: Map<str, Vec<u64>> = Map.new()
+    for j in 0..p.krate.trait_impls.len() {
+        let block: view bloodclaat.krate.Impl = p.krate.trait_impls[j]
+        add(mut blocks, "${block.at.id} ${block.module} ${block.of_trait}", j)
+    }
+    let traits: Map<str, Vec<u64>> = Map.new()
+    for j in 0..p.krate.traits.len() { add(mut traits, p.krate.traits[j].path, j) }
+    for i in 0..p.krate.fns.len() {
+        let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+        for g in p.krate.fns[i].generics {
+            for bound in g.bounds {
+                for a in bound.args { if a.kind == .Other && a.args.len() == 1 { with.insert("${g.name}::${a.name}", a.args[0].clone()) } }
+            }
+        }
+        if p.krate.fns[i].of_trait.len() > 0 {
+            for j in blocks.lookup("${p.krate.fns[i].block} ${p.krate.fns[i].module} ${p.krate.fns[i].of_trait}") ?? [] {
+                let block: view bloodclaat.krate.Impl = p.krate.trait_impls[j]
+                for t in traits.lookup(block.of_trait) ?? [] {
+                    for name in p.krate.traits[t].types { if block.types.lookup(name) is .Some(ty) { with.insert("Self::$name", ty.clone()) } }
+                }
+            }
+        }
+        if with.len() == 0 { continue }
+        for n in 0..p.krate.fns[i].params.len() {
+            if p.krate.fns[i].params[n].kind == .Callable { p.krate.fns[i].params[n] = substituted(p.krate.fns[i].params[n].clone(), with) }
+        }
+    }
+}
+
+/// Writes out the arguments a bound or an `impl` leaves to the trait's defaults, such as the two of
+/// `NumOps<Rhs = Self, Output = Self>`.
+pub fn Program.fill_defaults(mut p: Program) {
+    let defaults: Map<str, Vec<bloodclaat.thir.Ty>> = Map.new()
+    for t in p.krate.traits {
+        for d in t.arg_defaults { if d.kind != .Other { defaults.insert(t.path.clone(), t.arg_defaults.clone()) } }
+    }
+    if defaults.len() == 0 { return }
+    for i in 0..p.krate.trait_impls.len() {
+        let block: view bloodclaat.krate.Impl = p.krate.trait_impls[i]
+        if defaults.lookup(block.of_trait) is .Some(all) {
+            let on = block.self_ty.clone()
+            let args = block.trait_args.clone()
+            while args.len() < all.len() && all[args.len()].kind != .Other { args.push(standing_for_self(all[args.len()].clone(), on)) }
+            p.krate.trait_impls[i].trait_args = args
+        }
+        for g in 0..p.krate.trait_impls[i].generics.len() {
+            let on = bloodclaat.thir.Ty { kind: .Param, name: p.krate.trait_impls[i].generics[g].name.clone() }
+            for n in 0..p.krate.trait_impls[i].generics[g].bounds.len() { fill(mut p.krate.trait_impls[i].generics[g].bounds[n], on, defaults) }
+        }
+    }
+    for i in 0..p.krate.fns.len() {
+        for g in 0..p.krate.fns[i].generics.len() {
+            let on = bloodclaat.thir.Ty { kind: .Param, name: p.krate.fns[i].generics[g].name.clone() }
+            for n in 0..p.krate.fns[i].generics[g].bounds.len() { fill(mut p.krate.fns[i].generics[g].bounds[n], on, defaults) }
+        }
+    }
+    for i in 0..p.krate.traits.len() {
+        let own = bloodclaat.thir.Ty { kind: .Param, name: "Self" }
+        for n in 0..p.krate.traits[i].supers.len() { fill(mut p.krate.traits[i].supers[n], own, defaults) }
+        for g in 0..p.krate.traits[i].generics.len() {
+            let on = bloodclaat.thir.Ty { kind: .Param, name: p.krate.traits[i].generics[g].name.clone() }
+            for n in 0..p.krate.traits[i].generics[g].bounds.len() { fill(mut p.krate.traits[i].generics[g].bounds[n], on, defaults) }
+        }
+    }
+}
+
+priv fn standing_for_self(move t: bloodclaat.thir.Ty, on: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    with.insert("Self", on.clone())
+    let out = substituted(t, with)
+    // `<Self as Tr>::Name` is one name, so it is moved to the parameter by itself.
+    if on.kind == .Param { project_onto(mut out, on.name) }
+    out
+}
+
+/// The declaration of the copy at `path` of a chosen type, for the types `request` names. Its
+/// methods are asked for where they are called.
+pub fn Program.copy_chosen(mut p: Program, path: str, request: str, mut out: Output) -> Option<OneCopy> {
+    if p.krate.type_at.contains(path) { return .None }
+    let base: str = path[..path.find("#") ?? return .None].clone()
+    let copies = 0u64
+    for d in p.krate.types { if d.path.starts_with(base) && d.path.len() > base.len() && d.path.byte(base.len()) == '#' { copies += 1 } }
+    if copies >= 256 {
+        out.problems.push(Problem { what: "more than 256 copies of one type", file: "", line: 0, item: path.clone() })
+        return .None
+    }
+    let none = Open.none("")
+    let i = p.world(none).type_def(path)
+    if i == bloodclaat.thir.NONE { return .None }
+    let d = p.krate.types[i].clone()
+    let given = decode_types(request)
+    if given.len() != d.generics.len() { return .None }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    for k in 0..given.len() { with.insert(d.generics[k].name.clone(), given[k].clone()) }
+    let copy = d.clone()
+    copy.path = path.clone()
+    copy.name = p.world(none).type_name(i, path)
+    copy.generics = []
+    for v in 0..copy.variants.len() {
+        for f in 0..copy.variants[v].fields.len() {
+            let ty = p.named_copy(substituted(copy.variants[v].fields[f].ty.clone(), with))
+            // Declared after the shared handles were counted: what its parameters now name is counted here.
+            let _ = p.world(none).count_ty(mut ty)
+            copy.variants[v].fields[f].ty = ty
+        }
+    }
+    let at = p.krate.types.len()
+    p.krate.type_at.insert(path.clone(), at)
+    if p.droppers.contains(d.path) { let _ = p.droppers.insert(path.clone()) }
+    let module = p.module_of(d.module)
+    add(mut p.types_in, d.module, at)
+    p.krate.types.push(copy)
+    .Some(OneCopy { of: "T $i", module, job: .Type { at }, with })
+}
+
+/// The blocks of traits on a chosen type, copied for its copy at `path`, which is
+/// made for the arguments `given`.
+pub fn Program.copy_chosen_blocks(mut p: Program, path: str, given: Vec<bloodclaat.thir.Ty>, mut copies: Vec<OneCopy>, mut out: Output) {
+    let base: str = path[..path.find("#") ?? path.len()].clone()
+    for i in p.trait_fns.lookup(base) ?? [] {
+        if !p.trait_places.contains(p.krate.fns[i].of_trait) && p.copy_chosen_fn(i, path, given, mut out) is .Some(one) { copies.push(one) }
+    }
+    for j in 0..p.krate.trait_impls.len() {
+        if p.world(Open.none("")).is_const_block(j) && p.copy_chosen_block(j, path, given) is .Some(one) { copies.push(one) }
+    }
+}
+
+/// The std traits whose methods each copy of a chosen type gets, as functions of the copy.
+fn copied_std(of: str) -> bool {
+    of is "std::Display" | "std::Debug" | "std::fmt::Display" | "std::fmt::Debug" | "std::Drop" | "std::Clone" | "std::PartialEq" | "std::Eq" | "std::Default" | "std::Copy" | "std::Deref" | "std::Iterator"
+}
+
+/// The number of the module at `path`.
+pub fn Program.module_of(p: Program, path: str) -> u64 {
+    for m in 0..p.krate.modules.len() { if p.krate.modules[m].path == path { return m } }
+    0
+}
+
+/// Where a generic default method that is only copied is in `Program.default_at`.
+pub fn default_key(block: bloodclaat.krate.Impl, name: str) -> str { "${block.module} ${block.at.id} $name" }
+
+/// Fills the indexes once every crate's items are in.
+pub fn Program.index(mut p: Program) {
+    for i in 0..p.krate.types.len() { add(mut p.types_in, p.krate.types[i].module, i) }
+    for i in 0..p.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+        add(mut p.fns_in, f.module, i)
+        add(mut p.fns_named, f.name, i)
+        if f.of_trait.len() > 0 { add(mut p.trait_fns, f.owner, i) }
+        if f.of_trait == "std::Drop" { let _ = p.droppers.insert(f.owner.clone()) }
+        if f.foreign { p.foreign_at.insert("${f.module}::${f.name}", i) } else if f.symbol.len() > 0 { p.symbol_at.insert(f.symbol.clone(), i) }
+    }
+    for i in 0..p.krate.consts.len() {
+        add(mut p.consts_in, p.krate.consts[i].module, i)
+        add(mut p.consts_named, p.krate.consts[i].name, i)
+    }
+    for i in 0..p.krate.traits.len() { if !p.trait_places.contains(p.krate.traits[i].path) { p.trait_places.insert(p.krate.traits[i].path.clone(), i) } }
+    for i in 0..p.krate.trait_impls.len() { add_impl(mut p.impls_of, mut p.impls_for, p.krate.trait_impls[i], i) }
+    p.number_lengths()
+    p.fill_defaults()
+    p.resolve_signatures()
+    p.inherit_types()
+    let type_names: Set<str> = Set.new()
+    for i in 0..p.krate.types.len() { let _ = type_names.insert(p.krate.types[i].name.clone()) }
+    for i in 0..p.krate.traits.len() {
+        for name in p.krate.traits[i].types { if type_names.contains(name) { let _ = p.hidden_assoc.insert(name.clone()) } }
+    }
+    p.index_blocks()
+    p.name_apart()
+    p.find_unions()
+    p.find_c_read()
+    p.hold_by_value()
+    p.hold_cloned_bytes()
+    p.tie_statics()
+    p.find_projected()
+    for m in p.krate.modules { if !m.path.contains("::") { p.tops.push(m.path.clone()) } }
+}
+
+/// The body at `path` as its dump has it.
+pub fn World.thir(w: World, path: str) -> bloodclaat.thir.Body {
+    bloodclaat.thir.Body.read(if w.dump.has(path) { w.dump } else { w.kept_bodies }, path)
+}
+
+/// Makes the `self` of every such method of a holder of the modules `from..to` a `mut` one. Their
+/// bodies have to be matched to them first: one a macro wrote is found by its signature.
+pub fn Program.lend_holder_selves(mut p: Program, from: u64, to: u64) {
+    let none = Open.none("")
+    let lent: Vec<u64> = []
+    let own: Vec<u64> = []
+    for m in from..to { for i in p.fns_in.lookup(p.krate.modules[m].path) ?? [] { own.push(i) } }
+    for i in own {
+        let w = p.world(none)
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        // A `self` is spelled as the type or as `Self`; a `&self` is neither.
+        if !f.has_self || f.params.len() == 0 || !(f.params[0].kind is .Adt | .Param) || !w.holder_type(f.on) { continue }
+        let n = w.trait_at(f.of_trait) ?? continue
+        if (w.krate.traits[n].methods.any { m => m.name == f.name && lends_self(m) }) { lent.push(i) }
+    }
+    for i in lent { p.krate.fns[i].params[0] = bloodclaat.thir.Ty { kind: .RefMut, args: [p.krate.fns[i].on.clone()] } }
+}
+
+/// `core::ptr` and its pointer methods, and `NonNull`.
+pub fn World.call_ptr(w: World, b: bloodclaat.thir.Body, mut c: Cx, home: str, name: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>, typed: bool) -> Out {
+    let ptr = c.rt(w, "Ptr")
+    if args.len() == 0 {
+        if name is "null" | "null_mut" { return atom("$ptr.null()") }
+        if name == "dangling" || name == "dangling_mut" {
+            if targs.len() > 0 && w.layout(targs[0]) is .Some((_, align)) { return atom("$ptr { addr: $align }") }
+        }
+        return c.problem("call to $home::$name")
+    }
+    let first: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+    if name == "without_provenance" || name == "without_provenance_mut" { return atom("$ptr { addr: ${w.expr(b, mut c, args[0], true).flat()} }") }
+    // Of thin pointers, as the addresses of two statics.
+    if name == "eq" && home == "core::ptr" && args.len() == 2 && args.all({ a => b.exprs[a].ty.kind == .Ptr && b.exprs[a].ty.args.len() == 1 && !w.unsized(b.exprs[a].ty.args[0]) }) {
+        let l = w.expr(b, mut c, args[0], true)
+        let r = w.expr(b, mut c, args[1], true)
+        return Out { pre: "${l.pre}${r.pre}", s: "${l.under(ATOM)}.addr == ${r.under(ATOM)}.addr", p: 0 }
+    }
+    if name == "new_unchecked" || name == "new" && home == "core::ptr::non_null" {
+        let p = w.expr(b, mut c, args[0], typed)
+        return if name == "new" { atom("${p.under(ATOM)}.non_null()") } else { p }
+    }
+    if first.kind != .Ptr && !first.is_std("NonNull") { return c.problem("call to $home::$name on ${first.name}") }
+    let of: view bloodclaat.thir.Ty = first.args[0]
+    if w.unsized(of) { return c.problem("call to $home::$name on an unsized pointer") }
+    if args.len() == 3 && w.list_copy(b, mut c, name, of, args) is .Some(o) { return o }
+    let p = w.expr(b, mut c, args[0], false)
+    let r = p.under(ATOM)
+    if w.access(b, mut c, name, of, r, args) is .Some(o) { return o }
+    match name {
+        "cast" | "cast_mut" | "cast_const" | "as_ptr" => return p,
+        "is_null" => return atom("$r.is_null()"),
+        "is_aligned" => if w.layout(of) is .Some((_, align)) { return Out { pre: p.pre.clone(), s: "$r.addr % $align == 0", p: 0 } },
+        "addr" => return atom("$r.addr"),
+        // A shared borrow of what is there, which nothing may write while it lasts: a copy.
+        "as_ref" => {
+            let place = r.clone()
+            let pre = p.pre.clone()
+            if place.contains("(") || place.contains("{") {
+                place = c.fresh("pointer")
+                pre.push("let $place = $r\n")
+            }
+            let .Some(read) = w.read_value(mut c, of.to_owned(), place) else { return c.problem("read through a raw pointer to ${of.name}") }
+            if home == "core::ptr::non_null" { return Out { pre, s: read, p: ATOM } }
+            let found = c.fresh("found")
+            pre.push("let $found: Option<${w.ty(mut c, of.to_owned())}> = if $place.is_null() {\n.None\n} else {\n.Some($read)\n}\n")
+            return Out { pre, s: found, p: ATOM }
+        }
+        _ => {}
+    }
+    if args.len() != 2 { return c.problem("call to $home::$name") }
+    let (method, bytes) = match name {
+        "add" | "wrapping_add" => ("add", false),
+        "sub" | "wrapping_sub" => ("sub", false),
+        "offset" | "wrapping_offset" => ("offset", false),
+        "byte_add" | "wrapping_byte_add" => ("add", true),
+        "byte_sub" | "wrapping_byte_sub" => ("sub", true),
+        "byte_offset" | "wrapping_byte_offset" => ("offset", true),
+        "offset_from" | "offset_from_unsigned" => ("offset_from", false),
+        "byte_offset_from" | "byte_offset_from_unsigned" => ("offset_from", true),
+        _ => return c.problem("call to $home::$name"),
+    }
+    let size: u64 = 1
+    if !bytes {
+        let .Some((s, _)) = w.layout(of) else { return c.problem("$name on a pointer to ${of.name}, whose layout Rust does not fix") }
+        size = s
+    }
+    let other = w.expr(b, mut c, args[1], true).flat()
+    let call = atom("$r.$method($other, $size)")
+    if name.ends_with("unsigned") { atom("${call.s}.to_u64()") } else { call }
+}
+
+/// The `from_discriminant` functions that `uses` asks of `module`'s enums.
+pub fn World.from_discriminant_functions(w: World, module: str, uses: Set<str>) -> str {
+    let out = ""
+    let .Some(all) = w.types_in.get_view(module) else { return out }
+    for j in 0..all.len() {
+        let i = all[j]
+        let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+        if !uses.contains("$module::${d.name}.$FROM_DISCRIMINANT") { continue }
+        let values = w.discriminants(i)
+        out.push("\npub fn ${d.name}.$FROM_DISCRIMINANT(n: i64) -> ${d.name} {\nmatch n {\n")
+        for n in 0..values.len() { out.push("${values[n]} => .${d.variants[n].name},\n") }
+        out.push("_ => ${w.krate.name}.rt.panic(\"not a value of ${d.name}\"),\n}\n}\n")
+    }
+    out
+}
+
+/// Whether `t` is `&str`.
+priv fn is_text_ref(t: bloodclaat.thir.Ty) -> bool { t.kind == .Str || t.kind == .Ref && t.args.len() == 1 && t.args[0].kind == .Str }
+
+/// Chooses them, from what signatures and fields say, before any crate is written.
+pub fn Program.find_placed(mut p: Program) {
+    let pointed: Set<str> = Set.new()
+    for f in p.krate.fns {
+        for t in f.params { note_pointed(t, mut pointed) }
+        note_pointed(f.output, mut pointed)
+    }
+    for d in p.krate.types { for v in d.variants { for f in v.fields { note_pointed(f.ty, mut pointed) } } }
+    let inside: Vec<str> = []
+    for d in p.krate.types {
+        if d.is_enum || d.generics.len() > 0 || d.repr.kind != "c" || d.repr.packed != 0 || d.repr.align <= 8 || !pointed.contains(d.path) { continue }
+        if !(d.derives.contains("std::Copy")) { continue }
+        let _ = p.placed.insert(d.path.clone())
+        inside.push(d.path.clone())
+    }
+    // A value of one is written whole, so what it holds is laid out as C does too.
+    while inside.len() > 0 {
+        let path = inside[inside.len() - 1].clone()
+        inside.truncate(inside.len() - 1)
+        let i = p.krate.type_at.lookup(path) ?? continue
+        if p.krate.types[i].laid || p.krate.types[i].is_enum || p.krate.types[i].repr.kind != "c" { continue }
+        p.krate.types[i].laid = true
+        for f in p.krate.types[i].variants[0].fields {
+            let t = f.ty.clone()
+            while t.kind == .Array { t = t.args[0].clone() }
+            if t.kind == .Adt { inside.push(t.name.clone()) }
+        }
+    }
+    if p.placed.len() == 0 { return }
+    for i in 0..p.krate.fns.len() {
+        for n in 0..p.krate.fns[i].params.len() { as_address(mut p.krate.fns[i].params[n], p.placed) }
+        as_address(mut p.krate.fns[i].output, p.placed)
+    }
+    for i in 0..p.krate.types.len() {
+        for v in 0..p.krate.types[i].variants.len() {
+            for f in 0..p.krate.types[i].variants[v].fields.len() { as_address(mut p.krate.types[i].variants[v].fields[f].ty, p.placed) }
+        }
+    }
+}
+
+/// The body `b` with references to such structs as their addresses.
+pub fn World.lower_placed(w: World, mut b: bloodclaat.thir.Body) {
+    if w.placed.len() == 0 { return }
+    for e in 0..b.exprs.len() {
+        if b.exprs[e].kind is .Borrow { of, .. } && b.exprs[e].ty.args.len() == 1 && b.exprs[e].ty.args[0].kind == .Adt && w.placed.contains(b.exprs[e].ty.args[0].name) {
+            b.exprs[e].kind = .RawBorrow { of }
+        }
+    }
+    for i in 0..b.exprs.len() { as_address(mut b.exprs[i].ty, w.placed) }
+    // `&raw` of what a pointer leads to is the pointer.
+    for e in 0..b.exprs.len() {
+        let .RawBorrow { of } = b.exprs[e].kind else { continue }
+        let .Deref { of: pointer } = b.exprs[strip(b, of)].kind else { continue }
+        if !w.placed_pointer(b.exprs[pointer].ty) { continue }
+        let kind = b.exprs[pointer].kind.clone()
+        b.exprs[e].kind = kind
+    }
+    for i in 0..b.params.len() {
+        as_address(mut b.params[i].ty, w.placed)
+        w.placed_pat(mut b.params[i].pat)
+    }
+    for i in 0..b.arms.len() { w.placed_pat(mut b.arms[i].pat) }
+    for i in 0..b.stmts.len() {
+        if b.stmts[i].kind.clone() is .Let { pat, init, otherwise } {
+            let held = pat.clone()
+            w.placed_pat(mut held)
+            b.stmts[i].kind = .Let { pat: held, init, otherwise }
+        }
+    }
+}
+
+/// Writes `let (done, last) = (AtomicUsize::new(0), ..)`, a tuple of values made by calls, as a `let`
+/// for each name, so that an atomic among them is a local like any other.
+pub fn split_atom_lets(mut b: bloodclaat.thir.Body) {
+    for k in 0..b.blocks.len() {
+        let stmts: Vec<u64> = []
+        let split = false
+        for s in b.blocks[k].stmts.clone() {
+            stmts.push(s)
+            let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+            let .Leaf { subs, .. } = pat.kind.clone() else { continue }
+            if init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE { continue }
+            let .Tuple { items } = b.exprs[strip(b, init)].kind.clone() else { continue }
+            if items.len() != subs.len() || !(subs.any({ p => p.kind is .Bind { .. } && atomic_of(p.ty).len() > 0 })) { continue }
+            if !(subs.all({ p => p.kind is .Bind { .. } })) || !(items.all({ i => b.exprs[strip(b, i)].kind is .Call { .. } })) { continue }
+            b.stmts[s].kind = .Let { pat: subs[0].clone(), init: items[0], otherwise }
+            for n in 1..subs.len() {
+                let next = b.stmts[s].clone()
+                next.kind = .Let { pat: subs[n].clone(), init: items[n], otherwise }
+                stmts.push(b.stmts.len())
+                b.stmts.push(next)
+            }
+            split = true
+        }
+        if split { b.blocks[k].stmts = stmts }
+    }
+}

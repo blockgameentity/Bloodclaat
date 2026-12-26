@@ -730,7 +730,9 @@ An `impl` of one of the program's traits for such a type is copied with the type
 that a declaration names by a constant of its own module takes that constant's value.
 
 An `impl` of a program trait for `[T; N]` is written once for each length that a struct's bounded
-parameter, or a spelled type argument, is given (`SmallVec<[u8; 4]>` asks for `Array` at 4).
+parameter, or a spelled type argument, is given (`SmallVec<[u8; 4]>` asks for `Array` at 4), or a call
+of the trait's method is on (`key.zeroize()`). An array that Rust makes a slice of for an `impl` for `[T]`,
+as subtle's `ConstantTimeEq`, is passed as `[..]`.
 
 Reported: a value written as any other expression in a declaration (`[u8; N * 2]`), and a trait that
 itself takes const generics.
@@ -942,6 +944,22 @@ So is a trait's one impl for a slice, written for `&[T]` over any `T`, an `impl`
 `Offset for &[T]` beside `Offset<Checkpoint>`, the one whose arguments are the slice itself. The
 others stay gaps, since Blood has one impl of a trait for a slice, and so does every block where one
 is for `&mut [T]`.
+
+Pointers to different things are one type in Blood (`*mut GList`, `*mut GSList`), and Blood has one impl of
+a trait for a `Self`. Where a blanket of a trait has other pointers for arguments than a block (glib's
+`ToGlibContainerFromSlice`), every block with a pointer argument is plain functions, the blankets too, and
+a call that names the arguments goes to the one written for them: the blocks differ in what they free.
+A bound naming one (`T: FromHeld<*mut List>`) asks what that blanket asks of its `Self`. Gaps: a call
+through a parameter that does not say which pointer, and a sibling that cannot be plain functions (a
+generic method, no body), which then has no impl and no copy. A blanket for `*const` that only forwards to
+its `*mut` sibling is left out first and counts as no sibling.
+
+A block for a slice of one element type (`impl<'a> ReadRef<'a> for &'a [u8]`) stays plain functions, which a
+`&[u8; 3]` reaches too, and a call whose types are known names them. Where a bound asks for the trait
+(`R: ReadRef`) and it is the only block for a slice, an `impl` for `[u8]` is written beside them whose methods
+only call them. Blood moves no view into a `move this: Self`, so where no other block of the trait has
+anything to give, the trait and every block take `this: Self`, and a generic function passes the value itself.
+Not written: a trait with parameters or associated types, and one beside another block for a slice.
 
 An `impl` with a parameter only the trait's arguments say, whose methods take a receiver (winnow's
 `ContainsToken<C1> for RangeInclusive<C2>`, and its tuples), is plain functions too

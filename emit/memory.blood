@@ -4,21 +4,6 @@
 /// arithmetic, as in Rust. Sizes and strides are Rust's, worked out here, never Blood's.
 namespace bloodclaat.emit
 
-/// Whether a pointer to `t` carries a length or a table beside its address.
-pub fn World.unsized(w: World, t: bloodclaat.thir.Ty) -> bool {
-    match t.kind {
-        .Slice | .Str | .Dyn => true,
-        .Adt => {
-            if t.name is "std::CStr" | "std::OsStr" | "std::Path" { return true }
-            let i = w.type_def(t.name)
-            if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum { return false }
-            let fields: view Vec<bloodclaat.krate.Field> = w.krate.types[i].variants[0].fields
-            fields.len() > 0 && w.unsized(fields[fields.len() - 1].ty)
-        }
-        _ => false,
-    }
-}
-
 /// The size and alignment Rust gives `t` on x86-64, where the language fixes them.
 pub fn World.layout(w: World, t: bloodclaat.thir.Ty) -> Option<(u64, u64)> {
     match t.kind {
@@ -62,84 +47,10 @@ pub fn World.layout(w: World, t: bloodclaat.thir.Ty) -> Option<(u64, u64)> {
     }
 }
 
-pub fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
-
 /// `core::mem::size_of` and `align_of`.
 pub fn World.call_mem(w: World, mut c: Cx, name: str, of: bloodclaat.thir.Ty, typed: bool) -> Out {
     let .Some((size, align)) = w.layout(of) else { return c.problem("$name of ${of.name}, whose layout Rust does not fix") }
     number_of(if name == "size_of" { size } else { align }, typed)
-}
-
-/// `core::ptr` and its pointer methods, and `NonNull`.
-pub fn World.call_ptr(w: World, b: bloodclaat.thir.Body, mut c: Cx, home: str, name: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>, typed: bool) -> Out {
-    let ptr = c.rt(w, "Ptr")
-    if args.len() == 0 {
-        if name is "null" | "null_mut" { return atom("$ptr.null()") }
-        if name == "dangling" || name == "dangling_mut" {
-            if targs.len() > 0 && w.layout(targs[0]) is .Some((_, align)) { return atom("$ptr { addr: $align }") }
-        }
-        return c.problem("call to $home::$name")
-    }
-    let first: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
-    if name == "without_provenance" || name == "without_provenance_mut" { return atom("$ptr { addr: ${w.expr(b, mut c, args[0], true).flat()} }") }
-    // Of thin pointers, as the addresses of two statics.
-    if name == "eq" && home == "core::ptr" && args.len() == 2 && args.all({ a => b.exprs[a].ty.kind == .Ptr && b.exprs[a].ty.args.len() == 1 && !w.unsized(b.exprs[a].ty.args[0]) }) {
-        let l = w.expr(b, mut c, args[0], true)
-        let r = w.expr(b, mut c, args[1], true)
-        return Out { pre: "${l.pre}${r.pre}", s: "${l.under(ATOM)}.addr == ${r.under(ATOM)}.addr", p: 0 }
-    }
-    if name == "new_unchecked" || name == "new" && home == "core::ptr::non_null" {
-        let p = w.expr(b, mut c, args[0], typed)
-        return if name == "new" { atom("${p.under(ATOM)}.non_null()") } else { p }
-    }
-    if first.kind != .Ptr && !first.is_std("NonNull") { return c.problem("call to $home::$name on ${first.name}") }
-    let of: view bloodclaat.thir.Ty = first.args[0]
-    if w.unsized(of) { return c.problem("call to $home::$name on an unsized pointer") }
-    if args.len() == 3 && w.list_copy(b, mut c, name, of, args) is .Some(o) { return o }
-    let p = w.expr(b, mut c, args[0], false)
-    let r = p.under(ATOM)
-    if w.access(b, mut c, name, of, r, args) is .Some(o) { return o }
-    match name {
-        "cast" | "cast_mut" | "cast_const" | "as_ptr" => return p,
-        "is_null" => return atom("$r.is_null()"),
-        "is_aligned" => if w.layout(of) is .Some((_, align)) { return Out { pre: p.pre.clone(), s: "$r.addr % $align == 0", p: 0 } },
-        "addr" => return atom("$r.addr"),
-        // A shared borrow of what is there, which nothing may write while it lasts: a copy.
-        "as_ref" => {
-            let place = r.clone()
-            let pre = p.pre.clone()
-            if place.contains("(") || place.contains("{") {
-                place = c.fresh("pointer")
-                pre.push("let $place = $r\n")
-            }
-            let .Some(read) = w.read_value(mut c, of.to_owned(), place) else { return c.problem("read through a raw pointer to ${of.name}") }
-            if home == "core::ptr::non_null" { return Out { pre, s: read, p: ATOM } }
-            let found = c.fresh("found")
-            pre.push("let $found: Option<${w.ty(mut c, of.to_owned())}> = if $place.is_null() {\n.None\n} else {\n.Some($read)\n}\n")
-            return Out { pre, s: found, p: ATOM }
-        }
-        _ => {}
-    }
-    if args.len() != 2 { return c.problem("call to $home::$name") }
-    let (method, bytes) = match name {
-        "add" | "wrapping_add" => ("add", false),
-        "sub" | "wrapping_sub" => ("sub", false),
-        "offset" | "wrapping_offset" => ("offset", false),
-        "byte_add" | "wrapping_byte_add" => ("add", true),
-        "byte_sub" | "wrapping_byte_sub" => ("sub", true),
-        "byte_offset" | "wrapping_byte_offset" => ("offset", true),
-        "offset_from" | "offset_from_unsigned" => ("offset_from", false),
-        "byte_offset_from" | "byte_offset_from_unsigned" => ("offset_from", true),
-        _ => return c.problem("call to $home::$name"),
-    }
-    let size: u64 = 1
-    if !bytes {
-        let .Some((s, _)) = w.layout(of) else { return c.problem("$name on a pointer to ${of.name}, whose layout Rust does not fix") }
-        size = s
-    }
-    let other = w.expr(b, mut c, args[1], true).flat()
-    let call = atom("$r.$method($other, $size)")
-    if name.ends_with("unsigned") { atom("${call.s}.to_u64()") } else { call }
 }
 
 /// `as` between pointers and integers.
@@ -273,29 +184,10 @@ pub fn rust_name(t: bloodclaat.thir.Ty) -> str {
     }
 }
 
-/// The `from_discriminant` functions that `uses` asks of `module`'s enums.
-pub fn World.from_discriminant_functions(w: World, module: str, uses: Set<str>) -> str {
-    let out = ""
-    let .Some(all) = w.types_in.get_view(module) else { return out }
-    for j in 0..all.len() {
-        let i = all[j]
-        let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
-        if !uses.contains("$module::${d.name}.$FROM_DISCRIMINANT") { continue }
-        let values = w.discriminants(i)
-        out.push("\npub fn ${d.name}.$FROM_DISCRIMINANT(n: i64) -> ${d.name} {\nmatch n {\n")
-        for n in 0..values.len() { out.push("${values[n]} => .${d.variants[n].name},\n") }
-        out.push("_ => ${w.krate.name}.rt.panic(\"not a value of ${d.name}\"),\n}\n}\n")
-    }
-    out
-}
-
 /// Whether a value of `t` can be read from memory: its bytes are the same in Blood.
 priv fn scalar_in_memory(t: bloodclaat.thir.Ty) -> bool {
     t.kind == .Ptr || t.kind == .FnPtr && t.name.len() > 0 || t.kind == .Prim && !(t.name is "u128" | "i128" | "f16" | "f128")
 }
-
-/// Whether `t` is `&str`.
-priv fn is_text_ref(t: bloodclaat.thir.Ty) -> bool { t.kind == .Str || t.kind == .Ref && t.args.len() == 1 && t.args[0].kind == .Str }
 
 /// Whether `t` is a C function pointer that may be null, which is held as `Option<u64>`.
 priv fn c_function(t: bloodclaat.thir.Ty) -> bool { t.is_std("Option") && t.args.len() == 1 && t.args[0].kind == .FnPtr && t.args[0].name.len() > 0 }
@@ -307,85 +199,14 @@ priv fn c_function(t: bloodclaat.thir.Ty) -> bool { t.is_std("Option") && t.args
 // them, and a local that is borrowed lives in C memory, aligned as Rust says. A value of it is
 // still the plain record.
 
-/// Chooses them, from what signatures and fields say, before any crate is written.
-pub fn Program.find_placed(mut p: Program) {
-    let pointed: Set<str> = Set.new()
-    for f in p.krate.fns {
-        for t in f.params { note_pointed(t, mut pointed) }
-        note_pointed(f.output, mut pointed)
-    }
-    for d in p.krate.types { for v in d.variants { for f in v.fields { note_pointed(f.ty, mut pointed) } } }
-    let inside: Vec<str> = []
-    for d in p.krate.types {
-        if d.is_enum || d.generics.len() > 0 || d.repr.kind != "c" || d.repr.packed != 0 || d.repr.align <= 8 || !pointed.contains(d.path) { continue }
-        if !(d.derives.contains("std::Copy")) { continue }
-        let _ = p.placed.insert(d.path.clone())
-        inside.push(d.path.clone())
-    }
-    // A value of one is written whole, so what it holds is laid out as C does too.
-    while inside.len() > 0 {
-        let path = inside[inside.len() - 1].clone()
-        inside.truncate(inside.len() - 1)
-        let i = p.krate.type_at.lookup(path) ?? continue
-        if p.krate.types[i].laid || p.krate.types[i].is_enum || p.krate.types[i].repr.kind != "c" { continue }
-        p.krate.types[i].laid = true
-        for f in p.krate.types[i].variants[0].fields {
-            let t = f.ty.clone()
-            while t.kind == .Array { t = t.args[0].clone() }
-            if t.kind == .Adt { inside.push(t.name.clone()) }
-        }
-    }
-    if p.placed.len() == 0 { return }
-    for i in 0..p.krate.fns.len() {
-        for n in 0..p.krate.fns[i].params.len() { as_address(mut p.krate.fns[i].params[n], p.placed) }
-        as_address(mut p.krate.fns[i].output, p.placed)
-    }
-    for i in 0..p.krate.types.len() {
-        for v in 0..p.krate.types[i].variants.len() {
-            for f in 0..p.krate.types[i].variants[v].fields.len() { as_address(mut p.krate.types[i].variants[v].fields[f].ty, p.placed) }
-        }
-    }
-}
-
 priv fn note_pointed(t: bloodclaat.thir.Ty, mut into: Set<str>) {
     if t.kind == .Ptr && t.args.len() == 1 && t.args[0].kind == .Adt { let _ = into.insert(t.args[0].name.clone()) }
     for a in t.args { note_pointed(a, mut into) }
 }
 
-/// The body `b` with references to such structs as their addresses.
-pub fn World.lower_placed(w: World, mut b: bloodclaat.thir.Body) {
-    if w.placed.len() == 0 { return }
-    for e in 0..b.exprs.len() {
-        if b.exprs[e].kind is .Borrow { of, .. } && b.exprs[e].ty.args.len() == 1 && b.exprs[e].ty.args[0].kind == .Adt && w.placed.contains(b.exprs[e].ty.args[0].name) {
-            b.exprs[e].kind = .RawBorrow { of }
-        }
-    }
-    for i in 0..b.exprs.len() { as_address(mut b.exprs[i].ty, w.placed) }
-    // `&raw` of what a pointer leads to is the pointer.
-    for e in 0..b.exprs.len() {
-        let .RawBorrow { of } = b.exprs[e].kind else { continue }
-        let .Deref { of: pointer } = b.exprs[strip(b, of)].kind else { continue }
-        if !w.placed_pointer(b.exprs[pointer].ty) { continue }
-        let kind = b.exprs[pointer].kind.clone()
-        b.exprs[e].kind = kind
-    }
-    for i in 0..b.params.len() {
-        as_address(mut b.params[i].ty, w.placed)
-        w.placed_pat(mut b.params[i].pat)
-    }
-    for i in 0..b.arms.len() { w.placed_pat(mut b.arms[i].pat) }
-    for i in 0..b.stmts.len() {
-        if b.stmts[i].kind.clone() is .Let { pat, init, otherwise } {
-            let held = pat.clone()
-            w.placed_pat(mut held)
-            b.stmts[i].kind = .Let { pat: held, init, otherwise }
-        }
-    }
-}
+pub fn World.placed_pat(w: World, mut p: bloodclaat.thir.Pat) { as_address(mut p.ty, w.placed) }
 
-priv fn World.placed_pat(w: World, mut p: bloodclaat.thir.Pat) { as_address(mut p.ty, w.placed) }
-
-priv fn World.placed_pointer(w: World, t: bloodclaat.thir.Ty) -> bool {
+pub fn World.placed_pointer(w: World, t: bloodclaat.thir.Ty) -> bool {
     t.kind == .Ptr && t.args.len() == 1 && t.args[0].kind == .Adt && w.placed.contains(t.args[0].name)
 }
 
@@ -448,6 +269,12 @@ pub fn World.slab_ty(w: World, t: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.
     .Some(bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [t.clone()], told: "slab " })
 }
 
+/// Whether C holds a value of `t` as it lies: a number, a thin pointer, an atomic, or an array of
+/// these in line, element after element.
+pub fn holds_in_c(w: World, t: bloodclaat.thir.Ty) -> bool {
+    t.kind == .Ptr && !w.unsized(t.args[0]) || t.kind == .Prim && !(t.name is "u128" | "i128" | "f16" | "f128") || atomic_of(t).len() > 0 || t.kind == .Array && t.args.len() == 1 && holds_in_c(w, t.args[0]) || w.c_data(t)
+}
+
 /// `slab::at::N`: the handle of the slot whose number lies in field `N`.
 pub fn World.slab_at(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, of: bloodclaat.thir.Ty, arg: u64) -> Out {
     let nest = path.starts_with("slab::at::+")
@@ -492,6 +319,15 @@ pub fn World.release_slabs(w: World, mut c: Cx, name: str, addr: str) -> str {
         out.push(w.dispose(mut c, slot, held))
     }
     out
+}
+
+/// The address of the owned struct `of`: see `lower_owned`. One that lies behind a pointer, as a
+/// nested one does, is that place; any other is the value's own.
+pub fn World.owned_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64, mut pre: str) -> str {
+    if w.address_at(b, mut c, of, mut pre) is .Some(there) { return there }
+    let p = w.expr(b, mut c, of, false)
+    pre.push(p.pre.clone())
+    "${p.under(ATOM)}.at"
 }
 
 /// Whether C can depend on the layout of the struct at `name`, which then is kept at its address.
@@ -545,33 +381,6 @@ pub fn World.rust_name(w: World, i: u64) -> str {
 
 /// Whether a value of the struct at `name` is the C memory it lies in, owned.
 pub fn World.owns_memory(w: World, name: str) -> bool { w.resident.contains(name) && !w.behind_handle(name) }
-
-/// Writes `let (done, last) = (AtomicUsize::new(0), ..)`, a tuple of values made by calls, as a `let`
-/// for each name, so that an atomic among them is a local like any other.
-pub fn split_atom_lets(mut b: bloodclaat.thir.Body) {
-    for k in 0..b.blocks.len() {
-        let stmts: Vec<u64> = []
-        let split = false
-        for s in b.blocks[k].stmts.clone() {
-            stmts.push(s)
-            let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
-            let .Leaf { subs, .. } = pat.kind.clone() else { continue }
-            if init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE { continue }
-            let .Tuple { items } = b.exprs[strip(b, init)].kind.clone() else { continue }
-            if items.len() != subs.len() || !(subs.any({ p => p.kind is .Bind { .. } && atomic_of(p.ty).len() > 0 })) { continue }
-            if !(subs.all({ p => p.kind is .Bind { .. } })) || !(items.all({ i => b.exprs[strip(b, i)].kind is .Call { .. } })) { continue }
-            b.stmts[s].kind = .Let { pat: subs[0].clone(), init: items[0], otherwise }
-            for n in 1..subs.len() {
-                let next = b.stmts[s].clone()
-                next.kind = .Let { pat: subs[n].clone(), init: items[n], otherwise }
-                stmts.push(b.stmts.len())
-                b.stmts.push(next)
-            }
-            split = true
-        }
-        if split { b.blocks[k].stmts = stmts }
-    }
-}
 
 /// For `*(&*p)` with `p` a raw pointer, also where the borrow is all that a block does: the `*p`.
 pub fn read_again(b: bloodclaat.thir.Body, k: bloodclaat.thir.Kind) -> Option<u64> {

@@ -108,30 +108,6 @@ priv fn World.reaches_nothing(w: World, path: str, mut seen: Set<str>) -> bool {
     true
 }
 
-/// Whether the closure or function at `path` writes nothing it did not make: it takes nothing by
-/// `&mut` and writes to none of what it captures.
-priv fn World.changes_nothing_lent(w: World, c: Cx, path: str) -> bool {
-    if !w.dump.has(path) { return false }
-    let body = w.read_body(path)
-    if (closure_params(body).any { p => p.ty.kind == .RefMut }) { return false }
-    let caps: Vec<u64> = []
-    let muts: Vec<bool> = []
-    w.captures(c, body, mut caps, mut muts)
-    !(muts.any { m => m })
-}
-
-/// Whether the closures of `p` can run earlier than Rust runs them, or for items Rust never reaches:
-/// they change nothing, cannot panic and run none of the program's code.
-pub fn World.pure_stages(w: World, b: bloodclaat.thir.Body, p: Pipe) -> bool { w.stages_quiet(b, p, false) }
-
-/// Whether the function `name` of the standard library changes nothing and cannot panic.
-priv fn only_reads(name: str) -> bool {
-    name is "core::clone::Clone::clone" | "core::ops::deref::Deref::deref" | "alloc::borrow::ToOwned::to_owned" | "alloc::string::ToString::to_string"
-        | "alloc::string::as_str" | "alloc::string::len" | "alloc::string::is_empty" | "core::str::len" | "core::str::is_empty" | "core::str::trim"
-        | "alloc::vec::len" | "alloc::vec::is_empty" | "alloc::vec::as_slice" | "core::slice::len" | "core::slice::is_empty"
-        | "core::option::is_some" | "core::option::is_none" | "core::option::as_ref" | "core::option::as_deref"
-}
-
 /// What stands for a parameter `g` declares, when its bounds ask only to walk it.
 pub fn listed_type(g: bloodclaat.krate.Generic) -> Option<bloodclaat.thir.Ty> {
     if g.is_const || g.closure || g.nested { return .None }
@@ -190,158 +166,11 @@ pub fn fill_items(generics: Vec<bloodclaat.krate.Generic>, mut with: Map<str, bl
     }
 }
 
-/// What makes a list of an array given to an `impl<I, T> From<I>`, whose parameter is listed.
-pub fn World.listing_array(w: World, c: Cx, from: bloodclaat.thir.Ty, to: bloodclaat.thir.Ty) -> str {
-    if from.kind != .Array { return "" }
-    let found = w.from_fn(mut Cx.new(c.module, c.item), from.clone(), to.clone())
-    if found is .Ok(at) && at is .Some(n) && listed_param(w.krate.fns[n], 0) is .Some(t) && t.name == "std::Vec" { return ".to_vec()" }
-    ""
-}
-
-/// Whether `g` is an `impl Trait` written within another's bounds, which no parameter has for its
-/// own type.
-pub fn within_another(f: bloodclaat.krate.FnDef, g: bloodclaat.krate.Generic) -> bool {
-    g.synthetic && (f.generics.any { other => other.synthetic && other.name != g.name && (other.bounds.any { b => names_impl(b, g.name) }) })
-}
-
-fn names_impl(t: bloodclaat.thir.Ty, name: str) -> bool {
-    (t.kind == .Param && t.name[..t.name.find("/#") ?? t.name.len()] == name) || (t.args.any { a => names_impl(a, name) })
-}
-
-/// Rewrites the types of `b`, a body of `f`, where they name a listed parameter or what it yields.
-pub fn list_params(f: bloodclaat.krate.FnDef, mut b: bloodclaat.thir.Body) {
-    // What is lent to be written, though the body takes it by value: see `lend_writers` in the items.
-    for i in 0..std.num.min(b.params.len(), f.params.len()) {
-        if f.params[i].kind == .RefMut && b.params[i].ty.kind == .Param { b.params[i].ty = bloodclaat.thir.Ty { kind: .RefMut, args: [b.params[i].ty.clone()] } }
-    }
-    let hidden: Vec<str> = []
-    for p in b.params { impl_params(p.ty, mut hidden) }
-    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
-    let next: u64 = 0
-    for g in f.generics {
-        let name = g.name.clone()
-        let outer = ""
-        if within_another(f, g) { continue }
-        if g.synthetic {
-            if next >= hidden.len() { break }
-            outer = hidden[next].clone()
-            name = hidden[next][..hidden[next].find("/#") ?? hidden[next].len()].clone()
-            next += 1
-        }
-        let .Some(to) = listed_through(f, g) else { continue }
-        number_inner(mut to, outer)
-        if to.name is "std::Vec" | "std::IntoIter" {
-            let item = to.args[0].clone()
-            let cursor = bloodclaat.thir.Ty { kind: .Adt, name: "std::IntoIter", args: [item.clone()] }
-            // A projection of an `impl Trait` is written by the name its parameter has in Blood.
-            let shown = if outer.len() > 0 { param_name(outer) } else { name.clone() }
-            for n in [name.clone(), shown] { with.insert("$n::Item", item.clone()); with.insert("$n::IntoIter", cursor.clone()) }
-        }
-        with.insert(name, if to.name == "std::Vec" && to.args[0].kind == .RefMut { list_in_place(to) } else { to.clone() })
-    }
-    if with.len() == 0 { return }
-    let none: Vec<str> = []
-    retype(mut b, with, none)
-}
-
-/// The type parameter `i` of `f` turns into, when it is a listed one.
-pub fn listed_param(f: bloodclaat.krate.FnDef, i: u64) -> Option<bloodclaat.thir.Ty> {
-    if i >= f.params.len() { return .None }
-    let p: view bloodclaat.thir.Ty = f.params[i].peel()
-    if p.kind == .Param {
-        for g in f.generics { if !g.synthetic && g.name == p.name { return listed_through(f, g) } }
-        return .None
-    }
-    // An `impl Trait` parameter has no name in the signature: they are told apart by order.
-    if p.kind != .Other { return .None }
-    let before: u64 = 0
-    let unnamed: u64 = 0
-    for j in 0..f.params.len() {
-        if f.params[j].peel().kind != .Other { continue }
-        if j < i { before += 1 }
-        unnamed += 1
-    }
-    let written: u64 = 0
-    for g in f.generics { if g.synthetic && !g.closure && !within_another(f, g) { written += 1 } }
-    if written != unnamed { return .None }
-    for g in f.generics {
-        if !g.synthetic || g.closure || within_another(f, g) { continue }
-        if before == 0 { return listed_through(f, g) }
-        before -= 1
-    }
-    .None
-}
-
-/// Where `to` is a type parameter, as of `S: Into<K>`, what this call's arguments say it is.
-pub fn converted_to(b: bloodclaat.thir.Body, f: bloodclaat.krate.FnDef, args: Vec<u64>, to: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
-    if to.kind != .Param { return to.clone() }
-    for i in 0..f.params.len() { if i < args.len() && standing_for(f.params[i], b.exprs[args[i]].ty, param_name(to.name)) is .Some(t) { return t } }
-    to.clone()
-}
-
-/// What stands in `given` where `declared` names the parameter `name`.
-priv fn standing_for(declared: bloodclaat.thir.Ty, given: bloodclaat.thir.Ty, name: str) -> Option<bloodclaat.thir.Ty> {
-    if declared.kind == .Param { return if param_name(declared.name) == name { .Some(given.clone()) } else { .None } }
-    for k in 0..(if declared.args.len() == given.args.len() { declared.args.len() } else { 0 }) {
-        if standing_for(declared.args[k], given.args[k], name) is .Some(t) { return .Some(t) }
-    }
-    .None
-}
-
-/// The `impl Trait`s written within an `impl Trait` parameter's bounds, under the indices rustc
-/// gives them: they are numbered just before the parameter `outer` they are within.
-priv fn number_inner(mut t: bloodclaat.thir.Ty, outer: str) {
-    let inner = nested_impls(t)
-    let index = outer[(outer.find("/#") ?? return) + 2..].clone()
-    let at = std.text.parse_u64(index[..index.find("/") ?? index.len()].clone()) ?? return
-    if inner == 0 || inner > at { return }
-    let next = at - inner
-    number_from(mut t, mut next)
-}
-
-priv fn nested_impls(t: bloodclaat.thir.Ty) -> u64 {
-    let n = if t.kind == .Param && t.name.starts_with("impl ") && !t.name.contains("/#") { 1u64 } else { 0u64 }
-    for a in t.args { n += nested_impls(a) }
-    n
-}
-
-priv fn number_from(mut t: bloodclaat.thir.Ty, mut next: u64) {
-    if t.kind == .Param && t.name.starts_with("impl ") && !t.name.contains("/#") {
-        t.name = "${t.name}/#$next"
-        next += 1
-    }
-    for a in 0..t.args.len() { number_from(mut t.args[a], mut next) }
-}
-
 /// `&mut Vec<T>` for the `Vec<&mut T>` that a walk of `&mut` items was listed as.
 pub fn list_in_place(listed: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
     let list = listed.clone()
     list.args = [listed.args[0].args[0].clone()]
     bloodclaat.thir.Ty { kind: .RefMut, args: [list] }
-}
-
-/// The body at `path` as its dump has it, with its `let`s split.
-pub fn World.split_body(w: World, path: str) -> bloodclaat.thir.Body {
-    let b = w.thir(path)
-    split_atom_lets(mut b)
-    b
-}
-
-/// The variables that hold an address in the function around the closure at `path`, which the
-/// closure may capture. The function is read as its dump has it: its own passes may be reading this
-/// closure.
-pub fn World.captured_atoms(w: World, path: str, mut cells: Set<u64>) {
-    let at = path.find("::{closure") ?? return
-    let outer = path[..at].clone()
-    if !w.has_body(outer) { return }
-    let b = w.split_body(outer)
-    if w.fn_at.lookup(outer) is .Some(f) {
-        for k in 0..std.num.min(b.params.len(), w.krate.fns[f].params.len()) { if is_cell(w.krate.fns[f].params[k]) { bound_atoms(b.params[k].pat, mut cells) } }
-    }
-    let names: Vec<(u64, u64)> = []
-    let given: Set<u64> = Set.new()
-    let _ = w.given_locals(b, mut names, mut given)
-    for id in given.items() { let _ = cells.insert(id) }
 }
 
 /// Whether `e` is a parameter of `b`.
@@ -360,6 +189,58 @@ priv fn World.steps_quietly(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>)
         if !w.reaches_nothing(body, mut seen) { return false }
     }
     true
+}
+
+/// Whether block `i`, for a `&[T]` of one element type, is the only one of its trait for a slice and
+/// a bound asks for the trait.
+pub fn World.answers_for_run(w: World, i: u64) -> bool {
+    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[i]
+    if block.generics.len() > 0 || block.self_ty.kind != .Ref || block.self_ty.args[0].kind != .Slice { return false }
+    let n = w.trait_at(block.of_trait) ?? return false
+    let t: view bloodclaat.krate.Trait = w.krate.traits[n]
+    if t.generics.len() > 0 || t.types.len() > 0 || w.carried(t).len() > 0 || !w.asked_by_bound(block.of_trait) { return false }
+    // One that moves the slice on, as bytes' `Buf`, keeps it where a service is needed, which no trait's method may ask for.
+    if (t.methods.any { m => m.has_self && m.params.len() > 0 && m.params[0].kind == .RefMut }) { return false }
+    !(w.blocks_of(block.of_trait).any({ j => j != i && w.krate.trait_impls[j].self_ty.peel().kind == .Slice }))
+}
+
+/// Whether a type parameter of a function or `impl` has trait `path` among its bounds.
+priv fn World.asked_by_bound(w: World, path: str) -> bool {
+    w.krate.trait_impls.any({ block => block.generics.any { g => g.bounds.any { b => b.name == path } } })
+        || w.krate.fns.any({ f => f.generics.any { g => g.bounds.any { b => b.name == path } } })
+}
+
+/// A method `name` that calls the function `called` of `text` with what it is given, under its head.
+fn forwarding_method(text: str, called: str, name: str, by_value: bool) -> Option<str> {
+    let start = (text.find("fn $called(") ?? return .None) + called.len() + 4
+    let head = text[start..start + (text[start..].find(" {\n") ?? return .None)]
+    let depth = 0u64
+    let from = 0u64
+    let params: Vec<str> = []
+    let args: Vec<str> = []
+    for i in 0..head.len() {
+        let at = head.byte(i)
+        if at == '(' || at == '<' || at == '[' { depth += 1 }
+        if (at == ']' || at == '>') && depth > 0 { depth -= 1 }
+        if at == ')' && depth > 0 { depth -= 1 } else if at == ')' || at == ',' && depth == 0 {
+            if i > from {
+                let param: str = head[from..i].clone()
+                let colon = param.find(":") ?? return .None
+                args.push(param[..colon].clone())
+                params.push(if params.len() == 0 && by_value && param.starts_with("this:") { "move $param" } else { param })
+            }
+            // A parameter that can be called would end the list early.
+            if at == ')' { return .Some("    fn $name(${std.text.join(params, ", ")})${head[i + 1..]} {\n        $called(${std.text.join(args, ", ")})\n    }\n") }
+            from = i + 2
+        }
+    }
+    .None
+}
+
+/// Whether a `&[T]` block of `t` answers bounds and no other block has anything to give.
+pub fn World.run_read_self(w: World, t: bloodclaat.krate.Trait) -> bool {
+    let blocks = w.blocks_of(t.path)
+    blocks.any({ j => w.answers_for_run(j) }) && (blocks.all { j => w.krate.trait_impls[j].self_ty.kind == .Ref || w.nothing_to_give(w.krate.trait_impls[j].self_ty) })
 }
 
 /// `body`, the `Ok` that an arm over a tuple answers, with both types of the `Result` written: Blood
@@ -381,25 +262,6 @@ pub fn keeps_number(t: bloodclaat.thir.Ty) -> bool {
     if t.kind != .FnPtr || t.name.len() > 0 || t.args.len() < 2 { return false }
     for i in 0..t.args.len() - 1 { if t.args[i].kind == .RefMut && t.args[i].args[0].kind == .Param { return true } }
     false
-}
-
-/// A struct's field of such a type is a number whatever the parameter is, so that the struct is one
-/// type for every argument. The functions that use it are copied per type.
-pub fn Program.number_callbacks(mut p: Program) {
-    for i in 0..p.krate.types.len() {
-        for v in 0..p.krate.types[i].variants.len() {
-            for f in 0..p.krate.types[i].variants[v].fields.len() {
-                if keeps_number(p.krate.types[i].variants[v].fields[f].ty) { p.krate.types[i].variants[v].fields[f].ty.name = NUMBERED.clone() }
-            }
-        }
-    }
-}
-
-/// Says that the pointer type `t` is a number where it is what some struct's callback is for one type.
-pub fn World.note_callback(w: World, mut c: Cx, t: bloodclaat.thir.Ty) {
-    if t.kind != .FnPtr || t.name.len() > 0 || keeps_number(t) { return }
-    let kept = (w.krate.types.any { d => d.variants.any { v => v.fields.any { f => f.ty.name == NUMBERED && instance_of(t, f.ty) } } })
-    if kept { w.pointers_stored(mut c, t, "", mut Set.new()) }
 }
 
 /// Whether `t` is `of` with types for its parameters.
@@ -458,11 +320,6 @@ pub fn World.apart_by_argument(w: World, j: u64) -> bool {
     t.types.len() == 0 && !(t.methods.any { m => is_generic_method(m) })
 }
 
-/// Whether `f` is a method of such a block.
-pub fn World.method_apart(w: World, f: bloodclaat.krate.FnDef) -> bool {
-    f.of_trait.len() > 0 && (w.blocks_of(f.of_trait).any { j => w.krate.trait_impls[j].at.id == f.block && w.krate.trait_impls[j].module == f.module && w.apart_by_argument(j) })
-}
-
 // A writer lent into a struct whose making may fail, as nix-archive's `EncoderCore::new(w, names)?` for a
 // `w: &mut Vec<u8>`: the maker is lent the writer and keeps a copy, so a failing one leaves the owner with
 // what it wrote, and the holder hands its copy back as for any other.
@@ -478,57 +335,6 @@ pub fn World.lent_in_ok(w: World, b: bloodclaat.thir.Body, e: u64) -> Vec<(u64, 
         if k < args.len() && b.exprs[args[k]].ty.kind == .RefMut && !handle_writer(b.exprs[args[k]].ty) { found.push((field, k)) }
     }
     found
-}
-
-/// Whether `e`, a struct, is what a body lent a writer answers in `Ok`, with a copy of that writer in it.
-/// One with drop work is no copy: two would end it.
-pub fn World.copies_lent(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64, value: u64) -> bool {
-    if !c.answer.contains("Result<") || made_by(b) != e || !moved_param(b, value) { return false }
-    let .Var { .. } = b.exprs[strip(b, value)].kind else { return false }
-    !w.needs_drop(b.exprs[strip(b, value)].ty.args[0])
-}
-
-/// Gives a copy of such a holder to the method that takes it by value and only reads it, as
-/// `finish(self) -> Result<W>`, where what it answers is dropped: the holder is still there to hand its
-/// writer back. An answer that is kept would be a second writer, and stays a gap.
-pub fn World.keep_finished(w: World, mut b: bloodclaat.thir.Body) {
-    let held: Set<u64> = Set.new()
-    for s in b.stmts {
-        let .Let { pat, init, .. } = s.kind else { continue }
-        let .Bind { id, by_ref: false, .. } = pat.kind else { continue }
-        if init == bloodclaat.thir.NONE { continue }
-        let (at, _) = holder_made(b, init)
-        if b.exprs[at].kind is .Call { .. } && w.lent_in_ok(b, at).len() > 0 && !w.needs_drop(pat.ty) { held.insert(id) }
-    }
-    if held.len() == 0 { return }
-    let root = b.exprs.len() - 1
-    for e in 0..root + 1 {
-        let .Call { path, targs, args, .. } = b.exprs[e].kind.clone() else { continue }
-        for k in 0..args.len() {
-            // Two nodes around the local become the borrow and the clone.
-            let .Wrap { of } = b.exprs[args[k]].kind else { continue }
-            let .Var { id } = b.exprs[strip(b, of)].kind else { continue }
-            if !held.contains(id) || !answer_dropped(b, w, e) { continue }
-            let n = w.reached(path, targs) ?? continue
-            let .Some(at) = w.fn_body.lookup(n) else { continue }
-            if !reads_fields_only(w.body(at), k) { continue }
-            // What `?` opens and drops is no reference that is let out.
-            for s in 0..b.stmts.len() {
-                let from = match b.stmts[s].kind {
-                    .Eval { expr } => expr,
-                    .Let { init, .. } => init,
-                }
-                if from == bloodclaat.thir.NONE || holder_made(b, from).0 != e { continue }
-                let opened = strip(b, only(b, strip(b, from)))
-                if opened != e { b.exprs[opened].ty = b.exprs[opened].ty.peel().to_owned() }
-            }
-            let ty = b.exprs[args[k]].ty.clone()
-            b.exprs[args[k]].kind = .Call { path: "core::clone::Clone::clone", targs: [ty.clone()], fun: bloodclaat.thir.NONE, args: [lent_of(mut b, of, of, false)] }
-        }
-    }
-    // The body's last expression is its value.
-    let like = root
-    if b.exprs.len() > root + 1 { let _ = push_node(mut b, like, .Wrap { of: root }, b.exprs[root].ty.clone()) }
 }
 
 /// Whether nothing keeps what the call `e` answers: `f(x)?;`, `let _ = f(x)` or `f(x).map(|_| ..)`.
@@ -563,6 +369,17 @@ priv fn reads_fields_only(b: bloodclaat.thir.Body, k: u64) -> bool {
     }
     for i in 0..b.exprs.len() { if b.exprs[i].kind is .Var { id: own } && own == id && !read.contains(i) { return false } }
     b.exprs.len() > 0
+}
+
+/// The argument `e`, taken as `taken`, for `param` of a method of trait `of` on a `Self` `on`. An array
+/// asks for the trait's `impl` at its length. Where Rust made a slice of one for an `impl` for `[T]`,
+/// so does the call: Blood takes the array for `Self` otherwise, which has no such `impl`.
+pub fn World.given_run(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: str, taken: bloodclaat.thir.Ty, param: bloodclaat.thir.Ty, on: bloodclaat.thir.Ty, e: u64) -> str {
+    let given = w.trait_arg(b, mut c, taken, e)
+    if !mentions(param, "Self") { return given }
+    w.ask_lengths(mut c, [bloodclaat.thir.Ty { kind: .Adt, name: of.clone() }], on)
+    let whole = param.peel().kind == .Param && b.exprs[value_of(b, e)].ty.peel().kind == .Array && !given.ends_with("..]")
+    if on.kind == .Slice && whole { "$given[..]" } else { given }
 }
 
 /// `World.frozen` of a part of a list, `&self.slice[start..self.index]`: an end that something after
