@@ -219,6 +219,7 @@ async fn main() {
         .route("/limited", open(post(limited)))
         .route("/text", open(post(text)))
         .route("/capped", post(text).layer(DefaultBodyLimit::max(2_500_000)))
+        .route("/plain", post(unread))
         .route("/raw", post(raw))
         .route("/unread", open(post(unread)))
         .route("/remade", open(post(text)).layer(middleware::from_fn(remade)));
@@ -248,6 +249,14 @@ async fn main() {
     endless(&address, "/remade", "x-key: 1\r\n", &data(240_000));
     endless(&address, "/remade", "", &data(100_000));
     endless(&address, "/unread", "", &data(100_000));
+
+    // What takes no body answers before any of it is there.
+    for (method, path) in [("POST", "/unread"), ("PUT", "/unread"), ("POST", "/nowhere"), ("POST", "/plain")] {
+        for length in ["content-length: 5", "content-length: 3000000", "transfer-encoding: chunked"] {
+            let mut stream = TcpStream::connect(address).unwrap();
+            println!("{method} {path} {length}: {}", answer(&mut stream, format!("{method} {path} HTTP/1.1\r\nhost: x\r\n{length}\r\n\r\n").as_bytes()));
+        }
+    }
 
     let cut = [part("a", 100_000), b"--B\r\ncontent-disposition: form-data; name=\"b\"\r\n\r\n".to_vec(), data(70_000)].concat();
     midway(&address, "/upload", &cut);

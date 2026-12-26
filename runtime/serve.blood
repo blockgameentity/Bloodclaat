@@ -138,8 +138,13 @@ struct WireConn {
     hard: u64,
     /// How much of the body is read before a worker has the request.
     ahead: u64,
+    /// Whether the handler takes the body: if not, it does not wait for it.
+    wanted: bool,
     /// The token by which the worker reads the rest of the body, or 0.
     lent: u64,
+    /// How much of a body of a said length the worker was to read, and what of it nobody read and is passed over.
+    left: u64,
+    skip: u64,
     /// The worker that waits for its piece to be written.
     owes: Option<u64>,
     /// When the last piece came, for a client that has ended its side while a body streams to it.
@@ -147,7 +152,7 @@ struct WireConn {
 }
 
 fn wire_conn(fd: i32, id: u64) -> WireConn {
-    WireConn { fd, id, state: WIRE_HEAD, input: [], seen: 0u64, output: [], sent: 0u64, keep: true, old: false, head: .None, body: [], chunks: wire_chunks(), lingered: 0u64, soft: 0u64, hard: 0u64, ahead: 0u64, lent: 0u64, owes: .None, ended: 0u64 }
+    WireConn { fd, id, state: WIRE_HEAD, input: [], seen: 0u64, output: [], sent: 0u64, keep: true, old: false, head: .None, body: [], chunks: wire_chunks(), lingered: 0u64, soft: 0u64, hard: 0u64, ahead: 0u64, wanted: true, lent: 0u64, left: 0u64, skip: 0u64, owes: .None, ended: 0u64 }
 }
 
 fn wire_copy(from: [u8]) -> Vec<u8> {
@@ -205,8 +210,9 @@ fn wire_dispatch(mut c: WireConn, failed: Option<WireBodyError>, live: bool, mut
     let rest: Option<WireRest> = .None
     if live {
         c.lent = bloodclaat.rt.Procs.body_open(c.fd)
+        c.left = if request.chunked { 0u64 } else { request.length - bytes.len() }
         let chunks = std.mem.replace(mut c.chunks, wire_chunks())
-        rest = .Some(WireRest { token: c.lent, left: if request.chunked { 0u64 } else { request.length - bytes.len() }, chunks: if request.chunked { .Some(move chunks) } else { .None } })
+        rest = .Some(WireRest { token: c.lent, left: c.left, chunks: if request.chunked { .Some(move chunks) } else { .None } })
     }
     if failed is .Some(_) || live && c.lent == 0 { c.keep = false }
     c.state = WIRE_BUSY
@@ -218,6 +224,12 @@ fn wire_dispatch(mut c: WireConn, failed: Option<WireBodyError>, live: bool, mut
 /// Goes as far with what has been read as it can.
 fn wire_advance<S>(mut c: WireConn, router: AxumRouter<S>, mut jobs: Vec<WireJob>) needs { bloodclaat.rt.Procs, std.sys.Clock } {
     if c.state == WIRE_HEAD {
+        if c.skip > 0 {
+            let gone = std.num.min(c.skip, c.input.len())
+            let rest = wire_copy(c.input[gone..c.input.len()])
+            c.input = move rest
+            c.skip -= gone
+        }
         if c.input.len() == 0 { return }
         // As hyper: the first read is parsed, and later ones only once the head may be whole.
         if c.seen > 0 && c.input.len() < WIRE_HEAD_MAX && !wire_ends(c.input[0..c.input.len()], c.seen) {
@@ -236,7 +248,8 @@ fn wire_advance<S>(mut c: WireConn, router: AxumRouter<S>, mut jobs: Vec<WireJob
                 c.old = request.minor == 0
                 c.chunks = wire_chunks()
                 c.state = WIRE_BODY
-                let (soft, hard) = axum_limit_for(router, request)
+                let (soft, hard, wanted_here) = axum_limit_for(router, request)
+                c.wanted = wanted_here
                 c.soft = soft
                 c.hard = hard
                 let limit = std.num.min(soft, hard)
@@ -267,7 +280,7 @@ fn wire_advance<S>(mut c: WireConn, router: AxumRouter<S>, mut jobs: Vec<WireJob
             }
             .Broken => return wire_dispatch(mut c, .Some(.Broken), false, mut jobs),
         }
-        if c.body.len() > c.ahead { wire_dispatch(mut c, .None, true, mut jobs) }
+        if c.body.len() > c.ahead || !c.wanted { wire_dispatch(mut c, .None, true, mut jobs) }
         return
     }
     let limit = std.num.min(c.soft, c.hard)
@@ -275,7 +288,7 @@ fn wire_advance<S>(mut c: WireConn, router: AxumRouter<S>, mut jobs: Vec<WireJob
     wire_add(mut c.body, c.input[0..take])
     let rest = wire_copy(c.input[take..c.input.len()])
     c.input = move rest
-    if c.body.len() == length || c.body.len() > c.ahead || length > limit { wire_dispatch(mut c, .None, c.body.len() < length, mut jobs) }
+    if c.body.len() == length || c.body.len() > c.ahead || length > limit || !c.wanted { wire_dispatch(mut c, .None, c.body.len() < length, mut jobs) }
 }
 
 /// What the socket has: taken in, or the end of it.
@@ -429,9 +442,16 @@ fn wire_answered<S>(mut conns: Vec<WireConn>, move answer: WireDone, acks: Vec<s
     for i in 0..conns.len() {
         if conns[i].id != answer.conn || conns[i].state == WIRE_GONE { continue }
         wire_add(mut conns[i].output, answer.reply.bytes[0..answer.reply.bytes.len()])
-        // A body not read to its end stands before any next request.
+        // A body not read to its end stands before any next request: a little of it is passed over.
         if answer.more is .None && conns[i].lent != 0 {
-            if !bloodclaat.rt.Procs.body_close(conns[i].lent) { conns[i].keep = false }
+            let taken = bloodclaat.rt.Procs.body_close(conns[i].lent)
+            if taken < 0 {
+                conns[i].skip = 0
+            } else if conns[i].left > 0 && conns[i].left - taken.to_u64() <= WIRE_AHEAD {
+                conns[i].skip = conns[i].left - taken.to_u64()
+            } else {
+                conns[i].keep = false
+            }
             conns[i].lent = 0
         }
         conns[i].keep = conns[i].keep && (answer.more is .Some(_) || answer.reply.keep)

@@ -360,7 +360,7 @@ int64_t bc_serve_send(int32_t fd, const uint8_t *from, size_t len) {
 /* The bodies that handlers read from their sockets themselves. A token names one from the time the server hands
  * the request on until it is answered: whoever still holds it then reads nothing more, so that no byte of what
  * comes later on that descriptor is taken. `kept` is what `multipart` keeps there meanwhile. */
-struct body { uint64_t token; int fd; bool whole; uint8_t *kept; size_t len; struct body *next; };
+struct body { uint64_t token; int fd; bool whole; int64_t taken; uint8_t *kept; size_t len; struct body *next; };
 static pthread_mutex_t body_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct body *bodies;
 static uint64_t body_last;
@@ -395,6 +395,7 @@ int64_t bc_body_recv(uint64_t token, uint8_t *into, size_t room, bool peek) {
         if (b) {
             do got = recv(fd, into, room, MSG_DONTWAIT | (peek ? MSG_PEEK : 0)); while (got < 0 && errno == EINTR);
             why = errno;
+            if (got > 0 && !peek) b->taken += got;
         }
         pthread_mutex_unlock(&body_lock);
         if (got >= 0) return got;
@@ -411,17 +412,17 @@ void bc_body_whole(uint64_t token) {
     pthread_mutex_unlock(&body_lock);
 }
 
-/* Ends the token, and says whether all of the body was read. */
-bool bc_body_close(uint64_t token) {
+/* Ends the token, and answers how much of the body was read from the socket, or -1 for all of it. */
+int64_t bc_body_close(uint64_t token) {
     pthread_mutex_lock(&body_lock);
     struct body **at = &bodies, *b;
     while ((b = *at) && b->token != token) at = &b->next;
     if (b) *at = b->next;
     pthread_mutex_unlock(&body_lock);
-    bool whole = b && b->whole;
+    int64_t taken = !b || b->whole ? -1 : b->taken;
     if (b) free(b->kept);
     free(b);
-    return whole;
+    return taken;
 }
 
 void bc_body_keep(uint64_t token, const uint8_t *from, size_t len) {

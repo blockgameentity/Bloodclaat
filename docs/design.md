@@ -1331,8 +1331,10 @@ less the server reads a request whole before a worker has it, so a slow client c
 64 KiB ahead, and one byte over the limit where a client sends more than that; the rest the handler's own thread reads from the
 socket, when and as far as it is asked for, so a route's own ceiling ends an upload that is still being sent. The server leaves that socket
 alone until the request is answered. Then the right ends (a body carried off to another task reads as broken off), and the
-connection is kept only if the body was read to its end. Differences: a client that sends less than what is read ahead and then
-waits, without closing, is not answered, where a handler in Rust that needs no more would have; each long upload holds one of the threads that
+connection is kept only if the body was read to its end. A handler that takes nothing of the body
+is called without waiting for it, and what of it a client still sends is passed over, up to 64 KiB, before its next request. Differences: where the
+handler does take it, a client that sends less than what is read ahead and then waits, without closing, is not answered, though a layer that refuses first or a
+handler in Rust that needs no more would have; each long upload holds one of the threads that
 `wire_workers` counts. `axum::body::to_bytes`, `Body::empty` and `Body::from` of a text, a `Vec`, a slice or `Bytes` are mapped; `Body::new` and
 `Body::from_stream` are gaps. The `Debug` of the error of `to_bytes` is that of a client that stopped, for a broken chunk too.
 
