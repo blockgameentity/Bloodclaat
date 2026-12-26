@@ -1049,6 +1049,10 @@ A primitive or text that satisfies them is asked the same way, as toml_write's `
 `WriteTomlValue`. One bounded by its own trait is for a `Box<M>` or an `Arc<M>` and is not written.
 A second parameter that a bound fixes by an associated type (`P: Typed<Value = T>`, clap's
 `AnyValueParser`) is filled in per struct, one with arguments included.
+Its constants are copied with it, and a blanket of nothing else (der's `FixedTag` over `Sequence`) is one too. Where
+a constant of the trait is read or a method called on a type with arguments (`Vec<Pair>`), the copy for that type is
+asked for there (`World.ask_blanket`). A copied method is called by its full name: Blood finds one by `.` only in
+the module that declares the type.
 
 A trait whose only blankets are over std's traits (toml_write's `impl<W: fmt::Write> TomlWrite for W`) gets
 no `impl` for any type, its methods being plain functions per type, so a generic function is not bounded
