@@ -56,7 +56,8 @@ document() (
   # A member of a workspace is built from the workspace's folder, and macros such as `sqlx::migrate!`
   # read paths from the package's.
   local manifest; manifest=$(package_dir "$1" "${a[0]}")
-  env CARGO_PKG_VERSION=0.0.0 CARGO_PKG_NAME="$name" CARGO_CRATE_NAME="$name" CARGO_MANIFEST_DIR="${manifest:-${a[0]}}" "${envs[@]}" \
+  # Cargo sets every `CARGO_PKG_*`, empty where the manifest says nothing: `#[command(about)]` reads one.
+  env CARGO_PKG_VERSION=0.0.0 CARGO_PKG_DESCRIPTION= CARGO_PKG_AUTHORS= CARGO_PKG_HOMEPAGE= CARGO_PKG_REPOSITORY= CARGO_PKG_NAME="$name" CARGO_CRATE_NAME="$name" CARGO_MANIFEST_DIR="${manifest:-${a[0]}}" "${envs[@]}" \
     rustdoc "${args[@]}" -Zunstable-options --output-format json --document-private-items --document-hidden-items \
     -o "$d" >"$d/rustdoc.log" 2>&1 || return 1
   shallow "$d/$name.json" || return 1
