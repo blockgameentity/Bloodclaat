@@ -44,6 +44,7 @@ priv fn World.outer_keeps(w: World, path: str) -> bool {
 
 /// Types `b` for the addresses it keeps, and answers where one has to be made.
 pub fn World.keep_static_atoms(w: World, mut b: bloodclaat.thir.Body) -> Vec<u64> {
+    w.count_stored(mut b)
     let kept = w.static_values(b)
     let closure = b.params.any({ p => p.ty.peel().kind == .Closure }) && b.params.any({ p => lent_atomic(p.ty).len() > 0 })
     if kept.len() == 0 && !(closure && w.outer_keeps(b.path)) { return kept }
@@ -497,3 +498,65 @@ pub fn mangled(t: bloodclaat.thir.Ty) -> str {
 /// Records that the function `name` of `module` is named as a value. Blood's `fn` values capture no
 /// services, so one that needs any cannot be one.
 pub fn Cx.valued(mut c: Cx, module: str, name: str) { let _ = c.effect.calls.insert("\u{16}$module::$name") }
+
+/// The array of atomics in C storage that `e` refers to, whole or one row of an array of them: the
+/// static's path, what C holds of it, and the row, or `NONE`.
+priv fn World.stored_part(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<(str, Native, u64)> {
+    let at = place_of(b, e)
+    while b.exprs[at].kind is .Coerce { of, .. } { at = place_of(b, of) }
+    if b.exprs[at].kind is .Borrow { of, .. } { at = place_of(b, of) }
+    let row = bloodclaat.thir.NONE
+    if b.exprs[at].kind is .Index { of, at: i } {
+        row = i
+        at = place_of(b, of)
+    }
+    let .Deref { of } = b.exprs[at].kind else { return .None }
+    let .Static { path } = b.exprs[strip(b, of)].kind else { return .None }
+    let native = w.natives.lookup(path) ?? return .None
+    if !native.atomic || native.thread || native.count == 0 || (native.row > 0) != (row != bloodclaat.thir.NONE) { return .None }
+    .Some((path.clone(), native, row))
+}
+
+/// The length of such an array is written as the number it is: asking the array would take a
+/// reference to it.
+priv fn World.count_stored(w: World, mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if args.len() != 1 || short(path) != "core::slice::len" { continue }
+        let .Some((_, native, row)) = w.stored_part(b, args[0]) else { continue }
+        // The row's own index has a bound to keep.
+        if row != bloodclaat.thir.NONE { continue }
+        b.exprs[e].kind = .Int { digits: "${native.count}", neg: false }
+    }
+}
+
+/// `if let Some(x) = STATIC.get(i)` over such an array: `x` is the element at `i`, which only a
+/// call on it can use, as in a walk of the array. `None` for any other `if`.
+pub fn World.if_stored(w: World, b: bloodclaat.thir.Body, mut c: Cx, cond: u64, yes: u64, no: u64, typed: bool) -> Option<Out> {
+    let .Is { value, pat } = b.exprs[strip(b, cond)].kind.clone() else { return .None }
+    let .Call { path, args, .. } = b.exprs[strip(b, value)].kind.clone() else { return .None }
+    if args.len() != 2 || short(path) != "core::slice::get" || !b.exprs[args[1]].ty.is_int() || !is_some_pat(pat) { return .None }
+    let .Variant { subs, .. } = pat.kind.clone() else { return .None }
+    let .Some((of, native, row)) = w.stored_part(b, args[0]) else { return .None }
+    let count = if row == bloodclaat.thir.NONE { native.count } else { native.row }
+    let pre = ""
+    let outer = ""
+    if row != bloodclaat.thir.NONE {
+        let v = w.expr(b, mut c, row, true)
+        outer = c.fresh("row")
+        pre.push("${v.pre}let $outer = ${v.s}\n")
+    }
+    let index = w.expr(b, mut c, args[1], true)
+    let own = c.fresh("index")
+    pre.push("${index.pre}let $own = ${index.s}\n")
+    let element = own.clone()
+    let lines = ""
+    if row != bloodclaat.thir.NONE {
+        element = c.fresh("at")
+        lines = "let $element = ${c.rt(w, "flat_index")}($outer, ${native.count / native.row}, $own, ${native.row})\n"
+    }
+    if !w.name_at(mut c, subs[0], "", of, element, true) { return .Some(c.problem("a pattern over a static with atomics")) }
+    let s = "if $own < $count {\n$lines${w.tail(b, mut c, yes, typed)}}"
+    if no != bloodclaat.thir.NONE { s.push(" else ${w.braces(b, mut c, no, typed)}") }
+    .Some(Out { pre, s, p: 0 })
+}
