@@ -50,7 +50,7 @@ Anything unsupported is listed with its file and line, and that function's body 
 
 ## Use
 
-Needs Blood, clang and lld (`nix develop` gives the last two, and libcurl, which translated `reqwest` programs link; translated `sqlx` programs link libpq 17 or later), and a nightly Rust toolchain on `PATH`.
+Needs Blood, clang and lld (`nix develop` gives the last two, jq, and libcurl, which translated `reqwest` programs link; translated `sqlx` programs link libpq 17 or later), jq 1.8 or later, perl, and a nightly Rust toolchain on `PATH`.
 
     tools/translate MANIFEST_DIR OUT_DIR      # a crate and what it reaches of its dependencies -> one Blood package
     tools/closure DUMPS TARGET OUT PATTERN    # the same from dumps tools/rustc-dump already made

@@ -79,7 +79,8 @@ shallow() {
         if $at > $most - 30 and (has("resolved_path") or has("tuple") or has("qualified_path")) and $at + height > $most
         then {"primitive": "too_deep: \($item)"} else with_entries(.value |= cut($at + 1; $item)) end
       elif type == "array" then map(cut($at + 1; $item)) else . end;
-    .index |= with_entries(.value |= cut(3; .name // "an impl"))' "$1" > "$1.new" && mv "$1.new" "$1"
+    .index |= with_entries(.value |= cut(3; .name // "an impl"))' "$1" > "$1.new" && mv "$1.new" "$1" && return 0
+  echo "${1##*/} nests deeper than $DEEPEST levels: cutting it needs jq 1.8 or later, this is $(jq --version 2>&1)" >&2; return 1
 }
 
 # depth JSON: how deep its brackets outside strings go, as the rounds it takes to take away the
