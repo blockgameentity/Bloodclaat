@@ -458,6 +458,102 @@ pub fn is_copy_of(on: bloodclaat.thir.Ty, of: bloodclaat.thir.Ty) -> bool {
 /// Whether `t` is, or leads to, a `dyn Any`: what is put in one is told by its type's id.
 pub fn becomes_any(t: bloodclaat.thir.Ty) -> bool { is_any(t) || (t.args.any { a => becomes_any(a) }) }
 
+/// What `told` says of the pair a stored `Map` is written as.
+pub const MAPPED: str = "std::Map"
+
+/// A `Map<I, fn(A) -> B>` kept in a field, `I` a list that is walked: the list and the function, which runs as an
+/// item is asked for and not before. One whose function is given or answers a loan stays as it is, a gap.
+priv fn mapped_pair(t: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
+    if !t.is_std("Map") || t.args.len() != 2 || t.args[1].kind != .FnPtr || t.args[1].args.len() != 2 { return .None }
+    if (t.args[1].args.any { a => a.kind is .Ref | .RefMut }) || cursor_item(t.args[0]).is_none() { return .None }
+    .Some(bloodclaat.thir.Ty { kind: .Tuple, args: t.args.clone(), told: MAPPED.clone() })
+}
+
+/// Gives each such field of a struct the pair's type.
+pub fn Program.pair_mapped(mut p: Program) {
+    for i in 0..p.krate.types.len() {
+        for v in 0..p.krate.types[i].variants.len() {
+            for f in 0..p.krate.types[i].variants[v].fields.len() {
+                let .Some(pair) = mapped_pair(p.krate.types[i].variants[v].fields[f].ty) else { continue }
+                p.krate.types[i].variants[v].fields[f].ty = pair
+            }
+        }
+    }
+}
+
+/// Whether field `index` of a variant of `name` is such a pair.
+priv fn World.pairs_field(w: World, name: str, variant: u64, index: u64) -> bool {
+    let d = w.type_def(name)
+    d != bloodclaat.thir.NONE && variant < w.krate.types[d].variants.len() && index < w.krate.types[d].variants[variant].fields.len() && w.krate.types[d].variants[variant].fields[index].ty.told == MAPPED
+}
+
+/// The field `e` lends or is, where it is declared as such a pair and still has the type Rust gives it.
+priv fn World.mapped_field(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let at = place_of(b, e)
+    let .Field { of, variant, index } = b.exprs[at].kind else { return .None }
+    let on: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
+    if on.kind == .Adt && w.pairs_field(on.name, variant, index) { .Some(at) } else { .None }
+}
+
+/// Rewrites what is done with such a field: it is made of a call of `map`, moved to another one, copied, or
+/// asked for the item at either end, which asks the list and gives the item to the function. Any other use
+/// keeps the type Rust gives it, which is a gap.
+pub fn World.lower_mapped(w: World, mut b: bloodclaat.thir.Body) {
+    let size = b.exprs.len()
+    for e in 0..size {
+        if b.exprs[e].kind is .Adt { .. } && b.exprs[e].kind.clone() is .Adt { variant, fields, .. } {
+            let name: str = b.exprs[e].ty.name.clone()
+            for f in fields {
+                if !w.pairs_field(name, variant, f.field) { continue }
+                let at = strip(b, f.value)
+                let .Some(pair) = mapped_pair(b.exprs[at].ty) else { continue }
+                if b.exprs[at].kind.clone() is .Call { path, args, .. } && short(path) == "core::iter::traits::iterator::Iterator::map" {
+                    b.exprs[at].kind = .Tuple { items: args }
+                } else if w.mapped_field(b, at) != .Some(at) { continue }
+                retype_wraps(mut b, f.value, pair)
+            }
+            continue
+        }
+        if !(b.exprs[e].kind is .Call { .. }) { continue }
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        let name = short(path)
+        // Rust's own `len` of an iterator of the program asks its `size_hint`: walking it would use it up.
+        if name == "core::iter::traits::exact_size::ExactSizeIterator::len" && args.len() == 1 && w.own_method(b.exprs[args[0]].ty, "std::ExactSizeIterator", "len").is_none() && w.own_method(b.exprs[args[0]].ty, "std::Iterator", "size_hint").is_some() {
+            let size = b.exprs[e].ty.clone()
+            let most = bloodclaat.thir.Ty { kind: .Adt, name: "std::Option", args: [size.clone()] }
+            let hint = push_node(mut b, e, .Call { path: "core::iter::traits::iterator::Iterator::size_hint", targs: [b.exprs[args[0]].ty.peel().to_owned()], fun: bloodclaat.thir.NONE, args }, bloodclaat.thir.Ty { kind: .Tuple, args: [size, most] })
+            b.exprs[e].kind = .Field { of: hint, variant: 0, index: 0 }
+            continue
+        }
+        if args.len() != 1 || !(name is "core::clone::Clone::clone" | "core::iter::traits::iterator::Iterator::next" | "core::iter::traits::double_ended::DoubleEndedIterator::next_back") { continue }
+        let .Some(at) = w.mapped_field(b, args[0]) else { continue }
+        let .Some(pair) = mapped_pair(b.exprs[at].ty) else { continue }
+        b.exprs[at].ty = pair.clone()
+        if name == "core::clone::Clone::clone" {
+            b.exprs[e].ty = pair.clone()
+            b.exprs[args[0]].ty = bloodclaat.thir.Ty { kind: .Ref, args: [pair.clone()] }
+            b.exprs[e].kind = .Call { path, targs: [pair], fun: bloodclaat.thir.NONE, args }
+            continue
+        }
+        let list = push_node(mut b, at, .Field { of: at, variant: 0, index: 0 }, pair.args[0])
+        let lent = lent_of(mut b, at, list, true)
+        let item = bloodclaat.thir.Ty { kind: .Adt, name: "std::Option", args: [pair.args[1].args[0].clone()] }
+        let next = push_node(mut b, e, .Call { path, targs: [pair.args[0].clone()], fun: bloodclaat.thir.NONE, args: [lent] }, item)
+        let by = push_node(mut b, at, .Field { of: at, variant: 0, index: 1 }, pair.args[1])
+        b.exprs[e].kind = .Call { path: "core::option::map", targs: [], fun: bloodclaat.thir.NONE, args: [next, by] }
+    }
+    // The body's last expression is its value.
+    if b.exprs.len() > size {
+        let value = b.exprs[size - 1].clone()
+        b.exprs.push(value)
+    }
+}
+
+priv fn retype_wraps(mut b: bloodclaat.thir.Body, e: u64, ty: bloodclaat.thir.Ty) {
+    b.exprs[e].ty = ty.clone()
+    if b.exprs[e].kind is .Wrap { of } { retype_wraps(mut b, of, ty) }
+}
+
 /// The reference to a struct in a field that `e`, a place in local `id`, is reached through.
 priv fn World.lent_field(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
     let at = e
