@@ -21,10 +21,11 @@ fn unknown() -> u32 {
 
 /// Handed a chain and stubbed for what stands beside it.
 fn early(v: &[u32], by: u32) -> u32 {
+    let wide = [by as u128, 0];
     total(v.iter().map(|x| {
         println!("early {x}");
         x * by
-    })) + unsafe { *(v.as_ptr().cast::<u8>().add(1).cast::<u32>()) }
+    })) + unsafe { *(wide.as_ptr().cast::<u8>().add(4).cast::<u32>()) }
 }
 
 /// Handed a chain and stubbed for what it calls.
