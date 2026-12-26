@@ -1,6 +1,6 @@
 // A file reached through a getter of a generic holder, and read and written there.
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 
 struct Named<F> {
     name: String,
@@ -32,30 +32,16 @@ impl Named<File> {
 }
 
 fn main() {
-    let file = File::options().read(true).write(true).open("/dev/null").unwrap();
-    let mut n = Named { name: "null".to_string(), file };
+    let path = std::env::temp_dir().join("bloodclaat_case_file_behind_a_generic_getter");
+    let file = File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+    let mut n = Named { name: "scratch".to_string(), file };
+    let first = n.put(b"abc");
+    let second = n.put(b"def");
+    let at = n.file.stream_position().unwrap();
+    n.file.rewind().unwrap();
     let mut text = String::new();
-    let wrote = n.put(b"abc");
     let read = n.slurp(&mut text);
-    println!("{} {} {} {}", n.name, wrote, read, n.length());
-}
-
-impl Read for &Named<File> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.as_file().read(buf)
-    }
-
-    fn read_to_string(&mut self, buf: &mut String) -> std::io::Result<usize> {
-        self.as_file().read_to_string(buf)
-    }
-}
-
-impl Write for &Named<File> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.as_file().write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.as_file().flush()
-    }
+    let third = n.put(b"g");
+    println!("{} {first} {second} {at} {read} {text} {third} {}", n.name, n.length());
+    std::fs::remove_file(&path).unwrap();
 }
