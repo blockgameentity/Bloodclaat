@@ -601,3 +601,105 @@ fn World.text_by_deref(w: World, good: bloodclaat.thir.Ty, answer: bloodclaat.th
     if good.kind != .Adt || w.type_def(good.name) == bloodclaat.thir.NONE || answer.args.len() == 0 || answer.args[0].peel().kind != .Str { return .None }
     w.deref_impl(good.name, "deref")
 }
+
+// Blood lends no list out of a constant, not even an element of a table of lists. A function that
+// answers one, alone in a `Some` or an `Ok`, answers a copy: nothing tells it from the loan while
+// the elements are plain values, and each call costs the length of the list it answers.
+
+/// Whether what `e` answers with holds a list out of a constant, every such list marked to be copied.
+pub fn World.owns_table(w: World, mut c: Cx, b: bloodclaat.thir.Body, e: u64, real: bloodclaat.thir.Ty) -> bool {
+    let of = table_items(real) ?? return false
+    if !w.rust_copy(of) || w.shares(of, mut Set.new()) { return false }
+    let marks: Vec<str> = []
+    if w.table_answers(b, e, false, 0, mut marks) != 2 { return false }
+    for m in marks { let _ = c.owned_here.insert(m.clone()) }
+    true
+}
+
+/// The element of the list a `Some` or an `Ok` of type `t` lends.
+priv fn table_items(t: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
+    if !(t.is_std("Option") || t.is_std("Result")) || t.args.len() == 0 { return .None }
+    let inner: view bloodclaat.thir.Ty = t.args[0]
+    if inner.kind == .Ref && inner.args[0].kind == .Slice { return .Some(inner.args[0].args[0].clone()) }
+    table_items(inner.to_owned())
+}
+
+/// `t` with the list it lends as a `Vec`.
+pub fn list_owned(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    if t.kind == .Ref && t.args[0].kind == .Slice { return bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [t.args[0].args[0].clone()] } }
+    let out = t.clone()
+    if out.args.len() > 0 { out.args[0] = list_owned(t.args[0]) }
+    out
+}
+
+/// What `e` and every `return` answer with: 0 where a list cannot be marked, 2 where one is out of a
+/// constant, 1 otherwise. `given` says that the parameters of `b`, a closure, are parts of a constant.
+priv fn World.table_answers(w: World, b: bloodclaat.thir.Body, e: u64, given: bool, depth: u64, mut marks: Vec<str>) -> u64 {
+    if depth > 6 || b.exprs.len() == 0 { return 0 }
+    let answers: Vec<u64> = []
+    answers_of(b, e, mut answers)
+    if e + 1 == b.exprs.len() { for x in b.exprs { if x.kind is .Return { value } && value != bloodclaat.thir.NONE { answers_of(b, value, mut answers) } } }
+    let best = 1u64
+    for a in answers {
+        let t: view bloodclaat.thir.Ty = b.exprs[a].ty
+        let one = if t.peel().kind is .Slice | .Array {
+            marks.push("list ${b.path} $a")
+            if table_part(b, a, given, 0) { 2u64 } else { 1u64 }
+        } else {
+            match b.exprs[a].kind.clone() {
+                .Adt { path, variant, fields, .. } => if fields.len() == 0 || path == "std::Result" && variant == 1 { 1u64 } else if fields.len() == 1 { w.table_answers(b, fields[0].value, given, depth + 1, mut marks) } else { 0u64 },
+                .Call { path, args, .. } => {
+                    let inner = if args.len() == 2 && short(path) is "core::option::map" | "core::option::and_then" { closure_at(b, args[1]) } else { "" }
+                    if inner.len() > 0 {
+                        let body = w.body(inner)
+                        w.table_answers(body, body.exprs.len() - 1, table_part(b, args[0], given, 0), depth + 1, mut marks)
+                    } else if w.fn_at.contains(path) && w.has_body(path) && table_items(t.to_owned()) is .Some(_) {
+                        // One that answers a copy already hands it on; one that lends could not be copied here.
+                        let body = w.body(path)
+                        let apart: Vec<str> = []
+                        if body.exprs.len() > 0 && w.table_answers(body, body.exprs.len() - 1, false, depth + 1, mut apart) == 2 { 2u64 } else { 0u64 }
+                    } else { 0u64 }
+                }
+                _ => 0u64,
+            }
+        }
+        if one == 0 { return 0 }
+        if one > best { best = one }
+    }
+    best
+}
+
+/// Whether `e` is a constant or static list or a part of one, by index, by name or as a walk of it
+/// comes by it.
+priv fn table_part(b: bloodclaat.thir.Body, e: u64, given: bool, depth: u64) -> bool {
+    if depth > 24 || e == bloodclaat.thir.NONE { return false }
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } | .Borrow { of, .. } | .Deref { of } | .Coerce { of, .. } | .Index { of, .. } | .Field { of, .. } => table_part(b, of, given, depth + 1),
+        .Const { .. } | .Static { .. } => b.exprs[e].ty.peel().kind != .Str,
+        .Call { path, args, .. } => args.len() > 0 && (short(path).starts_with("core::iter::") || short(path).starts_with("core::slice::")) && last_name(short(path)) is "into_iter" | "iter" | "next" | "find" | "get" | "first" | "last" | "rev" | "copied" && table_part(b, args[0], given, depth + 1),
+        .Var { id } => {
+            for p in b.params { if binds(p.pat, id) { return given } }
+            for s in b.stmts { if s.kind is .Let { pat, init, .. } && binds(pat, id) { return table_part(b, init, given, depth + 1) } }
+            for x in b.exprs {
+                match x.kind {
+                    .Match { on, arms, .. } => for a in arms { if binds(b.arms[a].pat, id) { return table_part(b, on, given, depth + 1) } },
+                    .Is { value, pat } => if binds(pat, id) { return table_part(b, value, given, depth + 1) },
+                    _ => {}
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// `e` where `owns_table` marked it: a list of its own. Known cost: each call copies the list it answers,
+/// where Rust answers an address, as Blood lends no list out of a constant.
+pub fn World.list_copied(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: bool) -> Option<Out> {
+    if c.owned_here.len() == 0 { return .None }
+    let key = "list ${b.path} ${place_of(b, e)}"
+    if !c.owned_here.remove(key) { return .None }
+    let o = w.expr(b, mut c, e, typed)
+    let _ = c.owned_here.insert(key)
+    .Some(w.listed_literal(mut c, o, b.exprs[e].ty) ?? Out { pre: o.pre.clone(), s: "${o.under(ATOM)}[0..].to_vec()", p: ATOM })
+}
