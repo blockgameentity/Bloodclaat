@@ -412,6 +412,96 @@ priv fn World.writes_named(w: World, top: bloodclaat.thir.Body, b: bloodclaat.th
 
 pub fn World.answers_reader(w: World, t: bloodclaat.thir.Ty) -> bool { t.kind == .Adt && w.is_reader(w.type_def(t.name), 0) }
 
+/// Whether the address that expression `e` of `b` makes is used only while `b` runs: read, compared, or
+/// given to C or to functions of the program that do no more with it, also as a number, in an array or
+/// a struct on the way, or in a local. One that is answered, assigned or given to anything else may be kept.
+pub fn World.stays_inside(w: World, b: bloodclaat.thir.Body, e: u64) -> bool { w.stays(b, parents(b), e, 0) }
+
+priv fn World.stays(w: World, b: bloodclaat.thir.Body, up: Map<u64, u64>, e: u64, depth: u64) -> bool {
+    let at = e
+    loop {
+        let p = up.lookup(at) ?? return false
+        match b.exprs[p].kind {
+            .Wrap { .. } | .Cast { .. } | .Coerce { .. } | .Borrow { .. } | .RawBorrow { .. } | .Field { .. } | .Array { .. } | .Tuple { .. } | .Repeat { .. } | .Adt { .. } => {}
+            .Deref { .. } => if b.exprs[at].ty.kind == .Ptr { return true },
+            .Index { of, .. } => if of != at { return false },
+            .Binary { .. } => if b.exprs[p].ty.kind == .Prim && b.exprs[p].ty.name == "bool" { return true },
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => return lhs == at,
+            .Block { id } => if b.blocks[id].tail != at {
+                for s in b.blocks[id].stmts {
+                    let .Let { pat, init, .. } = b.stmts[s].kind else { continue }
+                    if init == at { return pat.kind is .Bind { id: held, .. } && w.local_stays(b, up, held, depth + 1) }
+                }
+                return true
+            },
+            .Call { path, fun, args, .. } => {
+                if w.calls_c(b, path, fun) { return true }
+                let f = short(path)
+                let how = last_name(f)
+                if f.starts_with("core::ptr::") {
+                    if how is "is_null" { return true }
+                    if how is "read" | "write" | "write_bytes" | "read_volatile" | "write_volatile" | "read_unaligned" | "write_unaligned" { return args.len() > 0 && args[0] == at }
+                    if !(how is "cast" | "cast_mut" | "cast_const" | "add" | "sub" | "addr") { return false }
+                } else {
+                    let i = w.fn_at.lookup(path) ?? return false
+                    if depth > 6 || w.krate.fns[i].of_trait.len() > 0 || !w.has_body(path) { return false }
+                    let inner = w.body(path)
+                    for k in 0..args.len() {
+                        if args[k] != at { continue }
+                        return k < inner.params.len() && inner.params[k].pat.kind is .Bind { id: held, .. } && w.local_stays(inner, parents(inner), held, depth + 1)
+                    }
+                    return false
+                }
+            }
+            _ => return false,
+        }
+        at = p
+    }
+}
+
+/// [`World.stays_inside`] for what local `id` of `b` holds, in the closures that a call is given too.
+priv fn World.local_stays(w: World, b: bloodclaat.thir.Body, up: Map<u64, u64>, id: u64, depth: u64) -> bool {
+    let caught: Set<u64> = Set.new()
+    for e in 0..b.exprs.len() {
+        let .Closure { path, upvars } = b.exprs[e].kind else { continue }
+        let found = false
+        for u in upvars { for x in within_tree(b, u) { if b.exprs[x].kind is .Var { id: own } && own == id { found = true; let _ = caught.insert(x) } } }
+        if !found { continue }
+        let p = e
+        loop {
+            let over = up.lookup(p) ?? break
+            if !(b.exprs[over].kind is .Wrap { .. } | .Coerce { .. }) { break }
+            p = over
+        }
+        if !(up.lookup(p) is .Some(call) && b.exprs[call].kind is .Call { path: how, .. } && short(how).starts_with("core::iter::")) || !w.has_body(path) { return false }
+        let inner = w.body(path)
+        if !w.local_stays(inner, parents(inner), id, depth + 1) { return false }
+    }
+    for e in 0..b.exprs.len() {
+        if b.exprs[e].kind is .Var { id: own } && own == id && !caught.contains(e) && !w.stays(b, up, e, depth) { return false }
+    }
+    true
+}
+
+/// Whether all the closure at `path` does with the local `id` it captures is to take its address.
+pub fn World.only_addresses_of(w: World, path: str, id: u64) -> bool {
+    if !w.has_body(path) { return false }
+    let b = w.body(path)
+    let taken: Set<u64> = Set.new()
+    for x in b.exprs {
+        if x.kind is .Closure { upvars, .. } && (upvars.any { u => root(b, u) == Option.Some(id) }) { return false }
+        if x.kind is .RawBorrow { of } { let _ = taken.insert(strip(b, of)) }
+    }
+    for e in 0..b.exprs.len() { if b.exprs[e].kind is .Var { id: own } && own == id && !taken.contains(e) { return false } }
+    true
+}
+
+/// The address of local `id` where it lives in memory, as a closure written where it is used takes it.
+pub fn pinned_address(c: Cx, id: u64) -> Option<Out> {
+    if !c.pinned.contains(id) { return .None }
+    .Some(atom(c.names.lookup(id) ?? return .None))
+}
+
 /// The element `get_mut`, `first_mut`, `last_mut` or a `find` over `iter_mut` at `e` answers, as a
 /// place to alias.
 pub fn World.slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Option<ElementSlot> {
