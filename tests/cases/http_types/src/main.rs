@@ -3,6 +3,7 @@
 use http::header::{self, HeaderName};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 
+mod derived;
 mod iter;
 mod message;
 mod parts;
@@ -52,4 +53,5 @@ fn main() {
     parts::run();
     iter::run();
     iter::compare();
+    derived::run();
 }

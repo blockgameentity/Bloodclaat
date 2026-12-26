@@ -14,6 +14,7 @@ fn cut(mut all: Bytes) -> Frame {
 }
 
 fn main() {
+    piece();
     let text = Bytes::copy_from_slice(b"hello, world");
     let mut rest = text.clone();
     let first = rest.split_to(5);
@@ -146,4 +147,19 @@ fn filled() {
     more.put(&b"ab"[..]);
     more.put(s);
     println!("{:?} {}", more, out.len());
+}
+
+// A type that derives `PartialEq` over the two, which is not compared here.
+#[derive(PartialEq, Eq, Debug)]
+pub struct Piece {
+    pub name: String,
+    pub data: Bytes,
+    pub rest: Option<BytesMut>,
+}
+
+pub fn piece() {
+    let piece = Piece { name: "one".to_string(), data: Bytes::from_static(b"abc"), rest: None };
+    println!("{} {}", piece.name, piece.data.len());
+    let same = Bytes::from_static(b"abc");
+    println!("{} {}", piece.data == same, piece.rest.is_none());
 }
