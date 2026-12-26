@@ -86,6 +86,8 @@ async fn main() -> Result<(), RedisError> {
         told(error);
     }
     run!(conn, String, ["QUIT"]);
+    // The server has hung up before the next command goes out.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     run!(conn, String, ["PING"]);
     Ok(())
 }
