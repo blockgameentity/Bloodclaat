@@ -177,7 +177,14 @@ pub fn World.arms(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, move s:
             // Rust lets a later arm repeat an earlier one, as two constants of one value do; Blood does not.
             if conds.len() == 0 && arm != "_" && !binds_names(pats[i]) && !taken.insert(arm.clone()) { continue }
             let own = if stores.len() == 0 { w.mutable_bindings(c, pats[i], b.exprs[strip(b, on)].kind is .Tuple { .. }) } else { "" }
-            if w.ends_after(b, on, arms) || w.lent_event(b.exprs[on].ty) { own = "${w.copied_out(pats[i])}$own" }
+            // Blood lends what a `match` takes where a pattern looks at a variant within a variant.
+            let nested = arms.any { k => looks_within(b.arms[k].pat) }
+            let within = nested && (consumed || !is_place(b, on) && bloodclaat.emit.written(b.exprs[a.body].ty) == bloodclaat.emit.written(b.exprs[on].ty))
+            if within || w.ends_after(b, on, arms) || w.lent_event(b.exprs[on].ty) { own = "${w.copied_out(pats[i])}$own" }
+            if !consumed && !moving && stores.len() == 0 && conds.len() == 0 && own.len() == 0 {
+                own = w.lent_to_all(b, mut c, on, s.s, pats[i], arm, a.body)
+                if own.len() > 0 { arm = w.pat(mut c, unbound(pats[i])) }
+            }
             let lets = "$stores${c.settle(binds)}$own"
             let rest: Option<(u64, str, str)> = if (consumed || moving) && arm == "_" && conds.len() == 0 { c.name_rest(b, on) } else { .None }
             let typed_here = typed || valued && diverges(b, a.body)
@@ -460,6 +467,8 @@ priv fn binds_in_enum(p: bloodclaat.thir.Pat) -> bool {
 priv fn makes_slice(b: bloodclaat.thir.Body, guard: u64) -> bool {
     for i in within_tree(b, guard) {
         let x: view bloodclaat.thir.Expr = b.exprs[i]
+        // The characters looked for in a text are a list made there.
+        if x.kind is .Call { path, args, .. } && path.starts_with("core::str::") && args.len() > 1 && b.exprs[args[1]].ty.kind == .Array { return true }
         if x.ty.kind != .Ref || x.ty.args[0].kind != .Slice { continue }
         let made = match x.kind {
             .Coerce { how, .. } => how == "Unsize",
@@ -507,11 +516,13 @@ pub fn World.guard_chain(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, 
                 conds.push(cond)
             }
             if conds.len() == 0 { conds.push("true") }
-            let lets = c.settle(binds)
+            let tested = std.text.join(conds, " && ")
+            // What a tried arm takes stays in what is matched, so it is copied out of it.
+            let lets = "${c.settle(binds)}${if b.exprs[on].ty.kind is .Ref | .RefMut { "" } else { w.taken_out(c, p, tested) }}"
             // An arm that never answers, as `unreachable!()`, takes its type from the arms beside it.
             let valued = (arms.any { k => !b.exprs[b.arms[k].body].ty.is_unit() && b.exprs[only(b, b.arms[k].body)].ty.kind != .Never })
             let body = w.tail(b, mut c, a.body, typed || valued && b.exprs[only(b, a.body)].ty.kind == .Never)
-            out.push("if ${head(std.text.join(conds, " && "))} {\n$note$lets$body} else ")
+            out.push("if ${head(tested)} {\n$note$lets$body} else ")
             note = ""
         }
     }
@@ -538,6 +549,44 @@ priv fn alternatives(p: bloodclaat.thir.Pat, mut into: Vec<bloodclaat.thir.Pat>)
         for q in pats { alternatives(q, mut into) }
     } else {
         into.push(p.clone())
+    }
+}
+
+pub fn World.table_row(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> str {
+    let lent = w.ty(mut c, t)
+    w.kept_lists(mut c, t, lent)
+}
+
+/// `self.engine.as_ref()?` in a function that answers a view: what the field holds is taken where it
+/// lies, by a `let` of its own. A `match` would name it anew, and Blood hands no such name on.
+pub fn World.lent_question(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, value: bloodclaat.thir.Ty, cleanup: str) -> Option<Out> {
+    if value.kind != .Ref || !c.answer.contains("view ") || w.local_type(value) == bloodclaat.thir.NONE { return .None }
+    let .Call { path, args, .. } = b.exprs[strip(b, e)].kind else { return .None }
+    if short(path) != "core::option::as_ref" || !is_place(b, args[0]) || b.exprs[args[0]].ty.kind != .Ref { return .None }
+    let of = w.expr(b, mut c, args[0], false)
+    if of.s.contains("(") { return .None }
+    .Some(Out { pre: "${of.pre}if ${of.s}.is_none() {\n${cleanup}return .None\n}\n", s: "${c.rt(w, "lent_inside")}(${of.s})", p: ATOM })
+}
+
+/// `body`, with a copy where it answers a text out of a field as it lies, as of a `Box<Path>` or a `Cow`:
+/// what a `str` answers is its owner's no more.
+pub fn answered_text(ret: str, move body: str) -> str {
+    let field = body.trim()
+    if ret != " -> str" || !field.starts_with("this.") || field.contains(" ") || field.contains("(") || field.contains("\n") || field.contains("[") { return body }
+    "$field.clone()\n"
+}
+
+/// Copies of what the pattern `p` binds in `tested`, by the names it has there: a name of its own, or
+/// none where the whole value stands for it.
+fn World.taken_out(w: World, c: Cx, p: bloodclaat.thir.Pat, tested: str) -> str {
+    match p.kind {
+        .Bind { id, name: written, by_ref, .. } => {
+            if by_ref || w.copies(p.ty) || p.ty.kind is .Ref | .RefMut { return "" }
+            let name: str = c.names.lookup(id) ?? ident(written)
+            if tested.contains("($name)") || tested.contains("($name, ") || tested.contains(", $name)") || tested.contains(", $name, ") { "let $name = $name.clone()\n" } else { "" }
+        }
+        .Variant { subs, .. } | .Leaf { subs, .. } => std.text.join(subs.map({ s => w.taken_out(c, s, tested) }), ""),
+        _ => "",
     }
 }
 
@@ -597,4 +646,42 @@ priv fn asked_option(b: bloodclaat.thir.Body, e: u64) -> u64 {
 priv fn lent_option(b: bloodclaat.thir.Body, e: u64) -> bool {
     if b.exprs[strip(b, e)].kind is .Call { path, args, .. } && short(path) == "core::option::as_ref" { return is_place(b, args[0]) }
     b.exprs[e].ty.kind == .Ref && b.exprs[e].ty.args[0].is_std("Option") && is_place(b, e)
+}
+
+/// Whether `p` tests what a variant holds, as `Err(Error::NotFound)` does.
+fn looks_within(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Variant { subs, .. } => subs.any { s => !takes_all(s) },
+        .Or { pats } => pats.any { q => looks_within(q) },
+        _ => false,
+    }
+}
+
+/// Whether `t` is a slice lent on, or an `Option` of one.
+priv fn lends_slice(t: bloodclaat.thir.Ty) -> bool {
+    if t.is_std("Option") && t.args.len() == 1 { return lends_slice(t.args[0]) }
+    t.kind == .Ref && t.peel().kind == .Slice
+}
+
+/// The lines that bind what `pat` takes from `on` so that the function may answer a slice of it. Blood
+/// lends what an arm binds to that arm alone, and an `Option` of a view to the whole function.
+/// None where that is not needed: the slice of a list goes out of an arm as it is.
+fn World.lent_to_all(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, held: str, pat: bloodclaat.thir.Pat, arm: str, body: u64) -> str {
+    if !c.answer.contains("[") || !is_place(b, on) || !lends_slice(b.exprs[body].ty) { return "" }
+    let p: bloodclaat.thir.Pat = if pat.kind is .Deref { sub } && sub.len() == 1 { sub[0].clone() } else { pat.clone() }
+    let .Variant { subs, .. } = p.kind else { return "" }
+    if w.local_type(p.ty) == bloodclaat.thir.NONE { return "" }
+    let owned = false
+    let lines = ""
+    for s in subs {
+        if s.kind is .Wild { continue }
+        let .Bind { name, sub, .. } = s.kind else { return "" }
+        let t = s.ty.peel()
+        let record = w.local_type(t) != bloodclaat.thir.NONE
+        if sub.len() > 0 || !(record || t.kind == .Array || t.is_int()) { return "" }
+        if record || t.kind == .Array { owned = true }
+        let part = c.fresh("part")
+        lines.push("let $part: Option<view ${w.ty(mut c, t)}> = match $held {\n$arm => .Some(${ident(name)}),\n_ => .None,\n}\nlet ${ident(name)}: view ${w.ty(mut c, t)} = ${c.rt(w, "lent_part")}($part)\n${if t.kind == .Array { "let ${ident(name)} = ${ident(name)}[0..]\n" } else { "" }}")
+    }
+    if owned { lines } else { "" }
 }
