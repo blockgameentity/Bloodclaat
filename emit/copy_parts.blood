@@ -385,33 +385,108 @@ pub fn Program.find_placed(mut p: Program) {
 
 /// The body `b` with references to such structs as their addresses.
 pub fn World.lower_placed(w: World, mut b: bloodclaat.thir.Body) {
-    if w.placed.len() == 0 { return }
+    if w.placed.len() > 0 { place_refs(mut b, w.placed) }
+    w.lower_leaked(mut b)
+}
+
+priv fn place_refs(mut b: bloodclaat.thir.Body, placed: Set<str>) {
     for e in 0..b.exprs.len() {
-        if b.exprs[e].kind is .Borrow { of, .. } && b.exprs[e].ty.args.len() == 1 && b.exprs[e].ty.args[0].kind == .Adt && w.placed.contains(b.exprs[e].ty.args[0].name) {
+        if b.exprs[e].kind is .Borrow { of, .. } && b.exprs[e].ty.args.len() == 1 && b.exprs[e].ty.args[0].kind == .Adt && placed.contains(b.exprs[e].ty.args[0].name) {
             b.exprs[e].kind = .RawBorrow { of }
         }
     }
-    for i in 0..b.exprs.len() { as_address(mut b.exprs[i].ty, w.placed) }
+    for i in 0..b.exprs.len() { as_address(mut b.exprs[i].ty, placed) }
     // `&raw` of what a pointer leads to is the pointer.
     for e in 0..b.exprs.len() {
         let .RawBorrow { of } = b.exprs[e].kind else { continue }
         let .Deref { of: pointer } = b.exprs[strip(b, of)].kind else { continue }
-        if !w.placed_pointer(b.exprs[pointer].ty) { continue }
+        if !(pointee(b.exprs[pointer].ty) is .Some(name) && placed.contains(name)) { continue }
         let kind = b.exprs[pointer].kind.clone()
         b.exprs[e].kind = kind
     }
     for i in 0..b.params.len() {
-        as_address(mut b.params[i].ty, w.placed)
-        w.placed_pat(mut b.params[i].pat)
+        as_address(mut b.params[i].ty, placed)
+        as_address_pat(mut b.params[i].pat, placed)
     }
-    for i in 0..b.arms.len() { w.placed_pat(mut b.arms[i].pat) }
+    for i in 0..b.arms.len() { as_address_pat(mut b.arms[i].pat, placed) }
     for i in 0..b.stmts.len() {
         if b.stmts[i].kind.clone() is .Let { pat, init, otherwise } {
             let held = pat.clone()
-            w.placed_pat(mut held)
+            as_address_pat(mut held, placed)
             b.stmts[i].kind = .Let { pat: held, init, otherwise }
         }
     }
+}
+
+priv fn as_address_pat(mut p: bloodclaat.thir.Pat, placed: Set<str>) {
+    as_address(mut p.ty, placed)
+    if p.kind.clone() is .Variant { path, index, subs, fields } {
+        let held = subs.clone()
+        for k in 0..held.len() { as_address_pat(mut held[k], placed) }
+        p.kind = .Variant { path, index, subs: held, fields }
+    }
+}
+
+/// `let ldr: &mut Ldr = Box::leak(b)` of a struct as C has it: from then on it lies in memory for good, so
+/// the reference is its address, as `Box::into_raw` answers it, and so is one to a struct in it. Only in
+/// a body that is lent none of either, answers none and gives none on.
+priv fn World.lower_leaked(w: World, mut b: bloodclaat.thir.Body) {
+    let leaks: Vec<u64> = []
+    let kinds: Set<str> = Set.new()
+    for e in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[e].kind else { continue }
+        if args.len() != 1 || short(path) != "alloc::boxed::leak" || b.exprs[e].ty.kind != .RefMut || !w.c_struct(b.exprs[e].ty.args[0]) || w.layout(b.exprs[e].ty.args[0]) is .None { continue }
+        leaks.push(e)
+        w.structs_in(b.exprs[e].ty.args[0], mut kinds)
+    }
+    if leaks.len() == 0 { return }
+    for p in b.params { if refers_to(p.ty, kinds) { return } }
+    if refers_to(b.exprs[b.exprs.len() - 1].ty, kinds) { return }
+    for x in b.exprs {
+        match x.kind {
+            .Closure { upvars, .. } => if (upvars.any { u => refers_to(b.exprs[u].ty, kinds) || kinds.contains(b.exprs[u].ty.peel().name) }) { return },
+            .Call { path, args, .. } => {
+                if short(path) == "alloc::boxed::leak" || short(path).starts_with("core::iter::") || short(path).starts_with("core::ptr::") { continue }
+                if (args.any { a => refers_to(b.exprs[a].ty, kinds) }) { return }
+            }
+            .Adt { fields, .. } => if (fields.any { f => refers_to(b.exprs[f.value].ty, kinds) }) { return },
+            _ => {}
+        }
+    }
+    for e in leaks {
+        let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { continue }
+        b.exprs[e].kind = .Call { path: std.text.replace(path, "::leak", "::into_raw"), targs, fun, args }
+    }
+    place_refs(mut b, kinds)
+}
+
+/// Adds the names of `t` and of the structs as C has them that lie in it.
+priv fn World.structs_in(w: World, t: bloodclaat.thir.Ty, mut into: Set<str>) {
+    for a in t.args { if t.kind == .Array { w.structs_in(a, mut into) } }
+    if !w.c_struct(t) || !into.insert(t.name.clone()) { return }
+    for f in w.krate.types[w.type_def(t.name)].variants[0].fields { w.structs_in(f.ty, mut into) }
+}
+
+/// Whether a reference to one of `kinds` is in `t`.
+priv fn refers_to(t: bloodclaat.thir.Ty, kinds: Set<str>) -> bool {
+    t.kind is .Ref | .RefMut && t.args.len() == 1 && kinds.contains(t.args[0].name) || (t.args.any { a => refers_to(a, kinds) })
+}
+
+/// `Box::into_raw` and `from_raw` of a struct as C has it that is used through its pointer: moved to
+/// memory of its own, and out of it, which is freed.
+pub fn World.box_in_memory(w: World, b: bloodclaat.thir.Body, mut c: Cx, t: bloodclaat.thir.Ty, taken: bool, arg: u64) -> Option<Out> {
+    if !w.c_struct(t) || t.args.len() > 0 { return .None }
+    let (size, align) = w.layout(t) ?? return .None
+    let layout = "${c.rt(w, "Layout")} { size: $size, align: $align }"
+    let at = c.fresh("at")
+    let held = c.fresh("boxed")
+    let given = w.value(b, mut c, arg, true)
+    if taken {
+        let read = w.read_value(mut c, t, at) ?? return .None
+        return .Some(Out { pre: "${given.pre}let $at = ${given.s}\nlet $held: ${w.ty(mut c, t)} = $read\n${c.rt(w, "dealloc")}($at, $layout)\n", s: held, p: ATOM })
+    }
+    let written = w.memory_write(mut c, t, at, held) ?? return .None
+    .Some(Out { pre: "${given.pre}let $held: ${w.ty(mut c, t)} = ${given.s}\nlet $at = ${c.rt(w, "alloc")}($layout)\n$written", s: at, p: ATOM })
 }
 
 /// Writes `let (done, last) = (AtomicUsize::new(0), ..)`, a tuple of values made by calls, as a `let`
