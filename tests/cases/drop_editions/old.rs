@@ -56,7 +56,8 @@ pub fn run() -> String {
     let b = whole();
     println!("-");
     let c = arms(1);
-    format!("{a} {b} {c}\n")
+    let d = moved_in(7);
+    format!("{a} {b} {c} {d}\n")
 }
 
 impl Loud {
@@ -74,5 +75,24 @@ pub fn otherwise() -> u32 {
         say(3)
     };
     println!("after else");
+    n
+}
+
+struct Around(Loud);
+
+fn look(x: &mut Around, y: u32) -> u32 {
+    println!("look {}", x.0.id);
+    y
+}
+
+/// A local that the last expression moves into its temporary has nothing left to drop.
+pub fn moved_in(x: u32) -> u32 {
+    let n = if x == 0 {
+        0
+    } else {
+        let other = loud(x);
+        look(&mut Around(other), 4)
+    };
+    println!("after moved");
     n
 }
