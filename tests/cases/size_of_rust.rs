@@ -36,6 +36,24 @@ enum Side {
     End,
 }
 
+enum Look {
+    Start = 1 << 0,
+    End = 1 << 1,
+    Word = 1 << 17,
+}
+
+enum Signed {
+    Low = -3,
+    Next,
+    High = 200,
+}
+
+enum Looks {
+    Look { look: Look, next: u32 },
+    Many(Vec<u32>),
+    More(Vec<u32>),
+}
+
 enum OneList {
     None,
     Many(Vec<u8>),
@@ -67,6 +85,7 @@ macro_rules! sizes {
 }
 
 fn main() {
+    sizes!(Look, Signed, Looks, Option<Look>, Option<Signed>);
     sizes!(State, Built, Side, OneList, Properties, Pair<u32>, Pair<Vec<u8>>, Mixed);
     sizes!(Option<Arc<str>>, Option<String>, Option<u32>, Option<bool>, Option<Option<bool>>, Option<char>);
     sizes!(Option<Side>, Option<NonZeroU32>, Option<&'static str>, Option<Box<u8>>, Option<Vec<u8>>, Option<OneList>);
