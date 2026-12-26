@@ -250,7 +250,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | `task::Waker` | where one type of the program implements `Wake`, its `Arc`: `into` and `From` change nothing, `wake` and `wake_by_ref` call the impl (a `wake_by_ref` it does not give wakes a clone). With several impls it is a gap, as is `cx.waker()`, the waker of a task |
 | `arc_swap`'s `ArcSwap<T>` | a slot that holds the `Arc`, as a lock's is: `from_pointee` and `new` make it, `load` and `load_full` copy the `Arc` out, `store` replaces it. The crate is not translated: it is raw pointers and per-thread lists. Its other calls are gaps |
 | `smallvec::SmallVec<[T; N]>` | a `Vec<T>`, as its `IntoIter` and `Drain` are those of `Vec`; the crate is not translated. A call of its own that `Vec` has too is that of `Vec`, `from_slice` and `from_buf` copy into a list, and `inline_size` answers `N`. `spilled`, `capacity`, `insert_many`, `into_inner` and the rest are gaps. So its items end as those of a `Vec` do, and a list that spilled is freed |
-| an `if` with no `else` that asks `capacity()` and only gives room back (`shrink_to`, `shrink_to_fit`) | nothing: Blood has no number for the room a list holds, and no other use of it is answered |
+| an `if` with no `else` that asks `capacity()` and only gives room back (`shrink_to`, `shrink_to_fit`), or calls a function of the program that only reserves (indexmap's `reserve_entries`, itself written empty) | nothing: Blood has no number for the room a list holds, and no other use of it is answered |
 | `bitvec::vec::BitVec`, `BitSlice` | `rt.Bits`, a bit a place in words of 64; the crate is not translated. `repeat` (`bitvec!`), `new`, `set`, `[i]`, `len`, `get`, `push`, `pop`, counting and finding are written; the element type and order show only in the memory, which is a gap like any other operation |
 | `cpp_demangle::Symbol` | the crate is not translated: `new` of text and `demangle` are `runtime/demangle.blood`'s, a port of the crate's grammar and printer for its default options, which writes the same text (`tools/demangle/compare` holds the two side by side). Its nodes name each other by place in one list, as types that hold each other make `blood check` exponential. Other options, `Symbol::new` of bytes and `Display` of a `Symbol` are gaps. `demangle.blood` goes into `rt.blood` only of a program that calls it. Compared on 126,017 `_Z` names exported by libstdc++, LLVM and Clang, Mesa, ICU, Qt and the system libraries: the text is the same for every one, and so are the 57 refusals (all at parsing); no difference on 26,614 broken names either 
 | `LazyLock` statics, and `once_cell::sync::Lazy`, which stands for the same type | a `Globals` service holding each value; reads are copies, so the value may hold nothing that changes through a shared reference or has `Drop`, but for what a lock in it, or in a struct of it, holds, which the copy only names. A lazy one is made by a generated `NAME_force`. A layer holds 500 statics at most (`Globals`, `Globals_2`, ...). It (and that of the cells, `Cells`) keeps its handles in records of 32, made and ended by functions of their own, and those in one record, `GlobalsState` or `CellsState`: Blood refuses a layer whose checked record passes 16 MiB, which grows with its own `let`s times its functions. `Cells` is one layer (tested to 2000 slabs of two functions each) and `Sites` one (to 500), on an 8 MB stack |
@@ -356,6 +356,10 @@ number, or a call that answers nothing and is given parts of the arguments. Thos
 before the statement that makes the call, and only where the call is the first thing the statement does.
 Where the receiver is reached through a value the statement itself makes, as `list()?.stream_mut()` through
 a lock guard, that value is named first and the statement becomes a block, at whose end it is let go.
+
+A method that only answers `&self.field` as a slice is that field where it is called, for another reason: Blood
+lets what a call lends go no further, neither into the caller's answer nor to a function whose answer may hold it
+(indexmap's `as_entries`). The method is still written, for where it is a value.
 
 A function that answers a `&mut` of an element of one list of its argument, which element being found as
 it runs (find the thread, or add it and answer the last), is translated to answer the element's number
@@ -1027,7 +1031,7 @@ lends as bytes (winnow's `AsBytes`), and a parameter's part handed on to such an
 
 A map asked by what its keys borrow as. `impl<Q: Eq, K: Borrow<Q>> Tr<K> for Q` whose one method
 compares `self` with `key.borrow()` (indexmap's `Equivalent`) is written as concrete impls, Blood taking
-one impl of a trait for a type: `Tr<T> for str` and `Tr<T> for T` for the program's type `T` that is
+one impl of a trait for a type, which also bounds a parameter `K: Eq` that a function hands on as both `Q` and `K` (`bound_by_lookup`): `Tr<T> for str` and `Tr<T> for T` for the program's type `T` that is
 `Borrow<str>`, one that a field keys a map by first, or `Tr<str> for str` where there is none (a second such
 type is a gap, unless only the first keys a map), and each integer
 and `bool` for itself. `T`'s `Hash` is the borrowed text's, as `Borrow` promises, or a lookup would miss.
