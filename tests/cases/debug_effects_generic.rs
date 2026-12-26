@@ -21,6 +21,7 @@ fn main() {
     let text = Sender { queue: vec![String::from("a")], ping };
     println!("{:?} {}", text, text.queue.len());
     hand();
+    given(ping_of(9));
 }
 
 struct Tagged<T> {
@@ -44,4 +45,35 @@ impl<T> std::fmt::Display for Tagged<T> {
 fn hand() {
     let t: Tagged<u8> = Tagged { word: Arc::new(AtomicU32::new(7)), kept: std::marker::PhantomData };
     println!("{t:?} {t}");
+}
+
+fn ping_of(n: u32) -> Ping {
+    Ping { serial: Arc::new(AtomicU32::new(n)) }
+}
+
+/// Given a type whose formatting has effects, as the errors of the AWS SDK are.
+#[derive(Debug)]
+enum Failed<E, R> {
+    Never,
+    Late(u8),
+    Answered(Answered<E, R>),
+    Broken { why: Option<E>, raw: R },
+}
+
+#[derive(Debug)]
+struct Answered<E, R> {
+    source: E,
+    raw: R,
+}
+
+fn shown<E: std::fmt::Debug>(what: &str, error: E) -> String {
+    format!("{what}: {error:?} {error:#?}")
+}
+
+fn given(ping: Ping) {
+    let never: Failed<String, Ping> = Failed::Never;
+    let late: Failed<String, Ping> = Failed::Late(3);
+    println!("{}\n{}", shown("put", never), shown("get", late));
+    println!("{}", shown("head", Failed::Answered(Answered { source: "NotFound", raw: ping.clone() })));
+    println!("{}", shown("tag", Failed::Broken { why: Some(ping.clone()), raw: vec![ping] }));
 }

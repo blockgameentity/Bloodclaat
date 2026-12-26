@@ -18,12 +18,14 @@ impl Proxy for Surface {
     }
 }
 
+// Written out for a `Surface`, it would never end.
 #[derive(Debug)]
-struct Wrap<T> {
+struct Chain<T> {
     held: T,
+    next: Option<Box<Chain<T>>>,
 }
 
 fn main() {
     let surface = Surface { number: 1, serial: Arc::new(AtomicU32::new(5)) };
-    println!("{:?}", Wrap { held: surface.clone() });
+    println!("{:?}", Chain { held: surface.clone(), next: None });
 }
