@@ -505,3 +505,87 @@ pub fn World.named_body(w: World, path: str) -> bloodclaat.thir.Body {
     }
     b
 }
+
+pub fn World.identities(w: World, at: str, types: Vec<bloodclaat.thir.Ty>) -> Vec<bloodclaat.thir.Ty> {
+    let out = types.clone()
+    for i in 0..out.len() { w.names.fix(at, mut out[i]) }
+    out
+}
+
+/// A call into the parts of `std` the runtime stands in for, if `path` is one.
+pub fn World.call_system(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>, typed: bool) -> Option<Out> {
+    // A `BorrowedFd` is its number.
+    if args.len() == 1 && b.exprs[args[0]].ty.peel().is_prim("i32") && gives_fd(path) {
+        return .Some(w.expr(b, mut c, args[0], typed))
+    }
+    // On a type parameter or a type of the program, `as_fd` is the runtime trait's.
+    if args.len() == 1 && path.ends_with("::AsFd::as_fd") {
+        let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+        if on.kind == .Param || on.kind == .Adt && w.type_def(on.name) != bloodclaat.thir.NONE {
+            return .Some(atom("${c.rt(w, "AsFd")}.fd_number(${w.expr(b, mut c, args[0], typed).flat()})"))
+        }
+    }
+    let helper = w.helper(b, path, e, args)
+    if short(path) == "std::process::envs" && args.len() == 2 { return .Some(w.set_variables(b, mut c, args, c.discards == e)) }
+    if helper.len() == 0 { return .None }
+    // A boxed `dyn Error` is kept as what it prints.
+    if helper is "io_error_new" | "io_error_other" && bloodclaat.emit.is_error(b.exprs[args[args.len() - 1]].ty.peel().to_owned()) {
+        let kind = if args.len() == 2 { w.expr(b, mut c, args[0], typed).flat() } else { ".Other" }
+        let boxed = w.expr(b, mut c, args[args.len() - 1], typed).flat()
+        let shown = "${c.rt(w, "display")}(boxed.clone(), ${c.rt(w, "Spec")} {})"
+        let debugged = "${c.rt(w, "debug")}(boxed, ${c.rt(w, "Spec")} {})"
+        return .Some(atom("{\nlet boxed = $boxed\n${c.rt(w, "io_error_boxed")}($kind, $shown, $debugged)\n}"))
+    }
+    // The error keeps what it was made of, and its `Debug` writes that: a string alone does not.
+    if helper is "io_error_new" | "io_error_other" && w.local_type(b.exprs[args[args.len() - 1]].ty.peel()) != bloodclaat.thir.NONE { return .Some(c.problem("an `io::Error` made of a type of the program")) }
+    // `PathBuf::new`, and the default of a path, is the empty one.
+    if helper == "path_new" && args.len() == 0 { return .Some(atom("\"\"")) }
+    let parts: Vec<str> = []
+    let before = ""
+    for i in 0..args.len() {
+        let a = args[i]
+        let by_ref = b.exprs[a].ty.kind == .RefMut
+        let o = if b.exprs[a].ty.is_std("Arguments") { w.format(b, mut c, a).s.clone() } else {
+            let made = w.expr(b, mut c, a, !is_open(b, a) || typed)
+            // A built value that is lent has to have a name. It comes first, so nothing is reordered.
+            if i == 0 && by_ref && made.pre.len() > 0 {
+                before = made.pre.clone()
+                made.s.clone()
+            } else { made.flat() }
+        }
+        // `Path::new` and `env::var` of a type of the program take what its `AsRef<OsStr>` answers.
+        if helper is "path_new" | "env_var" | "env_var_os" && i == 0 {
+            let of: view bloodclaat.thir.Ty = b.exprs[a].ty.peel()
+            if of.kind == .Adt && w.type_def(of.name) != bloodclaat.thir.NONE {
+                let .Some(n) = w.as_os_text(of.name) else { return .Some(c.problem("the path of a ${of.name}")) }
+                let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+                c.called(f.module, w.fn_name(f))
+                o = "${w.spell(mut c, f.module, w.fn_name(f))}($o)"
+            }
+        }
+        // The helpers for paths only read, so what `?` answers is not moved into them.
+        if helper.starts_with("path_") && o.starts_with("move (") { o = o[5..].clone() }
+        // What files and `Command::new` only read has to outlive the call: it is named ahead of it.
+        if (helper.starts_with("fs_") || helper == "command_new") && o.starts_with("move (") {
+            let given = c.fresh("given")
+            before.push("let $given = $o\n")
+            o = given
+        }
+        // A `&File` that a method of the program answers is a view, which takes no `mut`.
+        if by_ref && helper.starts_with("file_") && w.answers_borrowed(b, a) { o = "$o.to_owned()" }
+        parts.push(if by_ref { "mut $o" } else { o })
+    }
+    let turbofish = if b.exprs[e].ty.kind == .Never && !typed { "<()>" } else { "" }
+    if is_setter(helper) { return .Some(w.set_option(b, mut c, helper, args, c.discards == e)) }
+    // `exit` ends the thread-local values of the thread calling it, and no other drop work.
+    if helper == "process_exit" && w.has_ending() {
+        let status = c.fresh("status")
+        return .Some(Out { pre: before, s: "{\nlet $status = ${parts[0]}\n${w.ends_call(mut c)}\n${c.rt(w, helper)}$turbofish($status)\n}", p: ATOM })
+    }
+    // The enum of `dyn io::Write` stands in the root module, and writes as its writers do.
+    let callee = if helper.starts_with("DynIo") {
+        if helper.starts_with("DynIoWrite") { c.called(w.krate.name, helper.clone()) } else { c.need("std.os.Libc") }
+        w.spell(mut c, w.krate.name, helper.clone())
+    } else { c.rt(w, helper) }
+    .Some(Out { pre: before, s: "$callee$turbofish(${std.text.join(parts, ", ")})", p: ATOM })
+}

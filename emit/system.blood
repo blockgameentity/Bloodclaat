@@ -2,176 +2,8 @@
 /// type and method, `rt.instant_now`, so supporting one more means writing that helper.
 namespace bloodclaat.emit
 
-/// What a helper for `t` starts its name with.
-priv fn prefix(t: bloodclaat.thir.Ty) -> str {
-    let p = t.peel()
-    if p.kind != .Adt { return "" }
-    match system_type(p.name) {
-        "IoError" => "io_error",
-        "" => "",
-        other => std.text.lower(other),
-    }
-}
-
-/// The runtime helper for a call to `path`, or an empty string.
-priv fn World.helper(w: World, b: bloodclaat.thir.Body, path: str, e: u64, args: Vec<u64>) -> str {
-    let parts = std.text.split_views(path, "::")
-    if parts.len() < 3 || !(parts[0] is "std" | "core" | "alloc") { return "" }
-    let area = "${parts[1]}"
-    let system = area is "time" | "env" | "fs" | "path" | "io" | "process" | "thread" | "os" | "net"
-    let name = last_name(path)
-    if args.len() > 0 && name is "write" | "write_all" | "write_fmt" | "flush" && is_io_write_dyn(b.exprs[args[0]].ty.peel()) { return "DynIoWrite.$name" }
-    if args.len() > 0 && name is "read" | "read_exact" | "read_to_end" | "read_to_string" && is_io_read_dyn(b.exprs[args[0]].ty.peel()) { return "DynIoRead.$name" }
-    // A cursor owns its bytes or only reads a copy of them: what writes through a borrow has no form.
-    if name == "new" && args.len() == 1 && prefix(b.exprs[e].ty) == "iocursor" {
-        let over: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
-        if over.kind == .RefMut { return "" }
-        let held: view bloodclaat.thir.Ty = over.peel()
-        let bytes = held.args.len() > 0 && held.args[0].name == "u8"
-        if over.kind != .Ref && held.is_std("Vec") && bytes { return "iocursor_new" }
-        return if (over.kind is .Ref | .Slice) && bytes && (held.is_std("Vec") || held.kind is .Slice | .Array) { "iocursor_over" } else { "" }
-    }
-    // A buffered reader gives its stream, which it goes on to own.
-    if name is "get_ref" | "get_mut" && args.len() == 1 && prefix(b.exprs[args[0]].ty) == "bufreader" {
-        let made = "bufreader_${name}_${prefix(b.exprs[e].ty)}"
-        return if w.helpers.contains(made) { made } else { "" }
-    }
-    // An address is given as text, as one already read, or as a host and a port.
-    if name is "connect" | "bind" && args.len() == 1 && b.exprs[e].ty.is_std("Result") && prefix(b.exprs[e].ty.args[0]) is "tcpstream" | "tcplistener" | "udpsocket" {
-        let made = "${prefix(b.exprs[e].ty.args[0])}_$name${address_form(b.exprs[args[0]].ty) ?? return ""}"
-        return if w.helpers.contains(made) { made } else { "" }
-    }
-    if name == "connect_timeout" && args.len() == 2 && b.exprs[args[0]].ty.peel().is_std("SocketAddr") { return "tcpstream_connect_timeout" }
-    // An address of a socket is made of an address, whose type says nothing of what `new` makes.
-    if name == "new" && prefix(b.exprs[e].ty).starts_with("socketaddr") { return "${prefix(b.exprs[e].ty)}_new" }
-    if name == "to_socket_addrs" && args.len() == 1 {
-        let made = "to_socket_addrs${address_form(b.exprs[args[0]].ty) ?? return ""}"
-        return if w.helpers.contains(made) { made } else { "" }
-    }
-    // A datagram socket is told where to by its last argument.
-    if name is "connect" | "send_to" && args.len() > 1 && prefix(b.exprs[args[0]].ty) == "udpsocket" {
-        let made = "udpsocket_$name${address_form(b.exprs[args[args.len() - 1]].ty) ?? return ""}"
-        return if w.helpers.contains(made) { made } else { "" }
-    }
-    // What a borrowed reader's `take` makes is named after the reader it is over.
-    if name == "take" && args.len() == 2 && prefix(b.exprs[e].ty) == "fdtake" {
-        let made = "fdtake_over_${prefix(b.exprs[args[0]].ty)}"
-        return if w.helpers.contains(made) { made } else { "" }
-    }
-    // A buffer is over what it is made of, a descriptor it owns or one lent to it. A capacity is
-    // handed to the runtime, which fills and empties by it.
-    if (name == "new" && args.len() == 1 || name == "with_capacity" && args.len() == 2) && prefix(b.exprs[e].ty) is "bufreader" | "bufwriter" {
-        let inner: view bloodclaat.thir.Ty = b.exprs[args[args.len() - 1]].ty
-        let how = if name == "new" { "over" } else { "with_capacity_over" }
-        // A reader of a borrowed stream reads its descriptor and leaves it open.
-        let over = if inner.kind is .Ref | .RefMut { "${prefix(b.exprs[e].ty)}_${how}_lent_${prefix(inner)}" } else { "${prefix(b.exprs[e].ty)}_${how}_${prefix(inner)}" }
-        return if w.helpers.contains(over) { over } else { "" }
-    }
-    let tries: Vec<str> = []
-    if args.len() > 0 { tries.push(prefix(b.exprs[args[0]].ty)) }
-    if area == "io" && args.len() > 0 && b.exprs[args[0]].ty.peel().is_std("Vec") { tries.push("vec") }
-    if system {
-        tries.push(prefix(b.exprs[e].ty))
-        // `File::open` and its kin answer the file inside a `Result`, and take only a path.
-        if args.len() == 1 && b.exprs[e].ty.is_std("Result") { tries.push(prefix(b.exprs[e].ty.args[0])) }
-        // `UnixStream::pair` answers two of its type.
-        if b.exprs[e].ty.is_std("Result") && b.exprs[e].ty.args[0].kind == .Tuple && b.exprs[e].ty.args[0].args.len() == 2 { tries.push(prefix(b.exprs[e].ty.args[0].args[0])) }
-        // `io::Error::new` and friends answer the error itself.
-        if parts.len() > 2 && parts[2] == "error" { tries.push("io_error") }
-        tries.push(area.clone())
-    } else if area == "ffi" && parts[2] == "os_str" {
-        tries.push("os_str")
-    } else if area != "ops" {
-        return ""
-    }
-    // Blood has no overloading: an instant less an instant has a helper of its own.
-    if name == "sub" && args.len() == 2 && b.exprs[args[1]].ty.peel().is_std("Instant") { return "instant_duration_since" }
-    for t in tries {
-        if t.len() > 0 && w.helpers.contains("${t}_$name") { return "${t}_$name" }
-    }
-    ""
-}
-
-/// A call into the parts of `std` the runtime stands in for, if `path` is one.
-pub fn World.call_system(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>, typed: bool) -> Option<Out> {
-    // A `BorrowedFd` is its number.
-    if args.len() == 1 && b.exprs[args[0]].ty.peel().is_prim("i32") && gives_fd(path) {
-        return .Some(w.expr(b, mut c, args[0], typed))
-    }
-    // On a type parameter or a type of the program, `as_fd` is the runtime trait's.
-    if args.len() == 1 && path.ends_with("::AsFd::as_fd") {
-        let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
-        if on.kind == .Param || on.kind == .Adt && w.type_def(on.name) != bloodclaat.thir.NONE {
-            return .Some(atom("${c.rt(w, "AsFd")}.fd_number(${w.expr(b, mut c, args[0], typed).flat()})"))
-        }
-    }
-    let helper = w.helper(b, path, e, args)
-    if short(path) == "std::process::envs" && args.len() == 2 { return .Some(w.set_variables(b, mut c, args, c.discards == e)) }
-    if helper.len() == 0 { return .None }
-    // A boxed `dyn Error` is kept as what it prints.
-    if helper is "io_error_new" | "io_error_other" && bloodclaat.emit.is_error(b.exprs[args[args.len() - 1]].ty.peel().to_owned()) {
-        let kind = if args.len() == 2 { w.expr(b, mut c, args[0], typed).flat() } else { ".Other" }
-        let boxed = w.expr(b, mut c, args[args.len() - 1], typed).flat()
-        let shown = "${c.rt(w, "display")}(boxed.clone(), ${c.rt(w, "Spec")} {})"
-        let debugged = "${c.rt(w, "debug")}(boxed, ${c.rt(w, "Spec")} {})"
-        return .Some(atom("{\nlet boxed = $boxed\n${c.rt(w, "io_error_boxed")}($kind, $shown, $debugged)\n}"))
-    }
-    // The error keeps what it was made of, and its `Debug` writes that: a string alone does not.
-    if helper is "io_error_new" | "io_error_other" && w.local_type(b.exprs[args[args.len() - 1]].ty.peel()) != bloodclaat.thir.NONE { return .Some(c.problem("an `io::Error` made of a type of the program")) }
-    // `PathBuf::new`, and the default of a path, is the empty one.
-    if helper == "path_new" && args.len() == 0 { return .Some(atom("\"\"")) }
-    let parts: Vec<str> = []
-    let before = ""
-    for i in 0..args.len() {
-        let a = args[i]
-        let by_ref = b.exprs[a].ty.kind == .RefMut
-        let o = if b.exprs[a].ty.is_std("Arguments") { w.format(b, mut c, a).s.clone() } else {
-            let made = w.expr(b, mut c, a, !is_open(b, a) || typed)
-            // A built value that is lent has to have a name. It comes first, so nothing is reordered.
-            if i == 0 && by_ref && made.pre.len() > 0 {
-                before = made.pre.clone()
-                made.s.clone()
-            } else { made.flat() }
-        }
-        // `Path::new` and `env::var` of a type of the program take what its `AsRef<OsStr>` answers.
-        if helper is "path_new" | "env_var" | "env_var_os" && i == 0 {
-            let of: view bloodclaat.thir.Ty = b.exprs[a].ty.peel()
-            if of.kind == .Adt && w.type_def(of.name) != bloodclaat.thir.NONE {
-                let .Some(n) = w.as_os_text(of.name) else { return .Some(c.problem("the path of a ${of.name}")) }
-                let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
-                c.called(f.module, w.fn_name(f))
-                o = "${w.spell(mut c, f.module, w.fn_name(f))}($o)"
-            }
-        }
-        // The helpers for paths only read, so what `?` answers is not moved into them.
-        if helper.starts_with("path_") && o.starts_with("move (") { o = o[5..].clone() }
-        // What files and `Command::new` only read has to outlive the call: it is named ahead of it.
-        if (helper.starts_with("fs_") || helper == "command_new") && o.starts_with("move (") {
-            let given = c.fresh("given")
-            before.push("let $given = $o\n")
-            o = given
-        }
-        // A `&File` that a method of the program answers is a view, which takes no `mut`.
-        if by_ref && helper.starts_with("file_") && w.answers_borrowed(b, a) { o = "$o.to_owned()" }
-        parts.push(if by_ref { "mut $o" } else { o })
-    }
-    let turbofish = if b.exprs[e].ty.kind == .Never && !typed { "<()>" } else { "" }
-    if is_setter(helper) { return .Some(w.set_option(b, mut c, helper, args, c.discards == e)) }
-    // `exit` ends the thread-local values of the thread calling it, and no other drop work.
-    if helper == "process_exit" && w.has_ending() {
-        let status = c.fresh("status")
-        return .Some(Out { pre: before, s: "{\nlet $status = ${parts[0]}\n${w.ends_call(mut c)}\n${c.rt(w, helper)}$turbofish($status)\n}", p: ATOM })
-    }
-    // The enum of `dyn io::Write` stands in the root module, and writes as its writers do.
-    let callee = if helper.starts_with("DynIo") {
-        if helper.starts_with("DynIoWrite") { c.called(w.krate.name, helper.clone()) } else { c.need("std.os.Libc") }
-        w.spell(mut c, w.krate.name, helper.clone())
-    } else { c.rt(w, helper) }
-    .Some(Out { pre: before, s: "$callee$turbofish(${std.text.join(parts, ", ")})", p: ATOM })
-}
-
 /// `Command::envs`: every pair the iterator gives is set on the command, one after another.
-priv fn World.set_variables(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>, unused: bool) -> Out {
+pub fn World.set_variables(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>, unused: bool) -> Out {
     let on = w.expr(b, mut c, args[0], false)
     let pre = on.pre.clone()
     let place = on.s.clone()
@@ -206,33 +38,6 @@ priv fn World.set_variables(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: 
     pre.push(close_pipe(mut c, l, body, m))
     if unused { place = "" }
     Out { pre, s: place, p: ATOM }
-}
-
-/// `r.take(n).read_to_end(..)` and its kin, where `r` is a reader of `std` given by value: one bounded
-/// read, which owns the reader and ends it as Rust ends the adapter, with the statement.
-pub fn World.lower_taken(w: World, mut b: bloodclaat.thir.Body) {
-    w.lower_copy_of_take(mut b)
-    let size = b.exprs.len()
-    for e in 0..size {
-        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
-        let how = short(path)
-        if how == "alloc::io::copy::copy" && args.len() == 2 { w.lower_copy(mut b, e, args[0], args[1]) }
-        if how == "core::io::write::Write::write_all" && args.len() == 2 { w.lower_write_all(mut b, e, args[0], args[1]) }
-        // `by_ref` of a reader or a writer is what it is called on.
-        if args.len() == 1 && how is "core::io::write::Write::by_ref" | "alloc::io::read::Read::by_ref" { b.exprs[e].kind = .Wrap { of: args[0] } }
-        if args.len() < 2 || !(how is "alloc::io::read::Read::read"| "alloc::io::read::Read::read_to_end" | "alloc::io::read::Read::read_to_string" | "alloc::io::read::Read::read_exact") { continue }
-        let .Borrow { of, .. } = b.exprs[strip(b, args[0])].kind.clone() else { continue }
-        let .Call { path: take, args: given, .. } = b.exprs[strip(b, of)].kind.clone() else { continue }
-        if short(take) != "alloc::io::read::Read::take" || given.len() != 2 { continue }
-        let reader: view bloodclaat.thir.Ty = b.exprs[given[0]].ty
-        if reader.kind != .Adt { continue }
-        // An array written out in the call is read by no one after: only the count is asked for.
-        let unseen = last_name(how) == "read" && b.exprs[value_of(b, args[1])].kind is .Repeat { .. }
-        let what: str = if unseen { "unseen" } else { last_name(how) }
-        if !w.helpers.contains("${prefix(reader)}_${what}_within") { continue }
-        if unseen { b.exprs[args[1]].ty.kind = .Ref }
-        b.exprs[e].kind = bloodclaat.emit.plain_call("alloc::io::read::Read::${what}_within", [given[0], given[1], args[1]])
-    }
 }
 
 // x86 vector types and intrinsics: the types are flat structs, and each intrinsic is a call
@@ -347,13 +152,6 @@ pub fn World.default_fields(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> Optio
     .Some(if parts.len() == 0 { "$name {}" } else { "$name { ${std.text.join(parts, ", ")} }" })
 }
 
-/// Line `n` of `file`, counting from one.
-pub fn World.line(w: World, file: str, n: u64) -> str {
-    if w.sources.get_view(file) is .Some(lines) { return line_of(lines, n) }
-    if w.kept_sources.get_view(file) is .Some(lines) { return line_of(lines, n) }
-    ""
-}
-
 priv fn line_of(lines: Vec<str>, n: u64) -> str { if n == 0 || n > lines.len() { "" } else { lines[n - 1].clone() } }
 
 /// What the raw pointers to a handle's slot start at, apart for each slab: beyond what an address can
@@ -455,12 +253,6 @@ pub fn World.lent_errors(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, 
     }
 }
 
-pub fn World.identities(w: World, at: str, types: Vec<bloodclaat.thir.Ty>) -> Vec<bloodclaat.thir.Ty> {
-    let out = types.clone()
-    for i in 0..out.len() { w.names.fix(at, mut out[i]) }
-    out
-}
-
 /// A list, or what std drains or takes it apart with: stepping it runs no code of the program.
 pub fn std_items(t: bloodclaat.thir.Ty) -> bool {
     if t.is_std("Map") { return t.args.len() > 0 && std_items(t.args[0]) }
@@ -471,85 +263,6 @@ pub fn std_items(t: bloodclaat.thir.Ty) -> bool {
 pub fn only_builds(b: bloodclaat.thir.Body, e: u64) -> bool {
     let ty: view bloodclaat.thir.Ty = b.exprs[strip(b, e)].ty
     ty.kind == .Closure || ty.kind == .FnDef && ty.name.ends_with("::{constructor#0}")
-}
-
-/// Puts beside `io::copy(reader, writer)` at `e` the two calls its loop makes, on a buffer and on the
-/// part of it just read: they are translated, and their copies asked for, as the program's own are.
-pub fn World.lower_copy(w: World, mut b: bloodclaat.thir.Body, e: u64, reader: u64, writer: u64) {
-    let scope = b.exprs[e].scope
-    let loc = b.exprs[e].loc.clone()
-    let result: bloodclaat.thir.Ty = b.exprs[e].ty.clone()
-    if result.args.len() == 0 { return }
-    let bytes = bloodclaat.thir.Ty { kind: .Slice, args: [bloodclaat.thir.Ty.prim("u8")] }
-    let next = b.exprs.len()
-    // No local of rustc's has so high a number.
-    let ids = 1u64 << 52
-    b.exprs.push(bloodclaat.thir.Expr { kind: .Var { id: ids + 2 * e }, ty: bloodclaat.thir.Ty { kind: .RefMut, args: [bytes.clone()] }, scope, loc: loc.clone() })
-    b.exprs.push(bloodclaat.thir.Expr { kind: .Var { id: ids + 2 * e + 1 }, ty: bloodclaat.thir.Ty { kind: .Ref, args: [bytes] }, scope, loc: loc.clone() })
-    let sink: bloodclaat.thir.Ty = b.exprs[writer].ty.clone()
-    // A writer of the program without a `write_all` of its own has the trait's: a loop over `write`.
-    let by_write = w.local_type(sink.peel().to_owned()) != bloodclaat.thir.NONE && !w.writes_all(sink.peel().to_owned())
-    let into = if by_write { ("core::io::write::Write::write", bloodclaat.thir.Ty.prim("usize")) } else { ("core::io::write::Write::write_all", bloodclaat.thir.Ty { kind: .Tuple }) }
-    let sides = [(reader, "alloc::io::read::Read::read", bloodclaat.thir.Ty.prim("usize"), next), (writer, into.0, into.1.clone(), next + 1)]
-    for (side, path, answer, chunk) in sides {
-        let side_ty: bloodclaat.thir.Ty = b.exprs[side].ty.clone()
-        let of: bloodclaat.thir.Ty = side_ty.peel().to_owned()
-        let ty = result.clone()
-        ty.args[0] = answer.clone()
-        b.exprs.push(bloodclaat.thir.Expr { kind: .Call { path: path.clone(), targs: [of], fun: bloodclaat.thir.NONE, args: [side, chunk] }, ty, scope, loc: loc.clone() })
-    }
-    b.exprs[e].kind = bloodclaat.emit.plain_call("alloc::io::copy::copy", [reader, writer, next + 2, next + 3])
-}
-
-/// Lowers `let mut rest = (&mut *r).take(n); io::copy(&mut rest, w); rest.limit()`, where nothing else
-/// reads `rest`: the local is the count that is left, and the copy reads `r` itself up to it.
-fn World.lower_copy_of_take(w: World, mut b: bloodclaat.thir.Body) {
-    for s in 0..b.stmts.len() {
-        let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
-        let .Bind { id, by_ref, sub, .. } = pat.kind.clone() else { continue }
-        if by_ref || sub.len() > 0 || init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE || !pat.ty.is_std("Take") { continue }
-        let .Call { path: take, args: given, .. } = b.exprs[strip(b, init)].kind.clone() else { continue }
-        // A reader given by value would be ended with the adapter.
-        if short(take) != "alloc::io::read::Read::take" || given.len() != 2 || b.exprs[given[0]].ty.kind != .RefMut { continue }
-        let uses: u64 = 0
-        let copies: Vec<(u64, u64, u64)> = []
-        let limits: Vec<(u64, u64)> = []
-        for e in 0..b.exprs.len() {
-            if b.exprs[e].kind is .Var { id: of } && of == id { uses += 1 }
-            let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
-            if args.len() == 0 { continue }
-            if !(b.exprs[strip(b, args[0])].kind is .Borrow { .. }) { continue }
-            // The borrow may be a reborrow of one: `&mut *&mut rest`.
-            let held = strip(b, args[0])
-            while true {
-                match b.exprs[held].kind {
-                    .Borrow { of, .. } => held = strip(b, of),
-                    .Deref { of } => held = strip(b, of),
-                    _ => break,
-                }
-            }
-            if !(b.exprs[held].kind is .Var { id: read } && read == id) { continue }
-            if short(path) == "alloc::io::copy::copy" && args.len() == 2 { copies.push((e, args[1], held)) }
-            else if args.len() == 1 && last_name(path) == "limit" { limits.push((e, held)) }
-        }
-        if copies.len() != 1 || uses != copies.len() + limits.len() { continue }
-        let count = bloodclaat.thir.Ty.prim("u64")
-        for (e, held) in limits {
-            b.exprs[held].ty = count.clone()
-            b.exprs[e].kind = b.exprs[held].kind.clone()
-        }
-        for (e, writer, held) in copies {
-            b.exprs[held].ty = count.clone()
-            w.lower_copy(mut b, e, given[0], writer)
-            let .Call { path, targs, fun, args } = b.exprs[e].kind.clone() else { continue }
-            let five = args.clone()
-            five.push(held)
-            b.exprs[e].kind = .Call { path, targs, fun, args: five }
-        }
-        let kept = pat.clone()
-        kept.ty = count.clone()
-        b.stmts[s].kind = .Let { pat: kept, init: given[1], otherwise }
-    }
 }
 
 /// Gives what a `for` leaves in `Some(_)`, or an arm in `Err(_)`, a name, so that it ends with the
@@ -568,56 +281,6 @@ pub fn World.name_item(w: World, mut p: Pass, mut pat: bloodclaat.thir.Pat) -> b
     true
 }
 
-/// regex-syntax's visitors walk a tree with a stack of references on the heap, which Blood ties to
-/// the stack itself, and a stack of copies costs a sub-tree a level. Their walk is written here as
-/// recursion over views, with the same calls in the same order, for the sources it was written from
-/// and no others. `body` is the translated one, made first so that every call is found and copied.
-pub fn World.walked_by_hand(w: World, mut c: Cx, f: bloodclaat.krate.FnDef, path: str, name: str, generics: str, params: Vec<str>, given: Vec<bloodclaat.thir.Param>, result: bloodclaat.thir.Ty) -> Option<str> {
-    let of_ast = f.module == "regex_syntax::ast::visitor" && f.at.file.ends_with("/regex-syntax-0.8.12/src/ast/visitor.rs")
-    let of_hir = f.module == "regex_syntax::hir::visitor" && f.at.file.ends_with("/regex-syntax-0.8.12/src/hir/visitor.rs")
-    if !(of_ast || of_hir) { return .None }
-    // A copy is named for what it was made for, after the function's own name.
-    // What only the replaced walk used: the private steps of it.
-    if name.contains(".induct") || name.contains(".pop") || name.contains(".visit_class") || name.contains(".child") || name.contains(".from_") {
-        c.problems = []
-        return .Some("${w.stops(mut c, "$name: the walk is written by hand", c.answer.starts_with(" -> view "))}\n")
-    }
-    if !(name.starts_with("HeapVisitor.visit") && params.len() == 3 && result.args.len() == 2) { return .None }
-    let after = name["HeapVisitor.visit".len()..].clone()
-    let failure = w.ty(mut c, result.args[1])
-    let visitor = params[2][(params[2].find(": ") ?? 0) + 2..].clone()
-    let row = "${slot("${f.module}::$name")}${w.row(mut c, path)}"
-    let types = if generics.len() == 0 { "" } else { "<V, V_Output, V_Err>" }
-    // Blood takes no impl for a type with a view as its argument: such a visitor's methods are functions.
-    let apart: Map<str, str> = Map.new()
-    if given.len() == 3 {
-        for one in ["start", "finish", "visit_pre", "visit_post", "visit_concat_in", "visit_alternation_in", "visit_class_set_item_pre", "visit_class_set_item_post", "visit_class_set_binary_op_pre", "visit_class_set_binary_op_in", "visit_class_set_binary_op_post"] {
-            if w.left_out_method(mut c, given[2].ty, one) is .Some(f) { apart.insert(one.clone(), f) }
-        }
-    }
-    let walk = HandWalk { after, failure, row, types, head: "$generics(mut this: HeapVisitor", visitor, apart }
-    let node = if of_ast { "regex_syntax.ast.Ast" } else { "regex_syntax.hir.Hir" }
-    let arms = if of_ast {
-        ".ClassBracketed(x) => {\n${walk.down("walk_set", "x.kind")}},\n.Repetition(x) => {\n${walk.down("walk_node", "x.ast")}},\n.Group(x) => {\n${walk.down("walk_node", "x.ast")}},\n.Concat(x) => {\n${walk.each("x.asts", "visit_concat_in")}},\n.Alternation(x) => {\n${walk.each("x.asts", "visit_alternation_in")}},\n"
-    } else {
-        ".Repetition(x) => {\n${walk.down("walk_node", "x.sub")}},\n.Capture(x) => {\n${walk.down("walk_node", "x.sub")}},\n.Concat(x) => {\n${walk.each("x", "visit_concat_in")}},\n.Alternation(x) => {\n${walk.each("x", "visit_alternation_in")}},\n"
-    }
-    let on = if of_ast { "node" } else { "node.kind" }
-    c.lifted_text.push(walk.helper("walk_node", "node: $node", "${walk.told("visit_pre", "node")}match $on {\n${arms}_ => {},\n}\n${walk.told("visit_post", "node")}"))
-    if of_ast {
-        let set = "match set {\n.Item(item) => {\n${walk.down("walk_item", "item")}},\n.BinaryOp(op) => {\n${walk.down("walk_op", "op")}},\n}\n"
-        c.lifted_text.push(walk.helper("walk_set", "set: regex_syntax.ast.ClassSet", set))
-        let item = "${walk.told("visit_class_set_item_pre", "item")}match item {\n.Bracketed(x) => {\n${walk.down("walk_set", "x.kind")}},\n.Union(x) => for i in 0..x.items.len() {\n${walk.down("walk_item", "x.items[i]")}},\n_ => {},\n}\n${walk.told("visit_class_set_item_post", "item")}"
-        c.lifted_text.push(walk.helper("walk_item", "item: regex_syntax.ast.ClassSetItem", item))
-        let op = "${walk.told("visit_class_set_binary_op_pre", "op")}${walk.down("walk_set", "op.lhs")}${walk.told("visit_class_set_binary_op_in", "op")}${walk.down("walk_set", "op.rhs")}${walk.told("visit_class_set_binary_op_post", "op")}"
-        c.lifted_text.push(walk.helper("walk_op", "op: regex_syntax.ast.ClassSetBinaryOp", op))
-    }
-    c.problems = []
-    let start = if walk.apart.lookup("start") is .Some(f) { "$f(mut visitor)" } else { "visitor.start()" }
-    let finish = if walk.apart.lookup("finish") is .Some(f) { "$f(move visitor)" } else { "visitor.finish()" }
-    .Some("$start\n${walk.down("walk_node", params[1][..params[1].find(": ") ?? 0].clone())}$finish\n")
-}
-
 /// What the functions of one such walk share: the suffix of its copy, its error, row and visitor.
 struct HandWalk {
     after: str
@@ -628,26 +291,6 @@ struct HandWalk {
     visitor: str
     apart: Map<str, str>
 }
-
-fn HandWalk.helper(this: HandWalk, what: str, taking: str, body: str) -> str {
-    "fn HeapVisitor.$what${this.after}${this.head}, $taking, mut visitor: ${this.visitor}) -> Result<(), ${this.failure}>${this.row} {\n$body.Ok(())\n}\n"
-}
-
-fn HandWalk.down(this: HandWalk, what: str, node: str) -> str { or_return("this.$what${this.after}${this.types}($node, mut visitor)") }
-
-/// The call of the visitor's method `name`, ending the walk where it fails.
-fn HandWalk.told(this: HandWalk, name: str, of: str) -> str {
-    let call = if this.apart.lookup(name) is .Some(f) { "$f(mut visitor${if of.len() > 0 { ", " } else { "" }}$of)" } else { "visitor.$name($of)" }
-    or_return(call)
-}
-
-/// Every element of `list` in turn, with `between` called before each but the first.
-fn HandWalk.each(this: HandWalk, list: str, between: str) -> str {
-    "for i in 0..$list.len() {\nif i > 0 {\n${this.told(between, "")}}\n${this.down("walk_node", "$list[i]")}}\n"
-}
-
-/// A call that ends the walk where it fails.
-fn or_return(call: str) -> str { "match move $call {\n.Ok(_) => {},\n.Err(e) => return .Err(e),\n}\n" }
 
 /// The methods of the walks written by hand (`walked_by_hand`) among the modules `from..to` that the
 /// program reaches: the runtime stands in for them, and they are not counted as translated.
