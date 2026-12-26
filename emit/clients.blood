@@ -51,6 +51,9 @@ pub fn World.call_sqlx(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
     let answered: view bloodclaat.thir.Ty = if made.is_std("Result") { made.args[0] } else { made }
     let helper = ""
     let of_what: Option<str> = .None
+    // How a `Value` goes as its text: bound, and read, where `column` names it in an error.
+    let json_bind: Option<str> = .None
+    let json_read: Option<str> = .None
     // A flattened field asks its own type, whose derived impl is a method of it.
     if path == "sqlx_core::from_row::FromRow::from_row" && args.len() == 1 && made.is_std("Result") {
         let (row, at) = (w.value(b, mut c, args[0], true), w.ty(mut c, answered))
@@ -65,6 +68,10 @@ pub fn World.call_sqlx(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
         } else if (given.kind == .Slice || given.kind == .Array) && given.args.len() > 0 {
             helper = "pg_bind_array"
             of_what = .Some(if given.args[0].is_std("String") || given.args[0].peel().kind == .Str { "str" } else { w.ty(mut c, given.args[0]) })
+        } else if json_shape(given) is .Some(shape) {
+            helper = "pg_bind"
+            json_bind = .Some(shape.clone())
+            of_what = .Some(w.json_text(mut c, shape))
         } else {
             helper = "pg_bind"
             of_what = .Some(if given.kind == .Str || given.is_std("String") { "str" } else { w.ty(mut c, given) })
@@ -75,14 +82,29 @@ pub fn World.call_sqlx(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
         if scalar && name != "execute" {
             helper = "pg_scalar_${name[6..]}"
             let row: view bloodclaat.thir.Ty = if name == "fetch_one" { answered } else { answered.args[0] }
-            of_what = .Some(w.ty(mut c, row))
+            of_what = .Some(match json_shape(row) {
+                .Some(shape) => {
+                    let shapes = match name { "fetch_all" => if shape == "" { "_list" } else { "_maybes" }, "fetch_optional" => if shape == "" { "_maybe" } else { return .Some(c.problem("`fetch_optional` of an `Option<Value>`")) }, _ => shape }
+                    json_read = .Some(shapes.clone())
+                    w.json_text(mut c, shape)
+                }
+                .None => w.ty(mut c, row),
+            })
         } else {
             helper = "pg_$name"
         }
     } else if name is "get" | "try_get" && args.len() == 2 && sqlx_type(of) == "PgRow" {
         let index: view bloodclaat.thir.Ty = b.exprs[args[1]].ty.peel()
         helper = if index.is_int() { "pg_${name}_at" } else { "pg_$name" }
-        of_what = .Some(w.ty(mut c, if name == "get" { made } else { answered }))
+        let column: view bloodclaat.thir.Ty = if name == "get" { made } else { answered }
+        of_what = .Some(match json_shape(column) {
+            .Some(shape) => {
+                json_read = .Some(shape.clone())
+                if name == "get" { helper = if index.is_int() { "pg_try_get_at" } else { "pg_try_get" } }
+                w.json_text(mut c, shape)
+            }
+            .None => w.ty(mut c, column),
+        })
     } else {
         // A method is its receiver's type and name; a function that makes one, the type it answers.
         let kind = if sqlx_type(of).len() > 0 { sqlx_type(of) } else if sqlx_type(answered.peel().name).len() > 0 { sqlx_type(answered.peel().name) } else { "" }
@@ -105,13 +127,30 @@ pub fn World.call_sqlx(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
         parts[1] = "${c.rt(w, on)}(${parts[1]})"
     }
     if outer { parts.push("${c.rt(w, "watch_current")}()") }
+    if json_bind is .Some(shape) {
+        let _ = c.uses.insert("sqlx-json")
+        parts[1] = "serde_json.value.pg_json_of$shape(${parts[1]})"
+    }
+    // A column's index is said again by what reads its text, so it is taken once.
+    let label = "\"0\""
+    if json_read is .Some(_) && name is "get" | "try_get" {
+        let at = c.fresh("column")
+        pre.push("let $at = ${parts[1]}\n")
+        parts[1] = at.clone()
+        label = if b.exprs[args[1]].ty.peel().is_int() { "\"$${$at}\"" } else { "\"\\\"$${$at}\\\"\"" }
+    }
     let turbofish = match of_what { .Some(t) => "<${t.clone()}>", .None => "" }
     let asked = if outer { "?" } else { "" }
     if last_name(of) == "QueryAs" && name != "bind" {
         let call = "${c.rt(w, helper)}(${std.text.join(parts, ", ")})$asked"
         return .Some(w.sqlx_rows(mut c, made.clone(), name, pre, call))
     }
-    .Some(Out { pre, s: "${c.rt(w, helper)}$turbofish(${std.text.join(parts, ", ")})$asked", p: ATOM })
+    let call = "${c.rt(w, helper)}$turbofish(${std.text.join(parts, ", ")})$asked"
+    if json_read is .Some(how) {
+        let read = w.value_parsed(mut c, how, call, label)
+        return .Some(Out { pre, s: if name == "get" { "${c.rt(w, "pg_unwrap")}($read)" } else { read }, p: ATOM })
+    }
+    .Some(Out { pre, s: call, p: ATOM })
 }
 
 /// Makes the package of crate `name` build `sqlx`'s part of `clients.c`, link libpq and provide the
@@ -167,6 +206,70 @@ priv fn pg_value_of(name: str, ty: str, oid: u32, array: u32, put: str, take: st
     "\nimpl $name.rt.PgValue for $ty {\n    fn pg_oid() -> u32 { ${oid}u32 }\n    fn pg_array() -> u32 { ${array}u32 }\n    fn pg_put(x: $ty, mut out: Vec<u8>) { $put }\n    fn pg_take(kind: u32, value: Option<[u8]>) -> Result<$ty, str> {\n        $take\n    }\n}\nimpl $name.rt.PgValue for Vec<$ty> {\n    fn pg_oid() -> u32 { ${array}u32 }\n    fn pg_array() -> u32 { 0u32 }\n    fn pg_put(x: Vec<$ty>, mut out: Vec<u8>) { $name.rt.pg_put_array<$ty>(x, mut out) }\n    fn pg_take(kind: u32, value: Option<[u8]>) -> Result<Vec<$ty>, str> { $name.rt.pg_take_array<$ty>(kind, value, \"alloc::vec::Vec<$rust>\", \"$sql\") }\n}\n"
 }
 
+/// What makes a `serde_json::Value` of a column's text and text of one, beside the type, by the
+/// program's translated `serde_json`: those that read only where `Value`'s `from_str` is reached.
+pub fn sqlx_json(name: str, reads: bool) -> str {
+    let puts = "\npub fn pg_json_of(x: Value) -> $name.rt.PgJsonText { $name.rt.PgJsonText { text: $name.rt.display<serde_json.value.Value>(x.clone(), $name.rt.Spec {}) } }\npub fn pg_json_of_maybe(x: Option<Value>) -> Option<$name.rt.PgJsonText> {\n    match x { .Some(v) => .Some(pg_json_of(v)), .None => .None }\n}\n"
+    if !reads { return puts }
+    // What reading needs follows `from_str` and what it calls: `sqlx_json_effects`.
+    let failed = "$name.rt.PgError"
+    let text = "$name.rt.PgJsonText"
+    let one = "\npub fn pg_value(move r: Result<$text, $failed>, index: str) -> Result<Value, $failed>${json_needs("")} {\n    let got = match move r { .Ok(t) => t, .Err(e) => return .Err(move e) }\n    match Value.from_str(got.text) { .Ok(v) => .Ok(move v), .Err(e) => .Err(.ColumnDecode { index: index.clone(), source: $name.rt.display(e, $name.rt.Spec {}) }) }\n}\n"
+    let maybe = "pub fn pg_value_maybe(move r: Result<Option<$text>, $failed>, index: str) -> Result<Option<Value>, $failed>${json_needs("_maybe")} {\n    match move r {\n        .Err(e) => .Err(move e),\n        .Ok(.None) => .Ok(.None),\n        .Ok(.Some(t)) => match pg_value(.Ok(move t), index) { .Ok(v) => .Ok(.Some(move v)), .Err(e) => .Err(move e) },\n    }\n}\n"
+    let list = "pub fn pg_value_list(move r: Result<Vec<$text>, $failed>, index: str) -> Result<Vec<Value>, $failed>${json_needs("_list")} {\n    let got = match move r { .Ok(t) => t, .Err(e) => return .Err(move e) }\n    let all: Vec<Value> = []\n    for t in move got { match pg_value(.Ok(move t), index) { .Ok(v) => all.push(move v), .Err(e) => return .Err(move e) } }\n    .Ok(move all)\n}\n"
+    let maybes = "pub fn pg_value_maybes(move r: Result<Vec<Option<$text>>, $failed>, index: str) -> Result<Vec<Option<Value>>, $failed>${json_needs("_maybes")} {\n    let got = match move r { .Ok(t) => t, .Err(e) => return .Err(move e) }\n    let all: Vec<Option<Value>> = []\n    for t in move got { match pg_value_maybe(.Ok(move t), index) { .Ok(v) => all.push(move v), .Err(e) => return .Err(move e) } }\n    .Ok(move all)\n}\n"
+    "${puts}${one}${maybe}${list}${maybes}"
+}
+
+/// The slot for the `needs` of a reader of `sqlx_json`.
+priv fn json_needs(how: str) -> str { "\u{4}serde_json::value::pg_value$how\u{4}" }
+
+/// Whether `t` is read through its text: `serde_json::Value`, or an `Option` of one, `_maybe`.
+priv fn json_shape(t: bloodclaat.thir.Ty) -> Option<str> {
+    let of: view bloodclaat.thir.Ty = t.peel()
+    if of.name == "serde_json::value::Value" { return .Some("") }
+    if of.is_std("Option") && of.args.len() == 1 && of.args[0].name == "serde_json::value::Value" { return .Some("_maybe") }
+    .None
+}
+
+/// The text type a `shape` of `json_shape` is read as.
+priv fn World.json_text(w: World, mut c: Cx, shape: str) -> str {
+    let text = c.rt(w, "PgJsonText")
+    if shape == "" { text } else { "Option<$text>" }
+}
+
+/// `read`, which answers text, made the program's `Value`; `index` names the column.
+priv fn World.value_parsed(w: World, mut c: Cx, how: str, read: str, index: str) -> str {
+    let from = ""
+    for n in w.trait_fns.lookup("serde_json::value::Value") ?? [] {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        if f.of_trait == "std::FromStr" && f.name == "from_str" { from = "${f.module}::${w.fn_name(f)}" }
+    }
+    if from == "" { let _ = c.problem("a `Value` read from a column without its `from_str`") }
+    let _ = c.uses.insert("$SQLX_JSON_FROM$from")
+    c.called("serde_json::value", "pg_value$how")
+    let _ = c.uses.insert("sqlx-json-read")
+    let _ = c.uses.insert("sqlx-json")
+    "serde_json.value.pg_value$how($read, $index)"
+}
+
+/// The use that says which function `Value`'s `from_str` is, for `sqlx_json_effects`.
+const SQLX_JSON_FROM: str = "sqlx-json-from "
+
+/// The effects of what `sqlx_json` writes to read a `Value`: those of `from_str`, whichever they are
+/// with the features `serde_json` is built with.
+pub fn sqlx_json_effects(uses: Set<str>, mut effects: Map<str, Effect>) {
+    let one = Effect.new()
+    for u in uses.items_view() { if u.starts_with(SQLX_JSON_FROM) { let _ = one.calls.insert(u[SQLX_JSON_FROM.len()..].clone()) } }
+    if one.calls.len() == 0 { return }
+    effects.insert("serde_json::value::pg_value", one)
+    for how in ["_maybe", "_list", "_maybes"] {
+        let e = Effect.new()
+        let _ = e.calls.insert(if how == "_maybes" { "serde_json::value::pg_value_maybe" } else { "serde_json::value::pg_value" })
+        effects.insert("serde_json::value::pg_value$how", e)
+    }
+}
+
 /// `uuid::Uuid` as `sqlx` writes and reads it, through the functions its own impl calls.
 priv fn sqlx_uuid(name: str) -> str {
     "\nimpl $name.rt.PgValue for Uuid {\n    fn pg_oid() -> u32 { 2950u32 }\n    fn pg_array() -> u32 { 2951u32 }\n    fn pg_put(x: Uuid, mut out: Vec<u8>) { $name.rt.pg_put_sixteen(x.as_bytes(), mut out) }\n    fn pg_take(kind: u32, value: Option<[u8]>) -> Result<Uuid, str> {\n        match $name.rt.pg_take_uuid(kind, value) { .Ok(b) => .Ok(Uuid.from_bytes(b)), .Err(e) => .Err(move e) }\n    }\n}\nimpl $name.rt.PgValue for Vec<Uuid> {\n    fn pg_oid() -> u32 { 2951u32 }\n    fn pg_array() -> u32 { 0u32 }\n    fn pg_put(x: Vec<Uuid>, mut out: Vec<u8>) { $name.rt.pg_put_array<Uuid>(x, mut out) }\n    fn pg_take(kind: u32, value: Option<[u8]>) -> Result<Vec<Uuid>, str> { $name.rt.pg_take_array<Uuid>(kind, value, \"alloc::vec::Vec<uuid::Uuid>\", \"UUID[]\") }\n}\n"
@@ -192,7 +295,11 @@ pub fn World.sqlx_rows(w: World, mut c: Cx, made: bloodclaat.thir.Ty, name: str,
         for i in 0..row.args.len() {
             let k = row.args.len() - 1 - i
             let at = w.ty(mut c, row.args[k])
-            decode = "match ${c.rt(w, "pg_try_get_at")}<$at>($one, ${k}u64) {\n.Ok(${values[k]}) => $decode,\n.Err(failed) => $err<$each>(move failed),\n}"
+            let shape = json_shape(row.args[k])
+            let text = match shape { .Some(s) => w.json_text(mut c, s), .None => at }
+            let taken = "${c.rt(w, "pg_try_get_at")}<$text>($one, ${k}u64)"
+            let taken = match shape { .Some(s) => w.value_parsed(mut c, s, taken, "\"${k}\""), .None => taken }
+            decode = "match $taken {\n.Ok(${values[k]}) => $decode,\n.Err(failed) => $err<$each>(move failed),\n}"
         }
     }
     let answer = match name {
@@ -527,6 +634,7 @@ pub fn World.wide_int(w: World, mut c: Cx, digits: str, neg: bool, ty: bloodclaa
     let bits = "${c.rt(w, "U128")} { hi: 0x${lower_hex(hi)}, lo: 0x${lower_hex(lo)} }"
     atom(if signed { "($bits).to_i128()" } else { bits })
 }
+
 priv fn kind_name(k: bloodclaat.thir.TyKind) -> str {
     match k {
         .Closure => "closure",
