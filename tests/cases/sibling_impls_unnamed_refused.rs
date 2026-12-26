@@ -1,6 +1,6 @@
 //! A call through a parameter that does not say which pointer the trait is for: Blood has one impl
 //! for them all, so it is named rather than given to whichever sibling is at hand.
-//@ gap: use of impl FromHeld for a type parameter (one of several for pointers that differ), which is not translated
+//@ gap: use of impl FromHeld for a type parameter (one of several for arguments that differ), which is not translated
 struct List;
 struct Array;
 
