@@ -597,3 +597,88 @@ pub fn World.word_read(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, fi
     let at = c.fresh("word")
     atom("{\nlet $at: u64 = $held.$name\nif $at == 0 { Option<u64>.None } else { Option<u64>.Some($at) }\n}")
 }
+
+/// `*ptr::from_ref(&x)`, which only renews a borrow: `x` itself, and no address is taken.
+pub fn reached_by_address(mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        let .Deref { of } = b.exprs[e].kind else { continue }
+        let at = strip(b, of)
+        let .RawBorrow { of: place } = b.exprs[at].kind else { continue }
+        b.exprs[e].kind = .Wrap { of: place }
+        b.exprs[at].kind = .Tuple { items: [] }
+    }
+}
+
+/// The address of what a kept `&'static AtomicU64` names, which is held as that address, or of a table's data.
+pub fn World.atomic_or_data_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> Option<Out> {
+    if b.exprs[strip(b, of)].kind is .Deref { of: from } && w.atom_named(b, from) {
+        let o = w.expr(b, mut c, from, false)
+        return .Some(Out { pre: o.pre.clone(), s: "${c.rt(w, "Ptr")} { addr: ${o.bare(ATOM)}.addr }", p: ATOM })
+    }
+    w.data_address(b, mut c, of)
+}
+
+/// Adds to `given`, what goes straight to C, the addresses in a struct written out for a local that
+/// is only lent to C: it is gone no later than what they lead to.
+pub fn World.given_in_struct(w: World, b: bloodclaat.thir.Body, mut given: Set<u64>) {
+    let shown: Map<u64, u64> = Map.new()
+    for g in given.items_view() {
+        if b.exprs[place_of(b, borrowed_there(b, g))].kind is .Var { id } { shown.insert(id, (shown.lookup(id) ?? 0) + 1) }
+    }
+    if shown.len() == 0 { return }
+    let used: Map<u64, u64> = Map.new()
+    for x in b.exprs { if x.kind is .Var { id } { used.insert(id, (used.lookup(id) ?? 0) + 1) } }
+    for s in b.stmts {
+        let .Let { pat, init, .. } = s.kind else { continue }
+        let .Bind { id, .. } = pat.kind else { continue }
+        if init == bloodclaat.thir.NONE || shown.lookup(id) != used.lookup(id) || shown.lookup(id) is .None { continue }
+        if b.exprs[strip(b, init)].kind is .Adt { fields, .. } { for f in fields { let _ = given.insert(under_casts(b, f.value)) } }
+    }
+}
+
+priv fn borrowed_there(b: bloodclaat.thir.Body, e: u64) -> u64 { if b.exprs[strip(b, e)].kind is .RawBorrow { of } { of } else { e } }
+
+/// Whether `e` is a local that names an atomic by its address, as one bound in `Err(why)` does.
+priv fn World.atom_named(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let _ = w
+    let t: view bloodclaat.thir.Ty = b.exprs[e].ty
+    b.exprs[strip(b, e)].kind is .Var { .. } && (t.is_std("SharedAtomic") || t.kind == .Ref && t.args.len() == 1 && (t.args[0].is_std("SharedAtomic") || atomic_of(t.args[0]).len() > 0))
+}
+
+/// Whether `b` calls a function of the program that answers references to atomics inside another
+/// value, as `Result<(), &'static AtomicU64>`: they are addresses there.
+pub fn World.answered_atoms(w: World, b: bloodclaat.thir.Body) -> bool {
+    b.exprs.any({ x => match x.kind {
+        .Call { path, .. } => x.ty.args.any({ t => names_atomic(t) }) && w.fn_at.lookup(path) is .Some(_),
+        _ => false,
+    } })
+}
+
+priv fn names_atomic(t: bloodclaat.thir.Ty) -> bool { t.kind != .FnPtr && t.kind != .Closure && (lent_atomic(t).len() > 0 || t.args.any({ a => names_atomic(a) })) }
+
+/// The lists the closure `inner` captures whose address it only hands to C: what it captures lasts
+/// as long as each call of it.
+pub fn World.captured_lists(w: World, b: bloodclaat.thir.Body, inner: bloodclaat.thir.Body, upvars: Vec<u64>, mut allowed: Set<str>) {
+    let captured: Set<u64> = Set.new()
+    for u in upvars { if pointed_into(b, u) is .Some(id) { let _ = captured.insert(id) } }
+    if captured.len() == 0 { return }
+    let given: Set<u64> = Set.new()
+    for x in inner.exprs {
+        if x.kind is .Call { path, fun, args, .. } && w.calls_c(inner, path, fun) { for a in args { let _ = given.insert(under_casts(inner, a)) } }
+    }
+    w.given_in_struct(inner, mut given)
+    let used: Set<u64> = Set.new()
+    let loose: Set<u64> = Set.new()
+    for e in 0..inner.exprs.len() {
+        let of = match inner.exprs[e].kind {
+            .RawBorrow { of } => of,
+            .Call { path, args, .. } => if args.len() == 1 && last_name(short(path)) is "as_ptr" | "as_mut_ptr" { args[0] } else { continue },
+            _ => continue,
+        }
+        let .Some(id) = pointed_into(inner, of) else { continue }
+        if !captured.contains(id) { continue }
+        let _ = used.insert(id)
+        if !given.contains(e) || !(inner.exprs[e].kind is .Call { .. }) { let _ = loose.insert(id) }
+    }
+    for id in used.items_view() { if !loose.contains(id) { allowed.insert("${inner.path} $id") } }
+}
