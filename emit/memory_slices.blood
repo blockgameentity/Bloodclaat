@@ -26,7 +26,7 @@ pub fn is_lent_memory(t: bloodclaat.thir.Ty) -> bool {
 priv fn holds_lent_memory(t: bloodclaat.thir.Ty) -> bool { is_lent_memory(t) || t.args.any { a => holds_lent_memory(a) } }
 
 /// `t` with each `&mut [T]` in it an address and a length.
-priv fn as_memory(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+pub fn as_memory(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
     if is_lent_memory(t) { return bloodclaat.thir.Ty { kind: .Adt, name: "std::RawSlice", args: [t.args[0].args[0].clone()] } }
     let out = t.clone()
     for i in 0..out.args.len() { out.args[i] = as_memory(out.args[i].clone()) }
@@ -39,7 +39,10 @@ priv fn World.makes_memory(w: World, path: str) -> bool {
     if !w.has_body(path) { return false }
     let b = w.read_body(path)
     let made = false
-    for x in b.exprs {
+    let asked = asked_for_address(b)
+    for e in 0..b.exprs.len() {
+        if asked.contains(e) { continue }
+        let x = b.exprs[e].clone()
         if x.kind is .Closure { path: within, .. } && w.has_body(within) && (w.read_body(within).exprs.any { y => holds_lent_memory(y.ty) }) {
             if !w.makes_memory(within) { return false }
             made = true
@@ -62,6 +65,19 @@ priv fn World.makes_memory(w: World, path: str) -> bool {
     made
 }
 
+/// `(*p).items.as_mut_ptr()`: the slice of an array in memory that only its address is asked of, which is no answer.
+priv fn asked_for_address(b: bloodclaat.thir.Body) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for x in b.exprs {
+        let .Call { path, args, .. } = x.kind else { continue }
+        if short(path) != "core::slice::as_mut_ptr" || args.len() != 1 { continue }
+        let at = args[0]
+        while b.exprs[at].kind is .Wrap { of } { let _ = out.insert(at); at = of }
+        if b.exprs[at].kind is .Coerce { of, .. } && b.exprs[of].ty.peel().kind == .Array { let _ = out.insert(at) }
+    }
+    out
+}
+
 /// Whether `e` borrows an array without items, written there.
 priv fn is_empty_list(b: bloodclaat.thir.Body, e: u64) -> bool {
     match b.exprs[strip(b, e)].kind {
@@ -75,9 +91,10 @@ priv fn is_empty_list(b: bloodclaat.thir.Body, e: u64) -> bool {
 pub fn World.lower_memory(w: World, path: str, mut b: bloodclaat.thir.Body) {
     let own = path[..path.find("::{closure#") ?? path.len()].clone()
     if w.fn_at.lookup(own) is .Some(i) && w.addressed_options.contains("memory $i") {
+        let asked = asked_for_address(b)
         for e in 0..b.exprs.len() {
             let x = b.exprs[e].clone()
-            if !holds_lent_memory(x.ty) { continue }
+            if !holds_lent_memory(x.ty) || asked.contains(e) { continue }
             match x.kind {
                 .Call { path: called, targs, args, .. } => if short(called) == "core::slice::raw::from_raw_parts_mut" { b.exprs[e].kind = .Call { path: "bc::memory", targs, fun: bloodclaat.thir.NONE, args } },
                 .Coerce { of, .. } => b.exprs[e].kind = if holds_lent_memory(x.ty) && is_empty_list(b, of) { .Call { path: "bc::memory", targs: [], fun: bloodclaat.thir.NONE, args: [] } } else { .Wrap { of } },
@@ -85,7 +102,7 @@ pub fn World.lower_memory(w: World, path: str, mut b: bloodclaat.thir.Body) {
                 _ => {}
             }
         }
-        for e in 0..b.exprs.len() { b.exprs[e].ty = as_memory(b.exprs[e].ty) }
+        for e in 0..b.exprs.len() { if !asked.contains(e) { b.exprs[e].ty = as_memory(b.exprs[e].ty) } }
     }
     let found = false
     for e in 0..b.exprs.len() {
@@ -414,3 +431,128 @@ pub fn given_name(b: bloodclaat.thir.Body) -> Option<u64> {
     let .Bind { id, by_ref: false, sub, .. } = given[0].pat.kind else { return .None }
     if sub.len() == 0 { .Some(id) } else { .None }
 }
+
+/// The locals `let to = c.then(|| from_raw_parts_mut(p, n))` of `b` whose one use is to be handed to a function of the
+/// program, each with its closure: they hold the address and the length, and the call is lent a copy (`lend_option`).
+priv fn World.option_slices(w: World, b: bloodclaat.thir.Body) -> Vec<(u64, u64, str)> {
+    let out: Vec<(u64, u64, str)> = []
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, .. } = b.stmts[s].kind else { continue }
+        if init == bloodclaat.thir.NONE || !b.exprs[init].ty.is_std("Option") || !is_lent_memory(b.exprs[init].ty.args[0]) { continue }
+        let .Bind { id, by_ref: false, sub, .. } = pat.kind else { continue }
+        let .Call { path, args, .. } = b.exprs[strip(b, init)].kind else { continue }
+        if sub.len() > 0 || short(path) != "core::bool::then" || args.len() != 2 { continue }
+        let closure = closure_at(b, args[1])
+        if closure.len() == 0 || !w.has_body(closure) { continue }
+        let made = w.named_body(closure)
+        if raw_slice(made, made.exprs.len() - 1).is_none() { continue }
+        let above = expr_parents(b)
+        let uses = 0u64
+        let given = 0u64
+        for e in 0..b.exprs.len() {
+            if !(b.exprs[e].kind is .Var { id: own } && own == id) { continue }
+            uses += 1
+            let at = e
+            while above.get_cloned(at) is .Some(up) && b.exprs[up].kind is .Wrap { .. } { at = up }
+            if above.get_cloned(at) is .Some(call) && b.exprs[call].kind is .Call { path: called, args: to, .. } && w.fn_at.contains(called) && to.contains(at) { given += 1 }
+        }
+        if uses == 1 && given == 1 { out.push((s, id, closure)) }
+    }
+    out
+}
+
+/// Writes such locals, and the closure that makes what one holds, for that.
+pub fn World.lower_option_slices(w: World, path: str, mut b: bloodclaat.thir.Body) {
+    let n = b.exprs.len()
+    if n == 0 { return }
+    if raw_slice(b, n - 1) is .Some(call) && last_name(path).starts_with("{closure") {
+        let parent: str = path[..path.len() - last_name(path).len() - 2].clone()
+        if w.has_body(parent) && (w.option_slices(w.named_body(parent)).any { found => found.2 == path }) {
+            let .Call { targs, fun, args, .. } = b.exprs[call].kind.clone() else { return }
+            if fun != bloodclaat.thir.NONE { let at = strip(b, fun); b.exprs[at].kind = .Tuple { items: [] } }
+            b.exprs[call].kind = .Tuple { items: [] }
+            b.exprs[n - 1].ty = as_memory(b.exprs[n - 1].ty)
+            b.exprs[n - 1].kind = .Call { path: "bc::memory", targs, fun: bloodclaat.thir.NONE, args }
+        }
+    }
+    for (s, id, _) in w.option_slices(b) {
+        let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+        let typed = pat.clone()
+        typed.ty = as_memory(pat.ty)
+        b.stmts[s].kind = .Let { pat: typed, init, otherwise }
+        let made = strip(b, init)
+        for e in [init, made] { b.exprs[e].ty = as_memory(b.exprs[e].ty) }
+        for e in 0..n { if b.exprs[strip(b, e)].kind is .Var { id: own } && own == id { b.exprs[e].ty = as_memory(b.exprs[e].ty) } }
+    }
+}
+
+/// The `Option` of a list that such a local is lent as: a copy of what is there, written back after the call.
+pub fn World.lend_option_slice(w: World, b: bloodclaat.thir.Body, mut c: Cx, a: u64, mut pre: str, mut after: str) -> str {
+    let (element, size) = w.raw_element(mut c, bloodclaat.thir.Ty { kind: .RefMut, args: [bloodclaat.thir.Ty { kind: .Slice, args: b.exprs[a].ty.args[0].args.clone() }] }) ?? return c.problem("an `Option` of a slice made from an address of these values").s.clone()
+    let o = w.expr(b, mut c, a, true)
+    let made = c.fresh("made")
+    let held = c.fresh("lent")
+    let at = c.fresh("at")
+    let list = c.fresh("list")
+    pre.push("${o.pre}let $made: Option<${c.rt(w, "Slice")}> = ${o.s}\n")
+    pre.push("let $held: Option<Vec<$element>> = match $made { .Some($at) => .Some(${c.rt(w, "read_list")}<$element>(${c.rt(w, "Ptr")} { addr: $at.at }, $at.len, $size)), .None => .None }\n")
+    after.push("if $made is .Some($at) { if $held is .Some($list) { ${c.rt(w, "write_list")}<$element>(${c.rt(w, "Ptr")} { addr: $at.at }, $list.view_of(), $size) } }\n")
+    "mut $held"
+}
+
+/// Such a local is lent only to a parameter that is written back, of a function that keeps nothing of it.
+pub fn World.check_option_slices(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: bloodclaat.krate.FnDef, args: Vec<u64>) {
+    for k in 0..args.len() {
+        if !holds_option_slice(b.exprs[args[k]].ty) { continue }
+        let back = false
+        for i in 0..w.krate.fns.len() {
+            let g: view bloodclaat.krate.FnDef = w.krate.fns[i]
+            if g.module == f.module && g.owner == f.owner && g.of_trait == f.of_trait && g.name == f.name { back = w.returns_memory(i) }
+        }
+        if !back || !c.lent_args.contains(k) { let _ = c.problem("an `Option` of a slice made from an address, handed to a function that may keep it") }
+    }
+}
+
+/// The argument for a parameter lent this way: the name of an `Option` of its own that holds a copy
+/// of what `a` lends, which `after` puts back.
+pub fn World.lend_option(w: World, b: bloodclaat.thir.Body, mut c: Cx, a: u64, mut pre: str, mut after: str) -> str {
+    if holds_option_slice(b.exprs[a].ty) { return w.lend_option_slice(b, mut c, a, mut pre, mut after) }
+    let at = borrowed_option(b, a)
+    if b.exprs[at].kind is .Var { id } && c.lent_params.contains(id) { return "mut ${w.expr(b, mut c, at, true).flat()}" }
+    // `x.as_mut()` lends the `Option` where it is.
+    let lent = strip(b, a)
+    if opened(b, lent) is .Some(of) && is_place(b, at) && at != lent {
+        let moved = ""
+        let spelled = w.frozen(b, mut c, place_of(b, at), mut moved)
+        if moved.len() == 0 { return "mut $spelled" }
+    }
+    let option: view bloodclaat.thir.Ty = b.exprs[a].ty
+    if b.exprs[at].kind is .Adt { path, fields, .. } && path.ends_with("::Option") && option.args.len() == 1 {
+        let inner: bloodclaat.thir.Ty = option.args[0].peel().to_owned()
+        let ty = w.ty(mut c, kept_as_list(inner))
+        let list = inner.kind == .Slice
+        let held = c.fresh("lent")
+        if fields.len() == 0 {
+            pre.push("let $held: Option<$ty> = .None\n")
+            return "mut $held"
+        }
+        let given = strip(b, fields[0].value)
+        if b.exprs[given].kind is .Borrow { of, .. } {
+            let place = place_of(b, of)
+            if is_place(b, place) {
+                let moved = ""
+                let spelled = w.frozen(b, mut c, place, mut moved)
+                if moved.len() == 0 {
+                    pre.push("let $held: Option<$ty> = .Some(${if list { "$spelled[..].to_vec()" } else if w.copies(inner) { spelled.clone() } else { "$spelled.clone()" }})\n")
+                    let found = c.fresh("given")
+                    let made = ""; let anew: Option<str> = if !list && (w.holds_slice_view(inner, mut Set.new()) || w.holds_mut_bytes(inner)) { w.rebuilt(mut c, inner, found, mut made) } else { .None } // A view ends with the option it was put in.
+                    after.push("if $held is .Some($found) {${if made.len() > 0 { "\n" } else { " " }}$made${if list { "${c.rt(w, if w.copies(inner.args[0]) { "copy_from_slice" } else { "clone_from_slice" })}(mut $spelled[..], $found)" } else { "$spelled = ${if anew is .Some(copy) { copy } else if w.copies(inner) { found.clone() } else { "$found.clone()" }}" }} }\n")
+                    return "mut $held"
+                }
+            }
+        }
+    }
+    c.problem("an `Option<&mut>` argument other than `None` or `Some(&mut place)`").s.clone()
+}
+
+pub fn holds_option_slice(t: bloodclaat.thir.Ty) -> bool { t.is_std("Option") && t.args.len() == 1 && t.args[0].is_std("RawSlice") }
