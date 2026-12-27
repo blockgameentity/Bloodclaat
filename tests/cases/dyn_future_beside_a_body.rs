@@ -1,4 +1,4 @@
-//! A body behind a `dyn Body<Data = D, Error = E>`, one of whose kinds waits by a boxed `dyn Future<Output = ()>`, while
+//! A body behind a `dyn Body<Data = String, Error = String>`, one of whose kinds waits by a boxed `dyn Future<Output = ()>`, while
 //! another future keeps such a body: aws-smithy's `SdkBody`, `BoxBody` and `MinimumThroughputDownloadBody<B>`, the last
 //! with an empty `impl Unpin`. The future that keeps a body answers something else and is never that `dyn Future`.
 use std::future::Future;
@@ -12,20 +12,20 @@ pub trait Body {
     fn next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Self::Data, Self::Error>>>;
 }
 
-pub struct BoxBody<D, E> {
-    inner: Box<dyn Body<Data = D, Error = E>>,
+pub struct BoxBody {
+    inner: Box<dyn Body<Data = String, Error = String>>,
 }
 
-impl<D, E> Body for BoxBody<D, E> {
-    type Data = D;
-    type Error = E;
-    fn next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<D, E>>> {
+impl Body for BoxBody {
+    type Data = String;
+    type Error = String;
+    fn next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<String, String>>> {
         self.inner.next(cx)
     }
 }
 
 pub struct SdkBody {
-    inner: Option<BoxBody<String, String>>,
+    inner: Option<BoxBody>,
 }
 
 impl Body for SdkBody {

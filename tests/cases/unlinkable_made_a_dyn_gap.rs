@@ -1,4 +1,4 @@
-//@ gap: Link is or holds a generic type that holds itself, which Blood does not link
+//@ gap: Shared.chained: unlinkable_made_a_dyn_gap::Link#2 is or holds a generic type that holds itself, which Blood does not link
 //! A generic type that holds itself and is not copied, made a `dyn` in one function: that function is the gap. The `dyn`
 //! has no variant for it and stays, with all that holds one, so what else is made into it translates.
 trait Shape {
