@@ -1,0 +1,548 @@
+/// What becomes of the address of a `&mut [T]` that a function or a closure is lent. A slice made from an address is lent as a
+/// copy that is written back (`lend_raw`), which is right only where nobody keeps the address past the call: a later write
+/// would go to the copy, and be lost. So whoever cannot be looked into counts as one that keeps it.
+namespace bloodclaat.emit
+
+/// The address, length, element type and element size of what a function is lent to write: a
+/// slice made by `from_raw_parts_mut`, or an array in line in memory.
+pub fn World.lent_memory(w: World, b: bloodclaat.thir.Body, mut c: Cx, arg: u64, mut pre: str) -> Option<(str, str, str, u64)> {
+    if raw_slice(b, arg) is .Some(call) {
+        let .Call { args, .. } = b.exprs[call].kind.clone() else { return .None }
+        let (element, size) = w.raw_element(mut c, b.exprs[call].ty) ?? return .None
+        let p = w.expr(b, mut c, args[0], false)
+        let n = w.expr(b, mut c, args[1], true)
+        pre.push("${p.pre}${n.pre}")
+        return .Some((p.s.clone(), n.s.clone(), element, size))
+    }
+    let part_of = if c.raw_is(b, arg) { Option.Some(arg) } else { raw_cut_lent(b, arg) }
+    if part_of is .Some(cut) {
+        let (element, size) = w.raw_element(mut c, b.exprs[cut].ty) ?? return .None
+        let part = w.raw_slice_value(b, mut c, cut)
+        let held = c.fresh("part")
+        pre.push("${part.pre}let $held = ${part.s}\n")
+        return .Some(("${c.rt(w, "Ptr")} { addr: $held.at }", "$held.len", element, size))
+    }
+    let place = lent_array(b, arg) ?? return .None
+    let ty: view bloodclaat.thir.Ty = b.exprs[place].ty
+    let of: view bloodclaat.thir.Ty = ty.args[0]
+    if !(of.kind == .Ptr || of.kind == .Prim && !(of.name is "u128" | "i128" | "f16" | "f128")) { return .None }
+    let (size, _) = w.layout(of) ?? return .None
+    let at = w.address_at(b, mut c, place, mut pre) ?? return .None
+    .Some((at, ty.name.clone(), w.ty(mut c, of), size))
+}
+
+/// `from_raw_parts_mut(p, n)` of numbers or pointers, a local that holds one, or `&mut` of an array in memory, handed to a
+/// function of the program. Blood writes through no view made from an address, so the function is given a copy of what is there,
+/// which is written back once it returns: Rust lets nothing else reach the memory meanwhile. One lent only to be read is a view.
+/// Not for a function that never returns, that answers a borrow, or that may keep the address.
+pub fn World.lend_raw_slice(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: bloodclaat.krate.FnDef, arg: u64, mut pre: str, mut after: str) -> Option<str> {
+    let unique = b.exprs[arg].ty.kind == .RefMut
+    if !c.raw_is(b, arg) && (!unique || raw_slice(b, arg) is .None && lent_array(b, arg) is .None && raw_cut_lent(b, arg) is .None) { return .None }
+    let at_most = false
+    for i in 0..w.krate.fns.len() {
+        let g: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if g.module == f.module && g.owner == f.owner && g.of_trait == f.of_trait && g.name == f.name { at_most = w.returns_memory(i) }
+    }
+    if !at_most { return .None }
+    w.lend_raw(b, mut c, arg, mut pre, mut after)
+}
+
+/// The copy that `arg`, a slice made from an address, is lent as, and what writes it back.
+pub fn World.lend_raw(w: World, b: bloodclaat.thir.Body, mut c: Cx, arg: u64, mut pre: str, mut after: str) -> Option<str> {
+    let unique = b.exprs[arg].ty.kind == .RefMut
+    let at = c.fresh("at")
+    let len = c.fresh("len")
+    let list = c.fresh("lent")
+    let (from, count, element, size) = w.lent_memory(b, mut c, arg, mut pre) ?? return .None
+    if !unique { return .Some("${c.rt(w, "view")}<$element>($from, $count)") }
+    pre.push("let $at = $from\nlet $len = $count\nlet $list: Vec<$element> = ${c.rt(w, "read_list")}<$element>($at, $len, $size)\n")
+    after.push("${c.rt(w, "write_list")}<$element>($at, $list.view_of(), $size)\n")
+    .Some("mut $list.items.slice_mut(0, $len)")
+}
+
+/// Whether function `i` gives back what memory it is lent: it returns, answers no borrow and keeps no address.
+pub fn World.returns_memory(w: World, i: u64) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if f.output.kind == .Never { return false }
+    if w.memory_back.contains(i) { return true }
+    let .Some(body) = w.fn_body.get_cloned(i) else { return false }
+    if !w.answers_apart(f.output, body) { return false }
+    let looked: Set<str> = Set.new()
+    !w.keeps_lent_memory(body, mut looked)
+}
+
+/// Whether the function at `path`, or one of the program that it lends to, takes the address of a list or of a part of one where
+/// that may outlive the call: a reference it is given cannot be kept otherwise.
+pub fn World.keeps_lent_memory(w: World, path: str, mut looked: Set<str>) -> bool {
+    if looked.contains(path) { return false }
+    if looked.len() > 24 || !w.has_body(path) { return true }
+    looked.insert(path.clone())
+    let b = w.body(path)
+    if b.exprs.len() == 0 { return true }
+    // An address given straight to C, which keeps none, or to a copy of memory.
+    let straight: Set<u64> = Set.new()
+    let called_here = functions_called(b)
+    for x in b.exprs {
+        let .Call { path: called, fun, args, .. } = x.kind else { continue }
+        if !w.calls_c(b, called, fun) && !(short(called).starts_with("core::ptr::") && last_name(called) is "copy" | "copy_nonoverlapping" | "copy_to" | "copy_to_nonoverlapping" | "copy_from" | "copy_from_nonoverlapping") && !short(called).starts_with("core::intrinsics::copy") { continue }
+        for a in args { let _ = straight.insert(under_casts(b, a)) }
+    }
+    for e in 0..b.exprs.len() {
+        let x = b.exprs[e].clone()
+        match x.kind {
+            .RawBorrow { of, .. } => if !reached(b, of) && !w.stays_inside(b, e) { return true },
+            .Coerce { of, .. } | .Cast { of, .. } => if x.ty.kind == .Ptr && b.exprs[of].ty.kind is .Ref | .RefMut && !w.stays_inside(b, e) { return true },
+            .Closure { path: within, .. } => if w.keeps_lent_memory(within, mut looked) { return true },
+            .Zst { path: named, targs } => if x.ty.kind == .FnDef && !called_here.contains(e) && w.value_keeps(named, targs, mut looked) { return true },
+            // What is borrowed put where the caller has it.
+            .Assign { lhs, rhs } => if w.may_hold(b.exprs[lhs].ty, 0) && !(b.exprs[strip(b, rhs)].kind is .Text { .. }) && !(b.exprs[strip(b, lhs)].kind is .Var { id } && bound_here(b, id)) && from_outside(b, lhs) { return true },
+            .Call { path: called, targs, fun, args } => {
+                if args.len() > 0 && x.ty.kind == .Ptr && last_name(called) is "as_ptr" | "as_mut_ptr" && b.exprs[args[0]].ty.kind is .Ref | .RefMut {
+                    if !straight.contains(e) && !w.stays_inside(b, e) { return true }
+                    continue
+                }
+                if last_name(called) is "as_ptr_range" | "as_mut_ptr_range" { return true }
+                if args.len() == 2 && short(called).starts_with("core::ops::function::") && (b.exprs[args[1]].ty.args.any { t => w.closures_keep(t) || t.kind == .Param && w.closure_keeps.len() > 0 }) { return true }
+                if !(args.any { a => b.exprs[a].ty.kind is .Ref | .RefMut || holds_lent(b.exprs[a].ty) || carries_slice(b, a) }) { continue }
+                // An address made by std of a slice or an item, as `ptr::from_mut` and `NonNull::from` do.
+                if of_std(called) && holds_pointer_type(x.ty) && !straight.contains(e) && !w.stays_inside(b, e) { return true }
+                if w.std_stores(b, called, args) { return true }
+                let .Some(i) = w.looked_into(called) else {
+                    if !of_std(called) && !w.calls_c(b, called, fun) && (args.any { a => holds_lent(b.exprs[a].ty) || carries_slice(b, a) }) { return true }
+                    continue
+                }
+                if (targs.any { t => w.may_hold(t, 0) }) { return true }
+                if w.memory_back.contains(i) { continue }
+                let .Some(next) = w.fn_body.get_cloned(i) else { return true }
+                if w.keeps_lent_memory(next, mut looked) { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `&mut s.arr` of an array that lies in memory reached by pointer, as in a struct at its C
+/// address: the array's place, through the reborrows and the coercion to a slice on the way.
+pub fn lent_array(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Coerce { of, .. } | .Deref { of } => if b.exprs[of].ty.kind == .Ptr { .None } else { lent_array(b, of) },
+        .Block { id } => if b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { lent_array(b, b.blocks[id].tail) } else { .None },
+        .Borrow { unique, of } => if !unique { .None } else if b.exprs[of].ty.kind == .Array && reached(b, of) { .Some(of) } else { lent_array(b, of) },
+        _ => .None,
+    }
+}
+
+/// Notes the functions of each crate that keep nothing of a `&mut [T]` they are lent, dependencies first: a crate that calls one
+/// has no body of it to look at. Nothing is noted for a program that makes no such slice of an address.
+pub fn Program.note_memory_back(mut p: Program, opens: Vec<Open>, named: Map<str, u64>) needs { std.tasks.Tasks } {
+    if !(opens.any { o => o.dump.order.any { path => o.dump.calls_like(path, "from_raw_parts_mut") } }) { return }
+    let fn_at = p.fn_at.clone()
+    p.fn_at = named.clone()
+    p.closure_keeps = Set.new()
+    let closures: Vec<Vec<str>> = []
+    let values: Vec<Vec<Given>> = []
+    for o in opens {
+        let there: Vec<str> = []
+        for path in o.dump.order { if last_name(path).starts_with("{closure") { there.push(path.clone()) } }
+        let lent = std.tasks.par_map_dynamic(there.clone(), 32) { path => closure_params(p.world(o).body(path)).any { q => lent_element(q.ty).len() > 0 } }
+        let some: Vec<str> = []
+        for k in 0..there.len() { if lent[k] { some.push(there[k].clone()) } }
+        closures.push(some)
+        let given = std.tasks.par_map_dynamic(o.dump.order.clone(), 32) { path => p.world(o).values_given(path) }
+        let all: Vec<Given> = []
+        for of_body in move given { for one in move of_body { all.push(one) } }
+        values.push(all)
+    }
+    // That a function keeps nothing is asked as if no closure did, and again where one does.
+    loop {
+        let before = p.closure_keeps.len()
+        p.memory_back = Set.new()
+        p.note_memory_functions(opens, named)
+        let kept: Vec<str> = []
+        for n in 0..opens.len() {
+            let w = p.world(opens[n])
+            for path in closures[n] { if !w.closure_gives_back(path) { for q in closure_params(w.body(path)) { kept.push(lent_element(q.ty)) } } }
+            for given in values[n] { if given.path.len() == 0 || w.given_keeps(given) { for one in given.elements { kept.push(one.clone()) } } }
+        }
+        for one in kept { if one.len() > 0 { let _ = p.closure_keeps.insert(one.clone()) } }
+        if p.closure_keeps.len() == before { break }
+    }
+    p.fn_at = fn_at
+}
+
+priv fn Program.note_memory_functions(mut p: Program, opens: Vec<Open>, named: Map<str, u64>) needs { std.tasks.Tasks } {
+    for n in 0..opens.len() {
+        let asked: Vec<u64> = []
+        for path in opens[n].dump.order { if named.lookup(path) is .Some(i) && (p.krate.fns[i].params.any { t => is_lent_memory(t) }) { asked.push(i) } }
+        let back = std.tasks.par_map_dynamic(asked.clone(), 8) { i => p.world(opens[n]).returns_memory(i) }
+        for k in 0..asked.len() { if back[k] { let _ = p.memory_back.insert(asked[k]) } }
+    }
+}
+
+/// What a `&mut [T]` is of, by name, `*` where that is not settled, and empty for any other type.
+pub fn lent_element(t: bloodclaat.thir.Ty) -> str {
+    if t.kind != .RefMut || t.args.len() != 1 || t.args[0].kind != .Slice || t.args[0].args.len() == 0 { return "" }
+    let of: view bloodclaat.thir.Ty = t.args[0].args[0]
+    match of.kind {
+        .Prim | .Adt => of.name.clone(),
+        .Ptr => "*mut",
+        _ => "*",
+    }
+}
+
+/// Whether some closure of the program, or a function given by name as one is, may keep the address of a `&mut [T]` that is `t`:
+/// a call of a function value does not say which of them it reaches.
+pub fn World.closures_keep(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let of = lent_element(t)
+    of.len() > 0 && (w.closure_keeps.contains(of) || w.closure_keeps.contains("*") || of == "*" && w.closure_keeps.len() > 0)
+}
+
+/// Whether the closure at `path` keeps nothing of a `&mut [T]` it is lent: it returns, answers no borrow, takes no address that
+/// may stay, and puts the slice into nothing it has from outside.
+priv fn World.closure_gives_back(w: World, path: str) -> bool {
+    let b = w.body(path)
+    if b.exprs.len() == 0 { return false }
+    let answer: view bloodclaat.thir.Ty = b.exprs[b.exprs.len() - 1].ty
+    if answer.kind == .Never || !w.answers_apart(answer, path) { return false }
+    for x in b.exprs {
+        match x.kind {
+            .Assign { lhs, .. } => if holds_lent(b.exprs[lhs].ty) { return false },
+            .Var { id } => if lent_element(x.ty).len() == 0 && holds_lent(x.ty) && !bound_here(b, id) { return false },
+            _ => {}
+        }
+    }
+    let looked: Set<str> = Set.new()
+    !w.keeps_lent_memory(path, mut looked)
+}
+
+priv fn holds_lent(t: bloodclaat.thir.Ty) -> bool { lent_element(t).len() > 0 || t.args.any { a => holds_lent(a) } }
+
+
+/// Whether the slice `e` is an argument of the function value that `call` calls with the tuple `list`, none of which keeps it.
+pub fn World.lent_to_value(w: World, b: bloodclaat.thir.Body, call: u64, list: u64, e: u64) -> bool {
+    let .Call { path, args, .. } = b.exprs[call].kind else { return false }
+    if !short(path).starts_with("core::ops::function::") || args.len() != 2 || place_of(b, args[1]) != list { return false }
+    let of: view bloodclaat.thir.Ty = b.exprs[place_of(b, args[0])].ty.peel()
+    if of.kind == .FnDef || of.kind == .FnPtr && of.name.len() > 0 || closure_at(b, args[0]).len() > 0 { return false }
+    let t: view bloodclaat.thir.Ty = b.exprs[e].ty
+    b.exprs[call].ty.kind != .Never && t.kind is .Ref | .RefMut && t.peel().kind == .Slice && !w.closures_keep(t)
+}
+
+/// Whether `a`, given to the function value that `e` calls, is a slice made from an address, which is lent as a copy.
+pub fn World.lends_memory(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64, a: u64) -> bool {
+    let .Call { args, .. } = b.exprs[e].kind else { return false }
+    if args.len() != 2 || !w.lent_to_value(b, e, place_of(b, args[1]), a) { return false }
+    c.raw_is(b, a) || b.exprs[a].ty.kind == .RefMut && (raw_slice(b, a).is_some() || lent_array(b, a).is_some() || raw_cut_lent(b, a).is_some())
+}
+
+/// What `closure_keeps` holds until closures were looked at: any may keep what it is lent.
+pub fn any_element() -> Set<str> {
+    let out: Set<str> = Set.new()
+    let _ = out.insert("*")
+    out
+}
+
+/// A function named as a value, or a function pointer, and what the `&mut [T]`s are of that it may be called with, `*` for
+/// any. One that has no path is a pointer: nothing says which function it leads to.
+struct Given { path: str, targs: Vec<bloodclaat.thir.Ty>, elements: Vec<str> }
+
+priv fn functions_called(b: bloodclaat.thir.Body) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for x in b.exprs { if x.kind is .Call { fun, .. } { if fun < b.exprs.len() { let _ = out.insert(strip(b, fun)) } } }
+    out
+}
+
+priv fn of_std(path: str) -> bool { path.starts_with("core::") || path.starts_with("alloc::") || path.starts_with("std::") }
+
+/// The function of the program that `path` is, where a call of it runs that one's body: a trait's method, called by the
+/// trait's path, may run any impl's.
+priv fn World.looked_into(w: World, path: str) -> Option<u64> {
+    let i = w.fn_at.lookup(path) ?? return .None
+    if w.krate.fns[i].of_trait.len() > 0 && !path.contains("{impl#") { .None } else { .Some(i) }
+}
+
+/// The functions that the body at `path` names as values, not to call them, and its function pointers, where one may come to be
+/// called with a `&mut [T]`.
+priv fn World.values_given(w: World, path: str) -> Vec<Given> {
+    let out: Vec<Given> = []
+    let b = w.named_body(path)
+    let called = functions_called(b)
+    let above: Option<Map<u64, u64>> = .None
+    for e in 0..b.exprs.len() {
+        let x: view bloodclaat.thir.Expr = b.exprs[e]
+        if x.ty.kind == .FnPtr && x.ty.name.len() == 0 {
+            let elements = lent_by(x.ty)
+            if elements.len() > 0 { out.push(Given { path: "", targs: [], elements }) }
+        }
+        let .Zst { path: named, targs } = x.kind else { continue }
+        if x.ty.kind != .FnDef || named.len() == 0 || called.contains(e) { continue }
+        let up = above ?? expr_parents(b)
+        above = .Some(up.clone())
+        let elements = w.asked_of(b, up, e)
+        if elements.len() > 0 { out.push(Given { path: named.clone(), targs: targs.clone(), elements }) }
+    }
+    out
+}
+
+/// What the `&mut [T]` parameters of a function type are of.
+priv fn lent_by(f: bloodclaat.thir.Ty) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..f.args.len() {
+        // The last is what it answers. A pointer's own type says what it takes where it is made.
+        if i + 1 == f.args.len() { continue }
+        if f.args[i].kind == .Param { if f.kind != .FnPtr { out.push("*") } } else if lent_element(f.args[i]).len() > 0 { out.push(lent_element(f.args[i])) }
+    }
+    out
+}
+
+/// The type of a function within `t`: a pointer, a bounded parameter or a `dyn Fn`.
+priv fn function_in(t: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
+    if t.kind is .Callable | .FnPtr || t.kind == .Dyn && t.name.contains("Fn") { return .Some(t.clone()) }
+    for a in t.args { if function_in(a) is .Some(f) { return .Some(f) } }
+    .None
+}
+
+/// What the function value `e` may be called with, by where it goes: nothing where only std calls it, with what it holds.
+priv fn World.asked_of(w: World, b: bloodclaat.thir.Body, above: Map<u64, u64>, e: u64) -> Vec<str> {
+    let any: Vec<str> = ["*"]
+    let at = e
+    loop {
+        let up = above.get_cloned(at) ?? return any
+        match b.exprs[up].kind {
+            .Wrap { .. } | .Borrow { .. } | .Deref { .. } => {}
+            .Coerce { .. } | .Cast { .. } => return if function_in(b.exprs[up].ty) is .Some(f) { lent_by(f) } else { any },
+            .Call { path, args, .. } => {
+                if w.fn_at.lookup(path) is .Some(i) {
+                    for k in 0..args.len() {
+                        if args[k] != at || k >= w.krate.fns[i].params.len() { continue }
+                        return if function_in(w.krate.fns[i].params[k]) is .Some(f) { lent_by(f) } else { any }
+                    }
+                    return any
+                }
+                // An adapter calls it itself; a box or an `Option` of it may go anywhere.
+                let how = short(path)
+                if how.starts_with("core::iter::") || how.starts_with("core::slice::") { return [] }
+                return if of_std(path) && !holds_function(b.exprs[up].ty) { [] } else { any }
+            }
+            _ => return any,
+        }
+        at = up
+    }
+    any
+}
+
+priv fn holds_function(t: bloodclaat.thir.Ty) -> bool { t.kind == .FnDef || t.args.any { a => holds_function(a) } }
+
+/// Whether what was `given` may keep the address of a `&mut [T]`. One of the program is read. Any other keeps it, but where
+/// nothing says that it is called with one: there a function of std is known by its types to take none.
+priv fn World.given_keeps(w: World, given: Given) -> bool {
+    let lent = given.targs.any { t => holds_lent(t) || t.kind == .Slice || t.kind == .Param }
+    if w.looked_into(given.path) is .Some(i) { return (lent || (w.krate.fns[i].params.any { t => holds_lent(t) })) && !w.returns_memory(i) }
+    if !(given.elements.any { one => one == "*" }) { return true }
+    lent || !of_std(given.path) || given.path.contains("::slice::") || given.path.contains("utf8") || given.path.contains("::Read::")
+}
+
+/// The same of a function named in a body that is lent a `&mut [T]`, which it may give it to.
+priv fn World.value_keeps(w: World, path: str, targs: Vec<bloodclaat.thir.Ty>, mut looked: Set<str>) -> bool {
+    if w.looked_into(path) is .Some(i) {
+        if !(w.krate.fns[i].params.any { t => holds_lent(t) }) && !(targs.any { t => holds_lent(t) }) || w.memory_back.contains(i) { return false }
+        let next = w.fn_body.get_cloned(i) ?? return true
+        return !w.answers_apart(w.krate.fns[i].output, next) || w.keeps_lent_memory(next, mut looked)
+    }
+    w.given_keeps(Given { path: path.clone(), targs: targs.clone(), elements: ["*"] })
+}
+
+/// Whether what the call `e` answers is used in a way that is written out: an `Option` is tested or asked by `?`,
+/// and the slice is one of those `raw_use` knows.
+pub fn World.memory_fits(w: World, b: bloodclaat.thir.Body, above: Map<u64, u64>, e: u64, held: Set<u64>) -> bool {
+    let u = e
+    while !b.exprs[u].ty.is_std("RawSlice") {
+        let .Some(p) = above.get_cloned(u) else { return false }
+        match b.exprs[p].kind {
+            .Wrap { .. } => u = p,
+            // `is_none(&f())`.
+            .Borrow { unique: false, .. } => {
+                let at = p
+                while above.get_cloned(at) is .Some(up) && b.exprs[up].kind is .Wrap { .. } | .Borrow { .. } | .Deref { .. } { at = up }
+                let .Some(asked) = above.get_cloned(at) else { return false }
+                return b.exprs[asked].kind is .Call { path, .. } && last_name(path) is "is_some" | "is_none"
+            }
+            .Is { pat, .. } => return some_name(pat) is .Some(id) && held.contains(id) || !(pat.kind is .Variant { subs, .. } && subs.len() > 0),
+            .Match { on, arms, .. } => {
+                if on != u { return false }
+                if !is_try(b, on) { return arms.all { a => some_name(b.arms[a].pat) is .Some(id) && held.contains(id) || b.arms[a].pat.kind is .Wild || (b.arms[a].pat.kind is .Variant { subs, .. } && subs.len() == 0) } }
+                u = p
+            }
+            .Block { id } => {
+                // What stands before it may be what the call is made on, kept while it runs.
+                if b.blocks[id].tail == u {
+                    u = p
+                    continue
+                }
+                for s in b.blocks[id].stmts { if b.stmts[s].kind is .Let { pat, init, .. } && init == u { return some_name(pat) is .Some(one) && held.contains(one) } }
+                return false
+            }
+            .Call { path, args, .. } => {
+                if args.len() == 0 || args[0] != u { return false }
+                if !holds_memory(b.exprs[p].ty) { return w.memory_given(b, above, e).is_some() }
+                u = p
+            }
+            _ => return false,
+        }
+    }
+    w.raw_use(b, above, u, held)
+}
+
+/// The element of a `&mut [T]` in memory, where `T` is a number or a pointer, with its size.
+pub fn World.raw_element(w: World, mut c: Cx, slice: bloodclaat.thir.Ty) -> Option<(str, u64)> {
+    let of: view bloodclaat.thir.Ty = slice.args[0].args[0]
+    if !(of.kind == .Ptr || of.kind == .Prim && !(of.name is "u128" | "i128" | "f16" | "f128")) { return .None }
+    let .Some((size, _)) = w.layout(of) else { return .None }
+    .Some((w.ty(mut c, of), size))
+}
+
+/// The types of std that hold nothing borrowed but what their type arguments do.
+const OWNERS: [str; 52] = ["Global", "RandomState", "BuildHasherDefault", "DefaultHasher", "SystemTime", "Vec", "VecDeque", "String", "Option", "Result", "Box", "Rc", "Arc", "Weak", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "BinaryHeap", "LinkedList", "Cell", "RefCell", "UnsafeCell", "OnceCell", "OnceLock", "LazyLock", "LazyCell", "Mutex", "RwLock", "Condvar", "Atomic", "Sender", "SyncSender", "Receiver", "ManuallyDrop", "MaybeUninit", "Pin", "NonNull", "PhantomData", "Wrapping", "Reverse", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeFull", "Duration", "Instant", "Ordering", "Layout", "Error", "PathBuf"]
+
+/// Whether a value of `t` may hold something borrowed, or an address in it.
+priv fn World.may_hold(w: World, t: bloodclaat.thir.Ty, depth: u64) -> bool {
+    if t.kind is .Ref | .RefMut | .Closure || t.kind == .Dyn || (t.args.any { a => w.may_hold(a, depth) }) { return true }
+    if t.kind != .Adt || depth > 4 { return depth > 4 }
+    let i = w.type_def(t.name)
+    // A type of std that is no owner or number by its name, as `IterMut` or `Ref`, borrows.
+    if i == bloodclaat.thir.NONE { let name = last_name(t.name); return !(OWNERS.any { one => one == name }) }
+    w.krate.types[i].variants.any { v => v.fields.any { f => w.may_hold(f.ty, depth + 1) } }
+}
+
+priv fn holds_pointer_type(t: bloodclaat.thir.Ty) -> bool { t.kind == .Ptr || t.is_std("NonNull") || t.args.any { a => holds_pointer_type(a) } }
+
+/// Whether the place `e` is one the body was given: behind a parameter, captured, a static, behind a pointer, or what a call lends.
+priv fn from_outside(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[strip(b, e)].kind {
+        .Field { of, .. } | .Index { of, .. } | .Borrow { of, .. } | .RawBorrow { of } | .Coerce { of, .. } => from_outside(b, of),
+        .Deref { of } => b.exprs[of].ty.kind == .Ptr || from_outside(b, of),
+        .Var { id } => {
+            for s in b.stmts {
+                let .Let { pat, .. } = s.kind else { continue }
+                let ids: Vec<u64> = []
+                bound_by_value(pat, mut ids)
+                if ids.contains(id) { return b.exprs[strip(b, e)].ty.kind is .Ref | .RefMut | .Ptr }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Whether the call of std's `path` may put one of its arguments, which holds something borrowed, into another that the body was
+/// given: `kept.push(b)`, `cell.set(Some(b))`, `mem::replace(&mut s.kept, b)`, `tx.send(b)`, `p.write(b)`. Not those that only
+/// read, compare, show or walk.
+priv fn World.std_stores(w: World, b: bloodclaat.thir.Body, path: str, args: Vec<u64>) -> bool {
+    if !of_std(path) { return false }
+    let how = short(path)
+    let name = last_name(path)
+    // A thread runs on after the call.
+    if name is "spawn" | "spawn_unchecked" && (args.any { a => carries_slice(b, a) }) { return true }
+    if name != "extend" && (["core::iter::", "core::cmp::", "core::fmt::", "core::hash::", "core::ops::index::", "core::ops::function::"].any { one => how.starts_with(one) }) { return false }
+    if name is "get" | "get_mut" | "contains" | "contains_key" | "remove" | "starts_with" | "ends_with" { return false }
+    for k in 0..args.len() {
+        let into: view bloodclaat.thir.Ty = b.exprs[args[k]].ty
+        if !(into.kind is .Ref | .RefMut | .Ptr) || !w.may_hold(into.args[0], 0) || !from_outside(b, args[k]) { continue }
+        for j in 0..args.len() { if j != k && w.may_hold(b.exprs[args[j]].ty, 0) && !(b.exprs[strip(b, args[j])].kind is .Text { .. }) { return true } }
+    }
+    false
+}
+
+/// Whether what the body at `path` answers, of type `t`, is nothing borrowed of a slice it is lent. A `&str` is not where each
+/// that the body has is written there or made of what shows no slice, as the message of a refusal is.
+priv fn World.answers_apart(w: World, t: bloodclaat.thir.Ty, path: str) -> bool {
+    w.borrows_nothing(t, 0) || w.borrows_nothing(text_owned(t), 0) && w.texts_apart(path, 0)
+}
+
+priv fn text_owned(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    if t.kind == .Ref && t.args[0].kind == .Str { return t.args[0].clone() }
+    let out = t.clone()
+    for i in 0..out.args.len() { out.args[i] = text_owned(out.args[i].clone()) }
+    out
+}
+
+priv fn World.texts_apart(w: World, path: str, depth: u64) -> bool {
+    if depth > 4 || !w.has_body(path) { return false }
+    let b = w.body(path)
+    for x in b.exprs {
+        match x.kind {
+            .Closure { path: within, .. } => if !w.texts_apart(within, depth + 1) { return false },
+            .Call { args, .. } => if holds_text(x.ty) && (args.any { a => w.shows_slice(b.exprs[a].ty, 0) }) { return false },
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn holds_text(t: bloodclaat.thir.Ty) -> bool { t.kind == .Ref && t.args[0].kind == .Str || t.args.any { a => holds_text(a) } }
+
+/// Whether a slice of anything can be reached through a value of `t`.
+priv fn World.shows_slice(w: World, t: bloodclaat.thir.Ty, depth: u64) -> bool {
+    if depth > 4 || t.kind is .Slice | .Param | .Dyn | .Ptr || (t.args.any { a => w.shows_slice(a, depth) }) { return true }
+    let i = w.type_def(t.name)
+    if t.kind != .Adt || i == bloodclaat.thir.NONE { return false }
+    w.krate.types[i].variants.any { v => v.fields.any { f => w.shows_slice(f.ty, depth + 1) } }
+}
+
+/// Whether `a` is a closure that captures a slice, or something that holds one, or a closure made elsewhere.
+priv fn carries_slice(b: bloodclaat.thir.Body, a: u64) -> bool {
+    let .Closure { upvars, .. } = b.exprs[place_of(b, a)].kind else { return b.exprs[a].ty.peel().kind == .Closure }
+    upvars.any { u => names_slice(b.exprs[u].ty) }
+}
+
+priv fn names_slice(t: bloodclaat.thir.Ty) -> bool { t.kind == .Slice || t.args.any { a => names_slice(a) } }
+
+/// `let s = from_raw_parts_mut(p, n)` of C structs, where each use is `s[i]` or `s.len()`: `s` is the block of them, and
+/// `s[i]` what lies at the address of the item, so that a write of one, or of a field, goes to the memory itself.
+pub fn World.struct_slices(w: World, mut b: bloodclaat.thir.Body) {
+    let n = b.exprs.len()
+    let above: Option<Map<u64, u64>> = .None
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+        if init == bloodclaat.thir.NONE { continue }
+        let .Bind { id, by_ref: false, sub, .. } = pat.kind else { continue }
+        let made = raw_slice(b, init) ?? continue
+        let of: bloodclaat.thir.Ty = b.exprs[made].ty.peel().args[0].clone()
+        if sub.len() > 0 || of.kind != .Adt || w.layout(of).is_none() || w.blocks.contains(of.name) { continue }
+        let up = above ?? expr_parents(b)
+        above = .Some(up.clone())
+        // Each use, with the whole of what is asked.
+        let uses: Vec<(u64, u64)> = []
+        let fits = true
+        for u in 0..n {
+            if !(b.exprs[u].kind is .Var { id: own } && own == id) { continue }
+            let at = u
+            while up.get_cloned(at) is .Some(over) && b.exprs[over].kind is .Wrap { .. } | .Deref { .. } | .Borrow { .. } { at = over }
+            let over = up.get_cloned(at) ?? n
+            let asked = over < n && (b.exprs[over].kind is .Index { of: list, at: k } && list == at && b.exprs[k].ty.kind == .Prim || b.exprs[over].kind is .Call { path, args, .. } && args.len() == 1 && short(path) == "core::slice::len")
+            if asked { uses.push((u, over)) } else { fits = false }
+        }
+        if !fits { continue }
+        let to = bloodclaat.thir.Ty { kind: .Ptr, name: "mut", args: [of.clone()] }
+        let block = bloodclaat.thir.Ty { kind: .Adt, name: "std::Block", args: [to.clone()] }
+        let .Call { fun, args, .. } = b.exprs[made].kind.clone() else { continue }
+        if fun != bloodclaat.thir.NONE { let at = strip(b, fun); b.exprs[at].kind = .Tuple { items: [] } }
+        let whole = slab_node(mut b, made, .Call { path: "=resident::block", targs: [to.clone()], fun: bloodclaat.thir.NONE, args }, block.clone())
+        let typed = pat.clone()
+        typed.ty = block.clone()
+        b.stmts[s].kind = .Let { pat: typed, init: whole, otherwise }
+        for (u, over) in uses {
+            let there = slab_node(mut b, u, .Var { id }, block.clone())
+            if b.exprs[over].kind is .Index { at: k, .. } {
+                let item = slab_node(mut b, over, .Call { path: "=resident::block_at", targs: [of.clone()], fun: bloodclaat.thir.NONE, args: [there, k] }, to.clone())
+                b.exprs[over].kind = .Deref { of: item }
+            } else {
+                if b.exprs[over].kind is .Call { fun: named, .. } && named != bloodclaat.thir.NONE { let at = strip(b, named); b.exprs[at].kind = .Tuple { items: [] } }
+                b.exprs[over].kind = .Call { path: "=resident::block_len", targs: [of.clone()], fun: bloodclaat.thir.NONE, args: [there] }
+            }
+        }
+    }
+    value_last(mut b, n)
+}
