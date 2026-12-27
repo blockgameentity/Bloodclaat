@@ -42,6 +42,7 @@ pub mod mutex {
 
     pub struct MutexGuard<'a, R, T> {
         raw: PhantomData<R>,
+        lock: &'a Mutex<R, T>,
         held: std::sync::MutexGuard<'a, T>,
     }
 
@@ -51,12 +52,12 @@ pub mod mutex {
         }
 
         pub fn lock(&self) -> MutexGuard<'_, R, T> {
-            MutexGuard { raw: PhantomData, held: self.data.lock().unwrap() }
+            MutexGuard { raw: PhantomData, lock: self, held: self.data.lock().unwrap() }
         }
 
         pub fn try_lock(&self) -> Option<MutexGuard<'_, R, T>> {
             let held = self.data.try_lock().ok()?;
-            Some(MutexGuard { raw: PhantomData, held })
+            Some(MutexGuard { raw: PhantomData, lock: self, held })
         }
 
         pub fn try_lock_for(&self, limit: Duration) -> Option<MutexGuard<'_, R, T>> {
@@ -65,6 +66,20 @@ pub mod mutex {
 
         pub fn into_inner(self) -> T {
             self.data.into_inner().unwrap()
+        }
+    }
+
+    impl<'a, R, T> MutexGuard<'a, R, T> {
+        pub fn mutex(s: &Self) -> &'a Mutex<R, T> {
+            s.lock
+        }
+
+        /// Hands std's guard to `f`, which gives it back: what a condition variable does with it.
+        pub fn given(s: &mut Self, f: impl FnOnce(std::sync::MutexGuard<'a, T>) -> std::sync::MutexGuard<'a, T>) {
+            unsafe {
+                let held = std::ptr::read(&s.held);
+                std::ptr::write(&mut s.held, f(held));
+            }
         }
     }
 

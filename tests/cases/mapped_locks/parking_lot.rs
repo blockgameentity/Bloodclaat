@@ -25,6 +25,34 @@ unsafe impl lock_api::RawMutex for RawMutex {
 
 pub struct RawRwLock;
 
+pub use condvar::Condvar;
+
+pub mod condvar {
+    pub struct Condvar {
+        own: std::sync::Condvar,
+    }
+
+    impl Condvar {
+        pub const fn new() -> Condvar {
+            Condvar { own: std::sync::Condvar::new() }
+        }
+
+        pub fn wait<T>(&self, guard: &mut crate::MutexGuard<'_, T>) {
+            lock_api::MutexGuard::given(guard, |held| self.own.wait(held).unwrap());
+        }
+
+        pub fn notify_one(&self) -> bool {
+            self.own.notify_one();
+            true
+        }
+
+        pub fn notify_all(&self) -> usize {
+            self.own.notify_all();
+            0
+        }
+    }
+}
+
 pub type Mutex<T> = lock_api::Mutex<RawMutex, T>;
 pub type MutexGuard<'a, T> = lock_api::MutexGuard<'a, RawMutex, T>;
 pub type RwLock<T> = lock_api::RwLock<RawRwLock, T>;
