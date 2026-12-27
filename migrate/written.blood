@@ -1,0 +1,292 @@
+/// The files of the package as they are written: where each module lies, the runtime beside them and
+/// how the text is laid out.
+namespace bloodclaat.migrate
+
+/// A file of the runtime: what its head says, and its text under that.
+pub struct Part { pub file: str, pub docs: str, pub text: str }
+
+pub fn joined(parts: Vec<Part>) -> str {
+    let out = std.text.Builder.new()
+    for p in parts { out.push_str(p.text) }
+    out.finish()
+}
+
+/// The namespace the runtime is written under: `rt`, numbered where a crate or a module has that name,
+/// since Blood looks below the current namespace first.
+pub fn runtime_space(modules: Vec<bloodclaat.krate.Module>) -> str {
+    let taken: Set<str> = Set.new()
+    for m in modules { let _ = taken.insert(m.path[if (try m.path.rfind("::")).ok() is .Some(at) { at + 2 } else { 0 }..].clone()) }
+    let name = "rt"
+    let n: u64 = 1
+    while taken.contains(name) {
+        n += 1
+        name = "rt_$n"
+    }
+    name
+}
+
+/// Adds to `files` what of the runtime's files something needs, under the namespace `space`. Until here
+/// all of it goes by `root.rt`.
+pub fn add_runtime(mut files: Vec<bloodclaat.emit.File>, move rt: Vec<Part>, root: str, space: str) needs { std.tasks.Tasks } {
+    let was = "$root.rt."
+    let seen = Seen.new()
+    let read = std.tasks.par_map_dynamic(files, 1) { f => if f.path.ends_with(".blood") { seen_in(f.text, was) } else { Seen.new() } }
+    for one in move read { seen.take(one, false) }
+    let texts = needed(rt, was, mut seen)
+    let own: Set<str> = Set.new()
+    for i in 0..rt.len() {
+        if texts[i].len() == 0 { continue }
+        let _ = own.insert("rt/${rt[i].file}")
+        files.push(bloodclaat.emit.File { path: "rt/${rt[i].file}", text: "${rt[i].docs}namespace $root.rt\n\n${texts[i]}" })
+    }
+    // A module `rt` of the program's own goes by the same path until here, so there the name stays.
+    if files.any({ f => f.path == "main/rt.blood" }) { return }
+    let written = std.tasks.par_map_dynamic(files, 1) { f =>
+        if own.contains(f.path) {
+            // A deriver of the runtime names what it calls in strings.
+            std.text.replace(std.text.replace(f.text, was, "$space."), "namespace $root.rt\n", "namespace $space\n")
+        } else if f.path.ends_with(".blood") {
+            let text = respaced(respaced(f.text, was, "$space."), "$root.bc_native", "$space.bc_native")
+            std.text.replace(text, "namespace $root.rt\n", "namespace $space\n")
+        } else { f.text.clone() }
+    }
+    let i: u64 = 0
+    for text in move written {
+        files[i].text = text
+        i += 1
+    }
+}
+
+/// The file, without its ending, that the module `path` is written to. The crates of `placed` have
+/// their modules at the top, as in the Rust source; where two would share a file, or a module is
+/// named as a file of the package's own, the later lies under its crate's root.
+pub fn file_of(placed: Map<str, str>, path: str, mut taken: Set<str>) -> str {
+    if taken.len() == 0 {
+        for own in ["package", "rt"] { let _ = taken.insert(own.clone()) }
+        for root in placed.values_view() { let _ = taken.insert(root.clone()) }
+    }
+    let cut = path.find("::") ?? path.len()
+    // A module cannot have a `-` in its name, so none of the crate's own collides with these.
+    let .Some(root) = placed.lookup(path[..cut]) else { return "extern-crates/${bloodclaat.layout.swap(path, "::", "/")}" }
+    if cut == path.len() { return root }
+    let rel = bloodclaat.layout.swap(path[cut + 2..], "::", "/")
+    if !root.starts_with("bin/") && !rel.starts_with("rt/") && taken.insert(rel.clone()) { return rel }
+    "$root/$rel"
+}
+
+test "the program and its library lie at the top as in the source, and what they depend on apart" {
+    let placed: Map<str, str> = Map.new()
+    for (key, root) in [("kit", "lib"), ("kit_main", "main"), ("other", "bin/other")] { placed.insert(key.clone(), root.clone()) }
+    let taken: Set<str> = Set.new()
+    let files: Vec<str> = []
+    for path in ["serde::de", "kit", "kit::walk::sys", "kit::rt", "kit::main", "kit_main", "kit_main::args", "kit_main::walk::sys", "other::args"] { files.push(file_of(placed, path, mut taken)) }
+    assert files == ["extern-crates/serde/de", "lib", "walk/sys", "lib/rt", "lib/main", "main", "args", "main/walk/sys", "bin/other/args"]
+}
+
+/// What a text names: the runtime's items by their path, the words that follow no dot, and every word.
+struct Seen { named: Set<str>, bare: Set<str>, words: Set<str> }
+
+fn Seen.new() -> Seen { Seen { named: Set.new(), bare: Set.new(), words: Set.new() } }
+
+/// Takes what more is named. The runtime's files call each other by `bare` names too.
+fn Seen.take(mut s: Seen, more: Seen, bare: bool) {
+    for n in more.named.items_view() { let _ = s.named.insert(n.clone()) }
+    if bare { for n in more.bare.items_view() { let _ = s.named.insert(n.clone()) } }
+    for n in more.words.items_view() { let _ = s.words.insert(n.clone()) }
+}
+
+fn seen_in(text: str, lead: str) -> Seen {
+    let out = Seen.new()
+    for line in std.text.split_views(text, "\n") {
+        if line.trim().starts_with("//") { continue }
+        let i: u64 = 0
+        while i < line.len() {
+            let from = i
+            while i < line.len() && word_byte(line.byte(i)) { i += 1 }
+            if i == from { i += 1; continue }
+            let word: view str = line[from..i]
+            if !out.words.contains(word) { let _ = out.words.insert(word.to_owned()) }
+            if from == 0 || line.byte(from - 1) != '.' || from > 1 && line.byte(from - 2) == '.' {
+                if !out.bare.contains(word) { let _ = out.bare.insert(word.to_owned()) }
+            } else if line[..from].ends_with(lead) && !out.named.contains(word) { let _ = out.named.insert(word.to_owned()) }
+        }
+    }
+    out
+}
+
+/// An item of the runtime: the place of its file, what it declares and its text, with what stands above it.
+struct Item { part: u64, head: str, text: str }
+
+/// The items of `text`, its tests left out.
+fn items_of(part: u64, text: str) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let above = ""
+    let within = false
+    let kept = true
+    for line in text.split("\n") {
+        if head_of(line) is .Some(head) {
+            within = true
+            kept = !line.starts_with("test ")
+            if kept { out.push(Item { part, head, text: "$above$line\n" }) }
+            above = ""
+        } else if within && (line.starts_with(" ") || line.starts_with("}") || line.starts_with(")") || line.starts_with("]")) {
+            if kept { out[out.len() - 1].text.push("$line\n") }
+        } else {
+            within = within && line.len() == 0
+            if line.len() > 0 { above.push("$line\n") }
+        }
+    }
+    out
+}
+
+/// The text of each of `rt` with only the items something needs: those `Seen.wants`. What such an item says
+/// counts from then on.
+fn needed(rt: Vec<Part>, lead: str, mut seen: Seen) -> Vec<str> {
+    let items: Vec<Item> = []
+    let types: Set<str> = Set.new()
+    for i in 0..rt.len() { items.append_move(items_of(i, rt[i].text)) }
+    for item in items { if !item.head.contains(" ") && !item.head.contains(".") { let _ = types.insert(item.head.clone()) } }
+    let kept: Set<u64> = Set.new()
+    let more = true
+    while more {
+        more = false
+        for i in 0..items.len() {
+            if kept.contains(i) || !seen.wants(items[i], types) { continue }
+            let _ = kept.insert(i)
+            seen.take(seen_in(items[i].text, lead), true)
+            more = true
+        }
+    }
+    let out: Vec<str> = Vec.filled<str>(rt.len(), "")
+    for i in 0..items.len() {
+        if !kept.contains(i) { continue }
+        let at = items[i].part
+        if out[at].len() > 0 { out[at].push("\n") }
+        out[at].push(items[i].text)
+    }
+    out
+}
+
+/// Whether something needs an item: one that is named; a method that is called, where its type is needed; a layer
+/// where its service is; an `impl` for a type where that is, and for one of Blood's own where the trait is; and a
+/// trait whose method is called, since that is done without its name.
+fn Seen.wants(s: Seen, item: Item, types: Set<str>) -> bool {
+    let head: view str = item.head
+    if (try head.find(" ")).ok() is .Some(cut) {
+        let of: str = head[..cut].clone()
+        let on: str = head[cut + 1..].clone()
+        return if types.contains(on) { s.named.contains(on) && (!types.contains(of) || s.named.contains(of)) } else { !types.contains(of) || s.named.contains(of) }
+    }
+    if (try head.find(".")).ok() is .Some(cut) {
+        let on: str = head[..cut].clone()
+        return (!types.contains(on) || s.named.contains(on)) && (s.words.contains(head[cut + 1..]) || item.text.contains("layer $head"))
+    }
+    if s.named.contains(head) { return true }
+    if !item.text.contains("trait $head") { return false }
+    let calls = item.text.split("fn ")
+    calls[1..].any({ m => s.words.contains(m[..m.find("(") ?? m.len()]) })
+}
+
+/// What the item that `line` begins declares: its name, `Type.name` for a method, or
+/// `Trait Type` for an `impl`. None for a line that begins no item.
+fn head_of(line: str) -> Option<str> {
+    if line.len() == 0 || !word_byte(line.byte(0)) { return .None }
+    let rest: str = line.clone()
+    for word in ["pub ", "priv ", "shareable ", "extern "] { if rest.starts_with(word) { rest = rest[word.len()..].clone() } }
+    if rest.starts_with("impl") {
+        let bare = no_arguments(rest[4..])
+        let at = bare.find(" for ") ?? return .Some(last_word(bare))
+        return .Some("${last_word(bare[..at])} ${last_word(bare[at + 5..])}")
+    }
+    let cut = rest.find(" ") ?? return .None
+    let end = cut + 1
+    while end < rest.len() && (word_byte(rest.byte(end)) || rest.byte(end) == '.') { end += 1 }
+    .Some(rest[cut + 1..end].clone())
+}
+
+/// `text` up to its body without what stands between `<` and `>`.
+fn no_arguments(text: str) -> str {
+    let out = ""
+    let open: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '{' { break }
+        if b == '<' { open += 1 } else if b == '>' && open > 0 { open -= 1 } else if open == 0 { out.push(text[i..i + 1]) }
+    }
+    out.trim().clone()
+}
+
+fn last_word(path: str) -> str {
+    let bare = path.trim()
+    let from = bare.len()
+    while from > 0 && word_byte(bare.byte(from - 1)) { from -= 1 }
+    bare[from..].clone()
+}
+
+/// `text` with each path that begins `was` beginning `now`, but not in what a string or a comment says.
+fn respaced(text: str, was: str, now: str) -> str {
+    let out = std.text.Builder.new()
+    let kept: u64 = 0
+    let from: u64 = 0
+    loop {
+        let at = text.find_from(was, from) ?? break
+        from = at + was.len()
+        // `a..root.rt.f` is a range that ends there.
+        if at > 0 && (word_byte(text.byte(at - 1)) || text.byte(at - 1) == '.' && (at == 1 || text.byte(at - 2) != '.')) { continue }
+        let line = at
+        while line > 0 && text.byte(line - 1) != '\n' { line -= 1 }
+        if !is_code(text[line..at]) { continue }
+        out.push_str(text[kept..at])
+        out.push_str(now)
+        kept = from
+    }
+    out.push_str(text[kept..])
+    out.finish()
+}
+
+/// Whether what follows `before` on its line is code: neither a comment nor what a string says. What a
+/// string puts in by `${..}` is code.
+fn is_code(before: str) -> bool {
+    let said = false
+    let open: Vec<u64> = []
+    let i: u64 = 0
+    while i < before.len() {
+        let b = before.byte(i)
+        let next = if i + 1 < before.len() { before.byte(i + 1) } else { ' ' }
+        if said {
+            if b == '\\' || b == '$' && next == '$' { i += 1 } else if b == '$' && next == '{' {
+                open.push(0)
+                said = false
+                i += 1
+            } else if b == '"' { said = false }
+        } else if b == '/' && next == '/' { return false } else if b == '\'' && next == '\\' { i += 3 } else if b == '\'' && i + 2 < before.len() && before.byte(i + 2) == '\'' { i += 2 } else if b == '"' { said = true } else if open.len() > 0 && b == '{' { open[open.len() - 1] += 1 } else if open.len() > 0 && b == '}' {
+            if open[open.len() - 1] == 0 {
+                open.truncate(open.len() - 1)
+                said = true
+            } else { open[open.len() - 1] -= 1 }
+        }
+        i += 1
+    }
+    !said
+}
+
+test "a path is given its new beginning in code alone" {
+    assert respaced("let x = a.rt.f(\"a.rt.g $${a.rt.h(\"a.rt.i\")} a.rt.j\") // a.rt.k", "a.rt.", "rt.") == "let x = rt.f(\"a.rt.g $${rt.h(\"a.rt.i\")} a.rt.j\") // a.rt.k"
+    assert respaced("b.a.rt.f(a.rt.g, ba.rt.h, '\"', a.rt.i, ..a.rt.j)", "a.rt.", "rt.") == "b.a.rt.f(rt.g, ba.rt.h, '\"', rt.i, ..rt.j)"
+}
+
+priv fn part_of(file: str, text: str) -> Part { Part { file: file.clone(), docs: "", text: text.clone() } }
+
+test "of the runtime goes what something needs, item by item" {
+    let rt: Vec<Part> = [
+        part_of("fmt.blood", "/// Shown.\npub trait Debug {\n    fn fmt_debug(this: Self)\n}\n\nimpl Debug for u64 {\n    fn fmt_debug(this: u64) { show(this) }\n}\npriv fn show(x: u64) {}\n"),
+        part_of("net.blood", "pub fn connect() { let x = a.rt.Uri.split() }\n\ntest \"it\" {\n    listen()\n}\n\nfn listen() {}\n"),
+        part_of("uri.blood", "@derive(Copy)\npub struct Uri { x: u64 }\nimpl Debug for Uri {\n    fn fmt_debug(this: Uri) {}\n}\npub fn Uri.split() {}\npub fn Uri.join() {}\nimpl std.Eq for Uri {\n}\n")
+    ]
+    let of = Seen.new()
+    let _ = of.named.insert("connect")
+    assert needed(rt, "a.rt.", mut of) == ["", "pub fn connect() { let x = a.rt.Uri.split() }\n", "@derive(Copy)\npub struct Uri { x: u64 }\n\npub fn Uri.split() {}\n\nimpl std.Eq for Uri {\n}\n"]
+    let shown = seen_in("x.fmt_debug() // connect\n// a.rt.connect()", "a.rt.")
+    let got = needed(rt, "a.rt.", mut shown)
+    assert got[0].contains("impl Debug for u64") && got[0].contains("fn show") && got[1] == "" && got[2] == ""
+}

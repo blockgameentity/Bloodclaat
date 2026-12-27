@@ -1398,6 +1398,16 @@ package has its name; a program that shares that name has the namespace `name_ma
 is under `bin`. Every other crate, one of the same workspace too, is under `extern-crates`. Where two modules would share
 a file, the program's is under `main` (`migrate.file_of`).
 
+The runtime is the namespace `rt`, or `rt_2` where a crate or a module of one is named so, since Blood looks below the
+current namespace first (`migrate.runtime_space`); a local called `rt` is numbered, as one named like a crate is. It lies
+in `rt/`, a file for each subject as `runtime/` has them, with the C it is built from and what the translator makes of
+the program's own C (`rt/bc_native.blood`, `rt/statics.c`). Only the items something
+needs are written (`migrate.needed`): one that is named, a method that is called, an `impl` for a type that is needed, and
+what these name in turn. Names are compared as words, so an item may stay that nothing calls; one that is missing is
+refused by `blood check`. The C goes whole. While a program is translated the runtime goes by `KEY.rt`, `KEY` being the root crate's,
+and is given its name as the files are written, in code and not in what a string says (`migrate.respaced`). Not so where
+the root crate has a module `rt` of its own, whose path that is too: there the runtime keeps `KEY.rt`.
+
 An item's identity is its key and definition path, which is what DefIds and rustdoc's `paths` print (the
 crate hash in a DefId tells two builds apart). Types, constructors and patterns in a dump are printed by a
 path the item is reachable at instead; `crates.blood` follows those through `use` items and the direct
