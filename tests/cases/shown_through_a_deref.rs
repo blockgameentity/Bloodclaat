@@ -1,4 +1,4 @@
-// A holder shown by the function of what it derefs to, whose bound has types of its own: zerovec's VarZeroVec.
+// A holder with a Debug that calls what it derefs to, whose bound has types of its own: zerovec's VarZeroVec. It has to load; nothing shows one here.
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -80,6 +80,5 @@ impl<T: fmt::Debug + Clone, F: Layout> fmt::Debug for Held<T, F> {
 fn main() {
     let small: Held<u32, Small> = Held { inner: Slice { parts: vec![1, 2, 3], of: PhantomData } };
     let large: Held<String, Large> = Held { inner: Slice { parts: vec!["a".to_string()], of: PhantomData } };
-    println!("{small:?}");
-    println!("{large:?} {:?} {:?}", large.last(), small.count());
+    println!("{:?} {:?}", large.last(), small.count());
 }
