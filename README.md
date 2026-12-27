@@ -10,13 +10,13 @@ The result type-checks and gives Rust's answers on every opcode, apart from the 
 
 Two real programs run as translated, with nothing edited by hand:
 
-- A command-line archiver, 13,816 of 13,914 items with its external crates. 126 of 132 checks beside the Rust program gave the
+- A command-line archiver, 13,747 of 13,837 items with its external crates. 126 of 132 checks beside the Rust program gave the
   same; the other six are two runs with a file name that is not UTF-8, which stops the program. It takes about as long as the
   original, but up to three times the processor time.
 - A command-line tool with an HTTP server of its own, 1,166 of 1,166 items without its external crates. All 173 calls that were
   compared gave the same. A panic while a request is served ends the whole program, where Rust ends only that connection.
 
-So does a real library with an HTTP client, 2,885 of 2,995 items with its external crates and all 171 of its own. Small programs
+So does a real library with an HTTP client, 2,868 of 2,978 items with its external crates and all 171 of its own. Small programs
 that call it, built once with Rust and once translated, gave the same output, byte for byte, and the same 11 results against a
 test server on the same machine; the requests differed only in the order and case of their headers.
 
@@ -72,6 +72,17 @@ program uses is in no total, and is named on a line of its own, as such items of
 
 The dumps rely on unstable compiler output (`-Zunpretty=thir-flat`, rustdoc JSON), so a different nightly may
 need changes in `thir/`. Last used with 1.102.0-nightly (2026-12-13).
+
+## What comes out
+
+A package laid out as the Rust project is, for someone to go on with by hand:
+
+- the program's own modules at the top, `net.blood` for `net.rs`, with the author's names, comments and order
+- `net.derived.blood` beside it: what serde, clap and other derives wrote. `Debug` stays a `@derive`
+- `crates/NAME/`: the other crates of the workspace; `extern-crates/NAME/`: the libraries, only what the program reaches
+- `rt/`: the part of our runtime that the program uses
+
+Chains of iterators and options are often written out as loops and `match`es still, and names of the runtime are long.
 
 ## Blood versions
 
