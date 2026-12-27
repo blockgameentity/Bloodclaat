@@ -1052,7 +1052,8 @@ serde's `visit_none` (`World.runs_nothing_of`). Elsewhere it goes to a copy of t
 gone and the methods are the functions of the impl set apart. So are a function named as a value and `==` of a generic
 type whose own `eq` asks such a trait. Where no copy can stand for it (a `dyn`, a default method that formats its
 type, a comparison within an `Option` or a derived one, a std trait but `PartialEq` written by hand over such a
-bound) it is a gap, never the other type's impl.
+bound) it is a gap, never the other type's impl. A trait of the program implemented for such a generic type is written per type once one
+is asked for that the bound hides (`Program.find_hiding_blocks`), as `ZeroFrom` for `CodePointTrie<u32>`; else as it stands.
 
 A holder of views of bytes handed back to its owner field by field has its views assigned last (`back_by_field`):
 Blood refuses to overwrite one while the holder that carried it is still read.

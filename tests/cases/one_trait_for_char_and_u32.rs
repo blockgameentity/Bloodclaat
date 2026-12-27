@@ -53,6 +53,18 @@ impl<T: Packed> Trie<T> {
     pub fn get(&self, i: usize) -> T { self.data.get(i).unwrap_or(self.fallback) }
 }
 
+/// A trait of the program for each holder, as zerofrom's `ZeroFrom`.
+pub trait Lent { fn lent(&self) -> Self; fn weight(&self) -> usize; }
+impl<T: Packed> Lent for List<T> {
+    fn lent(&self) -> Self { List { raws: self.raws.clone(), of: PhantomData } }
+    fn weight(&self) -> usize { self.raws.len() * T::width() }
+}
+impl<T: Packed> Lent for Trie<T> {
+    fn lent(&self) -> Self { Trie { data: self.data.lent(), fallback: self.fallback } }
+    fn weight(&self) -> usize { self.data.weight() + 100 * width::<T>() }
+}
+fn weighed<X: Lent>(x: &X) -> usize { x.lent().weight() }
+
 pub fn run() -> String {
     let by_name: [fn() -> usize; 4] = [width::<char>, width::<u32>, width_through::<char>, <u32 as Packed>::width];
     let turn: fn(u32) -> u32 = turned::<u32>;
@@ -66,5 +78,6 @@ pub fn run() -> String {
     out += &format!("{} {} ", ints == List::new(&[1u32, 0xff000001, 3]), chars == List::new(&['a', 'b']));
     let trie = Trie { data: ints, fallback: 0xfe000000 };
     let letters = Trie { data: chars, fallback: '-' };
+    out += &format!("{} {} {:#x} {} ", weighed(&trie), weighed(&letters), trie.lent().get(1), letters.lent().get(1));
     format!("{out}{:?} {turned_all:?} {:#x} {:#x} {} {}", by_name.map(|f| f()), trie.get(1), trie.get(5), letters.get(0), letters.get(5))
 }
