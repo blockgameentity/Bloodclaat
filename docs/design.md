@@ -1234,7 +1234,8 @@ asked for there (`World.ask_blanket`), and so is what a bound asks of a type wit
 the module that declares the type.
 A trait method that names a type written once per set of arguments over `Self` (`fn check(serial: &Serial<Self>)`) has no
 signature the trait can say: each block has it as a function of its own, called where the type is known, and its place in
-the `impl` panics (`World.signs_copy`). An `eq` over all that converts to the type is Blood's own `eq` with the type itself
+the `impl` panics (`World.signs_copy`). In a blanket (`impl<T: Future> MaybeTimeout<T> for T`) that
+function is a copy each call asks for, and no `impl` that is written for a type has it. An `eq` over all that converts to the type is Blood's own `eq` with the type itself
 on the right (`itself_compared`); a comparison with anything else is a gap.
 
 A default method whose `where` asks another trait of the program's of `Self` (der's `fn header(&self) where Self: Tagged`)
