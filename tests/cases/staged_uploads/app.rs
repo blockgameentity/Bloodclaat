@@ -18,6 +18,15 @@ struct HostBuffer {
     heap: Heap,
 }
 
+impl Drop for HostBuffer {
+    fn drop(&mut self) {
+        if let Some(base) = self.heap.mapped.take() {
+            println!("freed {}", unsafe { *base.as_ptr().add(5) });
+            unsafe { std::alloc::dealloc(base.as_ptr(), Layout::from_size_align(self.heap.size as usize, 64).unwrap()) };
+        }
+    }
+}
+
 impl HostBuffer {
     unsafe fn bytes_mut(&self, offset: u64, len: u64) -> Option<&mut [u8]> {
         let base = self.heap.pointer()?;
@@ -123,5 +132,7 @@ pub fn run() -> String {
     out += &format!("{:?}\n", copy_levels(&staged, &[(rows, 1010)], &[(0, &bytes)]));
     let unmapped = Staged { buffer: Arc::new(HostBuffer { heap: Heap { mapped: None, size: 0 } }), offset: 0 };
     out += &format!("{:?} {:?}\n", copy(&unmapped, Job { plan: rows, src: &bytes }), read_back(&unmapped, &[1]));
+    drop(staged);
+    out += &format!("{}\n", Arc::strong_count(&buffer));
     out
 }
