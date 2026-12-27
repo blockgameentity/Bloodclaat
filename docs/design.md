@@ -554,7 +554,8 @@ instead (a `println!` or `write!` that names the owner is found by what its argu
 answer of the very call that uses the struct last, or past the `?` of that call, the call is named first and the value handed back behind it,
 if its answer holds no borrow. A field `&mut dyn Trait` cannot hold the value: the trait's enum would hold itself. It holds an `rt.Handle`
 to a cell with the enum (`emit/kept_dyn.blood`): the value goes in as the struct is made, `*s.field`
-borrows the cell as a `RefCell` is borrowed, and the value comes back at the point above. A `&mut T` of a sized
+borrows the cell as a `RefCell` is borrowed, and the value comes back at the point above. `Debug` of such a field
+borrows it too, so that of the struct needs effects (`World.write_kept`). A `&mut T` of a sized
 type is kept so too where the struct does not stay in a local (`choose_cells`): it has a `Drop` and a method that
 takes it by value, it is an argument of an enum of the program, as a visitor's event, it is read from through
 a `R: Read` of its own, or an `impl` of it has another such struct as an associated type, as serde's `FlatMapSerializer`:
