@@ -892,7 +892,7 @@ and one bounded by `Into<X>` of a number, a `String` or an `Option` of a `Copy` 
 caller makes one of what it has.
 `where` clauses are merged into the parameter list, those of a method on its `impl`'s parameters
 and on associated types included, `impl Trait` arguments become named parameters,
-type aliases are expanded, `Infallible` as an argument of a type is the runtime's, also where a dump spells it `!`,
+type aliases are expanded, `Infallible` as an argument of a type or a trait is the runtime's, also where a dump spells it `!`,
 `PhantomData` is `()`, and a call spells its type arguments only when no
 parameter's type settles them.
 
