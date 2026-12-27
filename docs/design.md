@@ -1486,7 +1486,7 @@ out. A scoped thread that changes a local it borrows, a scope passed on to anoth
 
 ## axum
 
-`axum` is a mapped crate (`emit/web.blood`, `emit/axum_extract.blood`, `emit/axum_json.blood`): `hyper` and `tower` under it are hand-written futures, which have no
+`axum` is a mapped crate (`emit/web.blood`, `emit/http.blood`, `emit/axum_extract.blood`, `emit/axum_json.blood`): `hyper` and `tower` under it are hand-written futures, which have no
 form here. `runtime/route.blood` matches paths by `matchit`'s rules, `runtime/axum.blood` is the `Router`, and
 `runtime/serve.blood` speaks HTTP/1 as `hyper` does, one task polling all connections and a worker running each
 handler. A handler is a number. Where a function is made one, its answering function is written (each extractor
