@@ -1395,8 +1395,10 @@ The package is that of the program, whatever order the list has (`crates.lead`):
 program, or the one `--program` names, and else the library asked for. Its modules lie at the top as in the Rust source,
 its root in `main.blood`. The library of the same Cargo package lies beside them, its root in `lib.blood`, and the
 package has its name; a program that shares that name has the namespace `name_main`. Another program of the Cargo package
-is under `bin`. Every other crate, one of the same workspace too, is under `extern-crates`. Where two modules would share
-a file, the program's is under `main` (`migrate.file_of`).
+is under `bin`, and a crate of the user's own from another Cargo package, as those of a workspace, under `crates`
+(`crates.placed`): one that came neither from the registry nor from a repository, so a copy kept in the user's tree counts
+as theirs. Every other crate is under `extern-crates`. Where two modules would share a file, the program's is under `main`
+(`migrate.file_of`).
 
 The runtime is the namespace `rt`, or `rt_2` where a crate or a module of one is named so, since Blood looks below the
 current namespace first (`migrate.runtime_space`); a local called `rt` is numbered, as one named like a crate is. It lies
