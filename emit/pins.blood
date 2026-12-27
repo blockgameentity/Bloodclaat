@@ -5,7 +5,7 @@
 namespace bloodclaat.emit
 
 /// The names of the types and the trait declared here. `thir` reads std's paths of them as these.
-const POLL: str = "rust::Poll"
+pub const POLL: str = "rust::Poll"
 const CONTEXT: str = "rust::Context"
 const FUTURE: str = "rust::Future"
 
@@ -14,6 +14,10 @@ pub fn declare_polls(mut k: bloodclaat.krate.Krate) {
     let named: Set<str> = Set.new()
     let implements = k.trait_impls.any { b => b.of_trait == "std::Future" }
     each_type(mut k) { mut t => called_future(mut t, implements, mut named) }
+    if !implements && named.contains(POLL) {
+        implements = true
+        each_type(mut k) { mut t => called_future(mut t, true, mut named) }
+    }
     if k.modules.len() == 0 { return }
     let module = k.modules[0].path.clone()
     let nowhere = bloodclaat.krate.Where { file: "", line: 0, end: 0, id: 0 }
@@ -132,6 +136,7 @@ pub fn World.lower_pins(w: World, mut b: bloodclaat.thir.Body) {
     // A pinned `self` is only seen by what is asked of it: `Deref` of a `&mut &mut T`.
     for e in 0..size { if !some && lent_pointer(b, e) { some = true } }
     if !some { return }
+    w.unhanded_polls(mut b)
     for e in 0..size { lower_pin(mut b, e) }
     for e in 0..size { w.lower_projection(mut b, e) }
     w.take_projected(mut b)
@@ -143,8 +148,9 @@ pub fn World.lower_pins(w: World, mut b: bloodclaat.thir.Body) {
     }
     // A body's last expression is the whole of it.
     if b.exprs.len() > size { b.exprs.push(b.exprs[size - 1].clone()) }
-    // `*&mut place` is the place.
+    // `*&mut place` is the place, and `unsafe { x }` is `x`.
     for e in 0..b.exprs.len() {
+        if b.exprs[e].ty.kind == .RefMut && b.exprs[e].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { b.exprs[e].kind = .Wrap { of: b.blocks[id].tail } }
         let .Deref { of } = b.exprs[e].kind else { continue }
         if b.exprs[strip(b, of)].kind is .Borrow { of: place, .. } && b.exprs[place].ty == b.exprs[e].ty { b.exprs[e].kind = .Wrap { of: place } }
     }
@@ -199,6 +205,7 @@ priv fn lower_pin(mut b: bloodclaat.thir.Body, e: u64) {
         "core::option::as_pin_ref" => b.exprs[e].kind = plain_call("core::option::as_ref", args),
         "core::future::future::Future::poll" => {
             let .Call { targs, fun, .. } = b.exprs[e].kind.clone() else { return }
+            if targs.len() == 1 && later_answer(targs[0]) is .Some(_) { return poll_later(mut b, e, args[0], targs[0].clone()) }
             b.exprs[e].kind = .Call { path: "rust::Future::poll", targs, fun, args }
         }
         "core::task::wake::from_waker" => {
@@ -544,52 +551,12 @@ priv fn taken_binding(s: bloodclaat.thir.Pat, named: Map<u64, bloodclaat.thir.Pa
     .Some(out)
 }
 
-/// `?` of a `Poll`, whose `Pending` it hands on as the value, or in a function that answers one.
-/// Only the error of the `Result` in it returns.
-pub fn World.poll_question(w: World, mut c: Cx, e: u64, from: bloodclaat.thir.Ty, to: bloodclaat.thir.Ty, scrutinee: Out, cleanup: str, value: bloodclaat.thir.Ty) -> Out {
-    let _ = e
-    let (asks, inner) = result_in(from) ?? return c.problem("`?` on ${from.name}")
-    let (answers, outer) = result_in(to) ?? return c.problem("`?` on ${from.name} in a function that answers a ${to.name}")
-    let failed = c.fresh("failed")
-    let error = w.converted(mut c, inner.args[1], outer.args[1], failed)
-    let gone = wrapped_in(answers, ".Err($error)")
-    let leave = "${wrapped_in(asks, ".Err($failed)")} => ${if cleanup.len() > 0 { "{\n${cleanup}return $gone\n}" } else { "return $gone" }}"
-    if asks.len() == 0 {
-        let kept = if value.is_unit() { ".Ok(_) => {}" } else { ".Ok(v) => v" }
-        return w.picked(scrutinee, [kept, leave], w.given_away(value))
-    }
-    let poll = w.ty(mut c, value)
-    let kept = "${wrapped_in(asks, ".Ok(v)")} => $poll.Ready(${if asks.len() > 1 { ".Some(v)" } else { "v" }}),\n.Pending => $poll.Pending"
-    if asks.len() > 1 { kept = "$kept,\n.Ready(.None) => $poll.Ready(.None)" }
-    w.picked(scrutinee, [kept, leave], w.given_away(value))
-}
-
-/// The `Result` that `t` is or that a `Poll` of it holds, and what is around it, the outermost first.
-priv fn result_in(t: bloodclaat.thir.Ty) -> Option<(Vec<str>, bloodclaat.thir.Ty)> {
-    if t.is_std("Result") && t.args.len() == 2 { return .Some(([], t.clone())) }
-    if t.name != POLL || t.args.len() != 1 { return .None }
-    let held: view bloodclaat.thir.Ty = t.args[0]
-    if held.is_std("Result") && held.args.len() == 2 { return .Some(([".Ready"], held.to_owned())) }
-    if held.is_std("Option") && held.args.len() == 1 && held.args[0].is_std("Result") && held.args[0].args.len() == 2 { return .Some(([".Ready", ".Some"], held.args[0].clone())) }
-    .None
-}
-
-priv fn wrapped_in(names: Vec<str>, inner: str) -> str {
-    let out = inner.clone()
-    let i = names.len()
-    while i > 0 {
-        i -= 1
-        out = "${names[i]}($out)"
-    }
-    out
-}
-
 /// The method `name` of a `Waker` that is the runtime's own.
 pub fn World.kept_waker(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Option<Out> {
-    if name == "noop" { return .Some(atom("${c.rt(w, "notify_new")}()")) }
+    if name is "noop" | "waker_new" { return .Some(atom("${c.rt(w, if name == "noop" { "notify_new" } else { name })}()")) }
     let on = w.expr(b, mut c, args[0], false)
     match name {
-        "wake" | "wake_by_ref" => .Some(Out { pre: on.pre.clone(), s: "${c.rt(w, "notify_notify_one")}(${on.flat()})", p: ATOM }),
+        "wake" | "wake_by_ref" | "waker_end" => .Some(Out { pre: on.pre.clone(), s: "${c.rt(w, if name == "waker_end" { name } else { "notify_notify_one" })}(${on.flat()})", p: ATOM }),
         "will_wake" if args.len() == 2 => {
             let other = w.expr(b, mut c, args[1], false)
             .Some(Out { pre: "${on.pre}${other.pre}", s: "${on.under(ATOM)}.n == ${other.under(ATOM)}.n", p: 9 })

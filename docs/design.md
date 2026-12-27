@@ -118,7 +118,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | a generic default of a trait that takes `self` by value, for a struct that holds a `&mut` (serde's `collect_str`) | takes it by `mut`, as the methods of the `impl` do, and lends it on to those it calls (`World.hands_back_self`, `lend_handed_on`): what they write comes back to the caller |
 | a method that ends by making a holder over what a `&mut` field of `self` points at, `JsonArrayWriter::new(self.output)` (`Program.find_own_makers`) | the holder has a copy of the value, and the caller puts it back into that field before `self` is next used; of `object.key(k).start_array()` into `object`'s |
 | `dyn Iterator<Item = X>` | enum `DynIter_X` of the chains boxed as one; see Iterators as objects |
-| `dyn Fn` outside a parameter | an enum per signature with a variant for each closure or function coerced into it, holding copies of the captures, and `call`; one that changes what it captured is a gap. A signature that some closure holds a value with drop work under ends what its variants hold: `dispose` of the enum, which every holder calls as it does for any value with drop work, ends the captures in order (`Program.note_stored` finds the signatures before anything is translated, also for a closure handed to a generic `F: Fn` parameter whose function stores it, where that function is in the same crate; a `FnOnce` over such a value ends them in its own body, as calling it takes the box, and `dispose` ends one never called). Known difference, under every other signature: where all that ending a capture does is giving back slots (an `Arc` over a lock), the closure keeps the handle and the slot is never given back; the report names each place. Reading that `Arc`'s count, a closure made in a loop, and a capture whose end does more are gaps |
+| `dyn Fn` outside a parameter | an enum per signature with a variant for each closure or function coerced into it, holding copies of the captures, and `call`; one that changes what it captured is a gap, unless it runs once. A signature that some closure holds a value with drop work under ends what its variants hold: `dispose` of the enum, which every holder calls as it does for any value with drop work, ends the captures in order (`Program.note_stored` finds the signatures before anything is translated, also for a closure handed to a generic `F: Fn` parameter whose function stores it, where that function is in the same crate; a `FnOnce` over such a value ends them in its own body, as calling it takes the box, and `dispose` ends one never called). Known difference, under every other signature: where all that ending a capture does is giving back slots (an `Arc` over a lock), the closure keeps the handle and the slot is never given back; the report names each place. Reading that `Arc`'s count, a closure made in a loop, and a capture whose end does more are gaps |
 | `impl io::Write` or `io::Read` of the program | the methods it writes are functions of its type, which calls on the type reach, copied for each type a generic one is given where it calls a method of the parameter's. `read_to_end`, `read_to_string` and `read_exact` that it leaves out are std's loop over its `read`, with other buffer sizes than std asks for (`World.read_whole`), and a reader made for the call ends with its statement. A call of another one the trait would give by default, and the type used where the trait is asked for as `dyn`, are gaps |
 | a hand-written `Debug`, `Display` or `Hash` of a generic type whose `impl` bounds no parameter by them, as of a struct that only names them in `PhantomData` | holds for any arguments, so a call on it asks nothing of them |
 | `Range`, `RangeFrom`, `RangeTo`, `RangeFull`, `..=` held as values | structs of `rt` with Rust's fields, sliced by their ends |
@@ -1518,7 +1518,7 @@ end of a gzip, deflate or brotli body are left out, where Rust refuses them if t
 A future does nothing until it is awaited, and runs once, so one awaited where it is made is what it runs: `f(x).await` is the call
 `f(x)`, `async fn f(a) -> T` is `fn f(a) -> T` (its body is the block the Rust function only makes), an async block awaited where it is
 written is that block, and `futures::executor::block_on` runs what it is given (`emit/tasks.blood`). Nothing is started early: a
-future kept to be awaited later, and an async closure, are reported.
+future kept in a local to be awaited later, and an async closure, are reported; one kept in a type of the program's is described below.
 
 **Futures polled by hand** (`emit/pins.blood`). A `Pin<P>` is its pointer `P`: `new`, `get_mut` and their kin are the value, `as_mut` a reborrow,
 `set` an assignment, `as_pin_mut` `as_mut`. `Poll` and `Context` are declared as if the program had them, so patterns, `Debug` and copies are
@@ -1528,6 +1528,21 @@ waited for. `?` of a `Poll<Result<T, E>>` leaves with the error and hands `Pendi
 an enum of borrows of its fields, is never made, as nothing may hold a `&mut`: a function that only takes a borrow apart into such a
 struct is not written, `self.project().first` is `self.first`, and a `match` on a projection is one on the value (`World.projected`).
 Reported: a projection used as a whole, `project_replace`, a `RawWaker`, a `Wake` of a second type.
+
+**`.await` of such a future** (`emit/polled.blood`) asks it in a loop: `Ready` ends the loop, and after a `Pending` the task sleeps outside any
+lock until the waker is called (`rt.waker_new`, `rt.notify_wait`). A wake that comes while the future is asked is kept, and a waker that
+nobody calls is waited for without end, as in Rust. Reported: one that a `timeout`, a `select!` or an `abort` can end, and one in a
+program with a `Wake` of its own.
+
+**A closure or an async block kept in a type of the program's** (`emit/polled.blood`), as in `Unfold<T, F, Fut>`: `F` is the stored `dyn Fn` enum
+of the closure's signature, and `Fut` an `Option` of the enum of functions that run once and answer what the block does. A method that calls or
+polls a value of such a parameter is copied per type. Polled, the block is taken out of its `Option`, runs to its end, waiting where it stands with
+no lock of the runtime held, and the answer is `Ready`; a second poll panics as Rust's does. Never polled, it never runs, and dropping it ends what
+it captured, in the order it was captured. So its `Pending` is never seen, which is right only for a `poll` that hands a `Pending` straight on
+(`ready!`, `Pending => return Pending`, the answer itself, `map` of it). Where a kept block of the program has an `.await`, any other `poll` of a type
+parameter, of a `dyn` or of what may hold such a block is a counted gap (`World.unhanded_polls`): a `select` or a `join` written by hand would run
+its futures one after the other. Reported too: a closure that changes what it captured, unless it runs once, a signature that names a type
+parameter, a call of an `async fn` that is kept, and an `.await` of a kept block that a `timeout`, a `select!` or an `abort` can end.
 
 A method that answers `Pin<Box<dyn Future<Output = T>>>`, as `async_trait` writes an `async fn` of a trait, is read as that
 `async fn`: its signature answers `T` and its body is the block it boxes. So is one a trait declares, without a body, to answer

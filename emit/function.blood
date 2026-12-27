@@ -261,7 +261,7 @@ const VARIANT: str = "\u{1}variant\u{1}"
 
 /// The enum's name for a `dyn Fn` whose parameters and result are `sig`, or nothing for one that
 /// names a type parameter.
-priv fn fn_name_of(sig: Vec<bloodclaat.thir.Ty>) -> str {
+pub fn fn_name_of(sig: Vec<bloodclaat.thir.Ty>) -> str {
     if sig.len() == 0 { return "" }
     let parts: Vec<str> = []
     for i in 0..sig.len() {
@@ -335,7 +335,7 @@ pub fn World.boxed(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, sig: Ve
         for i in 0..caps.len() {
             let ty = c.tys.lookup(caps[i]) ?? bloodclaat.thir.Ty { kind: .Other }
             // The variant holds a copy, which is only the same while nothing changes it.
-            if muts[i] { return c.problem("stored closure that changes what it captures") }
+            if muts[i] && !once { return c.problem("stored closure that changes what it captures") }
             let owned = droppy && w.needs_drop(ty.peel())
             if owned && !is_handle(ty.peel()) && !is_weak(ty.peel()) && w.shares(ty, mut Set.new()) { return c.problem("stored closure over ${ty.peel().name}") }
             let kept = !owned && w.needs_drop(ty.peel()) && w.only_slots(ty.peel(), mut Set.new())
@@ -346,8 +346,8 @@ pub fn World.boxed(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, sig: Ve
             values.push(if owned { "move $place" } else if w.copies(ty.peel()) { place } else { "$place.clone()" })
             if owned { ends.push(w.dispose(mut ending, ty.peel(), "c$i")) }
             if owned && once { taken_in.push((caps[i], ty.peel().to_owned())) }
-            // One that runs once may give away what it holds, so it gets its own.
-            held.push(if once && !w.copies(ty.peel()) { "move c$i.clone()" } else { "c$i" })
+            // One that runs once may give away what it holds, or change it, so it gets its own.
+            held.push(if muts[i] && !owned { "mut k$i" } else if once && !w.copies(ty.peel()) { "move c$i.clone()" } else { "c$i" })
             bound.push("c$i")
         }
         // Writing the same closure twice gives one function.
@@ -438,7 +438,10 @@ pub fn World.boxed_decls(w: World, mut out: Output) -> str {
             let passed = head[2].to_owned()
             let args = if held.len() == 0 { passed } else if passed.len() == 0 { held.clone() } else { "$held, $passed" }
             cases.push("$variant${if payload.len() > 0 { "($payload)" } else { "" }},\n")
-            arms.push(".$variant${if bound.len() > 0 { "($bound)" } else { "" }} => ${part[4]}($args),\n")
+            let own_copies = ""
+            for h in std.text.split(held, ", ") { if h.starts_with("mut k") { own_copies.push("let ${h[4..]} = c${h[5..]}.clone()\n") } }
+            let ran = if own_copies.len() > 0 { "{\n$own_copies${part[4]}($args)\n}" } else { "${part[4]}($args)" }
+            arms.push(".$variant${if bound.len() > 0 { "($bound)" } else { "" }} => $ran,\n")
             let lines = part[8].to_owned()
             let matched = if payload.len() == 0 { ".$variant" } else { ".$variant($bound)" }
             ended.push("$matched => {\n$lines},\n")
@@ -475,96 +478,6 @@ pub fn World.written(w: World, out: Output, module: str, name: str) -> bool {
         }
     }
     false
-}
-
-// A stored closure ends what it holds with drop work. That is asked of a signature, not of a closure:
-// every holder of a `dyn Fn` has to end it once one closure of the signature holds such a value.
-
-/// A closure that may be stored: the signature it is stored as, or the call and argument that take it.
-pub struct Stored {
-    /// The `dyn` type itself, as dumped.
-    pub sig: Vec<bloodclaat.thir.Ty>
-    pub callee: str
-    pub arg: u64
-    pub captures: Vec<bloodclaat.thir.Ty>
-    pub targs: Vec<bloodclaat.thir.Ty>
-}
-
-/// The bodies that write a closure, which alone can store one.
-pub fn closure_holders(d: bloodclaat.thir.Dump) -> Set<str> {
-    let out: Set<str> = Set.new()
-    for path in d.order { if (try path.rfind("::{closure")).ok() is .Some(cut) { let _ = out.insert(path[..cut].clone()) } }
-    out
-}
-
-/// What the body at `path` may store.
-pub fn closures_stored(d: bloodclaat.thir.Dump, path: str) -> Vec<Stored> {
-    let b = bloodclaat.thir.Body.read(d, path)
-    closures_given_once(mut b)
-    let out: Vec<Stored> = []
-    for x in b.exprs {
-        match x.kind.clone() {
-            // The dump spells a `dyn` type out until it is read with its names.
-            .Coerce { of, .. } if x.ty.peel().kind == .Dyn && x.ty.peel().name.contains("ops::Fn") => {
-                let captures = captured_whole(b, of)
-                if captures.len() > 0 { out.push(Stored { sig: [x.ty.clone()], callee: "", arg: 0, captures, targs: [] }) }
-            }
-            .Call { path: callee, targs, args, .. } => for i in 0..args.len() {
-                let captures = captured_whole(b, args[i])
-                if captures.len() > 0 { out.push(Stored { sig: [], callee: callee.clone(), arg: i, captures, targs: targs.clone() }) }
-            },
-            _ => {}
-        }
-    }
-    out
-}
-
-/// The types the closure `e` captures by value, those that are numbers aside.
-priv fn captured_whole(b: bloodclaat.thir.Body, e: u64) -> Vec<bloodclaat.thir.Ty> {
-    let out: Vec<bloodclaat.thir.Ty> = []
-    let at = strip(b, e)
-    // `Box::new(move || ..)`.
-    if at < b.exprs.len() && b.exprs[at].kind is .Call { path, args, .. } && path.starts_with("alloc::boxed::") && path.ends_with("::new") && args.len() == 1 { return captured_whole(b, args[0]) }
-    if at >= b.exprs.len() { return out }
-    let .Closure { upvars, .. } = b.exprs[at].kind.clone() else { return out }
-    for u in upvars {
-        let of = strip(b, u)
-        if !(b.exprs[of].kind is .Borrow { .. }) && b.exprs[of].ty.kind != .Prim && b.exprs[of].ty.kind != .Ref { out.push(b.exprs[of].ty.clone()) }
-    }
-    out
-}
-
-/// The signatures of `found`, from the crate `o` holds, that a closure over a value with drop work is
-/// stored as, added to `fn_drops`. One over slots alone is no reason: it keeps its handles.
-pub fn Program.note_stored(mut p: Program, o: Open, found: Vec<Stored>, named: Map<str, u64>) {
-    let more = true
-    while more {
-        let sigs: Vec<str> = []
-        let w = p.world(o)
-        for s in found {
-            let sig: Vec<bloodclaat.thir.Ty> = []
-            if s.callee.len() == 0 {
-                let own = s.sig[0].clone()
-                w.names.fix(w.at.to_owned(), mut own)
-                if !is_boxed_fn(own) { continue }
-                for t in own.peel().args { sig.push(t.clone()) }
-            } else {
-                let .Some(n) = named.lookup(s.callee) else { continue }
-                let taken: bloodclaat.thir.Ty = w.stored_as(n, s.arg, s.targs.clone()) ?? (w.once_taken(n, s.arg) ?? continue)
-                for t in taken.peel().args { sig.push(t.clone()) }
-            }
-            let name = fn_name_of(sig)
-            if name.len() == 0 || w.fn_drops.contains(name) { continue }
-            let owns = s.captures.any { t => {
-                let own = t.clone()
-                w.names.fix(w.at.to_owned(), mut own)
-                w.needs_drop(own.peel()) && !w.only_slots(own.peel(), mut Set.new())
-            } }
-            if owns { sigs.push(name) }
-        }
-        more = false
-        for name in sigs { if p.fn_drops.insert(name.clone()) { more = true } }
-    }
 }
 
 /// Ends the stored closure of signature `sig` at `place`, taking it.
