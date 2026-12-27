@@ -1,0 +1,425 @@
+/// The last names, given over the finished text: those of the copies of a generic function, as short as tells them apart, and
+/// those the translator made up, given back their word where nothing else in reach has it.
+namespace bloodclaat.emit
+
+/// The numbered names that are the program's own: what `plain_names` leaves as they are.
+pub fn World.own_names(w: World, uses: Set<str>) -> Set<str> {
+    let own: Set<str> = Set.new()
+    for u in uses.items_view() { if u.starts_with("own ") { let _ = own.insert(u[4..].clone()) } }
+    for t in w.krate.types { for v in t.variants { for f in v.fields { let _ = own.insert(f.name.clone()) } } }
+    own
+}
+
+// The names of copies. `tagged` tells each apart by all it is for, before it is known which others there will be.
+
+/// A function written for one set of types: its namespace, what stands before its name, the name of what it is a copy
+/// of, and its own.
+pub struct CopyName { space: str, owner: str, base: str, name: str }
+
+/// What one file has to say about names: those it declares with their namespace, those of the methods within its traits and
+/// blocks, each function's, the copies it mentions, and, where it does, the names that stand in it by themselves.
+pub struct NamesIn { known: Vec<str>, inner: Vec<str>, fns: Vec<str>, copies: Set<str>, free: Set<str> }
+
+/// The copies whose names may be shortened.
+pub fn World.copy_names(w: World) -> Vec<CopyName> {
+    let of: Map<str, str> = Map.new()
+    for i in 0..w.krate.fns.len() { if w.is_copied(i) { of.insert("${w.krate.fns[i].module} ${w.krate.fns[i].at.id}", after_dot(w.fn_name(w.krate.fns[i])).1.clone()) } }
+    let copies: Vec<CopyName> = []
+    for i in 0..w.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        if w.is_copied(i) { continue }
+        let .Some(base) = of.lookup("${f.module} ${f.at.id}") else { continue }
+        let (owner, name) = after_dot(w.fn_name(f))
+        if name.starts_with("${base}_") { copies.push(CopyName { space: dotted(f.module), owner, base, name }) }
+    }
+    copies
+}
+
+/// The files `laid` with the last names in place: a copy goes by the name in Rust where it is the only one, and else by the
+/// first word that tells it apart. Then the made-up names, which may meet those.
+pub fn last_names(laid: Vec<(NamesIn, File)>, copies: Vec<CopyName>, own: Set<str>) -> Vec<File> needs { std.tasks.Tasks } {
+    let to = short_copies(laid, copies)
+    std.tasks.par_map_dynamic([n for n in 0..laid.len()], 1) { n =>
+        let file: view File = laid[n].1
+        let shorter = laid[n].0.copies.items_view().any({ c => to.contains(c) })
+        let text = if shorter { bloodclaat.layout.renamed(file.text, bloodclaat.layout.words(file.text).0, true, { s => to.lookup(s) }) } else { file.text.clone() }
+        File { path: file.path.clone(), text: once_each(bloodclaat.layout.plain_names(text, own)) }
+    }
+}
+
+pub fn asked_of(copies: Vec<CopyName>) -> Set<str> {
+    let asked: Set<str> = Set.new()
+    for c in copies { let _ = asked.insert(c.name.clone()) }
+    asked
+}
+
+/// Reads the names of `text`, one file of the program. `asked` has those of the copies.
+pub fn names_in(text: str, asked: Set<str>) -> NamesIn {
+    let out = NamesIn { known: [], inner: [], fns: [], copies: Set.new(), free: Set.new() }
+    let space = ""
+    for line in std.text.split_views(text, "\n") {
+        if line.starts_with("namespace ") { space = line[10..].clone() }
+        let start = line.trim_start()
+        let head = if start.starts_with("pub ") { start[4..].clone() } else if start.starts_with("priv ") { start[5..].clone() } else { start.clone() }
+        let is_fn = head.starts_with("fn ")
+        if !is_fn && (start.len() < line.len() || !["struct ", "enum ", "const ", "trait "].any({ k => head.starts_with(k) })) { continue }
+        let full = head[(head.find(" ") ?? 0) + 1..].clone()
+        full = full[..std.num.min(std.num.min(full.find("(") ?? full.len(), full.find("<") ?? full.len()), std.num.min(full.find(" ") ?? full.len(), full.find(":") ?? full.len()))].clone()
+        let name = after_dot(full).1
+        if start.len() < line.len() { out.inner.push(name.clone()) } else { out.known.push("$space $full") }
+        if is_fn { out.fns.push(name) }
+    }
+    if asked.len() == 0 { return out }
+    let all = bloodclaat.layout.words(text).0
+    for x in all { if asked.contains(text[x.from..x.to]) { let _ = out.copies.insert(text[x.from..x.to].clone()) } }
+    if out.copies.len() > 0 { for x in all { if !x.field { let _ = out.free.insert(text[x.from..x.to].clone()) } } }
+    out
+}
+
+priv fn after_dot(full: str) -> (str, str) {
+    let at = full.rfind(".") ?? return ("", full.clone())
+    (full[..at + 1].clone(), full[at + 1..].clone())
+}
+
+/// The shorter name of each of `copies` that can have one in the program's files. A call by a method does not say whose it is,
+/// so a name that several types have changes for all of them or for none.
+priv fn short_copies(files: Vec<(NamesIn, File)>, copies: Vec<CopyName>) -> Map<str, str> {
+    let known: Set<str> = Set.new()
+    let count: Map<str, u64> = Map.new()
+    let inner: Set<str> = Set.new()
+    let mentions: Map<str, Vec<u64>> = Map.new()
+    for n in 0..files.len() {
+        for k in files[n].0.known { let _ = known.insert(k.clone()) }
+        for k in files[n].0.inner { let _ = inner.insert(k.clone()) }
+        for k in files[n].0.fns { count.insert(k.clone(), (count.lookup(k) ?? 0) + 1) }
+        for c in files[n].0.copies.items_view() {
+            let there = mentions.remove(c) ?? []
+            there.push(n)
+            mentions.insert(c.clone(), there)
+        }
+    }
+    let groups: Map<str, Vec<str>> = Map.new()
+    let order: Vec<(str, CopyName)> = []
+    for c in copies {
+        if !known.contains("${c.space} ${c.owner}${c.name}") { continue }
+        let key = "${c.space} ${c.owner}${c.base}"
+        let all = groups.lookup(key) ?? []
+        if all.contains(c.name) { continue }
+        all.push(c.name.clone())
+        groups.insert(key.clone(), all)
+        order.push((key, c.clone()))
+    }
+    let to: Map<str, str> = Map.new()
+    let agreed: Map<str, u64> = Map.new()
+    let kept: Set<str> = Set.new()
+    for (key, c) in order {
+        let new = told_apart(c.name, c.base, groups.lookup(key) ?? [], known.contains(key))
+        if to.lookup(c.name) is .Some(other) && other != new || inner.contains(new) || ident(new) != new || !known.insert("${c.space} ${c.owner}$new") { let _ = kept.insert(c.name.clone()) }
+        to.insert(c.name.clone(), new.clone())
+        agreed.insert(c.name.clone(), (agreed.lookup(c.name) ?? 0) + 1)
+        // A function by itself goes by a name that a local, or another module's function, may have where it is called.
+        if c.owner.len() == 0 { for n in mentions.lookup(c.name) ?? [] { if files[n].0.free.contains(new) { let _ = kept.insert(c.name.clone()) } } }
+    }
+    for name in to.keys() { if kept.contains(name) || agreed.lookup(name) != count.lookup(name) || to.lookup(name) == .Some(name.clone()) { let _ = to.remove(name) } }
+    to
+}
+
+/// `name`, a copy of `base`, by as few words behind that as tell it from the others of `all`; none where it is the only one and
+/// `taken` is not so.
+priv fn told_apart(name: str, base: str, all: Vec<str>, taken: bool) -> str {
+    if all.len() == 1 && !taken { return base.clone() }
+    let words = std.text.split(name[base.len() + 1..].clone(), "_")
+    let others = [std.text.split(n[base.len() + 1..].clone(), "_") for n in all if n != name]
+    let skip = if others.len() == 0 && words.len() > 1 && words[0] is "mut" | "ref" { 1u64 } else { 0 }
+    while others.len() > 0 && skip + 1 < words.len() && others.all({ o => skip < o.len() && o[skip] == words[skip] }) { skip += 1 }
+    for n in skip + 1..=words.len() {
+        // The words of a path of types, as `Vec_u8`, are cut only where each other one differs before.
+        let mine = std.text.join(words[skip..n].to_vec(), "_")
+        if others.all({ o => o.len() <= skip || !"${std.text.join(o[skip..].to_vec(), "_")}_".starts_with("${mine}_") }) && !(words[n - 1] is "mut" | "ref" | "std" | "of") { return "${base}_$mine" }
+    }
+    name.clone()
+}
+
+priv fn read(texts: Vec<str>, copies: Vec<CopyName>) -> Map<str, str> {
+    let asked = asked_of(copies)
+    short_copies([(names_in(t, asked), File { path: "", text: "" }) for t in texts], copies)
+}
+priv fn copy(owner: str, name: str) -> CopyName { CopyName { space: "p", owner: owner.clone(), base: "put", name: name.clone() } }
+test "a copy goes by as little as tells it apart" {
+    let one: Vec<str> = ["namespace p\nfn T.put_mut_File(mut this: T) {\n    q.put_mut_File()\n}\n"]
+    assert read(one, [copy("T.", "put_mut_File")]).lookup("put_mut_File") == .Some("put")
+    // The plain name is a method of the type already, or of a trait, or the name is another type's too.
+    for more in ["fn T.put() {\n}\n", "impl A for T {\n    fn put() {\n    }\n}\n", "fn U.put_mut_File() {\n}\n"] {
+        let got = read(["${one[0]}$more"], [copy("T.", "put_mut_File")]).lookup("put_mut_File")
+        assert got == .None || got == .Some("put_File")
+    }
+    let two: Vec<str> = ["namespace p\nfn T.put_mut_File_Own() {\n}\nfn T.put_mut_Out_Own() {\n}\n"]
+    let to = read(two, [copy("T.", "put_mut_File_Own"), copy("T.", "put_mut_Out_Own")])
+    assert to.lookup("put_mut_File_Own") == .Some("put_File") && to.lookup("put_mut_Out_Own") == .Some("put_Out")
+    // A local of that name stands where it is called.
+    let free: Vec<str> = ["namespace p\nfn put_File(a: u64) {\n}\nfn main() {\n    let put = 1\n    put_File(put)\n}\n"]
+    assert read(free, [copy("", "put_File")]).len() == 0
+}
+
+namespace bloodclaat.layout
+
+/// A name in a function's text, the block it stands in, and whether it is a field or method.
+pub struct Word { pub from: u64, pub to: u64, pub block: u64, pub field: bool }
+
+/// A made-up name and the part of the text it is known in.
+struct Made { name: str, word: str, from: u64, to: u64 }
+
+const IN_STRING: u64 = 18446744073709551615
+
+/// The names in `text`, those in the interpolations of its strings too, and where each `{` closes.
+pub fn words(text: str) -> (Vec<Word>, Vec<(u64, u64)>) {
+    let out: Vec<Word> = []
+    let blocks: Vec<(u64, u64)> = [(0, text.len())]
+    let open: Vec<u64> = [0]
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        let next: u8 = if i + 1 < text.len() { text.byte(i + 1) } else { ' ' }
+        let within = open[open.len() - 1] == IN_STRING
+        if within && b == '\\' || within && b == '$' && next == '$' {
+            i += 2
+        } else if within && b == '$' && next == '{' || !within && b == '{' {
+            i += if within { 2 } else { 1 }
+            open.push(blocks.len())
+            blocks.push((i, text.len()))
+        } else if within && b == '"' {
+            open.truncate(open.len() - 1)
+            i += 1
+        } else if within && !(b == '$' && in_name(next) && !(next >= '0' && next <= '9')) {
+            i += 1
+        } else if within || in_name(b) {
+            let from = if within { i + 1 } else { i }
+            i = from
+            while i < text.len() && in_name(text.byte(i)) { i += 1 }
+            if text.byte(from) >= '0' && text.byte(from) <= '9' { continue }
+            // Bytes have no interpolation.
+            if !within && i == from + 1 && b == 'b' && i < text.len() && text.byte(i) == '"' {
+                i += 1
+                while i < text.len() && text.byte(i) != '"' { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+                i += 1
+                continue
+            }
+            let field = !within && from > 0 && text.byte(from - 1) == '.' && !(from > 1 && text.byte(from - 2) == '.')
+            let k = open.len() - 1
+            while open[k] == IN_STRING { k -= 1 }
+            out.push(Word { from, to: i, block: open[k], field })
+        } else if b == '/' && next == '/' {
+            while i < text.len() && text.byte(i) != '\n' { i += 1 }
+        } else if b == '"' {
+            open.push(IN_STRING)
+            i += 1
+        } else if b == '\'' {
+            let k = i + (if next == '\\' { 3 } else { 2 })
+            while k < text.len() && k < i + 12 && text.byte(k) != '\'' { k += 1 }
+            i = if k < text.len() && text.byte(k) == '\'' { k + 1 } else { i + 1 }
+        } else {
+            if b == '}' && open.len() > 1 {
+                blocks[open[open.len() - 1]].1 = i
+                open.truncate(open.len() - 1)
+            }
+            i += 1
+        }
+    }
+    (out, blocks)
+}
+
+/// Whether `name` stands in `text` as other than a field or method.
+pub fn has_name(text: str, name: str) -> bool { text.contains(name) && words(text).0.any({ x => !x.field && text[x.from..x.to] == name }) }
+
+/// `text` with each of its names that `to` answers for written so, those of `fields` and methods where that is asked.
+pub fn renamed(text: str, all: Vec<Word>, fields: bool, to: (str) -> Option<str>) -> str {
+    let out = std.text.Builder.new()
+    let kept = 0u64
+    for w in all {
+        if w.field && !fields { continue }
+        if to(text[w.from..w.to].clone()) is .Some(new) {
+            out.push_str(text[kept..w.from])
+            out.push_str(new)
+            kept = w.to
+        }
+    }
+    out.push_str(text[kept..])
+    out.finish()
+}
+
+/// The word of a name that ends in `_` and a number.
+priv fn numbered(name: str) -> Option<str> {
+    let i = name.len()
+    while i > 0 && name.byte(i - 1) >= '0' && name.byte(i - 1) <= '9' { i -= 1 }
+    if i == name.len() || i < 2 || name.byte(i - 1) != '_' || name.byte(i - 2) == '_' || !(name.byte(0) >= 'a' && name.byte(0) <= 'z') { return .None }
+    .Some(name[..i - 1].clone())
+}
+
+/// `text`, laid out, with each made-up name given its bare word where nothing in its reach has that word, and otherwise the
+/// first number that is free. Those in `fixed` are the program's own.
+pub fn plain_names(text: str, fixed: Set<str>) -> str {
+    let out = std.text.Builder.new()
+    let kept = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let line = text[at..end].clone()
+        let head = line.trim_start()
+        if line.ends_with("{") && (head.starts_with("fn ") || head.starts_with("pub fn ") || head.starts_with("priv fn ")) {
+            let close = text.find_from("\n${line[..line.len() - head.len()]}}", end) ?? text.len()
+            let whole = text[at..close].clone()
+            out.push_str(text[kept..at])
+            out.push_str(plain_names_in(whole, fixed))
+            kept = close
+            end = close
+        }
+        at = end + 1
+    }
+    out.push_str(text[kept..])
+    out.finish()
+}
+
+priv fn plain_names_in(text: str, fixed: Set<str>) -> str {
+    let (all, blocks) = words(text)
+    let made: Vec<Made> = []
+    let place: Map<str, u64> = Map.new()
+    let others: Map<str, Vec<u64>> = Map.new()
+    for w in all {
+        if w.field { continue }
+        let name = text[w.from..w.to].clone()
+        if place.lookup(name) is .Some(n) {
+            made[n].to = std.num.max(made[n].to, w.to)
+        } else if numbered(name) is .Some(word) && !fixed.contains(name) && !others.contains(name) && declared(text, w) {
+            place.insert(name.clone(), made.len())
+            made.push(Made { name, word: told_word(text, w, word), from: w.from, to: reach(text, w, blocks) })
+        } else {
+            let list = others.lookup(name) ?? []
+            list.push(w.from)
+            others.insert(name, list)
+        }
+    }
+    if made.len() == 0 { return text.clone() }
+    let given: Map<str, Vec<(u64, u64)>> = Map.new()
+    let to: Map<str, str> = Map.new()
+    for m in made {
+        let n = 1u64
+        while true {
+            let name = if n == 1 { m.word.clone() } else { "${m.word}_$n" }
+            n += 1
+            if bloodclaat.emit.ident(name) != name || name is "this" | "some" | "none" { continue }
+            if (others.lookup(name) ?? []).any({ p => p >= m.from && p < m.to }) { continue }
+            let spans = given.lookup(name) ?? []
+            if spans.any({ s => s.0 < m.to && m.from < s.1 }) { continue }
+            spans.push((m.from, m.to))
+            given.insert(name.clone(), spans)
+            to.insert(m.name.clone(), name)
+            break
+        }
+    }
+    renamed(text, all, false, { n => to.lookup(n) })
+}
+
+/// The line `w` stands on: where it begins and ends.
+priv fn line_of(text: str, w: Word) -> (u64, u64) {
+    let from = w.from
+    while from > 0 && text.byte(from - 1) != '\n' { from -= 1 }
+    (from, text.find_from("\n", w.to) ?? text.len())
+}
+
+/// Whether the name at `w`, the first of its kind, is declared there.
+priv fn declared(text: str, w: Word) -> bool {
+    let (from, end) = line_of(text, w)
+    let before = text[from..w.from].clone()
+    let rest = text[w.to..end].clone()
+    // Behind a `:` elsewhere stands the value of a field.
+    if before.ends_with("let ") || before.ends_with("for ") || rest.starts_with(": ") && (from == 0 || rest.contains(" => ")) || rest.starts_with(" =>") { return true }
+    if !(rest.starts_with(")") || rest.starts_with(",") || rest.starts_with(" }")) { return false }
+    // In `S { a, b }` each is a field too; in `{ a, b => .. }` none is.
+    if !before.ends_with(": ") && (rest.find(" }") ?? rest.len()) < (rest.find(" =>") ?? rest.len()) && in_braces(before) { return false }
+    let start = before.trim_start()
+    rest.contains(" => ") || before.contains(" is .") || (start.starts_with("let ") || start.starts_with("for ")) && !before.contains(" = ") && !before.contains(" in ")
+}
+
+/// Whether the bracket still open at the end of `before` that opened last is a `{`.
+priv fn in_braces(before: str) -> bool {
+    let shut = 0u64
+    let i = before.len()
+    while i > 0 {
+        i -= 1
+        let b = before.byte(i)
+        if is_close(b) { shut += 1; continue }
+        if b == '{' || b == '(' || b == '[' { if shut == 0 { return b == '{' } else { shut -= 1 } }
+    }
+    false
+}
+
+/// Where the reach of the name declared at `w` ends: with its loop, its arm or its block.
+priv fn reach(text: str, w: Word, blocks: Vec<(u64, u64)>) -> u64 {
+    let (from, end) = line_of(text, w)
+    let start = text[from..w.from].trim_start()
+    if start.starts_with("for ") && !start.contains(" in ") {
+        for b in blocks { if b.0 > w.to { return b.1 } }
+    }
+    let block = blocks[w.block]
+    if block.0 < from && (start.starts_with(".") || start.starts_with("(")) && text[w.to..end].contains(" => ") {
+        // An arm that opens a block on its line goes on to where that closes.
+        for b in blocks { if b.0 > w.to && b.0 <= end && b.1 > end { return b.1 } }
+        return end
+    }
+    block.1
+}
+
+/// The word for what is named at `w`: that of its type, where the made-up one says nothing.
+priv fn told_word(text: str, w: Word, word: str) -> str {
+    let (_, end) = line_of(text, w)
+    if !(word is "made" | "lent" | "held" | "given" | "kept" | "value" | "item") || !text[w.to..end].starts_with(": ") { return word.clone() }
+    let i = w.to + 2
+    let last = i
+    while i < end && (in_name(text.byte(i)) || text.byte(i) == '.') {
+        if text.byte(i) == '.' { last = i + 1 }
+        i += 1
+    }
+    if !text[i..end].starts_with(" = ") || i == last || !(text.byte(last) >= 'A' && text.byte(last) <= 'Z') { return word.clone() }
+    let out = ""
+    for k in last..i {
+        let b = text.byte(k)
+        let big = b >= 'A' && b <= 'Z'
+        if big && k > last && !(text.byte(k - 1) >= 'A' && text.byte(k - 1) <= 'Z') && text.byte(k - 1) != '_' { out.push("_") }
+        if big { out.push(text[k..k + 1].lower()) } else if b < 128 { out.push_ascii(b) }
+    }
+    if numbered(out) is .Some(_) { word.clone() } else { out }
+}
+
+test "a made-up name keeps its number only beside another" {
+    let none: Set<str> = Set.new()
+    let text = "fn f(a: u64) -> u64 {\n    let made_1 = g(a)\n    if a > 1 {\n        let made_4 = h(\"$${made_1} $$made_1\")\n        return made_4\n    }\n    for i_5 in 0..a { p(i_5) }\n    for i_6 in 0..a { p(i_6) }\n    made_1\n}\n"
+    let got = plain_names(text, none)
+    assert got.contains("let made = g(a)") && got.contains("let made_2 = h(\"$${made} $$made\")") && got.contains("return made_2\n")
+    assert got.contains("for i in 0..a { p(i) }\n    for i in 0..a { p(i) }")
+}
+
+test "a made-up name leaves the program's own names and texts alone" {
+    let own: Set<str> = Set.new()
+    own.insert("x_2")
+    let text = "fn f(x_2: u64, held: u64) {\n    let held_3 = x_2.held_3(\"held_3 $$$$held_3\", b\"$$held_3\", '\"')\n    q(held, held_3, lib_2.f)\n    S {\n        held_9: 1,\n    }\n    let S { held_8, b: at_4 } = s(at_4)\n}\n"
+    assert plain_names(text, own) == "fn f(x_2: u64, held: u64) {\n    let held_2 = x_2.held_3(\"held_3 $$$$held_3\", b\"$$held_3\", '\"')\n    q(held, held_2, lib_2.f)\n    S {\n        held_9: 1,\n    }\n    let S { held_8, b: at } = s(at)\n}\n"
+}
+
+test "a name takes the word of its type" {
+    let none: Set<str> = Set.new()
+    assert plain_names("fn f() {\n    let lent_3: p.rt.DirEntry = g()\n    h(lent_3)\n}\n", none) == "fn f() {\n    let dir_entry: p.rt.DirEntry = g()\n    h(dir_entry)\n}\n"
+}
+
+test "a made-up name is not plain where a block or a closure further in binds that word" {
+    let none: Set<str> = Set.new()
+    // The word is bound after the declaration: read after it, inside it, or only before it.
+    let block = "fn f(a: u64) -> u64 {\n    let made_1 = g(a)\n    if a > 1 {\n        let made = h(a)\n        p(made, made_1)\n    }\n    made_1\n}\n"
+    assert plain_names(block, none) == block.replace("made_1", "made_2")
+    let closure = "fn f(a: Vec<u64>) -> u64 {\n    let held_1 = g(a)\n    let n = a.map { held => held + held_1 }\n    q(n)\n}\n"
+    assert plain_names(closure, none) == closure.replace("held_1", "held_2")
+    let before = "fn f(a: u64) {\n    let lent_1 = g(a)\n    p(lent_1)\n    {\n        let lent = h(a)\n        p(lent)\n    }\n}\n"
+    assert plain_names(before, none) == before.replace("lent_1", "lent_2")
+    // Two made-up ones, the inner in a closure that reads the outer.
+    let both = plain_names("fn f(a: Vec<u64>) -> u64 {\n    let made_1 = g(a)\n    a.map { made_4 => made_4 + made_1 }\n}\n", none)
+    assert both == "fn f(a: Vec<u64>) -> u64 {\n    let made = g(a)\n    a.map { made_2 => made_2 + made }\n}\n"
+}
