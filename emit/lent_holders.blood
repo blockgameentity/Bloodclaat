@@ -1,0 +1,515 @@
+/// Structs that hold a `&mut`: where one is named and made, how it is lent by `mut`, and how what it holds is
+/// handed back. See `docs/design.md`.
+namespace bloodclaat.emit
+
+/// Names a holder made in an argument of a call, in a block around the call, where it is a local
+/// like any other, and lends it: in the first argument where the call only borrows it and answers
+/// nothing that could come from it, and anywhere that the function takes it by value as a type
+/// parameter of its own (see `takes_holder_as`). A local so given is lent too: nothing names it after.
+pub fn World.name_holders(w: World, mut b: bloodclaat.thir.Body) {
+    let size = b.exprs.len()
+    for e in 0..size {
+        let call = b.exprs[e].clone()
+        let .Call { path, targs, fun, args } = call.kind.clone() else { continue }
+        let given = args.clone()
+        let first: Vec<u64> = []
+        let changed = false
+        // Whether what was evaluated before an argument would not notice it being evaluated first.
+        let quiet = true
+        for k in 0..args.len() {
+            let lent = strip(b, args[k])
+            let made = lent
+            let borrowed = false
+            while b.exprs[made].kind is .Borrow { of, .. } { borrowed = true; made = strip(b, of); if b.exprs[made].kind is .Deref { of: under } { made = strip(b, under) } }
+            let ty: view bloodclaat.thir.Ty = b.exprs[made].ty
+            let by_value = !borrowed && (w.holder_type(ty) && (w.takes_generic(path, k) || k == 0 && w.lends_apart(path, targs)) || k == 0 && call.ty.kind != .RefMut && w.lends_own(path, ty) && (w.borrows_nothing(call.ty, 0) || w.fn_at.lookup(path) is .Some(m) && w.own_makers.contains(m)))
+            let builds = match b.exprs[made].kind {
+                .Adt { path: of_struct, .. } => w.holder_type(ty) && (by_value || k == 0 && borrowed && w.borrows_nothing(call.ty, 0)),
+                .Call { path: maker, .. } => w.fn_at.lookup(maker) is .Some(n) && w.holders.lookup(n) is .Some(held) && (by_value || held[0].0 != bloodclaat.thir.NONE && k == 0 && borrowed && w.borrows_nothing(call.ty, 0)),
+                _ => false,
+            }
+            if !builds && b.exprs[made].kind is .Call { path: maker, .. } && w.fn_at.lookup(maker) is .Some(n) && w.own_makers.contains(n) { builds = by_value || k == 0 && borrowed && w.borrows_nothing(call.ty, 0) }
+            if builds && quiet {
+                let id = (5u64 << 44) + b.stmts.len()
+                first.push(push_let(mut b, made, "holder", id, b.exprs[made].ty.clone()))
+                let var = push_node(mut b, e, .Var { id }, b.exprs[made].ty.clone())
+                let as_ty = if by_value { bloodclaat.thir.Ty { kind: .RefMut, args: [b.exprs[made].ty.clone()] } } else { b.exprs[lent].ty.clone() }
+                given[k] = push_node(mut b, e, .Borrow { unique: true, of: var }, as_ty)
+                changed = true
+            } else if by_value && b.exprs[made].kind is .Var { .. } | .Field { .. } {
+                let as_ty = bloodclaat.thir.Ty { kind: .RefMut, args: [b.exprs[made].ty.clone()] }
+                given[k] = push_node(mut b, e, .Borrow { unique: true, of: made }, as_ty)
+                changed = true
+            }
+            if !is_quiet(b, args[k]) { quiet = false }
+        }
+        if !changed { continue }
+        let run = push_node(mut b, e, .Call { path, targs, fun, args: given }, call.ty.clone())
+        if first.len() == 0 {
+            b.exprs[e].kind = b.exprs[run].kind.clone()
+        } else {
+            b.blocks.push(bloodclaat.thir.Block { stmts: first, tail: run, scope: bloodclaat.thir.NONE, labelled: false, loc: call.loc.clone() })
+            b.exprs[e].kind = .Block { id: b.blocks.len() - 1 }
+        }
+    }
+    w.name_own_fields(mut b)
+    // The body's value stays the last expression.
+    if b.exprs.len() > size {
+        let value = b.exprs[size - 1].clone()
+        b.exprs.push(value)
+    }
+}
+
+/// For a method that ends by making a holder over what its own `&mut` field points at, as aws-smithy-json's
+/// `start_array(self)`, `JsonArrayWriter::new(self.output)`: which field of the holder, and which of `self`.
+/// The caller hands the value back to that field.
+priv fn World.own_maker(w: World, n: u64, path: str) -> Option<(u64, u64)> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.of_trait.len() > 0 || !f.has_self || f.params.len() == 0 || f.output.kind != .Adt { return .None }
+    let on = f.params[0].peel().clone()
+    if on.kind != .Adt || f.params[0].kind == .Ref || w.needs_drop(on) || w.needs_drop(f.output) { return .None }
+    let (own, made) = (w.type_def(on.name), w.type_def(f.output.name))
+    if own == bloodclaat.thir.NONE || made == bloodclaat.thir.NONE || w.krate.types[own].is_enum || w.krate.types[made].is_enum || !w.holds_mut(own) || !w.holds_mut(made) || w.holds_within(own) || w.holds_within(made) { return .None }
+    let held: Vec<u64> = []
+    for k in 0..w.krate.types[made].variants[0].fields.len() { if w.owned_field(made, k) { held.push(k) } }
+    if held.len() != 1 { return .None }
+    let b = w.read_body(path)
+    // Leaving early would answer another holder, or none.
+    if b.exprs.len() == 0 || b.params.len() == 0 || (b.exprs.any { x => x.kind is .Return { .. } }) { return .None }
+    let .Bind { id, by_ref: false, .. } = b.params[0].pat.kind else { return .None }
+    let given = match b.exprs[made_by(b)].kind {
+        .Adt { fields, base, .. } => {
+            if base != bloodclaat.thir.NONE { return .None }
+            let at = bloodclaat.thir.NONE
+            for x in fields { if x.field == held[0] { at = x.value } }
+            at
+        }
+        .Call { path: maker, args, .. } => {
+            let from = w.holders.lookup(w.fn_at.lookup(maker)?)?
+            if from.len() != 1 || from[0].0 != held[0] || from[0].1 >= args.len() { return .None }
+            args[from[0].1]
+        }
+        _ => return .None,
+    }
+    if given == bloodclaat.thir.NONE { return .None }
+    let .Field { of, index, .. } = b.exprs[behind_loans(b, given)].kind else { return .None }
+    if !(b.exprs[behind_loans(b, of)].kind is .Var { id: from } && from == id) || !w.owned_field(own, index) { return .None }
+    .Some((held[0], index))
+}
+
+/// Notes the methods of the modules `from..to` that make a holder over a field of their own.
+pub fn Program.find_own_makers(mut p: Program, o: Open, from: u64, to: u64) {
+    for m in from..to {
+        for n in p.fns_in.lookup(p.krate.modules[m].path) ?? [] {
+            if p.holders.contains(n) { continue }
+            let .Some(path) = p.fn_body.lookup(n) else { continue }
+            if p.world(o).own_maker(n, path) is .Some(one) { p.own_makers.insert(n, one) }
+        }
+    }
+}
+
+/// The call that `name_holders` named the holder `id` for, the last expression of its block.
+pub fn named_for(b: bloodclaat.thir.Body, id: u64) -> Option<u64> {
+    if id >> 44 != 5 { return .None }
+    for k in b.blocks {
+        if k.tail == bloodclaat.thir.NONE { continue }
+        if (k.stmts.any { s => b.stmts[s].kind is .Let { pat, .. } && pat.kind is .Bind { id: own, name, .. } && own == id && name == "holder" }) { return .Some(k.tail) }
+    }
+    .None
+}
+
+/// The place that `name_own_fields` added for a call given `args`. Of a holder that was only named for that
+/// call, as `object.key(k)` in `object.key(k).start_array()`, it is the place that one took its value from.
+pub fn World.own_field_of(w: World, b: bloodclaat.thir.Body, args: Vec<u64>, index: u64) -> Option<u64> {
+    let on = behind_loans(b, args[0])
+    if b.exprs[on].kind is .Var { id } && named_for(b, id) is .Some(_) {
+        for s in b.stmts {
+            let .Let { pat, init, .. } = s.kind else { continue }
+            if !(pat.kind is .Bind { id: own, .. } && own == id) { continue }
+            let .Call { path, args: given, .. } = b.exprs[strip(b, init)].kind else { return .None }
+            let (_, from) = w.own_makers.lookup(w.fn_at.lookup(path)?)?
+            return w.own_field_of(b, given, from)
+        }
+        return .None
+    }
+    let at = b.exprs.len()
+    while at > 0 {
+        at -= 1
+        let .Field { of, index: n, .. } = b.exprs[at].kind else { continue }
+        if n == index && b.exprs[at].ty.kind == .RefMut && behind_loans(b, of) == on { return .Some(at) }
+    }
+    .None
+}
+
+/// Lends local `id`, a holder of type `lent`, where a method that takes `self` by `&mut` here is given it by
+/// value: what the method leaves in it goes back to the caller of this function too.
+priv fn World.lend_handed_on(w: World, mut b: bloodclaat.thir.Body, id: u64, lent: bloodclaat.thir.Ty) {
+    let count = b.exprs.len()
+    for i in 0..count {
+        let .Call { path, targs, fun, args } = b.exprs[i].kind.clone() else { continue }
+        if args.len() == 0 { continue }
+        let at = strip(b, args[0])
+        if b.exprs[at].kind is .Moved { of, .. } { at = strip(b, of) }
+        let .Var { id: read } = b.exprs[at].kind else { continue }
+        if read != id { continue }
+        if w.apart_fn(path, targs) is .Some(k) {
+            if w.krate.fns[k].params[0].kind != .RefMut { continue }
+        } else if !w.default_hands_back(path, lent.args[0]) { continue }
+        let given = args.clone()
+        given[0] = b.exprs.len()
+        b.exprs.push(bloodclaat.thir.Expr { kind: .Borrow { unique: true, of: at }, ty: lent.clone(), scope: b.exprs[i].scope, loc: b.exprs[i].loc.clone() })
+        b.exprs[i].kind = .Call { path, targs, fun, args: given }
+    }
+    if b.exprs.len() == count { return }
+    // The last expression is the body's own: it stays last.
+    let root = b.exprs[count - 1].clone()
+    b.exprs[count - 1].kind = .Tuple { items: [] }
+    b.exprs.push(root)
+}
+
+/// Makes parameter `k` of a copy that takes a holder by value a `mut` one in its body, and says
+/// what the body does with it that would keep it from the caller.
+pub fn World.lend_holder_params(w: World, f: bloodclaat.krate.FnDef, mut b: bloodclaat.thir.Body) -> bool {
+    let kept = false
+    for k in 0..std.num.min(f.params.len(), b.params.len()) {
+        if f.params[k].kind != .RefMut || b.params[k].ty.kind == .RefMut || f.params[k].args.len() != 1 || !(k == 0 && f.has_self && (f.of_trait.len() == 0 || f.name == "last")) && !w.holder_type(f.params[k].args[0]) { continue }
+        b.params[k].ty = f.params[k].clone()
+        if b.params[k].pat.kind is .Bind { id, .. } { w.lend_handed_on(mut b, id, f.params[k]) }
+        match b.params[k].pat.kind {
+            .Bind { id, by_ref, .. } => if by_ref || !stays_home(b, id) && !only_matched(b, id) { kept = true },
+            .Wild => {}
+            _ => kept = true,
+        }
+    }
+    kept
+}
+
+/// Makes `mut` the `self` that an inherent method of a holder of the modules `from..to` takes by
+/// value, as `end(self)`: the value the enum keeps is still there for the caller to take back.
+pub fn Program.lend_held_selves(mut p: Program, o: Open, from: u64, to: u64) {
+    let none = Open.none("")
+    let here: Set<str> = Set.new()
+    for m in from..to { here.insert(p.krate.modules[m].path.clone()) }
+    for i in 0..p.krate.trait_impls.len() {
+        let block: view bloodclaat.krate.Impl = p.krate.trait_impls[i]
+        let e = if block.self_ty.kind == .Adt { p.world(o).type_def(block.self_ty.name) } else { bloodclaat.thir.NONE }
+        if here.contains(block.module) && e != bloodclaat.thir.NONE && (p.held_enums.contains(e) || !p.krate.types[e].is_enum && p.world(o).holds_mut(e)) && !p.set_apart_blocks.contains(i) { p.take_by_mut(o, i) }
+    }
+
+    let lent: Vec<u64> = []
+    for m in from..to {
+        for i in p.fns_in.lookup(p.krate.modules[m].path) ?? [] {
+            let w = p.world(none)
+            let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+            // What `last` finds in a list the iterator holds is lent by the iterator, which has to outlive it.
+            if f.of_trait == "std::Iterator" && f.name == "last" && f.params.len() == 1 && f.params[0].kind is .Adt | .Param && lends_a_part(f.output) {
+                lent.push(i)
+                continue
+            }
+            if !f.has_self || f.of_trait.len() > 0 || f.params.len() == 0 || !(f.params[0].kind is .Adt | .Param) || f.output.kind != .RefMut && answers_self(f.output) { continue }
+            let e = if f.on.kind == .Adt { w.type_def(f.on.name) } else { bloodclaat.thir.NONE }
+            // A struct that holds a `&mut` is the value too, and gives it back after: one with drop
+            // work of its own would be ended here, so it stays by value.
+            if e != bloodclaat.thir.NONE && (w.held_enums.contains(e) || !w.krate.types[e].is_enum && (w.holds_mut(e) || w.holds_within(e)) && !w.needs_drop(f.on)) { lent.push(i) }
+        }
+    }
+    for i in lent { p.krate.fns[i].params[0] = bloodclaat.thir.Ty { kind: .RefMut, args: [p.krate.fns[i].on.clone()] } }
+    p.needs_of_taken(o, here)
+}
+
+/// Whether a struct that holds a `&mut` implements trait `name`.
+pub fn World.a_holder_has(w: World, name: str) -> bool {
+    let n = w.trait_at(name) ?? return false
+    w.blocks_of(w.krate.traits[n].path).any { j => w.holder_type(w.krate.trait_impls[j].self_ty) }
+}
+
+/// Whether the copy of `i` for `targs` knows a call to a plain function, as for a `&mut T` or a view holder.
+pub fn World.takes_by_mut(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if !w.fn_body.contains(i) { return false }
+    for k in 0..std.num.min(targs.len(), f.generics.len()) {
+        if w.views_apart(f, k, targs[k]) && w.calls_over(i, f.generics[k].name, mut Set.new()) { return true }
+        if targs[k].kind != .RefMut || targs[k].args[0].kind != .Adt { continue }
+        for bound in f.generics[k].bounds {
+            for j in w.by_mut_blocks(bound.name) {
+                let of: view bloodclaat.thir.Ty = w.krate.trait_impls[j].self_ty
+                if of.kind == .Adt && of.name == targs[k].args[0].name { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn World.takes_holder_by_value(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> bool {
+    for k in 0..targs.len() { if w.takes_holder_as(i, k, targs[k]) { return true } }
+    false
+}
+
+/// Makes the `self` of every such method of a holder of the modules `from..to` a `mut` one. Their
+/// bodies have to be matched to them first: one a macro wrote is found by its signature.
+pub fn Program.lend_holder_selves(mut p: Program, from: u64, to: u64) {
+    let none = Open.none("")
+    let lent: Vec<u64> = []
+    let own: Vec<u64> = []
+    for m in from..to { for i in p.fns_in.lookup(p.krate.modules[m].path) ?? [] { own.push(i) } }
+    for i in own {
+        let w = p.world(none)
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+        // A `self` is spelled as the type or as `Self`; a `&self` is neither.
+        if !f.has_self || f.params.len() == 0 || !(f.params[0].kind is .Adt | .Param) || !w.holder_type(f.on) { continue }
+        let n = w.trait_at(f.of_trait) ?? continue
+        if (w.krate.traits[n].methods.any { m => m.name == f.name && lends_self(m) }) { lent.push(i) }
+    }
+    for i in lent { p.krate.fns[i].params[0] = bloodclaat.thir.Ty { kind: .RefMut, args: [p.krate.fns[i].on.clone()] } }
+}
+
+/// The lists that hold the copies, declared where the function starts.
+pub fn World.lent_holders(w: World, mut c: Cx) -> str {
+    let out = ""
+    let held = c.lend_held.clone()
+    for (name, of) in held { out.push("let $name: Vec<$of> = []\ndefer ${c.rt(w, "keep")}($name)\n") }
+    out
+}
+
+/// What hands `from`, the copy of a holder, back to `to`, where the struct holds views of bytes, as
+/// serde_json's `Deserializer` over a `SliceRead`: assigned whole, the copy would be borrowed from
+/// what it replaces. Field by field, each view made apart from its lender, which outlives both.
+/// All is read before anything is written, and the views are written last: Blood refuses to overwrite one
+/// while the copy is still read.
+/// Nothing for a struct with a view of anything else.
+pub fn World.back_by_field(w: World, mut c: Cx, t: bloodclaat.thir.Ty, to: str, from: str) -> Option<str> {
+    let made = ""
+    let moved = ""
+    let views = ""
+    if !w.parts_back(mut c, t, to, from, mut made, mut moved, mut views) { return .None }
+    .Some("$made$moved$views")
+}
+
+/// Whether `at` makes its holder of `value` and does nothing else with it: a call of one of `bare_makers`, or
+/// the struct itself with no field beside but plain numbers and `bool`s.
+pub fn World.only_keeps(w: World, b: bloodclaat.thir.Body, at: u64, value: u64) -> bool {
+    match b.exprs[at].kind {
+        .Call { path, targs, args, .. } => args.len() == 1 && args[0] == value && w.reached(path, targs) is .Some(n) && w.bare_makers.contains(n),
+        .Adt { fields, .. } => fields.all { f => f.value == value || b.exprs[strip(b, f.value)].kind is .Bool { .. } | .Int { .. } },
+        _ => false,
+    }
+}
+
+/// Whether a function of `f`'s takes a holder for some parameter, so that it can only be called.
+pub fn World.takes_holders(w: World, f: bloodclaat.krate.FnDef) -> bool {
+    for n in 0..f.params.len() {
+        if !lends_bytes_view(f.params[n]) { continue }
+        let i = w.index_of(f) ?? continue
+        let looked: Set<str> = Set.new()
+        if w.holds_slice(i, n, mut looked) { return true }
+    }
+    false
+}
+
+/// Argument `n` of a call of `f`, where the parameter is a holder: the holder that is handed on, or
+/// one made for the view at the place lent, with the lines that take the view out after the call.
+pub fn World.holder_arg(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: bloodclaat.krate.FnDef, n: u64, a: u64, mut pre: str, mut after: str) -> Option<str> {
+    if n >= f.params.len() || !lends_bytes_view(f.params[n]) { return .None }
+    let i = w.index_of(f) ?? return .None
+    let looked: Set<str> = Set.new()
+    if !w.holds_slice(i, n, mut looked) { return .None }
+    for id in c.held_slices.keys_view() {
+        if reborrows(b, a, id) { return .Some("mut ${c.held_slices.lookup(id) ?? ""}") }
+    }
+    let .Borrow { unique: true, of } = b.exprs[strip(b, a)].kind else { return .Some(c.problem("a slice behind a `&mut` pointed elsewhere").s.clone()) }
+    let part = b.exprs[place_of(b, of)].kind
+    if !(part is .Var { .. } | .Field { .. }) { return .Some(c.problem("a slice behind a `&mut` pointed elsewhere").s.clone()) }
+    // A local is narrowed as it is and keeps its lender; a field has to be made again from its
+    // address, which only what a parameter lends allows.
+    let through = through_holder(b, of) || b.exprs[place_of(b, of)].kind is .Var { .. } && from_param(b, of)
+    if through && !from_param(b, of) { return .Some(c.problem("a slice in a field or behind a reference made a part of itself").s.clone()) }
+    let place = w.expr(b, mut c, of, true)
+    let held = c.fresh("held")
+    let at = c.fresh("at")
+    let from = c.fresh("from")
+    let to = c.fresh("to")
+    let bytes_at = c.rt(w, "bytes_at")
+    c.need("std.Unsafe")
+    c.need("${w.krate.name}.rt.Mem")
+    pre.push(place.pre)
+    let lent = if through { w.apart(mut c, place.s.clone(), mut pre) } else { place.s.clone() }
+    pre.push("let $held = ${c.rt(w, "HeldSlice")} { slice: $lent }\nlet $at: u64 = $bytes_at($held.slice).addr\n")
+    after.push("let $from: u64 = $bytes_at($held.slice).addr - $at\nlet $to: u64 = $from + $held.slice.len()\n")
+    let part_of = "${place.s}[$from..$to]"
+    let back = if w.keeps_as_list(b, of) { "$part_of.to_vec()" } else if through { w.apart(mut c, part_of, mut after) } else { part_of }
+    after.push("${place.s} = $back\n")
+    .Some("mut $held")
+}
+
+/// `for x in state.steps(buf)`, where `steps` does nothing but fill a struct with `&mut`s of parts of
+/// its parameters, as anstream's `StripBytes::strip_next`: Blood takes those parts only where the
+/// struct is made in the block that hands them back. So the struct is written out in a local of a
+/// block of its own, and the loop asks it for each item.
+pub fn World.walk_made_holders(w: World, mut b: bloodclaat.thir.Body) {
+    let count = b.exprs.len()
+    let changed = false
+    for e in 0..count {
+        let .Match { on, arms, for_loop } = b.exprs[e].kind.clone() else { continue }
+        if !for_loop || arms.len() != 1 { continue }
+        let .Call { path, args, .. } = b.exprs[strip(b, on)].kind.clone() else { continue }
+        if short(path) != "core::iter::traits::collect::IntoIterator::into_iter" || args.len() != 1 { continue }
+        let made = strip(b, args[0])
+        let .Call { path: maker, args: given, .. } = b.exprs[made].kind.clone() else { continue }
+        let looped = b.arms[arms[0]].body
+        let turn = turn_of(b, looped) ?? continue
+        let .Match { on: next, arms: turns, .. } = b.exprs[turn].kind.clone() else { continue }
+        let .Some(g) = w.filled_holder(maker) else { continue }
+        if given.len() != g.params.len() || !(given.all { a => only_place(b, a) }) { continue }
+        // Named in a turn, on a way out, it would have to be handed back first.
+        let turned = within_tree(b, looped)
+        if given.any({ a => b.exprs[a].ty.kind == .RefMut && (turned.any { x => b.exprs[x].kind is .Var { id } && root(b, a) == .Some(id) }) }) { continue }
+        let before = b.clone()
+        let .Adt { path: of, variant, fields, base } = g.exprs[sole_answer(g)].kind.clone() else { continue }
+        let filled: Vec<bloodclaat.thir.FieldInit> = []
+        for x in fields { filled.push(bloodclaat.thir.FieldInit { field: x.field, value: grafted(mut b, g, x.value, before, given, made) }) }
+        b.exprs[made].kind = .Adt { path: of, variant, fields: filled, base }
+        b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat: b.arms[arms[0]].pat.clone(), init: made, otherwise: bloodclaat.thir.NONE }, loc: b.exprs[e].loc.clone() })
+        b.exprs[turn].kind = .Match { on: next, arms: turns, for_loop: false }
+        into_block(mut b, e, [b.stmts.len() - 1], looped)
+        changed = true
+    }
+    // A body's last expression is the whole of it.
+    if changed { b.exprs.push(b.exprs[count - 1].clone()) }
+}
+
+/// The body of `maker`, where all it does is fill such a struct, an iterator of the program, from
+/// places of its parameters.
+priv fn World.filled_holder(w: World, maker: str) -> Option<bloodclaat.thir.Body> {
+    let i = w.fn_at.lookup(maker) ?? return .None
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if f.of_trait.len() > 0 || f.output.kind != .Adt || names_a_param(f.output) { return .None }
+    let j = w.type_def(f.output.name)
+    if j == bloodclaat.thir.NONE || !w.holds_mut(j) || w.own_method(f.output, "std::Iterator", "next") is .None { return .None }
+    let at = w.fn_body.lookup(i) ?? return .None
+    if !w.has_body(at) { return .None }
+    let g = w.named_body(at)
+    if g.exprs.len() == 0 || !(g.params.all { p => p.pat.kind is .Bind { .. } }) { return .None }
+    let .Adt { fields, base, .. } = g.exprs[sole_answer(g)].kind.clone() else { return .None }
+    if base != bloodclaat.thir.NONE || !(fields.all { x => only_place(g, x.value) }) { return .None }
+    .Some(g)
+}
+
+/// Where statement `s` binds a struct that keeps a `&mut dyn`, and the owner is named later, the
+/// statements up to the struct's last use become a block: the value is then back before the owner is
+/// read, on every way out.
+pub fn World.close_after_holder(w: World, mut b: bloodclaat.thir.Body, block: u64, s: u64) {
+    let stmts: Vec<u64> = b.blocks[block].stmts.clone()
+    let i: u64 = 0
+    while i < stmts.len() && stmts[i] != s { i += 1 }
+    if i == stmts.len() { return }
+    let .Let { pat, init } = b.stmts[s].kind.clone() else { return }
+    let .Bind { id, by_ref, .. } = pat.kind.clone() else { return }
+    if by_ref || init == bloodclaat.thir.NONE { return }
+    let (made, _) = holder_made(b, init)
+    let lent: Vec<u64> = []
+    match b.exprs[made].kind {
+        .Adt { fields } => for f in fields { lent.push(strip(b, f.value)) },
+        .Call { args } => for a in args { lent.push(strip(b, a)) },
+        _ => return,
+    }
+    let roots: Vec<u64> = []
+    for x in lent {
+        let .Call { path, args } = b.exprs[x].kind.clone() else { continue }
+        if path == "bc::keep_dyn" && still_root(b, lent_place(b, args[0])) is .Some(root) { roots.push(root) }
+    }
+    if roots.len() == 0 { return }
+    // A statement made by a macro says nothing of where it is, so what a statement names is read from
+    // the numbers of its expressions, which THIR gives to its parts before its own.
+    let after: Vec<(u64, u64)> = []
+    let walked = init
+    for k in i + 1..stmts.len() {
+        let whole = last_number(b, stmts[k])
+        let to = if whole != bloodclaat.thir.NONE && whole > walked { whole } else { walked }
+        after.push((walked + 1, to + 1))
+        walked = to
+    }
+    let tail: u64 = b.blocks[block].tail
+    let rest = if tail != bloodclaat.thir.NONE && tail > walked { (walked + 1, tail + 1) } else { (walked + 1, walked + 1) }
+    if mentions_var(b, rest, id) { return }
+    let end = i
+    for k in 0..after.len() { if mentions_var(b, after[k], id) { end = i + 1 + k } }
+    let later = false
+    for owner in roots {
+        for k in end - i..after.len() { later = later || mentions_var(b, after[k], owner) }
+        later = later || mentions_var(b, rest, owner)
+    }
+    if !later { return }
+    // What else the block would take with it has no drop work and is not named after it.
+    for k in i + 1..end + 1 {
+        let .Let { pat } = b.stmts[stmts[k]].kind else { continue }
+        if w.needs_drop(pat.ty) { return }
+        let names: Set<u64> = Set.new()
+        bound(pat, mut names)
+        for v in names.items_view() {
+            for n in end - i..after.len() { if mentions_var(b, after[n], v) { return } }
+            if mentions_var(b, rest, v) { return }
+        }
+    }
+    close_block(mut b, block, i, end)
+}
+
+/// `let mut w = S { out, seen: false }; ..; if !w.seen { out.push(..) }`: the owner is used in the branch whose
+/// condition is the last to name the struct that borrows it. The condition is read first, by a block that the
+/// struct ends with: `let tested = { let mut w = ..; ..; !w.seen }`. Its value then goes back on every way
+/// out of that block. Only for a struct written there of `&mut`s and numbers, whose end nothing sees.
+pub fn lower_tested_holders(mut b: bloodclaat.thir.Body) {
+    let size = b.exprs.len()
+    for n in 0..b.blocks.len() {
+        // Its statements as expressions, the last one what it answers.
+        let stmts: Vec<u64> = b.blocks[n].stmts.clone()
+        let steps: Vec<u64> = []
+        for s in stmts { steps.push(match b.stmts[s].kind { .Eval { expr } => expr, .Let { init, .. } => init }) }
+        steps.push(b.blocks[n].tail)
+        for i in 0..stmts.len() {
+            let .Let { pat, init, otherwise } = b.stmts[stmts[i]].kind.clone() else { continue }
+            let .Bind { id, by_ref: false, sub, .. } = pat.kind.clone() else { continue }
+            if sub.len() > 0 || init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE { continue }
+            let .Adt { fields, base, .. } = b.exprs[strip(b, init)].kind.clone() else { continue }
+            if base != bloodclaat.thir.NONE || !(fields.any { f => b.exprs[f.value].ty.kind == .RefMut }) || !(fields.all { f => b.exprs[f.value].ty.kind is .RefMut | .Prim }) { continue }
+            let j = i
+            for k in i + 1..steps.len() { if named_under(b, steps[k], id) { j = k } }
+            if j == i || j < stmts.len() && !(b.stmts[stmts[j]].kind is .Eval { .. }) { continue }
+            let .If { cond, yes, no } = b.exprs[strip(b, steps[j])].kind else { continue }
+            if named_under(b, yes, id) || named_under(b, no, id) { continue }
+            let at = strip(b, cond)
+            // What a pattern in the condition binds is for the branch.
+            if b.exprs[at].kind is .Var { .. } || binds_under(b, at) { continue }
+            let used = false
+            for x in 0..size { if b.exprs[x].kind is .Var { id: owner } && named_under(b, init, owner) && (named_under(b, yes, owner) || named_under(b, no, owner)) { used = true } }
+            // A local declared on the way must not be asked for behind the block.
+            let hidden = false
+            for k in i + 1..j {
+                let .Let { pat: other, .. } = b.stmts[stmts[k]].kind else { continue }
+                let ids: Set<u64> = Set.new()
+                bound(other, mut ids)
+                for own in ids.items_view() { for l in j..steps.len() { if named_under(b, steps[l], own) { hidden = true } } }
+            }
+            if !used || hidden { continue }
+            let ty = b.exprs[at].ty.clone()
+            let read = push_node(mut b, at, b.exprs[at].kind.clone(), ty.clone())
+            let loc = b.stmts[stmts[i]].loc.clone()
+            loc.end_line = b.exprs[at].loc.end_line
+            loc.end_col = b.exprs[at].loc.end_col
+            b.blocks.push(bloodclaat.thir.Block { stmts: stmts[i..j].to_vec(), tail: read, scope: bloodclaat.thir.NONE, labelled: false, loc })
+            let inner = push_node(mut b, at, .Block { id: b.blocks.len() - 1 }, ty.clone())
+            let tested = fresh_id(b)
+            let first = push_let(mut b, inner, "tested", tested, ty)
+            b.exprs[at].kind = .Var { id: tested }
+            let after: Vec<u64> = stmts[..i].to_vec()
+            after.push(first)
+            for k in j..stmts.len() { after.push(stmts[k]) }
+            b.blocks[n].stmts = after
+            break
+        }
+    }
+    // The body's value stays the last expression.
+    if b.exprs.len() > size {
+        let value = b.exprs[size - 1].clone()
+        b.exprs.push(value)
+    }
+}
