@@ -64,7 +64,8 @@ priv fn World.written_fn(w: World, b: bloodclaat.thir.Body, owner: u64, trait_na
         for i in 0..args.len() { if !w.same_ty(f.params[i], have[i], f.on) && !(trait_name == "std::Index" && i == 1 && f.params[i].peel().kind == .Param) { fits = false } }
         // Two conversions of one source, for `Tagged<Explicit>` and `Tagged<Implicit>`, are told apart by what they make.
         if fits && (trait_name != "std::TryFrom" || !made.is_std("Result") || w.matches(f.on, made.args[0], f.generics.map({ g => g.name.clone() }), mut Map.new())) { return .Some(n) }
-        if fits && other is .None { other = .Some(n) }
+        // An impl for what is no type of the program is meant only where it makes just that.
+        if fits && other is .None && !(trait_name == "std::TryFrom" && (made.args.len() == 0 || w.local_type(made.args[0]) == bloodclaat.thir.NONE)) { other = .Some(n) }
     }
     other
 }
@@ -76,8 +77,9 @@ fn behind_two(t: bloodclaat.thir.Ty) -> bool {
 /// Whether type `i` has a `std.Ord` in Blood: a derived one or a hand-written `cmp`.
 pub fn World.has_ord(w: World, i: u64) -> bool {
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
-    if d.derives.contains("std::Ord") || d.derives.contains("std::PartialOrd") && !w.partly_ordered(i) { return true }
-    w.has_method(i, "std::Ord", "cmp")
+    if w.has_method(i, "std::Ord", "cmp") { return true }
+    if d.variants.any({ v => v.fields.any { f => w.over_lent_list(f.ty) } }) { return false }
+    d.derives.contains("std::Ord") || d.derives.contains("std::PartialOrd") && !w.partly_ordered(i)
 }
 
 pub fn World.has_method(w: World, i: u64, trait_name: str, method: str) -> bool {
@@ -115,7 +117,8 @@ pub fn World.call_written_std(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u
     let on: view bloodclaat.thir.Ty = if trait_name == "std::FromRawFd" {
         ty
     } else if trait_name == "std::TryFrom" {
-        if !ty.is_std("Result") || ty.args.len() == 0 { return .None }
+        // A type into itself is the standard library's, which no program may write.
+        if !ty.is_std("Result") || ty.args.len() == 0 || same_type(b.exprs[args[0]].ty, ty.args[0]) { return .None }
         ty.args[0]
     } else {
         b.exprs[args[0]].ty.peel()
@@ -126,7 +129,8 @@ pub fn World.call_written_std(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u
         return .Some(atom("std.Ord.cmp${if on.kind == .Param { "<${w.ty(mut c, on)}>" } else { "" }}(${w.both(b, mut c, args)})"))
     }
     // `impl PartialEq<Newtype> for u16` is found through its right side.
-    let owner = if w.local_type(on) == bloodclaat.thir.NONE && args.len() == 2 { w.local_type(b.exprs[args[1]].ty) } else { w.local_type(on) }
+    // So is `impl TryFrom<Length> for usize` through what it converts.
+    let owner = if w.local_type(on) == bloodclaat.thir.NONE && (args.len() == 2 || trait_name == "std::TryFrom") { w.local_type(b.exprs[args[args.len() - 1]].ty) } else { w.local_type(on) }
     if owner == bloodclaat.thir.NONE { return .None }
     let method = if trait_name == "std::TryFrom" { "try_from" } else if name == "ne" { "eq" } else { name }
     // A method that is Blood's own trait's goes by that trait below: `eq` as `==`.
@@ -447,4 +451,52 @@ pub fn World.generic_by_hand(w: World, t: bloodclaat.thir.Ty, trait_name: str, m
     if t.kind == .Adt && t.args.len() > 0 && of != bloodclaat.thir.NONE && w.has_method(of, trait_name, method) { return true }
     for a in t.args { if w.generic_by_hand(a, trait_name, method) { return true } }
     false
+}
+
+/// Whether trait `i` has a block for the lent list or text `on` that is no `impl` in Blood, and none for the run itself.
+pub fn World.lent_left_out(w: World, i: u64, on: bloodclaat.thir.Ty) -> bool {
+    let run = if on.kind == .Ref { on.args[0].clone() } else { on.clone() }
+    if !(run.kind is .Slice | .Str) { return false }
+    let blocks = w.blocks_of(w.krate.traits[i].path)
+    !blocks.any({ j => w.krate.trait_impls[j].self_ty.kind == run.kind || is_lent_run(w.krate.trait_impls[j].self_ty) && w.sole_text_impl(j) && w.krate.trait_impls[j].self_ty.args[0].kind == run.kind })
+        && blocks.any({ j => is_lent_run(w.krate.trait_impls[j].self_ty) && written(w.krate.trait_impls[j].self_ty.args[0]) == written(run) })
+}
+
+/// Whether function `i` is given a lent list or text for a type parameter bound by a trait of constants whose block for it is
+/// no `impl` in Blood, as the block for `Vec<T>` says another.
+pub fn World.gives_left_list(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    for k in 0..std.num.min(targs.len(), f.generics.len()) {
+        for b in f.generics[k].bounds {
+            let n = w.trait_at(b.name) ?? continue
+            if w.krate.traits[n].methods.len() == 0 && w.lent_left_out(n, targs[k]) && !(w.blocks_of(b.name).any { j => w.lent_constants(j) }) { return true }
+        }
+    }
+    false
+}
+
+/// Whether argument `a` is such a field, or lies in one.
+pub fn World.opens_place(w: World, b: bloodclaat.thir.Body, a: u64) -> bool {
+    if place_of(b, a) >= b.exprs.len() { return false }
+    let .Field { of, variant, index } = b.exprs[place_of(b, a)].kind else { return false }
+    w.open_field(w.local_type(b.exprs[of].ty), variant, index) || w.opens_place(b, of)
+}
+
+/// Counts a method that its trait leaves without a type as a gap: it was done, and now stands as a stub.
+pub fn left_by_trait(mut out: Output, m: bloodclaat.krate.FnDef, item: str, problems: u64, done: u64) {
+    if out.problems.len() == problems { out.problems.push(Problem { what: LEFT_BY_TRAIT, file: m.at.file.clone(), line: m.at.line, item: item.clone() }) }
+    if out.done > done { out.done -= 1 }
+}
+
+pub const LEFT_BY_TRAIT: str = "its trait names a type that has no translation there"
+
+/// Whether field `index` of type `i` has an associated type that nothing settles, in a struct made for its types: what
+/// Blood is told there is no type, as in hmac's `BlockBuffer<<D::Core as ..>::BlockSize, ..>`.
+pub fn World.open_field(w: World, i: u64, variant: u64, index: u64) -> bool {
+    if i == bloodclaat.thir.NONE || w.krate.types[i].generics.len() > 0 || variant >= w.krate.types[i].variants.len() || index >= w.krate.types[i].variants[variant].fields.len() { return false }
+    let kept: view bloodclaat.thir.Ty = w.krate.types[i].variants[variant].fields[index].ty
+    if kept.kind != .Adt || kept.args.len() == 0 { return false }
+    let quiet = Cx.new(w.krate.name, "")
+    let _ = w.ty(mut quiet, kept)
+    quiet.assoc.len() > 0 || quiet.problems.any({ p => p.what.starts_with("associated type ") })
 }
