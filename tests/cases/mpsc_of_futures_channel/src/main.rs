@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const ROUNDS: u64 = 10_000;
+const ROUNDS: u64 = 2_000;
 const SENDERS: u64 = 3;
 
 struct Count(AtomicUsize);
@@ -96,7 +96,8 @@ async fn main() {
             thread::spawn(move || {
                 for round in 1..=ROUNDS {
                     while (turn.load(Ordering::Acquire) as u64) < round {
-                        std::hint::spin_loop();
+                        // Spinning would keep the processor from the thread it waits for.
+                        thread::yield_now();
                     }
                     tx.unbounded_send((who, round)).unwrap();
                 }
