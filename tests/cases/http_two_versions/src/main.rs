@@ -74,6 +74,12 @@ fn methods() {
         println!("{text:?} {old:?} {new:?}");
     }
     println!("{} {}", older::Method::PUT, http::Method::PUT.as_str());
+    for name in ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "CONNECT", "PATCH", "TRACE", "QUERY", "OTHER"] {
+        let old = older::Method::from_bytes(name.as_bytes()).unwrap();
+        let new = http::Method::from_bytes(name.as_bytes()).unwrap();
+        println!("{name} {} {} {} {}", old.is_safe(), old.is_idempotent(), new.is_safe(), new.is_idempotent());
+    }
+    println!("{} {}", http::Method::QUERY, http::Method::QUERY.is_safe());
 }
 
 fn headers() {
@@ -105,6 +111,9 @@ fn statuses() {
         let old = older::StatusCode::from_u16(code);
         let new = http::StatusCode::from_u16(code);
         println!("{code} {old:?} {}", old.is_ok() == new.is_ok());
+        if let Ok(status) = new {
+            println!("  {status} {:?}", status.canonical_reason());
+        }
         if let Ok(status) = old {
             println!("  {status} {:?} {}", status.canonical_reason(), status.is_client_error());
         }

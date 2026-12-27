@@ -1431,7 +1431,10 @@ itself, lent or taken apart, are walked as lists made at once. `==` and `!=` of 
 the manifest (`mapped_key`, `see_mapped`), so that a `From` for each stays two. They are the same structs of the runtime, but where the versions
 answer differently a helper ending in `_02` does (`http_helper`): 0.2 refuses what is not ASCII in a target, and `#`, `$`, `%`, `&` and `'` in a
 method; it takes `"` in a header's name, and any text without control characters as a value given as text. Its status is `StatusCode02`, which knows
-no reason for 103 and 425. Its `HeaderMap` answers as that of 1 does. Reported: its `Extensions`, `Request`, `Response` and their builders, any `http`
+no reason for 103 and 425. Its `HeaderMap` answers as that of 1 does, and it has no `QUERY`. Within `http` 1 the runtime goes by the minor version
+(`HTTP_ONE`, `http_minor`): targets that are not ASCII came with 1.3, the methods' other characters and the reason of 425 with 1.2, that of 103 with 1.4,
+`QUERY` as a safe method with 1.5, and refusing a header's value that is not ASCII with 1.6. Not told: 1.3.0 to 1.4.1 take the character DEL in
+a target. Reported: its `Extensions`, `Request`, `Response` and their builders, any `http`
 before 0.2, and a type that a crate names only as `http::` where both versions are equally near to it. Not told: a header's name with a `"` given
 to a map as text.
 
