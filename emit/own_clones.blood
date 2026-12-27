@@ -1,0 +1,400 @@
+/// Clones. Which `clone` written by hand only copies the parts, so that Blood's own does it, and what stands for one that
+/// does more. At the end, the `Waker` of a program with a `Wake`, whose clones count, and what of all this the report leaves out.
+namespace bloodclaat.emit
+
+/// Whether a hand-written `clone` only rebuilds `self` from clones of its parts, which is what
+/// Blood's own `clone` does.
+pub fn World.clones_only(w: World, b: bloodclaat.thir.Body) -> bool {
+    if b.params.len() != 1 || b.exprs.len() == 0 { return false }
+    let .Bind { id, .. } = b.params[0].pat.kind else { return false }
+    let from: Set<u64> = Set.new()
+    from.insert(id)
+    if w.clones_by_filling(b, id) { return true }
+    // Names given to parts first, each of them used.
+    let root = value_of(b, b.exprs.len() - 1)
+    if b.exprs[root].kind is .Block { id: own } && b.blocks[own].tail != bloodclaat.thir.NONE && (b.blocks[own].stmts.all { s => b.stmts[s].kind is .Let { pat, .. } && pat.kind is .Bind { id: named, .. } && (b.exprs.any { x => x.kind is .Var { id: read } && read == named }) }) { root = b.blocks[own].tail }
+    w.copy_of_value(b, root, .Whole, from)
+}
+
+/// The part of the value being cloned that an expression has to be a copy of.
+enum Copied { Whole, Field(u64) }
+
+/// Whether `e` is `part` of one of the locals in `from`, cloned or copied.
+priv fn World.copy_of_value(w: World, b: bloodclaat.thir.Body, e: u64, part: Copied, from: Set<u64>) -> bool {
+    let at = value_of(b, e)
+    match b.exprs[at].kind {
+        .Var { id } => if from.contains(id) { part is .Whole } else {
+            // `let subscriber = self.subscriber.as_ref().copied();` of tracing's `Context`, named before it is put back.
+            b.stmts.any { s => s.kind is .Let { pat, init, .. } && init != bloodclaat.thir.NONE && pat.kind is .Bind { id: own, mutable: false, by_ref: false, .. } && own == id && w.copy_of_value(b, init, part, from) }
+        },
+        .Field { of, index, .. } => part is .Field(want) && want == index && w.copy_of_value(b, of, .Whole, from),
+        .Call { path, args, .. } => match short(path) {
+            // A handle is counted by the clone that the type is then given as one that derives it.
+            "core::clone::Clone::clone" | "bc::retain" | "bc::retain_weak" | "bc::deep_clone" | "bc::atom_copy" => args.len() == 1 && w.copy_of_value(b, args[0], part, from),
+            // `self.0.as_ref().copied()` is the `Option` of a reference over again.
+            "core::option::copied" | "core::option::cloned" => args.len() == 1 && w.copies_as_ref(b, args[0], part, from),
+            // A list listed again is a clone of it.
+            "alloc::slice::to_vec" | "alloc::borrow::ToOwned::to_owned" => args.len() == 1 && b.exprs[at].ty.is_std("Vec") && w.copy_of_value(b, lent_list(b, args[0]), part, from),
+            // A value with nothing in it is the same however it is made.
+            "core::default::Default::default" => args.len() == 0 && w.holds_nothing(b.exprs[at].ty, 0),
+            _ => args.len() == 1 && w.clones_into_box(path) && w.copy_of_value(b, args[0], part, from),
+        },
+        .Zst { .. } => true,
+        .Adt { fields, base, .. } => {
+            // `..*self` copies the fields left out.
+            if base != bloodclaat.thir.NONE && !(part is .Whole && w.copy_of_value(b, base, .Whole, from)) { return false }
+            // `PhantomData` has nothing to copy.
+            if b.exprs[at].ty.is_std("PhantomData") { return true }
+            if !(part is .Whole) { return false }
+            for f in fields { if !w.copy_of_value(b, f.value, .Field(f.field), from) { return false } }
+            true
+        }
+        .Match { on, arms, .. } => {
+            if !w.copy_of_value(b, on, part, from) { return false }
+            for a in arms { if !w.copies_arm(b, b.arms[a]) { return false } }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether `e` is `as_ref` of `part`.
+priv fn World.copies_as_ref(w: World, b: bloodclaat.thir.Body, e: u64, part: Copied, from: Set<u64>) -> bool {
+    let .Call { path, args, .. } = b.exprs[value_of(b, e)].kind else { return false }
+    short(path) is "core::option::as_ref" | "core::convert::AsRef::as_ref" && args.len() == 1 && w.copy_of_value(b, args[0], part, from)
+}
+
+/// Gives every type whose hand-written `clone` is structural the derive it amounts to, so that what
+/// a derived `Clone` does where the value is cloned, as counting its handles, is done for it too.
+pub fn Program.derive_structural_clones(mut p: Program, o: Open, from: u64, to: u64) {
+    let found: Vec<u64> = []
+    for m in from..to {
+        for n in p.fns_in.lookup(p.krate.modules[m].path) ?? [] {
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[n]
+            if f.of_trait != "std::Clone" || f.name != "clone" { continue }
+            let .Some(path) = p.fn_body.lookup(n) else { continue }; if !o.dump.has(path) { continue }
+            let w = p.world(o)
+            w.clones_open = true
+            let i = w.type_def(f.owner)
+            if i != bloodclaat.thir.NONE && !w.krate.types[i].derives.contains("std::Clone") && w.clones_only(w.body(path)) { found.push(i) }
+        }
+    }
+    for i in found { p.krate.types[i].derives.push("std::Clone") }
+    // Not one with a part whose own `clone` does more, or that holds one of these.
+    loop {
+        let w = p.world(o)
+        let kept = found.filter { i => !(w.krate.types[i].variants.any { v => v.fields.any { f => w.own_clone_within(f.ty, mut Set.new()) } }) }
+        if kept.len() == found.len() { break }
+        for i in found { if !kept.contains(i) { p.krate.types[i].derives = p.krate.types[i].derives.filter { d => d != "std::Clone" } } }
+        found = kept
+    }
+}
+
+/// The `Vec` that a slice argument is read from.
+priv fn lent_list(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = value_of(b, e)
+    if b.exprs[at].kind is .Call { path, args, .. } && args.len() == 1 && short(path) == "core::ops::deref::Deref::deref" { return args[0] }
+    e
+}
+
+/// Whether type `t` is a `PhantomData`, or a struct of the program that derives `Default` and holds
+/// only such.
+priv fn World.holds_nothing(w: World, t: bloodclaat.thir.Ty, depth: u64) -> bool {
+    if t.is_std("PhantomData") { return true }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || depth > 4 { return false }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || !d.derives.contains("std::Default") { return false }
+    for f in d.variants[0].fields { if !w.holds_nothing(f.ty, depth + 1) { return false } }
+    true
+}
+
+/// Whether an arm rebuilds the variant it matched from what it bound.
+priv fn World.copies_arm(w: World, b: bloodclaat.thir.Body, arm: bloodclaat.thir.Arm) -> bool {
+    if arm.guard != bloodclaat.thir.NONE { return false }
+    let pat: view bloodclaat.thir.Pat = through_deref(arm.pat)
+    let .Variant { index, subs, fields, .. } = pat.kind else { return false }
+    let .Adt { variant, fields: made, base, .. } = b.exprs[value_of(b, arm.body)].kind else { return false }
+    if variant != index || base != bloodclaat.thir.NONE { return false }
+    for f in made {
+        let bound: u64 = bloodclaat.thir.NONE
+        for n in 0..subs.len() { if fields[n] == f.field && through_deref(subs[n]).kind is .Bind { id, .. } { bound = id } }
+        if bound == bloodclaat.thir.NONE { return false }
+        let only: Set<u64> = Set.new()
+        only.insert(bound)
+        if !w.copy_of_value(b, f.value, .Whole, only) { return false }
+    }
+    true
+}
+
+priv fn through_deref(p: bloodclaat.thir.Pat) -> bloodclaat.thir.Pat {
+    if p.kind is .Deref { sub } && sub.len() == 1 { return through_deref(sub[0]) }
+    p.clone()
+}
+
+/// `e` without the references, dereferences and blocks around its value.
+pub fn value_of(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    match b.exprs[e].kind {
+        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => value_of(b, of),
+        .Block { id } => if b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE && !b.blocks[id].labelled { value_of(b, b.blocks[id].tail) } else { e },
+        _ => e,
+    }
+}
+
+// A `Clone` that is written out and does more than copy the parts, as one that counts the senders of a channel. Blood
+// has a `clone` of its own for every type, so this one is a function beside it, and each call says which is meant.
+
+/// The `clone` that the type `t` writes itself, where it is not what Blood's own does.
+pub fn World.own_clone(w: World, t: bloodclaat.thir.Ty) -> Option<u64> {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if w.clones_open || i == bloodclaat.thir.NONE || w.krate.types[i].derives.contains("std::Clone") { return .None }
+    w.own_method(t, "std::Clone", "clone")
+}
+
+/// The call of it on `lent`, a reference to a `t`.
+pub fn World.own_clone_call(w: World, t: bloodclaat.thir.Ty, lent: u64) -> Option<bloodclaat.thir.Kind> {
+    let n = w.own_clone(t)?; let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    let targs: Vec<bloodclaat.thir.Ty> = []
+    for g in f.generics {
+        for k in 0..std.num.min(f.on.args.len(), t.args.len()) { if f.on.args[k].kind == .Param && param_base(f.on.args[k].name) == param_base(g.name) { targs.push(t.args[k].clone()); break } }
+    }
+    if targs.len() != f.generics.len() { return .None }
+    .Some(.Call { path: w.fn_body.lookup(n)?, targs, fun: bloodclaat.thir.NONE, args: [lent] })
+}
+
+/// Whether a value of `t` owns what writes its own `Clone`, so that a copy of the whole would leave out what that does.
+pub fn World.own_clone_within(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    // A `dyn` holds what has the trait, whose own `clone` its copy would leave out.
+    if t.kind == .Dyn && !t.shared { return w.blocks_of("std::Clone").any { j => let on: view bloodclaat.thir.Ty = w.krate.trait_impls[j].self_ty; on.kind == .Adt && w.own_clone(on.to_owned()) is .Some(_) && w.satisfies(on.to_owned(), bloodclaat.thir.dyn_trait_path(t.name), 0) } }
+    if t.shared || is_counted(t) || is_handle(t) || is_weak(t) || !(t.kind is .Adt | .Array | .Tuple | .Slice) { return false }
+    if w.own_clone(t) is .Some(_) || (w.owned_args(t).any { a => w.own_clone_within(a, mut seen) }) { return true }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    i != bloodclaat.thir.NONE && seen.insert(w.krate.types[i].path.clone()) && w.krate.types[i].variants.any { v => v.fields.any { f => w.own_clone_within(f.ty, mut seen) } }
+}
+
+/// Makes each clone in `b` of such a type, or of an `Option` of one, the call of its own. In anything else it is a gap.
+pub fn World.call_own_clones(w: World, mut b: bloodclaat.thir.Body) {
+    let whole = b.exprs.len()
+    for e in 0..whole {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if args.len() == 0 || !is_cloning(path) { continue }
+        let ty = b.exprs[e].ty.clone()
+        let one = short(path) == "core::clone::Clone::clone"
+        // None of a type with no translation, as a `ManuallyDrop<..>` in a union: a clone of the empty one in its place would not be one.
+        if one && ty.is_std("ManuallyDrop") && w.ty(mut Cx.new(w.krate.name, ""), ty).ends_with(".Untranslated") { b.exprs[e].kind = .Unknown { name: "a clone of a type that has no translation" }; continue }
+        if one && w.own_clone_call(ty, args[0]) is .Some(call) { b.exprs[e].kind = call; continue }
+        if one && ty.is_std("Option") && ty.args.len() == 1 && w.own_clone_call(ty.args[0], args[0]) is .Some(_) { w.open_option_clone(mut b, e, args[0], ty.args[0].clone()); continue }
+        let held = if one { ty.clone() } else { b.exprs[args[args.len() - 1]].ty.peel().to_owned() }
+        if w.own_clone_within(held, mut Set.new()) { b.exprs[e].kind = .Unknown { name: "a clone of what holds a type with a `Clone` of its own" } }
+    }
+    // The body's last expression is its value.
+    if b.exprs.len() > whole { let root = b.exprs[whole - 1].clone(); b.exprs.push(root) }
+}
+
+/// `o.clone()`, call `e` of an `Option` of a `held` that writes its own `Clone`, as the `match` std runs.
+pub fn World.open_option_clone(w: World, mut b: bloodclaat.thir.Body, e: u64, arg: u64, held: bloodclaat.thir.Ty) {
+    let ty = b.exprs[e].ty.clone()
+    let loc = b.exprs[e].loc.clone()
+    let id = (17u64 << 44) + e
+    let lent = bloodclaat.thir.Ty { kind: .Ref, args: [held.clone()] }
+    let bound = bloodclaat.thir.Pat { kind: .Bind { name: "held", id, by_ref: true, mutable: false, sub: [] }, ty: lent.clone(), loc: loc.clone() }
+    let full = bloodclaat.thir.Pat { kind: .Variant { path: "std::Option", index: 1, subs: [bound], fields: [0u64] }, ty: ty.clone(), loc: loc.clone() }
+    let empty = bloodclaat.thir.Pat { kind: .Variant { path: "std::Option", index: 0, subs: [], fields: [] }, ty: ty.clone(), loc: loc.clone() }
+    let found = push_node(mut b, e, .Var { id }, lent)
+    let copy = push_node(mut b, e, w.own_clone_call(held, found) ?? return, held)
+    let some = push_node(mut b, e, .Adt { path: "std::Option", variant: 1, fields: [bloodclaat.thir.FieldInit { field: 0, value: copy }], base: bloodclaat.thir.NONE }, ty.clone())
+    let none = push_node(mut b, e, .Adt { path: "std::Option", variant: 0, fields: [], base: bloodclaat.thir.NONE }, ty.clone())
+    b.arms.push(bloodclaat.thir.Arm { pat: full, guard: bloodclaat.thir.NONE, body: some, loc: loc.clone() })
+    b.arms.push(bloodclaat.thir.Arm { pat: empty, guard: bloodclaat.thir.NONE, body: none, loc })
+    let on = push_node(mut b, e, .Deref { of: arg }, ty)
+    b.exprs[e].kind = .Match { on, arms: [b.arms.len() - 2, b.arms.len() - 1], for_loop: false }
+}
+
+/// `to.clone_from(&from)`: an assignment.
+pub fn World.clone_from(w: World, b: bloodclaat.thir.Body, mut c: Cx, to: u64, from: u64) -> Out {
+    if !is_place(b, to) || w.part_behind_pointer(b, to) || w.through_pointer(b, to) is .Some(_) || chosen(b, to) is .Some(_) { return c.problem("clone_from into this place") }
+    let l = w.expr(b, mut c, to, true)
+    let r = w.expr(b, mut c, from, true)
+    if computed(l.s) { return c.problem("assignment through a returned reference") }
+    let value = if w.copies(b.exprs[from].ty.peel()) { r.s.clone() } else { "${r.under(ATOM)}.clone()" }
+    Out { pre: "${r.pre}${l.pre}", s: "${l.s} = $value", p: 0 }
+}
+
+/// Whether the `clone` in `b` fills a new value by the type's own `clone_from`, `let mut new = Self::new(); new.clone_from(self); new`
+/// as indexmap's `Core` does, and that gives each part a clone of the other's: a copy, which keeps no more room than it needs.
+pub fn World.clones_by_filling(w: World, b: bloodclaat.thir.Body, from: u64) -> bool {
+    let .Block { id } = b.exprs[value_of(b, b.exprs.len() - 1)].kind else { return false }
+    let all: view bloodclaat.thir.Block = b.blocks[id]
+    if all.stmts.len() != 2 || all.tail == bloodclaat.thir.NONE { return false }
+    let .Let { pat, otherwise, .. } = b.stmts[all.stmts[0]].kind.clone() else { return false }
+    let .Bind { id: new, .. } = pat.kind else { return false }
+    let .Eval { expr } = b.stmts[all.stmts[1]].kind else { return false }
+    if otherwise != bloodclaat.thir.NONE || !(b.exprs[value_of(b, all.tail)].kind is .Var { id: last } && last == new) || !fills_from(b, expr, new, from) { return false }
+    let ty: view bloodclaat.thir.Ty = b.exprs[all.tail].ty
+    let i = w.type_def(ty.name)
+    let n = w.own_method(ty.to_owned(), "std::Clone", "clone_from") ?? return false
+    let at = w.fn_body.lookup(n) ?? return false
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || !w.has_body(at) { return false }
+    let f = w.body(at)
+    if f.params.len() != 2 || f.exprs.len() == 0 { return false }
+    let .Bind { id: to, .. } = f.params[0].pat.kind else { return false }
+    let .Bind { id: other, .. } = f.params[1].pat.kind else { return false }
+    let .Block { id: whole } = f.exprs[value_of(f, f.exprs.len() - 1)].kind else { return false }
+    let filled: Set<u64> = Set.new()
+    for s in f.blocks[whole].stmts {
+        let .Eval { expr: does } = f.stmts[s].kind else { return false }
+        let e = value_of(f, does)
+        // Only room may be made beside.
+        if f.exprs[e].kind is .If { .. } && (within_tree(f, e).all { x =>
+            !(f.exprs[x].kind is .Assign { .. } | .Unknown { .. })
+                && !(f.exprs[x].kind is .Call { path, .. } && !makes_room(path))
+        }) { continue }
+        let .Call { path, args, .. } = f.exprs[e].kind.clone() else { return false }
+        if short(path) != "core::clone::Clone::clone_from" || args.len() != 2 { return false }
+        let .Field { of: l, index: into } = f.exprs[value_of(f, args[0])].kind else { return false }
+        let .Field { of: r, index: out } = f.exprs[value_of(f, args[1])].kind else { return false }
+        if into != out || !(f.exprs[value_of(f, l)].kind is .Var { id: a } && a == to) || !(f.exprs[value_of(f, r)].kind is .Var { id: z } && z == other) { return false }
+        filled.insert(into)
+    }
+    let fields: view Vec<bloodclaat.krate.Field> = w.krate.types[i].variants[0].fields
+    for k in 0..fields.len() { if !filled.contains(k) && !is_marker(fields[k].ty) { return false } }
+    f.blocks[whole].tail == bloodclaat.thir.NONE
+}
+
+/// Whether `path` is a method of a trait whose every impl answers `Box::new(self.clone())`, as the `clone_any` by which a
+/// `Box<dyn AnyValueParser>` is cloned. Not where the body of one is not at hand.
+pub fn World.clones_into_box(w: World, path: str) -> bool {
+    let (i, name) = w.trait_item(path) ?? return false
+    let of: view str = w.krate.traits[i].path
+    let blocks = w.blocks_of(of)
+    let bodies = 0u64
+    for n in 0..w.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        if f.of_trait != of || f.name != name { continue }
+        let at = w.fn_body.lookup(n) ?? return false
+        if !w.has_body(at) { return false }
+        let b = w.body(at)
+        if b.params.len() != 1 || b.exprs.len() == 0 { return false }
+        let .Bind { id, .. } = b.params[0].pat.kind else { return false }
+        // A `Box` is what it holds, and `Box::new` is not there any more.
+        let .Call { path: by, args: on, .. } = b.exprs[value_of(b, b.exprs.len() - 1)].kind.clone() else { return false }
+        if short(by) != "core::clone::Clone::clone" || on.len() != 1 || !(b.exprs[value_of(b, on[0])].kind is .Var { id: own } && own == id) { return false }
+        bodies += 1
+    }
+    bodies > 0 && bodies == blocks.len()
+}
+
+/// Whether `e` is `to.clone_from(from)`.
+priv fn fills_from(b: bloodclaat.thir.Body, e: u64, to: u64, from: u64) -> bool {
+    let .Call { path, args, .. } = b.exprs[value_of(b, e)].kind.clone() else { return false }
+    short(path) == "core::clone::Clone::clone_from" && args.len() == 2 && b.exprs[value_of(b, args[0])].kind is .Var { id: l } && l == to && b.exprs[value_of(b, args[1])].kind is .Var { id: r } && r == from
+}
+
+/// Whether a call of `path` only asks for or makes room in a list.
+priv fn makes_room(path: str) -> bool { last_name(path) is "len" | "capacity" | "deref" || last_name(path).starts_with("reserve") }
+
+/// The enum that a `Waker` is in a program with a `Wake` of its own.
+pub const WAKER: str = "rust::Waker"
+
+/// Declares it: the runtime's waker of a task that waits, the one that wakes nothing, and the `Arc` of each type of the
+/// program that has a `Wake`. So all of them can lie in one place, as a waker that is stored does.
+pub fn declare_waker(mut k: bloodclaat.krate.Krate) {
+    if k.modules.len() == 0 || !(k.fns.any { f => f.of_trait == "std::Wake" }) { return }
+    let task = bloodclaat.krate.Variant { name: "Task", docs: "", shape: .Tuple, fields: [kept_field("0", bloodclaat.thir.Ty { kind: .Adt, name: "std::Notify" })], discriminant: "" }
+    let variants: Vec<bloodclaat.krate.Variant> = [task, bloodclaat.krate.Variant { name: "Noop", docs: "", shape: .Unit, fields: [], discriminant: "" }]
+    let seen: Set<str> = Set.new()
+    for f in k.fns {
+        // One with parameters would be a variant for each type it is given, which is not written: what makes a waker of it is a gap.
+        if f.of_trait != "std::Wake" || f.on.kind != .Adt || f.on.args.len() > 0 || !seen.insert(f.on.name.clone()) { continue }
+        let name = "Of_${last_name(f.on.name)}"
+        if variants.any({ v => v.name == name }) { name.push("_${variants.len()}") }
+        variants.push(bloodclaat.krate.Variant { name, docs: "", shape: .Tuple, fields: [kept_field("0", bloodclaat.thir.shared(f.on.clone()))], discriminant: "" })
+    }
+    let module = k.modules[0].path.clone()
+    let name = if k.types.any({ t => t.module == module && t.name == "Waker" }) { "AnyWaker" } else { "Waker" }
+    k.type_at.insert(WAKER.clone(), k.types.len())
+    k.types.push(bloodclaat.krate.TypeDef {
+        path: WAKER, module, name, docs: "Whom to wake: a task, or what the program wakes itself.", public: true, is_enum: true, exported: true,
+        generics: [], repr: plain_repr(), variants, derives: ["std::Clone"], at: bloodclaat.krate.Where { file: "", line: 0, end: 0, id: 0 },
+    })
+}
+
+/// The type whose `Wake` variant `v` of that enum calls, or nothing.
+pub fn woken_type(v: bloodclaat.krate.Variant) -> str {
+    if v.fields.len() != 1 || v.fields[0].ty.is_std("Notify") { return "" }
+    let t: view bloodclaat.thir.Ty = v.fields[0].ty
+    if is_counted(t) { t.args[0].name.clone() } else { t.name.clone() }
+}
+
+/// `wake`, `wake_by_ref` and the rest of a `Waker`. An `impl` that gives no `wake_by_ref` of its own has the trait's,
+/// which wakes a clone.
+pub fn World.call_waker(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, args: Vec<u64>) -> Option<Out> {
+    let called = short(path)
+    if !called.starts_with("core::task::wake::") { return .None }
+    let name = last_name(called)
+    let i = w.type_def(WAKER)
+    if i == bloodclaat.thir.NONE { return if name is "noop" | "waker_new" || args.len() > 0 && b.exprs[args[0]].ty.peel().is_std("Notify") { w.kept_waker(b, mut c, name, args) } else { .None } }
+    let head = w.spell(mut c, w.krate.types[i].module, w.krate.types[i].name)
+    if name == "noop" { return .Some(atom("$head.Noop")) }
+    if name == "waker_new" { return .Some(atom("$head.Task(${c.rt(w, "waker_new")}())")) }
+    if args.len() == 0 || b.exprs[args[0]].ty.peel().name != WAKER { return .None }
+    if name == "will_wake" && args.len() == 2 {
+        let (l, r) = (w.expr(b, mut c, args[0], false), w.expr(b, mut c, args[1], false))
+        let arms = "(.Task(l), .Task(r)) => l.n == r.n,\n(.Noop, .Noop) => true,\n"
+        for v in w.krate.types[i].variants { if woken_type(v).len() > 0 { arms.push("(.${v.name}(l), .${v.name}(r)) => l.at == r.at,\n") } }
+        return .Some(Out { pre: "${l.pre}${r.pre}", s: "match (${l.under(ATOM)}.clone(), ${r.under(ATOM)}.clone()) {\n${arms}_ => false,\n}", p: 0 })
+    }
+    if !(name is "wake" | "wake_by_ref" | "waker_end") || args.len() != 1 { return .None }
+    let takes = name == "wake"
+    let on = if takes { w.value(b, mut c, args[0], false) } else { w.expr(b, mut c, args[0], false) }
+    let task = c.rt(w, if name == "waker_end" { "waker_end" } else { "notify_notify_one" })
+    let arms = ".Task(n) => $task(n),\n"
+    for v in w.krate.types[i].variants {
+        if name == "waker_end" || woken_type(v).len() == 0 { continue }
+        let own = w.wake_fn(woken_type(v), name)
+        let n = own ?? w.wake_fn(woken_type(v), if takes { "wake_by_ref" } else { "wake" }) ?? continue
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        c.called(f.module, w.fn_name(f))
+        let given = if takes { "move held" } else if own is .Some(_) { "held" } else { "${w.cell_op(mut c, f.on.clone(), "retain")}(held)" }
+        let call = "${w.spell(mut c, f.module, w.fn_name(f))}"
+        // An `ArcWake` that gives only `wake_by_ref` is woken by that, and its `Arc` then let go.
+        arms.push(if takes && own is .None { ".${v.name}(held) => {\n$call(held)\n${w.dispose_cell(mut c, v.fields[0].ty, "held")}},\n" } else { ".${v.name}(held) => $call($given),\n" })
+    }
+    arms.push(if name == "waker_end" { "_ => {},\n" } else { ".Noop => {},\n" })
+    if !takes { return .Some(Out { pre: on.pre.clone(), s: "match ${on.s} {\n$arms}", p: 0 }) }
+    let waker = c.fresh("waker")
+    .Some(atom("{\n${on.pre}let $waker = ${on.s}\nmatch move $waker {\n$arms}\n}"))
+}
+
+/// The method `name` that the type at `path` gives its `Wake`.
+priv fn World.wake_fn(w: World, path: str, name: str) -> Option<u64> {
+    for n in w.trait_fns.lookup(path) ?? [] { if w.krate.fns[n].of_trait == "std::Wake" && w.krate.fns[n].name == name { return .Some(n) } }
+    .None
+}
+
+/// Waits for what `at` names: a `Notify`, or the task's own waker among those of the program.
+pub fn World.wait_notified(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64) -> Out {
+    let on = w.arg(b, mut c, at)
+    if b.exprs[at].ty.peel().name != WAKER { return atom("${c.rt(w, "notify_wait")}($on)") }
+    Out { pre: "", s: "match $on {\n.Task(n) => ${c.rt(w, "notify_wait")}(n),\n_ => {},\n}", p: 0 }
+}
+
+/// Takes out of `never`, the functions no copy was asked of, each `drop` and `clone` that no gap names, with what only
+/// those name (`by`: the named one, its caller): no value of the program is dropped or cloned so, which is no gap.
+pub fn Program.leave_idle(p: Program, out: Output, mut never: Set<u64>, by: Vec<(u64, u64)>) {
+    let callers: Map<u64, Vec<u64>> = Map.new()
+    for (to, from) in by { if never.contains(to) && from < p.krate.fns.len() { callers.push_entry(to, from) } }
+    let idle: Set<u64> = Set.new()
+    loop {
+        let more: Vec<u64> = []
+        for i in never.items_view() {
+            if idle.contains(i) { continue }
+            let of: Vec<u64> = callers.lookup(i) ?? []
+            let own = p.krate.fns[i].of_trait is "std::Drop" | "std::Clone"
+            if (own || of.len() > 0) && of.all({ c => idle.contains(c) || own && !never.contains(c) && !p.has_gap(out, c) }) { more.push(i) }
+        }
+        if more.len() == 0 { break }
+        for i in more { idle.insert(i) }
+    }
+    for i in idle.items_view() { never.remove(i) }
+}
