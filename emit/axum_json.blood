@@ -486,3 +486,69 @@ pub fn World.one_of_blankets(w: World, i: u64) -> bool {
         k != i && other.self_ty.kind == .Param && other.trait_args != block.trait_args && (other.trait_args.all { a => closed(a) && a.kind != .Ptr }) && (w.set_apart_blocks.contains(k) || w.over_bound(other.to_owned()))
     }
 }
+
+// A `Clone` that is written out and does more than copy the parts, as one that counts the senders of a channel. Blood
+// has a `clone` of its own for every type, so this one is a function beside it, and each call says which is meant.
+
+/// The `clone` that the type `t` writes itself, where it is not what Blood's own does.
+pub fn World.own_clone(w: World, t: bloodclaat.thir.Ty) -> Option<u64> {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if w.clones_open || i == bloodclaat.thir.NONE || w.krate.types[i].derives.contains("std::Clone") { return .None }
+    w.own_method(t, "std::Clone", "clone")
+}
+
+/// The call of it on `lent`, a reference to a `t`.
+pub fn World.own_clone_call(w: World, t: bloodclaat.thir.Ty, lent: u64) -> Option<bloodclaat.thir.Kind> {
+    let n = w.own_clone(t)?; let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    let targs: Vec<bloodclaat.thir.Ty> = []
+    for g in f.generics {
+        for k in 0..std.num.min(f.on.args.len(), t.args.len()) { if f.on.args[k].kind == .Param && param_base(f.on.args[k].name) == param_base(g.name) { targs.push(t.args[k].clone()); break } }
+    }
+    if targs.len() != f.generics.len() { return .None }
+    .Some(.Call { path: w.fn_body.lookup(n)?, targs, fun: bloodclaat.thir.NONE, args: [lent] })
+}
+
+/// Whether a value of `t` owns what writes its own `Clone`, so that a copy of the whole would leave out what that does.
+pub fn World.own_clone_within(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    if t.shared || is_counted(t) || is_handle(t) || is_weak(t) || !(t.kind is .Adt | .Array | .Tuple | .Slice) { return false }
+    if w.own_clone(t) is .Some(_) || (w.owned_args(t).any { a => w.own_clone_within(a, mut seen) }) { return true }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    i != bloodclaat.thir.NONE && seen.insert(w.krate.types[i].path.clone()) && w.krate.types[i].variants.any { v => v.fields.any { f => w.own_clone_within(f.ty, mut seen) } }
+}
+
+/// Makes each clone in `b` of such a type, or of an `Option` of one, the call of its own. In anything else it is a gap.
+pub fn World.call_own_clones(w: World, mut b: bloodclaat.thir.Body) {
+    let whole = b.exprs.len()
+    for e in 0..whole {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if args.len() == 0 || !is_cloning(path) { continue }
+        let ty = b.exprs[e].ty.clone()
+        let one = short(path) == "core::clone::Clone::clone"
+        if one && w.own_clone_call(ty, args[0]) is .Some(call) { b.exprs[e].kind = call; continue }
+        if one && ty.is_std("Option") && ty.args.len() == 1 && w.own_clone_call(ty.args[0], args[0]) is .Some(_) { w.open_option_clone(mut b, e, args[0], ty.args[0].clone()); continue }
+        let held = if one { ty.clone() } else { b.exprs[args[args.len() - 1]].ty.peel().to_owned() }
+        if w.own_clone_within(held, mut Set.new()) { b.exprs[e].kind = .Unknown { name: "a clone of what holds a type with a `Clone` of its own" } }
+    }
+    // The body's last expression is its value.
+    if b.exprs.len() > whole { let root = b.exprs[whole - 1].clone(); b.exprs.push(root) }
+}
+
+/// Takes out of `never`, the functions no copy was asked of, each `drop` and `clone` that no gap names, with what only
+/// those name (`by`: the named one, its caller): no value of the program is dropped or cloned so, which is no gap.
+pub fn Program.leave_idle(p: Program, out: Output, mut never: Set<u64>, by: Vec<(u64, u64)>) {
+    let callers: Map<u64, Vec<u64>> = Map.new()
+    for (to, from) in by { if never.contains(to) && from < p.krate.fns.len() { callers.push_entry(to, from) } }
+    let idle: Set<u64> = Set.new()
+    loop {
+        let more: Vec<u64> = []
+        for i in never.items_view() {
+            if idle.contains(i) { continue }
+            let of: Vec<u64> = callers.lookup(i) ?? []
+            let own = p.krate.fns[i].of_trait is "std::Drop" | "std::Clone"
+            if (own || of.len() > 0) && of.all({ c => idle.contains(c) || own && !never.contains(c) && !p.has_gap(out, c) }) { more.push(i) }
+        }
+        if more.len() == 0 { break }
+        for i in more { idle.insert(i) }
+    }
+    for i in idle.items_view() { never.remove(i) }
+}
