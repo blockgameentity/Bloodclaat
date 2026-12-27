@@ -1,12 +1,14 @@
 //! An implementation that forwards to the one of a parameter, with that one's error for its own, and a method that
 //! has no translation: it stops where it is reached, under the signature the trait asks for.
-//@ gap: type std::Pin
+//@ gap: type std::UnsafeCell
+use std::cell::UnsafeCell;
 use std::pin::Pin;
 
 pub trait Sink<Item> {
     type Error;
     fn ready(&mut self) -> bool;
     fn start_send(self: Pin<&mut Self>, item: Item) -> Result<(), Self::Error>;
+    fn count_in(&mut self, item: Item, at: &UnsafeCell<u32>) -> Result<(), Self::Error>;
     fn send_all(&mut self, items: Vec<Item>) -> Result<usize, Self::Error>;
 }
 
@@ -19,6 +21,10 @@ impl Sink<u32> for Kept {
     }
     fn start_send(self: Pin<&mut Self>, item: u32) -> Result<(), String> {
         self.get_mut().0.push(item);
+        Ok(())
+    }
+    fn count_in(&mut self, item: u32, at: &UnsafeCell<u32>) -> Result<(), String> {
+        unsafe { *at.get() += item };
         Ok(())
     }
     fn send_all(&mut self, items: Vec<u32>) -> Result<usize, String> {
@@ -41,6 +47,10 @@ impl<'a> Sink<&'a [u8]> for Copied {
         self.get_mut().0.extend_from_slice(item);
         Ok(())
     }
+    fn count_in(&mut self, item: &'a [u8], at: &UnsafeCell<u32>) -> Result<(), u8> {
+        unsafe { *at.get() += item.len() as u32 };
+        Ok(())
+    }
     fn send_all(&mut self, items: Vec<&'a [u8]>) -> Result<usize, u8> {
         for item in &items { self.0.extend_from_slice(item) }
         Ok(self.0.len())
@@ -60,6 +70,9 @@ impl<S: Sink<Item>, Item> Sink<Item> for Fuse<S> {
     fn start_send(self: Pin<&mut Self>, item: Item) -> Result<(), Self::Error> {
         let this = unsafe { self.get_unchecked_mut() };
         unsafe { Pin::new_unchecked(&mut this.inner) }.start_send(item)
+    }
+    fn count_in(&mut self, item: Item, at: &UnsafeCell<u32>) -> Result<(), Self::Error> {
+        self.inner.count_in(item, at)
     }
     fn send_all(&mut self, items: Vec<Item>) -> Result<usize, Self::Error> {
         self.inner.send_all(items)
