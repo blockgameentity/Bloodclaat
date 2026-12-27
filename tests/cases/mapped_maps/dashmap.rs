@@ -8,6 +8,12 @@ pub struct DashMap<K, V> {
     all: Mutex<HashMap<K, V>>,
 }
 
+impl<K: Eq + Hash + Clone, V: Clone> Clone for DashMap<K, V> {
+    fn clone(&self) -> Self {
+        DashMap { all: Mutex::new(self.all.lock().unwrap().clone()) }
+    }
+}
+
 impl<K: Eq + Hash + Clone, V> Default for DashMap<K, V> {
     fn default() -> Self {
         DashMap { all: Mutex::new(HashMap::new()) }

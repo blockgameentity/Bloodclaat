@@ -64,6 +64,11 @@ impl Blocks {
 }
 
 fn main() {
+    let first: DashMap<u64, u32> = DashMap::new();
+    *first.entry(1).or_insert(0) += 2;
+    let second = first.clone();
+    *first.entry(3).or_insert(0) += 2;
+    println!("{} {}", first.len(), second.len());
     let blocks = Arc::new(Blocks::default());
     println!("{} {}", blocks.blocks.len(), blocks.blocks.is_empty());
     let there = Arc::clone(&blocks);
