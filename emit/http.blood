@@ -95,6 +95,86 @@ pub fn plain_http(path: str) -> str {
     if http_type(path) == own || http_type(path) == "StatusCode02" { "${path[..path.find("::") ?? 0]}::$own" } else { path.clone() }
 }
 
+/// `t` of the mapped `http` as the rest of the translator reads it. A `HeaderMap` of `http`'s own values is one type, with
+/// its argument written or left out, and an iterator over a map is a list made at once, as making it does nothing else.
+pub fn http_settled(mut t: bloodclaat.thir.Ty) {
+    if t.kind != .Adt || t.args.len() > 1 { return }
+    if http_type(t.name) == "HeaderMap" {
+        if t.args.len() == 1 && http_value(t.args[0]) { t.args = [] }
+        return
+    }
+    if !(t.name.starts_with("http::header::") || t.name.starts_with("http_02::header::")) { return }
+    let of: str = t.name[..t.name.find("::") ?? 0].clone()
+    let name = bloodclaat.thir.Ty { kind: .Adt, name: "$of::HeaderName" }
+    let value = if t.args.len() == 1 { t.args[0].clone() } else { bloodclaat.thir.Ty { kind: .Adt, name: "$of::HeaderValue" } }
+    let item = match last_name(t.name) {
+        "Iter" => bloodclaat.thir.Ty { kind: .Tuple, args: [name, value] },
+        "IntoIter" => bloodclaat.thir.Ty { kind: .Tuple, args: [bloodclaat.thir.Ty { kind: .Adt, name: "std::Option", args: [name] }, value] },
+        "Keys" => name,
+        "Values" | "ValueIter" | "GetAll" => value,
+        _ => return,
+    }
+    t = bloodclaat.thir.Ty { kind: .Adt, name: if t.name.ends_with("::GetAll") { "std::Vec" } else { "std::IntoIter" }, args: [item] }
+}
+
+/// Whether `t` is `http`'s own `HeaderValue`. A crate with a module `http` may have one too.
+priv fn http_value(t: bloodclaat.thir.Ty) -> bool { t.kind == .Adt && http_type(t.name) == "HeaderValue" && (!t.name.starts_with("http::") || t.name is "http::HeaderValue" | "http::header::HeaderValue") }
+
+/// Whether `t` is a `HeaderMap` of other values than `http`'s own.
+pub fn is_header_map_of(t: bloodclaat.thir.Ty) -> bool { http_type(t.name) == "HeaderMap" && t.args.len() == 1 && !http_value(t.args[0]) }
+
+priv const DROPPED_HEADERS: str = "a HeaderMap of values that are dropped"
+priv fn World.headers_dropped(w: World, t: bloodclaat.thir.Ty) -> bool { is_header_map_of(t) && w.needs_drop(t.args[0]) }
+
+/// The runtime's type for `t` of the mapped `http` or `reqwest`.
+pub fn World.http_spelled(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> str {
+    let own = http_type(t.name)
+    if is_header_map_of(t) {
+        if w.headers_dropped(t) { return w.untranslated(mut c, DROPPED_HEADERS) }
+        return "${c.rt(w, "HeaderMapOf")}<${w.ty(mut c, t.args[0])}>"
+    }
+    if own is "MsgRequest" | "MsgResponse" && t.args.len() == 1 { "${c.rt(w, own)}<${w.ty(mut c, t.args[0])}>" } else { c.rt(w, own) }
+}
+
+/// An empty `HeaderMap` of the type `t`.
+pub fn World.header_map_new(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> Out {
+    if !is_header_map_of(t) { return atom("${c.rt(w, "headermap_new")}()") }
+    let _ = w.http_spelled(mut c, t)
+    atom("${c.rt(w, "headermapof_new")}<${w.ty(mut c, t.args[0])}>()")
+}
+
+/// The iterator over a map of `http`'s, or over the values of one name, that the call at `at` makes.
+pub fn World.header_walk(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64) -> Option<Pipe> {
+    let .Call { path, args, .. } = b.exprs[place_of(b, at)].kind else { return .None }
+    let name = last_name(path)
+    if args.len() != 1 || !path.starts_with("http::") || w.fn_at.contains(path) || !(name is "iter" | "keys" | "values" | "into_iter") { return .None }
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    if on.is_std("Vec") { return .Some(w.sliced(b, mut c, args[0], false)) }
+    if http_type(on.name) != "HeaderMap" { return .None }
+    .Some(w.header_list(b, mut c, args[0], name))
+}
+
+/// `map.extend(chain)` of a map of `http`'s: pairs of a name and a value are added, and those that another map was
+/// taken apart into take the place of what the map has.
+pub fn World.header_extend(w: World, b: bloodclaat.thir.Body, mut c: Cx, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Out {
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    if targs.len() < 2 || targs[1].kind != .Tuple || targs[1].args.len() != 2 || w.headers_dropped(on) { return c.problem("`extend` of a HeaderMap") }
+    let kind = if is_header_map_of(on) { "headermapof" } else { "headermap" }
+    let r = w.expr(b, mut c, args[0], true)
+    let p = w.pipe(b, mut c, args[1])
+    let m = p.mark.clone()
+    let (pre, l) = w.open_loop(b, mut c, move p)
+    let item = w.kept(l.item, targs[1])
+    if targs[1].args[0].is_std("Option") {
+        let last = c.fresh("last")
+        let body = "$last = ${c.rt(w, "${kind}_extend")}(mut ${r.flat()}, $last, $item)\n"
+        return Out { pre: "${r.pre}let $last = \"\"\n$pre${close_pipe(mut c, l, body, m)}", s: "()", p: ATOM }
+    }
+    let (name, value) = (c.fresh("name"), c.fresh("value"))
+    let body = "let ($name, $value) = $item\nlet _ = ${c.rt(w, "${kind}_append")}(mut ${r.flat()}, $name.text, $value)\n"
+    Out { pre: "${r.pre}$pre${close_pipe(mut c, l, body, m)}", s: "()", p: ATOM }
+}
+
 /// The runtime type standing for the type of `reqwest` named `name`, or an empty string.
 pub fn http_type(name: str) -> str {
     // Of `http` 0.2 what the runtime answers as that version does: its status knows fewer reasons.
@@ -175,8 +255,12 @@ pub fn World.call_http(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
     // The method's type is the receiver's, or for `Client::new` and its kin the one that is answered.
     let of: view bloodclaat.thir.Ty = if args.len() > 0 && http_type(b.exprs[args[0]].ty.peel().name).len() > 0 { b.exprs[args[0]].ty.peel() } else { made_type(b.exprs[e].ty) }
     if http_type(of.name) == "Extensions" { return .Some(w.axum_extensions_call(b, mut c, e, path, args)) }
-    let kind = std.text.lower(http_type(of.name))
     let name = last_name(path)
+    if http_type(of.name) == "HeaderMap" && name is "new" | "default" { return .Some(w.header_map_new(mut c, of)) }
+    // An iterator that is kept is a cursor over its list.
+    if cursor_item(b.exprs[e].ty).is_some() && w.header_walk(b, mut c, e) is .Some(p) { return .Some(Out { pre: p.pre.clone(), s: "${c.rt(w, "cursor")}(${if p.over.starts_with("move ") { p.over.clone() } else { "${p.over}.clone()" }})", p: ATOM }) }
+    if w.headers_dropped(of) { return .Some(c.problem(DROPPED_HEADERS)) }
+    let kind = if is_header_map_of(of) { "headermapof" } else { std.text.lower(http_type(of.name)) }
     // The three calls that `lower_json` wrote.
     let helper = if name is "json_bytes" { "httprequest_json" } else if name is "json_body" { "httpresponse_json_body" } else if name == "json_decoded" { "httpresponse_json_decoded" } else { "${kind}_$name" }
     // A header given as `http`'s types keeps them.
@@ -204,7 +288,7 @@ pub fn World.call_http(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
     // What takes `&mut self` is given the value's own place, not a copy of it.
     let changes = name is "chunk" | "insert" | "append" | "remove" | "clear" | "reserve" | "set_sensitive"
     // A map is asked by a name or by a text.
-    let keyed = kind == "headermap" && name is "insert" | "append" | "get" | "get_all" | "remove" | "contains_key" || (kind is "msgrequestbuilder" | "msgresponsebuilder") && name == "header"
+    let keyed = kind.starts_with("headermap") && name is "insert" | "append" | "get" | "get_all" | "remove" | "contains_key" || (kind is "msgrequestbuilder" | "msgresponsebuilder") && name == "header"
     for i in 0..args.len() {
         let lent = changes && i == 0
         let value = if lent { w.expr(b, mut c, args[i], true) } else { w.value(b, mut c, args[i], true) }
@@ -221,7 +305,8 @@ pub fn World.call_http(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, pat
 
 /// The list the runtime's `headermap_${of}` makes of the map at `at`.
 pub fn World.header_list(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64, of: str) -> Pipe {
-    let helper = "headermap_$of"
+    if w.headers_dropped(b.exprs[at].ty.peel()) { return bad(mut c, DROPPED_HEADERS) }
+    let helper = if is_header_map_of(b.exprs[at].ty.peel()) { "headermapof_$of" } else { "headermap_$of" }
     if !w.helpers.contains(helper) { return bad(mut c, "`$of` of a HeaderMap") }
     let map = w.expr(b, mut c, at, of == "into_iter")
     let name = c.fresh("headers")
@@ -425,17 +510,6 @@ pub fn World.call_axum_body(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: 
     c.problem("a `Body` of `${of.name}`")
 }
 
-/// Puts the path of the route a request is for among its extensions, where the program asks for `MatchedPath`:
-/// `axum` does before any layer of the route runs. A fallback has none.
-pub fn axum_matched_put(uses: Set<str>, rt: str) -> str {
-    for u in uses.items_view() {
-        if !u.starts_with("${AXUM}x$AXUM_FIELD") { continue }
-        let p = std.text.split(u.clone(), AXUM_FIELD)
-        if p[2].ends_with("AxumMatched") { return "if call.path.len() > 0 { let _ = $rt.axum_ext_put_${p[1]}(mut work.extensions.kept, $rt.AxumMatched { text: call.path.clone() }) }\n" }
-    }
-    ""
-}
-
 // `sqlx::migrate`: what `migrate!` writes out, the values and patterns of its types, and its iterator.
 
 /// The variants of `sqlx::migrate`'s enums by their runtime type, in the order it declares them, each with how many values it holds.
@@ -516,79 +590,4 @@ pub fn lower_migrations(mut b: bloodclaat.thir.Body) {
     }
     // The body's value is its last expression.
     if b.exprs.len() > before { b.exprs.push(b.exprs[before - 1].clone()) }
-}
-
-/// The second form of function `i`, where it is such a `next` and a `fmt` of the program names its type.
-pub fn World.apart_piece(w: World, i: u64, mut out: Output, mut uses: Set<str>) -> str {
-    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
-    if f.name != "next" || f.of_trait != "std::Iterator" || f.on.kind != .Adt { return "" }
-    let (_, id) = w.steps_apart(f.on) ?? return ""
-    let shown = false
-    for k in 0..w.krate.fns.len() {
-        if shown || w.fmt_how(w.krate.fns[k]).len() == 0 { continue }
-        if w.fn_body.lookup(k) is .Some(at) && w.dump.has(at) && w.body(at).exprs.any({ x => x.ty.kind == .Adt && x.ty.name == f.on.name }) { shown = true }
-    }
-    if !shown { return "" }
-    let path: str = w.fn_body.lookup(i) ?? return ""
-    let b = w.body(path)
-    let own: bloodclaat.thir.Ty = b.params[0].ty.args[0].clone()
-    b.params[0].ty = own.clone()
-    b.params[0].pat.ty = own.clone()
-    let last = b.exprs.len() - 1
-    for e in 0..=last {
-        let .Deref { of } = b.exprs[e].kind else { continue }
-        let at = strip(b, of)
-        if !(b.exprs[at].kind is .Var { id: used } && used == id) { continue }
-        b.exprs[e].kind = .Var { id }
-        b.exprs[at].kind = .Tuple { items: [] }
-        b.exprs[at].ty = bloodclaat.thir.Ty { kind: .Tuple }
-    }
-    let both = bloodclaat.thir.Ty { kind: .Tuple, args: [b.exprs[last].ty.clone(), own.clone()] }
-    for e in 0..=last {
-        let .Return { value } = b.exprs[e].kind else { continue }
-        let left = push_node(mut b, e, .Var { id }, own)
-        let pair = push_node(mut b, e, .Tuple { items: [value, left] }, both)
-        b.exprs[e].kind = .Return { value: pair }
-    }
-    let left = push_node(mut b, last, .Var { id }, own)
-    let _ = push_node(mut b, last, .Tuple { items: [last, left] }, both)
-    let (total, done) = (out.total, out.done)
-    let text = w.fn_piece(apart_of(f), path, move b, mut out, mut uses).text
-    // It is the same function of the program's, counted once.
-    out.total = total; out.done = done
-    // Blood lets a slice move on within a local, but not within what was given.
-    let at = text.find("(move this: ") ?? return text
-    let from = at + (text[at..].find("{\n") ?? return text) + 2
-    "${text[..at]}(move given: ${text[at + "(move this: ".len()..from]}let this = move given\n${text[from..]}"
-}
-
-// A `fmt` has no effects in Blood, and moving a slice on within `self`, as `self.encoded = &self.encoded[i + 1..]` of
-// webpki's `OidDecoder` does, takes two: the new part would borrow from the place it overwrites. With the iterator
-// taken by value and answered beside the item it takes none, so such a `next` has a second form for the loops of a `fmt`.
-
-/// What the second form of `next` is called.
-pub const APART: str = "next_apart"
-
-/// The `next` of the program's type `t` where it only moves slices on in its own fields, and what `self` is there.
-pub fn World.steps_apart(w: World, t: bloodclaat.thir.Ty) -> Option<(u64, u64)> {
-    if t.kind != .Adt || t.args.len() > 0 { return .None }
-    let n = w.own_method(t, "std::Iterator", "next") ?? return .None
-    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
-    let path = w.fn_body.lookup(n) ?? return .None
-    if f.generics.len() > 0 || w.is_copied(n) || !w.dump.has(path) || w.needs_drop(t) { return .None }
-    let b = w.body(path)
-    if b.params.len() != 1 || b.params[0].ty.kind != .RefMut { return .None }
-    let .Bind { id, .. } = b.params[0].pat.kind else { return .None }
-    let (moved, named, fields) = (false, 0u64, 0u64)
-    for x in b.exprs {
-        match x.kind {
-            .Closure { .. } => return .None,
-            .Var { id: used } => if used == id { named += 1 },
-            // Whole, `self` goes nowhere else.
-            .Field { of, .. } => if b.exprs[strip(b, of)].kind is .Deref { of: at } && b.exprs[strip(b, at)].kind is .Var { id: used } && used == id { fields += 1 },
-            .Assign { lhs, rhs } => if bytes_view(b.exprs[lhs].ty) && from_param(b, lhs) && narrows_in_place(b, lhs, rhs) { moved = true },
-            _ => {}
-        }
-    }
-    if moved && named == fields { .Some((n, id)) } else { .None }
 }

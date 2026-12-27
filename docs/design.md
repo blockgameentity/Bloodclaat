@@ -1446,7 +1446,7 @@ falls short and no line says why, the report adds one that calls it a fault of t
 names without case and in `http`'s order, and their `Display` and `Debug` are `http`'s. `Request<T>` and `Response<T>` are made by
 `new` or their builders (which keep the first wrong thing given and answer it at `body`); what they hold is a field of the
 runtime's struct, so `headers_mut` and its kin are that place (`lower_messages`). `into_parts` and `from_parts` go through `request::Parts` and
-`response::Parts`, and `Uri::from_static`, `parse` and a builder make a target or refuse it with `http`'s words; `authority` and `path_and_query` are made as they are asked for. A map's `iter`, `keys`, `values` and the map
+`response::Parts`, and `Uri::from_static`, `parse` and a builder make a target or refuse it with `http`'s words; `authority` and `path_and_query` are made as they are asked for. A map of other values than `http`'s own is `HeaderMapOf<T>`, in the same order; of values that are dropped it is a gap. An iterator over a map that is kept, as in a field, is a cursor over a list made at once (`http_settled`), and `extend` adds pairs, or puts what another map was taken apart into in the place of what is there. A map's `iter`, `keys`, `values` and the map
 itself, lent or taken apart, are walked as lists made at once. `==` and `!=` of a value or a name with a text are the runtime's. Reported: a `Uri` put together from parts, its `scheme` and `port` (`scheme_str` and `port_u16` are there), an `Authority` or `PathAndQuery` parsed, `iter_mut` and `values_mut`,
 `entry`, indexing, `version` and `Extensions`. A literal given as the body loses its type, which
 `blood check` refuses.
