@@ -621,6 +621,13 @@ such handles may be given to a call whose answer can hold nothing. A writer made
 failed. Known difference: a `Display` that fails inside one panics ("a formatting trait implementation returned
 an error when the underlying stream did not"), where Rust's `write!` answers `Err`.
 
+A struct with a `&mut T` of its own parameter that a method of a trait takes by value, as a cipher is given its block, is kept so
+too (`choose_cells`). A call that only fills such a struct (`Block::from(at)`, `at.into()`) is written as the struct, and one that
+only answers what the `&mut` leads to (`block.get_out()`) as that place (`open_cell_holders`): the cell is filled where the owner is and
+written to in place. Such a method called on anything but a place is a gap. The pair `{ in_ptr: *const T, out_ptr: *mut T }` with a
+`PhantomData` of a `&mut T`, inout's `InOut`, is one such `&mut` (`share_pointer_pairs`): both pointers lead to one cell. One made of
+two places is a gap, as is a pointer taken out of the pair.
+
 A generic function given such a struct by value, as a visitor is given a `MapAccess`, has a copy of its
 own for that type, which takes it as `mut` (`emit/holders.blood`): the caller names it, lends it and
 hands the value back as for any local. The copy must only use it as a local holder may be used:

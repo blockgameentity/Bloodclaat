@@ -1,0 +1,503 @@
+/// Structs whose `&mut` is in a cell: which they are, the calls that only make or open one, the pair of raw pointers that
+/// is one such `&mut`, the `slice::IterMut` kept so, and how a cell is lent for a call or handed on.
+namespace bloodclaat.emit
+
+/// Whether `t` is a struct of the program with a `&mut` of one of its type parameters in a field.
+pub fn Program.adapts(p: Program, t: bloodclaat.thir.Ty) -> bool {
+    let i = if t.kind == .Adt { p.krate.type_at.lookup(t.name) ?? return false } else { return false }
+    !p.krate.types[i].is_enum && p.krate.types[i].variants[0].fields.any({ f => f.ty.kind == .RefMut && f.ty.args[0].kind == .Param })
+}
+
+/// Whether `t` is a struct with a `&mut` in a cell: a `From` that makes one is written where it is called.
+pub fn Program.keeps_cell(p: Program, t: bloodclaat.thir.Ty) -> bool {
+    let i = if t.kind == .Adt { p.krate.type_at.lookup(t.name) ?? return false } else { return false }
+    !p.krate.types[i].is_enum && p.krate.types[i].variants[0].fields.any({ f => kept_cell(f.ty) })
+}
+
+/// Marks the `&mut T` fields of each struct with a `Drop` that a method of its own takes by value, as
+/// `finish(self)`: no block holds such a struct to its end, so what it writes to is in a cell.
+pub fn Program.choose_cells(mut p: Program) {
+    let ended: Set<str> = Set.new()
+    for f in p.krate.fns {
+        if f.has_self && f.of_trait.len() == 0 && f.params.len() > 0 && f.params[0].kind is .Adt | .Param && !answers_self(f.output) && p.droppers.contains(f.owner) { let _ = ended.insert(f.owner.clone()) }
+    }
+    // So is one that a signature names within an enum of the program, as `Event<Contents>`: whoever is given the event takes it apart.
+    let readers: Set<str> = Set.new()
+    for f in p.krate.fns {
+        for t in f.params { p.put_in_enums(t, false, mut ended) }
+        p.put_in_enums(f.output, false, mut ended)
+        for g in f.generics { for b in g.bounds { p.put_in_enums(b, false, mut ended) } }
+        // One over a `&mut R` that its methods read through has no value of a type to hold.
+        if f.owner.len() > 0 && f.on.kind == .Adt { for g in f.generics { if g.bounds.any({ b => b.name == "std::Read" }) { let _ = readers.insert("${f.owner} ${g.name}") } } }
+    }
+    // So is one that a method of a trait takes by value, as `fn proc_block(&mut self, block: InOut<Block>)`: whoever has the trait writes to it.
+    for f in p.krate.fns {
+        if f.of_trait.len() == 0 && f.block == 0 { continue }
+        for n in (if f.has_self { 1u64 } else { 0u64 })..f.params.len() { if p.adapts(f.params[n]) { let _ = ended.insert(f.params[n].name.clone()) } }
+    }
+    // So does one whose block has another such struct as a type of its own, as serde's `FlatMapSerializer` has its
+    // `FlatMapSerializeStruct`: the `&mut` goes on from the one to the other, and back to who lent it.
+    for b in p.krate.trait_impls {
+        if !p.adapts(b.self_ty) { continue }
+        for t in b.types.values() { if p.adapts(t) {
+            let _ = ended.insert(t.name.clone())
+            let _ = ended.insert(b.self_ty.name.clone())
+        } }
+    }
+    // One that keeps it in an `Option`, to take it out as it is finished, is made from what others write to: they keep the cell.
+    let lending = true
+    while lending {
+        lending = false
+        for f in p.krate.fns {
+            if !f.has_self || f.of_trait.len() > 0 || f.params.len() == 0 || f.params[0].kind != .RefMut || f.output.kind != .Adt || ended.contains(f.owner) || !ended.contains(f.output.name) { continue }
+            let i = p.krate.type_at.lookup(f.output.name) ?? continue
+            if p.krate.types[i].is_enum || !(p.krate.types[i].variants[0].fields.any { x => x.ty.is_std("Option") && x.ty.args[0].kind == .RefMut }) { continue }
+            let _ = ended.insert(f.owner.clone())
+            lending = true
+        }
+    }
+    for i in 0..p.krate.types.len() {
+        if p.krate.types[i].is_enum || p.krate.types[i].members.len() > 0 { continue }
+        let path = p.krate.types[i].path.clone()
+        let named = ended.contains(path)
+        for n in 0..p.krate.types[i].variants[0].fields.len() {
+            let t = p.krate.types[i].variants[0].fields[n].ty.clone()
+            if named && t.is_std("Option") && t.args[0].kind == .RefMut && !(t.args[0].args[0].kind is .Str | .Slice | .Dyn | .Param) {
+                // What an `impl` of a trait shows or compares is the value, and not which cell it is in.
+                if (p.krate.trait_impls.any { b => b.self_ty.name == path && b.of_trait != "std::Drop" }) { continue }
+                t.args[0] = cell_number(t.args[0].args[0].clone())
+                p.krate.types[i].variants[0].fields[n].ty = t
+                continue
+            }
+            if t.kind != .RefMut || t.args[0].kind is .Str | .Slice | .Dyn { continue }
+            if !named && !(t.args[0].kind == .Param && readers.contains("$path ${t.args[0].name}")) { continue }
+            t.told = CELL.clone()
+            p.krate.types[i].variants[0].fields[n].ty = t
+        }
+    }
+}
+
+/// Writes a call that only fills a struct whose `&mut` is in a cell, `Block::from(at)`, as the struct, and one that only
+/// answers that `&mut`, `block.get_out()`, as the field: the cell is filled where the owner is, and written to in place.
+pub fn World.open_cell_holders(w: World, mut b: bloodclaat.thir.Body) {
+    let size = b.exprs.len()
+    // Called where it cannot be written out, such a method has nothing to answer: the cell is given back before.
+    if size > 0 && b.exprs[size - 1].ty.kind is .Ref | .RefMut && !b.path.contains("{closure") {
+        let answer = sole_answer(b)
+        if only_place(b, answer) && w.through_cell(b, answer) { b.exprs[answer].kind = .Unknown { name: "a reference to what is in a cell, answered" } }
+    }
+    for e in 0..size {
+        let .Call { path, targs, args, .. } = b.exprs[e].kind.clone() else { continue }
+        let made = b.exprs[e].ty.kind == .Adt && w.keeps_marked(b.exprs[e].ty.name)
+        let lent = b.exprs[e].ty.kind is .Ref | .RefMut && args.len() == 1 && b.exprs[args[0]].ty.kind is .Ref | .RefMut && b.exprs[args[0]].ty.args[0].kind == .Adt && w.keeps_marked(b.exprs[args[0]].ty.args[0].name)
+        if !made && !lent || !(args.all { a => only_place(b, a) }) { continue }
+        let into = short(path) == "core::convert::Into::into"
+        let k = if (into || short(path) == "core::convert::From::from") && targs.len() == 2 {
+            let (from, to) = if into { (targs[0].clone(), targs[1].clone()) } else { (targs[1].clone(), targs[0].clone()) }
+            if w.from_fn(mut Cx.new("", ""), from, to) is .Ok(found) && found is .Some(n) { n } else { continue }
+        } else { w.fn_at.lookup(path) ?? continue }
+        let at = w.fn_body.lookup(k) ?? continue
+        if !w.has_body(at) { continue }
+        let g = w.named_body(at)
+        w.share_pointer_pairs(mut g)
+        if g.exprs.len() == 0 || g.params.len() != args.len() || !(g.params.all { p => p.pat.kind is .Bind { .. } }) { continue }
+        for x in 0..g.exprs.len() { if g.exprs[x].kind is .Block { id } && g.blocks[id].stmts.len() == 0 && g.blocks[id].tail != bloodclaat.thir.NONE { g.exprs[x].kind = .Wrap { of: g.blocks[id].tail } } }
+        let answer = strip(g, g.exprs.len() - 1)
+        let before = b.clone()
+        if g.exprs[answer].kind is .Adt { path: of, variant, fields, base } {
+            if !made || base != bloodclaat.thir.NONE || !(fields.all { x => only_place(g, x.value) || is_empty(g.exprs[x.value].ty) }) { continue }
+            let filled: Vec<bloodclaat.thir.FieldInit> = []
+            for x in fields { filled.push(bloodclaat.thir.FieldInit { field: x.field, value: if is_empty(g.exprs[x.value].ty) { push_node(mut b, e, .Tuple { items: [] }, bloodclaat.thir.Ty { kind: .Tuple }) } else { grafted(mut b, g, x.value, before, args, e) } }) }
+            for n in before.exprs.len()..b.exprs.len() { w.retype_place(mut b, n) }
+            b.exprs[e].kind = .Adt { path: of.clone(), variant, fields: filled, base }
+        } else if lent && only_place(g, answer) {
+            let place = grafted(mut b, g, answer, before, args, e)
+            for n in before.exprs.len()..b.exprs.len() { w.retype_place(mut b, n) }
+            b.exprs[e].kind = .Wrap { of: place }
+        }
+    }
+    // A body's last expression is the whole of it.
+    if b.exprs.len() > size { b.exprs.push(b.exprs[size - 1].clone()) }
+}
+
+priv fn is_empty(t: bloodclaat.thir.Ty) -> bool { t.is_std("PhantomData") || t.kind == .Tuple && t.args.len() == 0 }
+
+/// Whether the place `e` lies in what a cell holds.
+priv fn World.through_cell(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[e].kind {
+        .Deref { of } => w.cell_field(b, strip(b, of)) || w.through_cell(b, of),
+        .Wrap { of } | .Borrow { of, .. } | .Field { of, .. } => w.through_cell(b, of),
+        _ => false,
+    }
+}
+
+/// Gives node `n`, which came out of a generic function, the type that what it is made of has here.
+priv fn World.retype_place(w: World, mut b: bloodclaat.thir.Body, n: u64) {
+    match b.exprs[n].kind.clone() {
+        .Wrap { of } => b.exprs[n].ty = b.exprs[of].ty.clone(),
+        .Borrow { unique, of } => b.exprs[n].ty = bloodclaat.thir.Ty { kind: if unique { .RefMut } else { .Ref }, args: [b.exprs[of].ty.clone()] },
+        .Deref { of } => if b.exprs[of].ty.kind is .Ref | .RefMut { b.exprs[n].ty = b.exprs[of].ty.args[0].clone() },
+        .Field { of, index, .. } => {
+            let on = b.exprs[of].ty.clone()
+            let i = w.local_type(on)
+            if i == bloodclaat.thir.NONE { return }
+            let names = w.krate.types[i].generics.map({ g => g.name.clone() })
+            if names.len() != on.args.len() || index >= w.krate.types[i].variants[0].fields.len() { return }
+            b.exprs[n].ty = bloodclaat.thir.substitute(w.krate.types[i].variants[0].fields[index].ty, names, on.args)
+        }
+        _ => {}
+    }
+}
+
+/// The names of the fields of struct `t` that are cells for the struct to be passed on with.
+pub fn World.cell_names(w: World, t: bloodclaat.thir.Ty) -> Set<str> {
+    let names: Set<str> = Set.new()
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum { return names }
+    let v: view bloodclaat.krate.Variant = w.krate.types[i].variants[0]
+    for n in 0..v.fields.len() { if kept_cell(v.fields[n].ty) { let _ = names.insert(field_name(v, n)) } }
+    names
+}
+
+/// A call that answers nothing which could hold a writer, given one made for it from a `&mut`, as
+/// `format_event(.., Writer::new(&mut buf), ..)`: the value goes into its cell around the call and is
+/// back as the call is done.
+pub fn World.lend_temporary(w: World, mut b: bloodclaat.thir.Body, e: u64) {
+    let .Call { path, args } = b.exprs[e].kind.clone() else { return }
+    if path.starts_with("bc::") { return }
+    let cells: Vec<u64> = []
+    let made: Vec<u64> = []
+    for a in args { w.cells_within(b, a, mut cells, mut made) }
+    if cells.len() > 0 && !w.lets_out(b.exprs[e].ty) {
+        let call = kept_node(mut b, e, b.exprs[e].kind.clone(), b.exprs[e].ty.clone())
+        let all: Vec<u64> = [call]
+        for x in made { all.push(x) }
+        for x in cells { all.push(x) }
+        b.exprs[e].kind = .Call { path: "bc::lent_cells", targs: [], fun: bloodclaat.thir.NONE, args: all }
+        return
+    }
+    if !holds_nothing(b.exprs[e].ty) { return }
+    for a in args {
+        if w.temporary_writer(b, a) is .Some((kept, made)) {
+            let call = kept_node(mut b, e, b.exprs[e].kind.clone(), b.exprs[e].ty.clone())
+            b.exprs[e].kind = .Call { path: "bc::lent_for", targs: [], fun: bloodclaat.thir.NONE, args: [kept, made, call] }
+            return
+        }
+    }
+}
+
+/// Gives `given` another handle to the cell that field `n` of the writer `var` keeps.
+priv fn lend_on(mut b: bloodclaat.thir.Body, var: u64, given: u64, n: u64, field_ty: bloodclaat.thir.Ty) {
+    let of = kept_node(mut b, var, .Deref { of: var }, b.exprs[var].ty.args[0].clone())
+    // Typed as a number: copying a handle moves nothing and counts nothing.
+    let cell = kept_node(mut b, var, .Field { of, variant: 0, index: n }, bloodclaat.thir.Ty.prim("u64"))
+    b.exprs[given].kind = .Call { path: "bc::same_cell", targs: [], fun: bloodclaat.thir.NONE, args: [cell] }
+    b.exprs[given].ty = kept_handle(field_ty)
+}
+
+/// A parameter that only goes into such a field of the struct the function answers with is the
+/// handle: the caller fills the cell and takes the value back.
+pub fn World.take_handles(w: World, mut b: bloodclaat.thir.Body) {
+    let .Some(n) = w.fn_at.lookup(b.path) else { return }
+    if w.krate.fns[n].of_trait.len() > 0 { return }
+    let .Adt { path, fields, base, .. } = b.exprs[made_by(b)].kind.clone() else { return }
+    let i = w.type_def(path)
+    if i == bloodclaat.thir.NONE || !w.keeps_dyn(i) || w.krate.types[i].is_enum || base != bloodclaat.thir.NONE { return }
+    for f in fields {
+        if !kept_dyn(w.krate.types[i].variants[0].fields[f.field].ty) { continue }
+        let given = strip(b, f.value)
+        let var = place_of(b, given)
+        let .Var { id } = b.exprs[var].kind.clone() else { continue }
+        if is_write_dyn(w.krate.types[i].variants[0].fields[f.field].ty.args[0]) && b.exprs[var].ty.kind == .RefMut && w.reborrowed_field(b.exprs[var].ty) is .Some(n) && (b.params.any { p => p.pat.kind is .Bind { id: bound } && bound == id }) {
+            lend_on(mut b, var, given, n, w.krate.types[i].variants[0].fields[f.field].ty.args[0].clone())
+            continue
+        }
+        let uses: u64 = 0
+        for x in 0..b.exprs.len() { if b.exprs[x].kind is .Var { id: v } && v == id { uses += 1 } }
+        if uses != 1 { continue }
+        for k in 0..b.params.len() {
+            if !(b.params[k].pat.kind is .Bind { id: bound, .. } && bound == id) { continue }
+            let field_ty: bloodclaat.thir.Ty = w.krate.types[i].variants[0].fields[f.field].ty.args[0].clone()
+            // `&mut impl fmt::Write`, or what a copy of the function has for it.
+            if !(kept_dyn(b.params[k].ty) || b.params[k].ty.kind == .RefMut && is_write_dyn(field_ty)) { continue }
+            let handle = kept_handle(field_ty)
+            b.params[k].ty = handle.clone()
+            b.exprs[var].ty = handle.clone()
+            b.exprs[given].kind = .Var { id }
+            b.exprs[given].ty = handle
+        }
+    }
+}
+
+/// A struct with such a field made of another's, as serde's `FlatMapSerializeStruct(self.0)`, names the same cell:
+/// the one who lent the value takes it back from there.
+pub fn World.pass_cells_on(w: World, mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        let .Adt { path, fields, .. } = b.exprs[e].kind.clone() else { continue }
+        if !w.keeps_marked(path) { continue }
+        for f in fields {
+            if !kept_cell(w.krate.types[w.type_def(path)].variants[0].fields[f.field].ty) { continue }
+            let given = strip(b, f.value)
+            let from = given
+            if b.exprs[from].kind is .Borrow { of, .. } && b.exprs[strip(b, of)].kind is .Deref { of: field } { from = strip(b, field) }
+            if !w.cell_field(b, from) || b.exprs[from].ty.kind != .RefMut { continue }
+            let of: bloodclaat.thir.Ty = b.exprs[from].ty.args[0].clone()
+            // Typed as a number, as in `lend_on`.
+            let cell = kept_node(mut b, from, b.exprs[from].kind.clone(), bloodclaat.thir.Ty.prim("u64"))
+            b.exprs[given].kind = .Call { path: "bc::same_cell", targs: [], fun: bloodclaat.thir.NONE, args: [cell] }
+            b.exprs[given].ty = kept_handle(of)
+        }
+    }
+}
+
+/// A struct that keeps a `slice::IterMut` and is passed on, as serde's `FlatStructAccess`, keeps the list and how far
+/// it is walked, both in a cell (`choose_cells`): the list goes back to its owner after the call.
+pub fn Program.keep_walks(mut p: Program) {
+    let stepped: Set<str> = Set.new()
+    for b in p.krate.trait_impls { if b.of_trait is "std::Iterator" | "std::DoubleEndedIterator" { let _ = stepped.insert(b.self_ty.name.clone()) } }
+    for i in 0..p.krate.types.len() {
+        if p.krate.types[i].is_enum || p.krate.types[i].members.len() > 0 || stepped.contains(p.krate.types[i].path) { continue }
+        for n in 0..p.krate.types[i].variants[0].fields.len() {
+            let t = p.krate.types[i].variants[0].fields[n].ty.clone()
+            if !(t.kind == .Adt && t.name == "std::IterMut" && t.args.len() == 1) { continue }
+            p.krate.types[i].variants[0].fields[n].ty = bloodclaat.thir.Ty { kind: .RefMut, args: [walk_ty(t.args[0])], told: CELL.clone() }
+        }
+    }
+}
+
+priv fn walk_ty(item: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    bloodclaat.thir.Ty { kind: .Tuple, args: [bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [item.clone()] }, bloodclaat.thir.Ty.prim("usize")] }
+}
+
+/// Whether `e` is a field that `keep_walks` changed, as its body still has it.
+priv fn World.is_walk(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    b.exprs[e].kind is .Field { .. } && b.exprs[e].ty.is_std("IterMut") && w.cell_field(b, e)
+}
+
+/// Rewrites what a body does with such a field: the call a struct with one is made for, and a `for` over the rest of it.
+/// Any other use is left as a call that has no translation.
+pub fn World.lower_walks(w: World, mut b: bloodclaat.thir.Body) {
+    let whole = b.exprs.len()
+    w.peek_ahead(mut b)
+    for e in 0..whole {
+        match b.exprs[e].kind.clone() {
+            .Call { args, .. } => for a in args { w.lend_walk(mut b, e, strip(b, a)) },
+            .Match { on, arms, for_loop: true } => w.walk_rest(mut b, e, on, arms),
+            _ => {}
+        }
+    }
+    for e in 0..whole {
+        if w.is_walk(b, e) { b.exprs[e].kind = .Call { path: "core::slice::iter::IterMut (kept in a struct, used in another way)", targs: [], fun: bloodclaat.thir.NONE, args: [] } }
+    }
+    // A body's last expression is the whole of it.
+    if b.exprs.len() > whole && whole > 0 {
+        let x = b.exprs[whole - 1].clone()
+        b.exprs.push(move x)
+    }
+}
+
+/// `f(S { walk: list.iter_mut() })`: `{ let walked = (list.clone(), 0); let answer = f(S { walk: &mut walked }); list = walked.0; answer }`.
+priv fn World.lend_walk(w: World, mut b: bloodclaat.thir.Body, e: u64, made: u64) {
+    let .Adt { path, variant, fields, base } = b.exprs[made].kind.clone() else { return }
+    if !w.keeps_marked(path) || w.lets_out(b.exprs[e].ty) { return }
+    for k in 0..fields.len() {
+        let given = strip(b, fields[k].value)
+        let .Call { path: how, args, .. } = b.exprs[given].kind.clone() else { continue }
+        if args.len() != 1 || short(how) != "core::slice::iter_mut" { continue }
+        let list = place_of(b, args[0])
+        if !b.exprs[list].ty.is_std("Vec") && b.exprs[list].ty.peel().is_std("Vec") { list = push_node(mut b, list, .Deref { of: list }, b.exprs[list].ty.peel().to_owned()) }
+        if !b.exprs[list].ty.is_std("Vec") || !is_place(b, list) { continue }
+        let owned = b.exprs[list].ty.clone()
+        let kept = walk_ty(owned.args[0])
+        let size = bloodclaat.thir.Ty.prim("usize")
+        let lent = push_node(mut b, given, .Borrow { unique: false, of: list }, bloodclaat.thir.Ty { kind: .Ref, args: [owned.clone()] })
+        let copy = push_node(mut b, given, .Call { path: "core::clone::Clone::clone", targs: [owned.clone()], fun: bloodclaat.thir.NONE, args: [lent] }, owned.clone())
+        let none = push_node(mut b, given, .Int { digits: "0", neg: false }, size)
+        let pair = push_node(mut b, given, .Tuple { items: [copy, none] }, kept.clone())
+        let id = fresh_id(b)
+        let start = push_let(mut b, pair, "walked", id, kept.clone())
+        let var = push_node(mut b, given, .Var { id }, kept.clone())
+        fields[k].value = push_node(mut b, given, .Borrow { unique: true, of: var }, bloodclaat.thir.Ty { kind: .RefMut, args: [kept.clone()] })
+        b.exprs[made].kind = .Adt { path: path.clone(), variant, fields: fields.clone(), base }
+        let ty = b.exprs[e].ty.clone()
+        let call = push_node(mut b, e, b.exprs[e].kind.clone(), ty.clone())
+        let last = fresh_id(b)
+        let answer = push_let(mut b, call, "answer", last, ty.clone())
+        let again = push_node(mut b, given, .Var { id }, kept)
+        let walked = push_node(mut b, given, .Field { of: again, variant: 0, index: 0 }, owned)
+        let back = push_node(mut b, given, .Assign { lhs: list, rhs: walked }, bloodclaat.thir.Ty { kind: .Tuple })
+        b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: back }, loc: bloodclaat.thir.no_loc() })
+        let told = b.stmts.len() - 1
+        into_block(mut b, e, [start, answer, told], push_node(mut b, e, .Var { id: last }, ty))
+        return
+    }
+}
+
+/// `for item in self.walk.by_ref() { .. }`: a loop that goes on from where the walk is.
+priv fn World.walk_rest(w: World, mut b: bloodclaat.thir.Body, e: u64, on: u64, arms: Vec<u64>) {
+    let at = strip(b, on)
+    while b.exprs[at].kind is .Call { path, args, .. } && args.len() == 1 && (short(path) is "core::iter::traits::collect::IntoIterator::into_iter" | "core::iter::traits::iterator::Iterator::by_ref") { at = strip(b, args[0]) }
+    let field = place_of(b, at)
+    if !w.is_walk(b, field) { return }
+    let .Some((arm, turn)) = turn_arm(b, arms) else { return }
+    let .Variant { subs, .. } = b.arms[arm].pat.kind.clone() else { return }
+    let .Bind { id: item, by_ref: false, sub, .. } = subs[0].kind.clone() else { return }
+    if sub.len() > 0 { return }
+    let lp = strip(b, b.arms[arms[0]].body)
+    let scope = b.exprs[lp].scope
+    let one = b.exprs[field].ty.args[0].clone()
+    let size = bloodclaat.thir.Ty.prim("usize")
+    let unit = bloodclaat.thir.Ty { kind: .Tuple }
+    let whole = b.exprs.len()
+    // Where the walk is, below the length of the list.
+    let here = walk_part(mut b, field, 1)
+    let lent = push_node(mut b, field, .Borrow { unique: false, of: walk_part(mut b, field, 0) }, bloodclaat.thir.Ty { kind: .Ref, args: [walk_ty(one).args[0].clone()] })
+    let length = push_node(mut b, field, .Call { path: "alloc::vec::len", targs: [], fun: bloodclaat.thir.NONE, args: [lent] }, size.clone())
+    // Read before the place is: each reading borrows the cell.
+    let most = fresh_id(b)
+    let counted = push_let(mut b, length, "length", most, size.clone())
+    let more = push_node(mut b, field, .Binary { op: "Lt", lhs: here, rhs: push_node(mut b, field, .Var { id: most }, size.clone()) }, bloodclaat.thir.Ty.prim("bool"))
+    let id = fresh_id(b)
+    let now = push_let(mut b, walk_part(mut b, field, 1), "at", id, size.clone())
+    let read = push_node(mut b, field, .Var { id }, size.clone())
+    let step = push_node(mut b, field, .Int { digits: "1", neg: false }, size.clone())
+    let next = push_node(mut b, field, .Binary { op: "Add", lhs: read, rhs: step }, size.clone())
+    let on_by_one = push_node(mut b, field, .Assign { lhs: walk_part(mut b, field, 1), rhs: next }, unit.clone())
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: on_by_one }, loc: bloodclaat.thir.no_loc() })
+    let moved = b.stmts.len() - 1
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: turn }, loc: bloodclaat.thir.no_loc() })
+    let done = b.stmts.len() - 1
+    // The item is named by where it lies.
+    for x in 0..whole {
+        if !(b.exprs[x].kind is .Var { id: used } && used == item) { continue }
+        let place = push_node(mut b, x, .Index { of: walk_part(mut b, field, 0), at: push_node(mut b, x, .Var { id }, size.clone()) }, one.clone())
+        b.exprs[x].kind = .Borrow { unique: true, of: place }
+    }
+    let yes = push_node(mut b, turn, .Tuple { items: [] }, unit.clone())
+    into_block(mut b, yes, [now, moved, done], bloodclaat.thir.NONE)
+    let no = push_node(mut b, turn, .Break { label: scope, value: bloodclaat.thir.NONE }, bloodclaat.thir.Ty { kind: .Never })
+    let step_on = push_node(mut b, turn, .If { cond: more, yes, no }, unit.clone())
+    let body = push_node(mut b, turn, .Tuple { items: [] }, unit)
+    into_block(mut b, body, [counted], step_on)
+    b.exprs[e].kind = .Loop { body }
+    b.exprs[e].scope = scope
+}
+
+/// Part `n` of the pair in the cell behind `field`: the list, or how far it is walked.
+priv fn walk_part(mut b: bloodclaat.thir.Body, field: u64, n: u64) -> u64 {
+    let pair = walk_ty(b.exprs[field].ty.args[0])
+    let kept = push_node(mut b, field, b.exprs[field].kind.clone(), bloodclaat.thir.Ty { kind: .RefMut, args: [pair.clone()] })
+    let whole = push_node(mut b, field, .Deref { of: kept }, pair.clone())
+    push_node(mut b, field, .Field { of: whole, variant: 0, index: n }, pair.args[n].clone())
+}
+
+// `InOut { in_ptr: *const T, out_ptr: *mut T, .. }`, as the inout crate has it for ciphers: two pointers made from one
+// `&mut T`, with a `PhantomData` that says so. What they lead to is in one cell, which the second field keeps, and what
+// is read through the first is read there. That is right only where both were made of the same place: any other making of
+// the struct is a gap, and so is a pointer of one that is taken out of it.
+
+const PAIRED: str = "pair"
+
+/// Marks the structs of such a pair.
+pub fn Program.pair_pointers(mut p: Program) {
+    for i in 0..p.krate.types.len() {
+        if p.krate.types[i].is_enum || p.krate.types[i].members.len() > 0 { continue }
+        let (reads, writes): (Vec<u64>, Vec<u64>) = ([], [])
+        let fields = p.krate.types[i].variants[0].fields.clone()
+        for n in 0..fields.len() { if fields[n].ty.kind == .Ptr { if fields[n].ty.name == "mut" { writes.push(n) } else { reads.push(n) } } }
+        if reads.len() != 1 || writes.len() != 1 { continue }
+        let of = fields[writes[0]].ty.args[0].clone()
+        if of.kind != .Param || fields[reads[0]].ty.args[0] != of || !(fields.any { f => f.ty.is_std("PhantomData") && says_lent(f.ty, of) }) { continue }
+        p.krate.types[i].variants[0].fields[reads[0]].ty = bloodclaat.thir.Ty { kind: .Tuple, told: PAIRED.clone() }
+        p.krate.types[i].variants[0].fields[writes[0]].ty = bloodclaat.thir.Ty { kind: .RefMut, args: [of], told: CELL.clone() }
+    }
+}
+
+priv fn says_lent(t: bloodclaat.thir.Ty, of: bloodclaat.thir.Ty) -> bool { t.kind == .RefMut && t.args[0] == of || (t.args.any { a => says_lent(a, of) }) }
+
+/// The places of the two in a struct of type `t`.
+priv fn World.pair_of(w: World, t: bloodclaat.thir.Ty) -> Option<(u64, u64)> {
+    let i = if t.kind == .Adt { w.local_type(t) } else { return .None }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum { return .None }
+    let fields: view Vec<bloodclaat.krate.Field> = w.krate.types[i].variants[0].fields
+    for n in 0..fields.len() { if fields[n].ty.kind == .Tuple && fields[n].ty.told == PAIRED { for m in 0..fields.len() { if kept_cell(fields[m].ty) { return .Some((n, m)) } } } }
+    .None
+}
+
+/// Has `b` read and make such a struct as one that keeps a single `&mut`.
+pub fn World.share_pointer_pairs(w: World, mut b: bloodclaat.thir.Body) {
+    let size = b.exprs.len()
+    let taken: Set<u64> = Set.new()
+    let made: Vec<(u64, u64, u64)> = []
+    for e in 0..size {
+        match b.exprs[e].kind.clone() {
+            .Field { of, variant, index } => {
+                let (read, write) = w.pair_of(b.exprs[of].ty) ?? continue
+                if index != read && index != write || b.exprs[e].ty.kind != .Ptr { continue }
+                b.exprs[e].kind = .Field { of, variant, index: write }
+                b.exprs[e].ty = bloodclaat.thir.Ty { kind: .RefMut, args: [b.exprs[e].ty.args[0].clone()] }
+                taken.insert(e)
+            }
+            .Adt { fields, .. } => {
+                let (read, write) = w.pair_of(b.exprs[e].ty) ?? continue
+                let (from, to) = (fields.find({ f => f.field == read }), fields.find({ f => f.field == write }))
+                if from is .Some(f) && to is .Some(t) { made.push((e, f.value, t.value)) } else { b.exprs[e].kind = .Unknown { name: "a pair of pointers made from another" } }
+            }
+            _ => {}
+        }
+    }
+    if taken.len() == 0 && made.len() == 0 { return }
+    for (e, read, write) in made {
+        let one = pair_place(b, read, 0)
+        let other = pair_place(b, write, 0)
+        if one is .None || one != other { b.exprs[e].kind = .Unknown { name: "a pair of pointers that may lead to two places" }; continue }
+        let at = pointer_made(b, write)
+        let ty = b.exprs[write].ty.clone()
+        let lent = bloodclaat.thir.Ty { kind: .RefMut, args: [ty.args[0].clone()] }
+        for x in [read, write] { if b.exprs[strip(b, x)].kind is .Var { id } { forget_let(mut b, id) }; let _ = taken.remove(pointer_made(b, x)) }
+        b.exprs[write].kind = if b.exprs[at].kind is .RawBorrow { of } { .Borrow { unique: true, of } } else { b.exprs[at].kind.clone() }
+        b.exprs[write].ty = lent
+        b.exprs[read].kind = .Tuple { items: [] }
+        b.exprs[read].ty = bloodclaat.thir.Ty { kind: .Tuple }
+    }
+    for e in 0..size { if b.exprs[e].kind is .Deref { of } { let _ = taken.remove(strip(b, of)) } }
+    for e in taken.items() { b.exprs[e].kind = .Unknown { name: "a pointer taken out of a pair of them" } }
+}
+
+/// What makes the pointer `e`, past the local it is bound to and its casts.
+priv fn pointer_made(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = strip(b, e)
+    for _ in 0u64..16 {
+        match b.exprs[at].kind {
+            .Cast { of } | .Coerce { of, .. } => at = strip(b, of),
+            .Var { id } => {
+                let s = b.stmts.find({ s => s.kind is .Let { pat, .. } && pat.kind is .Bind { id: bound, mutable: false, .. } && bound == id }) ?? return at
+                let .Let { init, .. } = s.kind else { return at }
+                if init == bloodclaat.thir.NONE || b.exprs[at].ty.kind != .Ptr { return at }
+                at = strip(b, init)
+            }
+            _ => return at,
+        }
+    }
+    at
+}
+
+/// The place that the pointer `e` was made of, as one word, where it is a local or a field of one.
+priv fn pair_place(b: bloodclaat.thir.Body, e: u64, deep: u64) -> Option<str> {
+    if deep > 16 { return .None }
+    match b.exprs[pointer_made(b, e)].kind {
+        .Var { id } => .Some("$id"),
+        .Field { of, index, .. } => .Some("${pair_place(b, of, deep + 1) ?? return .None}.$index"),
+        .Deref { of } | .Borrow { of, .. } | .RawBorrow { of } => .Some("${pair_place(b, of, deep + 1) ?? return .None}*"),
+        _ => .None,
+    }
+}
+
+/// Leaves out the `let` of the pointer `id`, where nothing but the pair is made of it.
+priv fn forget_let(mut b: bloodclaat.thir.Body, id: u64) {
+    if b.exprs.filter({ x => x.kind is .Var { id: v } && v == id }).len() > 2 { return }
+    for n in 0..b.blocks.len() {
+        let kept = b.blocks[n].stmts.filter({ s => !(b.stmts[s].kind is .Let { pat, .. } && pat.kind is .Bind { id: bound, .. } && bound == id) })
+        b.blocks[n].stmts = kept
+    }
+}
