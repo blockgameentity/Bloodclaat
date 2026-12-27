@@ -132,7 +132,36 @@ fn drain<S: FusedStream>(mut s: S) -> usize {
     n
 }
 
+struct Callback<T, U> {
+    sent: Vec<(T, U)>,
+}
+
+impl<T, U> Callback<T, U> {
+    fn send(&mut self, with: T, answer: U) -> usize {
+        self.sent.push((with, answer));
+        self.sent.len()
+    }
+}
+
+struct Client<B> {
+    rest: Vec<B>,
+    callback: Callback<Vec<B>, u16>,
+}
+
+trait Dispatch {
+    fn answer(&mut self, status: u16) -> usize;
+}
+
+impl<B: Stream> Dispatch for Client<B> {
+    fn answer(&mut self, status: u16) -> usize {
+        let one = std::mem::take(&mut self.rest);
+        self.callback.send(one, status)
+    }
+}
+
 fn main() {
+    let mut client = Client { rest: vec![Count(2)], callback: Callback { sent: vec![] } };
+    println!("{} {} {}", client.answer(200), client.answer(404), client.callback.sent[0].0.len());
     let one = Oneshot { state: State::NotReady { svc: Double(2), req: Some(21) } };
     println!("{one:?}");
     let one = one.step();
