@@ -1,0 +1,424 @@
+/// Futures kept as values: what a boxed `dyn Future` is, how a kept block is run where it is asked or awaited, and the
+/// loop that asks a future with a `poll` of its own.
+namespace bloodclaat.emit
+
+// `Pin<Box<dyn Future<Output = T>>>` kept in a field is the enum of `dyn` of the program's `Future` (`emit/dyn.blood`). Its
+// variants are the futures with a `poll` of their own and one for an async block, a struct `Later` around the `Option` it is kept
+// as, whose `poll` runs it.
+
+/// What the paths of those structs begin with.
+pub const LATER: str = "rust::Later_h"
+
+pub fn is_future_dyn(t: bloodclaat.thir.Ty) -> bool { t.kind == .Dyn && t.name.starts_with("rust::Future?") }
+
+/// Whether `t` is a box or a pin of such a `dyn`.
+pub fn future_dyn_in(t: bloodclaat.thir.Ty) -> bool { is_future_dyn(t) || t.kind is .Adt | .RefMut && t.args.len() > 0 && future_dyn_in(t.args[0]) && (t.kind == .RefMut || t.name.starts_with("std::")) }
+
+pub fn block_in(t: bloodclaat.thir.Ty, mut out: Map<str, bool>) {
+    if t.kind == .Closure { out.insert(t.name.clone(), t.told == "once") } else if t.args.len() > 0 && t.kind is .Adt | .RefMut && t.name.starts_with("std::") { block_in(t.args[0], mut out) }
+}
+
+/// The names of the `dyn Future`s in `named`, in order.
+pub fn futures_said(named: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in named.items_view() { if n.starts_with("rust::Future?") { out.push(n.clone()) } }
+    std.slice.sort_by(mut out) { a, b => a.cmp(b) }
+    out
+}
+
+/// Puts each kept async block that is seen as a `dyn Future` in its struct. Whether there is one.
+pub fn World.lower_later_dyns(w: World, mut b: bloodclaat.thir.Body) -> bool {
+    let some = false
+    let size = b.exprs.len()
+    for e in 0..size {
+        let .Coerce { of, how } = b.exprs[e].kind.clone() else { continue }
+        let to = behind_std(b.exprs[e].ty)
+        if !is_future_dyn(to) || later_answer(behind_std(b.exprs[of].ty)) is .None { continue }
+        let path = "$LATER${fnv(to.name)}"
+        if w.type_def(path) == bloodclaat.thir.NONE { continue }
+        let made = push_node(mut b, e, .Adt { path: path.clone(), variant: 0, fields: [bloodclaat.thir.FieldInit { field: 0, value: of }], base: bloodclaat.thir.NONE }, bloodclaat.thir.Ty { kind: .Adt, name: path })
+        b.exprs[e].kind = .Coerce { of: made, how }
+        some = true
+    }
+    some
+}
+
+/// What a box or a pin of std holds.
+pub fn behind_std(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+    if later_answer(t) is .None && t.kind == .Adt && t.name.starts_with("std::") && t.args.len() == 1 { behind_std(t.args[0]) } else { t.clone() }
+}
+
+/// Declares the struct that an async block is kept in behind `dyn of`, with its impl of `Future`.
+pub fn declare_later(mut k: bloodclaat.krate.Krate, of: str, poll: bloodclaat.krate.FnDef) {
+    let answer = bloodclaat.thir.dyn_given(of)[0].1.clone()
+    let path = "$LATER${fnv(of)}"
+    let on = bloodclaat.thir.Ty { kind: .Adt, name: path.clone() }
+    let at = bloodclaat.krate.Where { file: "", line: 0, end: 0, id: (1u64 << 50) + k.types.len() }
+    let one = bloodclaat.krate.Variant { name: last_name(path), docs: "", shape: .Named, fields: [kept_field("run", later_of(answer))], discriminant: "" }
+    k.type_at.insert(path.clone(), k.types.len())
+    k.types.push(bloodclaat.krate.TypeDef {
+        path: path.clone(), module: poll.module.clone(), name: last_name(path), docs: "An async block kept as a future.", public: true, is_enum: false, exported: true,
+        generics: [], repr: plain_repr(), variants: [one], derives: [], at: at.clone(),
+    })
+    let types: Map<str, bloodclaat.thir.Ty> = Map.new()
+    types.insert("Output", answer.clone())
+    k.trait_impls.push(bloodclaat.krate.Impl { of_trait: FUTURE, trait_args: [], self_ty: on.clone(), module: poll.module.clone(), generics: [], types, at: at.clone() })
+    let f = poll.clone()
+    f.owner = path
+    f.block = at.id
+    f.on = on.clone()
+    f.params[0] = bloodclaat.thir.Ty { kind: .RefMut, args: [on] }
+    f.output = bloodclaat.thir.Ty { kind: .Adt, name: POLL, args: [answer] }
+    f.at = at
+    k.fns.push(f)
+}
+
+/// Gives the crate those structs are declared in the body of each `poll`: `self.run.poll(cx)`.
+pub fn give_later_bodies(k: bloodclaat.krate.Krate, mut opens: Vec<Open>) {
+    for f in k.fns {
+        if !f.owner.starts_with(LATER) { continue }
+        let key: str = f.module[..f.module.find("::") ?? f.module.len()].clone()
+        let kept = k.types[k.type_at.lookup(f.owner) ?? continue].variants[0].fields[0].ty.clone()
+        let lent = bloodclaat.thir.Ty { kind: .RefMut, args: [kept.clone()] }
+        let nowhere = bloodclaat.thir.no_loc()
+        let whole = bloodclaat.thir.Expr { kind: .Var { id: 1 }, ty: f.params[0].clone(), scope: 0, loc: nowhere }
+        let b = bloodclaat.thir.Body { path: "${f.owner}::poll", is_const: false, params: [], exprs: [whole], stmts: [], arms: [], blocks: [] }
+        for n in 0..2 {
+            let pat = any_pat(f.params[n], .Bind { name: f.param_names[n].clone(), id: n + 1, by_ref: false, mutable: false, sub: [] })
+            b.params.push(bloodclaat.thir.Param { pat, ty: f.params[n].clone() })
+        }
+        let on = push_node(mut b, 0, .Deref { of: 0 }, f.on)
+        let run = push_node(mut b, 0, .Field { of: on, variant: 0, index: 0 }, kept)
+        let by = push_node(mut b, 0, .Borrow { unique: true, of: run }, lent)
+        let cx = push_node(mut b, 0, .Var { id: 2 }, f.params[1])
+        let _ = push_node(mut b, 0, .Call { path: "core::future::future::Future::poll", targs: [kept], fun: bloodclaat.thir.NONE, args: [by, cx] }, f.output)
+        for i in 0..opens.len() { if opens[i].at == key { opens[i].dump.put(b) } }
+    }
+}
+
+/// Joins those of `here` with their bodies.
+pub fn World.claim_laters(w: World, here: Set<str>, mut own: Claims) {
+    for n in 0..w.krate.fns.len() {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        if f.owner.starts_with(LATER) && here.contains(f.module) {
+            own.fn_at.insert("${f.owner}::poll", n)
+            own.fn_body.insert(n, "${f.owner}::poll")
+        }
+    }
+}
+
+/// Whether the function at `path` sees what it is given for its parameter `k` as a `dyn Future`, itself or by one it calls.
+pub fn World.boxes_future(w: World, path: str, k: u64) -> bool { w.boxers.contains("$path $k") }
+
+/// Finds those functions in all crates, before any body is read for what it keeps.
+pub fn Program.find_boxers(mut p: Program, opens: Vec<Open>, found: Vec<Claims>) {
+    let asked: Vec<(u64, u64, str)> = []
+    for n in 0..found.len() {
+        found[n].fn_body.for_each { i, path =>
+            if (p.krate.fns[i].generics.any { g => g.bounds.any { b => b.name is "std::Future" | "rust::Future" } }) { asked.push((n, i, path.clone())) }
+        }
+    }
+    let more = true
+    while more {
+        more = false
+        for (n, i, path) in asked {
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+            let new: Vec<str> = []
+            let w = p.world(opens[n])
+            let b = w.named_body(path)
+            for k in 0..f.generics.len() { if !w.boxes_future(path, k) && w.boxes_here(b, f, k) { new.push("$path $k") } }
+            for key in move new {
+                p.boxers.insert(key)
+                more = true
+            }
+        }
+    }
+}
+
+priv fn World.boxes_here(w: World, b: bloodclaat.thir.Body, f: bloodclaat.krate.FnDef, k: u64) -> bool {
+    b.exprs.any { x => match x.kind {
+        .Coerce { of, .. } => future_dyn_in(x.ty) && names_generic(b.exprs[of].ty, f, k),
+        .Call { path: to, targs, .. } => { let found = false
+            for n in 0..targs.len() { found = found || targs[n].kind == .Param && names_generic(targs[n], f, k) && w.boxes_future(to, n) }
+            found
+        },
+        _ => false,
+    } }
+}
+
+priv fn names_generic(t: bloodclaat.thir.Ty, f: bloodclaat.krate.FnDef, k: u64) -> bool {
+    let named: Vec<str> = []
+    params_in(t, f, mut named)
+    named.contains(f.generics[k].name)
+}
+
+/// Makes `e`, the `poll` of the kept block that `on` borrows, what runs it: `Ready(on.take().expect(..)())`.
+pub fn poll_later(mut b: bloodclaat.thir.Body, e: u64, on: u64, ty: bloodclaat.thir.Ty) {
+    let none = bloodclaat.thir.NONE
+    let run = ty.args[0].clone()
+    let taken = push_node(mut b, e, .Call { path: "core::option::take", targs: [run.clone()], fun: none, args: [on] }, ty)
+    let ran = called_later(mut b, e, taken, run)
+    b.exprs[e].kind = .Adt { path: "rust::Poll", variant: 0, fields: [bloodclaat.thir.FieldInit { field: 0, value: ran }], base: none }
+}
+
+/// Makes `e` the answer of the kept block `made`, which is awaited: it runs there.
+pub fn run_later(mut b: bloodclaat.thir.Body, e: u64, made: u64, watched: bool) {
+    if watched {
+        b.exprs[e].kind = .Unknown { name: "`.await` of a kept async block that a `timeout`, a `select!` or an `abort` can end" }
+        return
+    }
+    let run = b.exprs[made].ty.args[0].clone()
+    let of = called_later(mut b, e, made, run)
+    b.exprs[e].kind = .Wrap { of }
+}
+
+/// The block in the `Option` that `taken` is, run.
+priv fn called_later(mut b: bloodclaat.thir.Body, e: u64, taken: u64, run: bloodclaat.thir.Ty) -> u64 {
+    let none = bloodclaat.thir.NONE
+    let why = push_node(mut b, e, .Text { escaped: RESUMED }, bloodclaat.thir.Ty { kind: .Ref, args: [bloodclaat.thir.Ty { kind: .Str }] })
+    let left = push_node(mut b, e, .Call { path: "core::option::expect", targs: [run.clone()], fun: none, args: [taken, why] }, run)
+    let nothing = push_node(mut b, e, .Tuple { items: [] }, bloodclaat.thir.Ty { kind: .Tuple })
+    push_node(mut b, e, .Call { path: "core::ops::function::FnOnce::call_once", targs: [], fun: none, args: [left, nothing] }, run.args[0])
+}
+
+// A kept block that is polled runs to its end and never answers `Pending`. So a `poll` that hands a
+// `Pending` straight on does with it what it does in Rust, only that the task waits inside; one that
+// would go on to another future then, as a `select` or a `join`, would run them one after the other.
+
+/// Among `fn_drops`: some async block that the program keeps waits for something.
+const BLOCK_WAITS: str = "=waits"
+
+/// Whether the async block at `path` has an `.await`.
+pub fn World.block_waits(w: World, path: str) -> bool {
+    w.has_body(path) && (w.thir(path).exprs.any { x => x.kind is .Call { path: "bc::await", .. } })
+}
+
+/// Whether a value of type `t` may hold a kept async block.
+pub fn World.may_hold_later(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    if t.kind is .Param | .Dyn || later_answer(t) is .Some(_) || (t.args.any { a => w.may_hold_later(a, mut seen) }) { return true }
+    let i = w.type_def(t.name)
+    if t.kind != .Adt || i == bloodclaat.thir.NONE || !seen.insert(t.name.clone()) { return false }
+    for v in w.krate.types[i].variants { for f in v.fields { if f.ty.kind != .Param && w.may_hold_later(f.ty, mut seen) { return true } } }
+    false
+}
+
+/// Makes a gap of each `poll` in `b` of what may be a kept block that waits, where a `Pending` would not
+/// be handed straight on.
+pub fn World.unhanded_polls(w: World, mut b: bloodclaat.thir.Body) {
+    if !w.fn_drops.contains(BLOCK_WAITS) { return }
+    let above = parents(b)
+    // What makes the blocks it polls and is no `poll` itself has nothing else to go on to when none of them waits.
+    let own: Vec<str> = []
+    for x in b.exprs { if x.kind is .Closure { path, .. } { own.push(path.clone()) } }
+    if own.len() > 0 && !(own.any { path => w.block_waits(path) }) && !(b.params.any { p => p.ty.peel().name == "rust::Context" }) { return }
+    for e in 0..b.exprs.len() {
+        let .Call { args, .. } = b.exprs[e].kind else { continue }
+        if args.len() < 2 || b.exprs[e].ty.name != POLL || !(args[1..].any { a => b.exprs[a].ty.kind == .RefMut && b.exprs[a].ty.peel().name == "rust::Context" }) { continue }
+        if !w.may_hold_later(b.exprs[args[0]].ty, mut Set.new()) || handed_on_poll(b, above, e) { continue }
+        b.exprs[e].kind = .Unknown { name: "a `poll` of what may be an async block, whose `Pending` is not handed straight on" }
+    }
+}
+
+/// Whether `e` is `Poll::Pending`, or leaves with it.
+priv fn is_pending(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[strip(b, e)].kind {
+        .Return { value } => value != bloodclaat.thir.NONE && is_pending(b, value),
+        .Block { id } => b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE && is_pending(b, b.blocks[id].tail),
+        .Adt { variant, .. } => variant == 1 && b.exprs[strip(b, e)].ty.name == POLL,
+        _ => false,
+    }
+}
+
+/// Whether the `Pending` that `e` may answer is what its function answers at once.
+priv fn handed_on_poll(b: bloodclaat.thir.Body, above: Map<u64, u64>, e: u64) -> bool {
+    let at = e
+    loop {
+        let p = above.lookup(at) ?? return true
+        match b.exprs[p].kind {
+            .Return { .. } => return true,
+            .Wrap { .. } | .Coerce { .. } => {}
+            .Block { id } => if b.blocks[id].tail != at { return false },
+            .If { cond, .. } => if cond == at { return false },
+            .Match { on, arms, .. } => if on == at {
+                let leaves = true
+                for a in arms {
+                    if b.arms[a].pat.kind is .Variant { index: 0, .. } && b.arms[a].pat.ty.name == POLL { continue }
+                    if !is_pending(b, b.arms[a].body) { return false }
+                    if !(b.exprs[strip(b, b.arms[a].body)].kind is .Return { .. }) { leaves = false }
+                }
+                // As `ready!`: what comes after has what was ready.
+                if leaves { return true }
+            },
+            .Call { path, .. } => if !(short(path) is "core::task::poll::map" | "core::task::poll::map_ok" | "core::task::poll::map_err") { return false },
+            _ => return false,
+        }
+        at = p
+    }
+}
+
+/// Where the locals and labels made here are numbered from.
+const AWAITED: u64 = 1u64 << 39
+
+/// Whether a value of type `t` has a `poll` of the program's.
+pub fn World.polls(w: World, t: bloodclaat.thir.Ty) -> bool {
+    if w.trait_at("rust::Future") is .None { return false }
+    match t.kind {
+        .RefMut => t.args.len() == 1 && w.polls(t.args[0]),
+        .Param => true,
+        .Dyn => is_future_dyn(t),
+        .Adt => w.blocks_of("rust::Future").any { i => w.krate.trait_impls[i].self_ty.name == t.name },
+        _ => false,
+    }
+}
+
+/// Makes `e` the answer of the future `made`, which it waits for. A waker is a notification that is
+/// kept until it is waited for, so one that is called while the future is asked is not lost, and one
+/// that nobody ever calls is waited for without end, as in Rust.
+pub fn World.lower_polled(w: World, mut b: bloodclaat.thir.Body, e: u64, made: u64, watched: bool) {
+    if watched {
+        b.exprs[e].kind = .Unknown { name: "`.await` of a future with a `poll` of its own that a `timeout`, a `select!` or an `abort` can end" }
+        return
+    }
+    if (w.krate.fns.any { f => f.of_trait == "std::Wake" }) {
+        b.exprs[e].kind = .Unknown { name: "`.await` of a future with a `poll` of its own beside a `Wake` of the program's" }
+        return
+    }
+    let none = bloodclaat.thir.NONE
+    let answer = b.exprs[e].ty.clone()
+    let unit = bloodclaat.thir.Ty { kind: .Tuple }
+    let held = b.exprs[made].ty.clone()
+    let waker = bloodclaat.thir.Ty { kind: .Adt, name: "std::Waker" }
+    let context = bloodclaat.thir.Ty { kind: .Adt, name: "rust::Context" }
+    let poll = bloodclaat.thir.Ty { kind: .Adt, name: "rust::Poll", args: [answer.clone()] }
+    let (own, cx, got) = (AWAITED + 4 * e, AWAITED + 4 * e + 1, AWAITED + 4 * e + 2)
+
+    // `let mut awaited = made; let mut cx = Context { waker };`, or what it was made of where it keeps a `&mut`.
+    let kept = w.lent_future(b, made)
+    let first: Vec<u64> = if kept is .Some(_) { [] } else { [let_polled(mut b, e, "awaited", own, held, made)] }
+    let woken = push_node(mut b, e, plain_call("core::task::wake::waker_new", []), waker)
+    let asking = push_node(mut b, e, .Adt { path: "rust::Context", variant: 0, fields: [bloodclaat.thir.FieldInit { field: 0, value: woken }], base: none }, context)
+    let second = let_polled(mut b, e, "asking", cx, context, asking)
+
+    // `awaited.poll(&mut cx)`
+    let on = push_node(mut b, e, .Var { id: own }, held)
+    let target = held.clone()
+    while target.kind == .RefMut {
+        let inner = target.args[0].clone()
+        on = push_node(mut b, e, .Deref { of: on }, inner)
+        target = inner
+    }
+    let lent = push_node(mut b, e, .Borrow { unique: true, of: on }, bloodclaat.thir.Ty { kind: .RefMut, args: [target.clone()] })
+    let with = push_node(mut b, e, .Var { id: cx }, context)
+    let by = push_node(mut b, e, .Borrow { unique: true, of: with }, bloodclaat.thir.Ty { kind: .RefMut, args: [context.clone()] })
+    let asked = if kept is .Some(k) {
+        w.poll_here(mut b, e, k, by, mut first) ?? { b.exprs[e].kind = .Unknown { name: "`.await` of a future that keeps a `&mut`, whose `poll` does more than ask what it keeps" }; return }
+    } else { push_node(mut b, e, .Call { path: "rust::Future::poll", targs: [target], fun: none, args: [lent, by] }, poll) }
+    b.exprs[asked].ty = poll.clone()
+
+    // `Ready(v) => break v, Pending => wait`
+    let label = AWAITED + 4 * e + 3
+    let value = push_node(mut b, e, .Var { id: got }, answer)
+    let left = push_node(mut b, e, .Break { label, value }, bloodclaat.thir.Ty { kind: .Never })
+    let over = waker_of(mut b, e, cx, context, waker)
+    let ended = push_node(mut b, e, plain_call("core::task::wake::waker_end", [over]), unit)
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: ended }, loc: bloodclaat.thir.no_loc() })
+    let done = push_node(mut b, e, .Tuple { items: [] }, bloodclaat.thir.Ty { kind: .Never })
+    into_block(mut b, done, [b.stmts.len() - 1], left)
+    let seen = waker_of(mut b, e, cx, context, waker)
+    let sleep = push_node(mut b, e, plain_call("bc::notified_wait", [seen]), unit)
+    let nowhere = bloodclaat.thir.no_loc()
+    let bound = bloodclaat.thir.Pat { kind: .Bind { name: "ready", id: got, by_ref: false, mutable: false, sub: [] }, ty: answer.clone(), loc: nowhere.clone() }
+    let ready = bloodclaat.thir.Pat { kind: .Variant { path: "rust::Poll", index: 0, subs: [bound], fields: [0] }, ty: poll.clone(), loc: nowhere.clone() }
+    let pending = bloodclaat.thir.Pat { kind: .Variant { path: "rust::Poll", index: 1, subs: [], fields: [] }, ty: poll.clone(), loc: nowhere.clone() }
+    let loc = b.exprs[e].loc.clone()
+    b.arms.push(bloodclaat.thir.Arm { pat: ready, guard: none, body: done, loc: loc.clone() })
+    b.arms.push(bloodclaat.thir.Arm { pat: pending, guard: none, body: sleep, loc })
+    let arms: Vec<u64> = [b.arms.len() - 2, b.arms.len() - 1]
+    let turn = push_node(mut b, e, .Match { on: asked, arms, for_loop: false }, unit)
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: turn }, loc: nowhere })
+    let round = push_node(mut b, e, .Tuple { items: [] }, unit)
+    into_block(mut b, round, [b.stmts.len() - 1], none)
+    let whole = push_node(mut b, e, .Loop { body: round }, answer)
+    b.exprs[whole].scope = label
+    first.push(second)
+    into_block(mut b, e, first, whole)
+}
+
+/// `&cx.waker`, of the local `cx`.
+priv fn waker_of(mut b: bloodclaat.thir.Body, like: u64, cx: u64, context: bloodclaat.thir.Ty, waker: bloodclaat.thir.Ty) -> u64 {
+    let on = push_node(mut b, like, .Var { id: cx }, context)
+    let held = push_node(mut b, like, .Field { of: on, variant: 0, index: 0 }, waker)
+    push_node(mut b, like, .Borrow { unique: false, of: held }, bloodclaat.thir.Ty { kind: .Ref, args: [waker.clone()] })
+}
+
+/// `let mut name = init`, for local `id`.
+pub fn let_polled(mut b: bloodclaat.thir.Body, like: u64, name: str, id: u64, ty: bloodclaat.thir.Ty, init: u64) -> u64 {
+    let loc = b.exprs[like].loc.clone()
+    let pat = bloodclaat.thir.Pat { kind: .Bind { name: name.clone(), id, by_ref: false, mutable: true, sub: [] }, ty: ty.clone(), loc: loc.clone() }
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat, init, otherwise: bloodclaat.thir.NONE }, loc })
+    b.stmts.len() - 1
+}
+
+/// What a function answers that only puts its parameters into a struct: the struct's place in `krate.types` and for each
+/// field the parameter, by number. Without a struct, `NONE`, it answers the parameter itself.
+pub struct Made { pub of: u64, pub fields: Vec<(u64, u64)> }
+
+/// Whether type `t` is a future of the program that keeps a `&mut`, and does nothing as it ends.
+pub fn World.is_lent_future(w: World, t: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[t]
+    !d.is_enum && d.variants.len() == 1 && (d.variants[0].fields.any { f => f.ty.kind == .RefMut }) && (w.krate.trait_impls.any { j => j.of_trait == "rust::Future" && j.self_ty.name == d.path }) && !w.has_drop(t)
+}
+
+/// What the function with its body at `path` makes, as `fn next(&mut self) -> Next<'_, Self> { assert_future(Next::new(self)) }`.
+pub fn World.made_by(w: World, path: str, depth: u64) -> Option<Made> {
+    if depth > 6 || !w.has_body(path) { return .None }
+    let g = w.named_body(path)
+    if g.exprs.len() == 0 { return .None }
+    let params: Vec<u64> = []
+    for p in g.params { params.push(bound_as(p.pat)?) }
+    w.made_at(g, sole_answer(g), params, depth)
+}
+
+pub fn World.made_at(w: World, g: bloodclaat.thir.Body, e: u64, params: Vec<u64>, depth: u64) -> Option<Made> {
+    let at = strip(g, e)
+    match g.exprs[at].kind.clone() {
+        .Var { id } => .Some(Made { of: bloodclaat.thir.NONE, fields: [(0, (try params.index_of(id)).ok()?)] }),
+        // `&mut *self`
+        .Borrow { of, .. } => if g.exprs[strip(g, of)].kind is .Deref { of: from } { w.made_at(g, from, params, depth) } else { .None },
+        .Adt { path, fields, base, .. } => {
+            let of = w.type_def(path)
+            if of == bloodclaat.thir.NONE || w.krate.types[of].is_enum || base != bloodclaat.thir.NONE { return .None }
+            let out: Vec<(u64, u64)> = []
+            for f in fields { out.push((f.field, w.param_at(g, f.value, params, depth)?)) }
+            .Some(Made { of, fields: out })
+        }
+        .Call { path, args, .. } => {
+            let made = w.made_by(w.fn_body.lookup(w.fn_at.lookup(path) ?? bloodclaat.thir.NONE) ?? path.clone(), depth + 1)?
+            // One that answers its argument, which may be the struct.
+            if made.of == bloodclaat.thir.NONE { return if made.fields[0].1 < args.len() { w.made_at(g, args[made.fields[0].1], params, depth) } else { .None } }
+            let given: Vec<u64> = []
+            for a in args { given.push(w.param_at(g, a, params, depth)?) }
+            let out: Vec<(u64, u64)> = []
+            for (field, k) in made.fields { if k >= given.len() { return .None }; out.push((field, given[k])) }
+            .Some(Made { of: made.of, fields: out })
+        }
+        _ => .None,
+    }
+}
+
+/// The parameter that `e` is, by number.
+pub fn World.param_at(w: World, g: bloodclaat.thir.Body, e: u64, params: Vec<u64>, depth: u64) -> Option<u64> {
+    let made = w.made_at(g, e, params, depth)?
+    if made.of == bloodclaat.thir.NONE { .Some(made.fields[0].1) } else { .None }
+}
+
+/// Whether the closure at `e` captures only fields of the local `id`.
+pub fn captures_part(b: bloodclaat.thir.Body, e: u64, id: u64) -> bool {
+    let .Closure { upvars, .. } = b.exprs[place_of(b, e)].kind else { return false }
+    let part = false
+    for u in upvars {
+        if root(b, u) != Option.Some(id) { continue }
+        if b.exprs[strip(b, u)].kind is .Field { .. } { part = true } else { return false }
+    }
+    part
+}

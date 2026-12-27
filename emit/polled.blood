@@ -18,7 +18,7 @@ namespace bloodclaat.emit
 const RESUMED: str = "`async fn` resumed after completion"
 
 /// The type an async block that answers `answer` is kept as.
-priv fn later_of(answer: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
+pub fn later_of(answer: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
     let run = bloodclaat.thir.Ty { kind: .Dyn, name: "dyn std::ops::FnOnce<", args: [answer.clone()] }
     bloodclaat.thir.Ty { kind: .Adt, name: "std::Option", args: [run] }
 }
@@ -81,7 +81,12 @@ priv fn World.closures_held_in(w: World, b: bloodclaat.thir.Body) -> Map<str, bo
         next.truncate(next.len() - 1)
         if e == bloodclaat.thir.NONE || !seen.insert(e) { continue }
         w.held_closures(b.exprs[e].ty, false, mut out)
-        if b.exprs[e].kind is .Call { targs, .. } { for t in targs { w.held_closures(t, false, mut out) } }
+        match b.exprs[e].kind {
+            .Call { path, targs, .. } => for k in 0..targs.len() { w.held_closures(targs[k], targs[k].kind == .Closure && w.boxes_future(path, k), mut out) },
+            // An async block seen as a `dyn Future`, but for the one that makes a method an `async fn`.
+            .Coerce { of, .. } => if future_dyn_in(b.exprs[e].ty) && !(w.is_async(b.path) && w.coroutine_of(b).is_some()) { block_in(b.exprs[of].ty, mut out) },
+            _ => {}
+        }
         children(b, e, mut next)
     }
     out
@@ -187,35 +192,6 @@ priv fn kept_pat(mut p: bloodclaat.thir.Pat, kept: Map<str, bloodclaat.thir.Ty>)
     }
 }
 
-/// Makes `e`, the `poll` of the kept block that `on` borrows, what runs it: `Ready(on.take().expect(..)())`.
-pub fn poll_later(mut b: bloodclaat.thir.Body, e: u64, on: u64, ty: bloodclaat.thir.Ty) {
-    let none = bloodclaat.thir.NONE
-    let run = ty.args[0].clone()
-    let taken = push_node(mut b, e, .Call { path: "core::option::take", targs: [run.clone()], fun: none, args: [on] }, ty)
-    let ran = called_later(mut b, e, taken, run)
-    b.exprs[e].kind = .Adt { path: "rust::Poll", variant: 0, fields: [bloodclaat.thir.FieldInit { field: 0, value: ran }], base: none }
-}
-
-/// Makes `e` the answer of the kept block `made`, which is awaited: it runs there.
-pub fn run_later(mut b: bloodclaat.thir.Body, e: u64, made: u64, watched: bool) {
-    if watched {
-        b.exprs[e].kind = .Unknown { name: "`.await` of a kept async block that a `timeout`, a `select!` or an `abort` can end" }
-        return
-    }
-    let run = b.exprs[made].ty.args[0].clone()
-    let of = called_later(mut b, e, made, run)
-    b.exprs[e].kind = .Wrap { of }
-}
-
-/// The block in the `Option` that `taken` is, run.
-priv fn called_later(mut b: bloodclaat.thir.Body, e: u64, taken: u64, run: bloodclaat.thir.Ty) -> u64 {
-    let none = bloodclaat.thir.NONE
-    let why = push_node(mut b, e, .Text { escaped: RESUMED }, bloodclaat.thir.Ty { kind: .Ref, args: [bloodclaat.thir.Ty { kind: .Str }] })
-    let left = push_node(mut b, e, .Call { path: "core::option::expect", targs: [run.clone()], fun: none, args: [taken, why] }, run)
-    let nothing = push_node(mut b, e, .Tuple { items: [] }, bloodclaat.thir.Ty { kind: .Tuple })
-    push_node(mut b, e, .Call { path: "core::ops::function::FnOnce::call_once", targs: [], fun: none, args: [left, nothing] }, run.args[0])
-}
-
 /// Adds the parameters of `f` that `x`, an expression of its body, calls or polls a held value of:
 /// Blood has no bound for either, so only a copy for the type given can.
 pub fn World.asked_later(w: World, b: bloodclaat.thir.Body, x: bloodclaat.thir.Expr, f: bloodclaat.krate.FnDef, mut direct: Vec<str>) {
@@ -318,81 +294,6 @@ pub fn closure_holders(d: bloodclaat.thir.Dump) -> Set<str> {
     let out: Set<str> = Set.new()
     for path in d.order { if (try path.rfind("::{closure")).ok() is .Some(cut) { let _ = out.insert(path[..cut].clone()) } }
     out
-}
-
-// A kept block that is polled runs to its end and never answers `Pending`. So a `poll` that hands a
-// `Pending` straight on does with it what it does in Rust, only that the task waits inside; one that
-// would go on to another future then, as a `select` or a `join`, would run them one after the other.
-
-/// Among `fn_drops`: some async block that the program keeps waits for something.
-const BLOCK_WAITS: str = "=waits"
-
-/// Whether the async block at `path` has an `.await`.
-priv fn World.block_waits(w: World, path: str) -> bool {
-    w.has_body(path) && (w.thir(path).exprs.any { x => x.kind is .Call { path: "bc::await", .. } })
-}
-
-/// Whether a value of type `t` may hold a kept async block.
-priv fn World.may_hold_later(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
-    if t.kind is .Param | .Dyn || later_answer(t) is .Some(_) || (t.args.any { a => w.may_hold_later(a, mut seen) }) { return true }
-    let i = w.type_def(t.name)
-    if t.kind != .Adt || i == bloodclaat.thir.NONE || !seen.insert(t.name.clone()) { return false }
-    for v in w.krate.types[i].variants { for f in v.fields { if f.ty.kind != .Param && w.may_hold_later(f.ty, mut seen) { return true } } }
-    false
-}
-
-/// Makes a gap of each `poll` in `b` of what may be a kept block that waits, where a `Pending` would not
-/// be handed straight on.
-pub fn World.unhanded_polls(w: World, mut b: bloodclaat.thir.Body) {
-    if !w.fn_drops.contains(BLOCK_WAITS) { return }
-    let above = parents(b)
-    // What makes the blocks it polls and is no `poll` itself has nothing else to go on to when none of them waits.
-    let own: Vec<str> = []
-    for x in b.exprs { if x.kind is .Closure { path, .. } { own.push(path.clone()) } }
-    if own.len() > 0 && !(own.any { path => w.block_waits(path) }) && !(b.params.any { p => p.ty.peel().name == "rust::Context" }) { return }
-    for e in 0..b.exprs.len() {
-        let .Call { args, .. } = b.exprs[e].kind else { continue }
-        if args.len() < 2 || b.exprs[e].ty.name != POLL || !(args[1..].any { a => b.exprs[a].ty.kind == .RefMut && b.exprs[a].ty.peel().name == "rust::Context" }) { continue }
-        if !w.may_hold_later(b.exprs[args[0]].ty, mut Set.new()) || handed_on_poll(b, above, e) { continue }
-        b.exprs[e].kind = .Unknown { name: "a `poll` of what may be an async block, whose `Pending` is not handed straight on" }
-    }
-}
-
-/// Whether `e` is `Poll::Pending`, or leaves with it.
-priv fn is_pending(b: bloodclaat.thir.Body, e: u64) -> bool {
-    match b.exprs[strip(b, e)].kind {
-        .Return { value } => value != bloodclaat.thir.NONE && is_pending(b, value),
-        .Block { id } => b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE && is_pending(b, b.blocks[id].tail),
-        .Adt { variant, .. } => variant == 1 && b.exprs[strip(b, e)].ty.name == POLL,
-        _ => false,
-    }
-}
-
-/// Whether the `Pending` that `e` may answer is what its function answers at once.
-priv fn handed_on_poll(b: bloodclaat.thir.Body, above: Map<u64, u64>, e: u64) -> bool {
-    let at = e
-    loop {
-        let p = above.lookup(at) ?? return true
-        match b.exprs[p].kind {
-            .Return { .. } => return true,
-            .Wrap { .. } | .Coerce { .. } => {}
-            .Block { id } => if b.blocks[id].tail != at { return false },
-            .If { cond, .. } => if cond == at { return false },
-            .Match { on, arms, .. } => if on == at {
-                let leaves = true
-                for a in arms {
-                    if b.arms[a].pat.kind is .Variant { index: 0, .. } && b.arms[a].pat.ty.name == POLL { continue }
-                    if !is_pending(b, b.arms[a].body) { return false }
-                    if !(b.exprs[strip(b, b.arms[a].body)].kind is .Return { .. }) { leaves = false }
-                }
-                // As `ready!`: what comes after has what was ready.
-                if leaves { return true }
-            },
-            .Call { path, .. } => if !(short(path) is "core::task::poll::map" | "core::task::poll::map_ok" | "core::task::poll::map_err") { return false },
-            _ => return false,
-        }
-        at = p
-    }
 }
 
 /// What the body at `path` may store.

@@ -1,5 +1,5 @@
-// A future of the program over any future beside one over a marker, as aws-smithy-async's NowOrLater, polled by the holder of one with a boxed future.
-//@ gap: Endpoint.poll: use of poll_of_a_refused_copy_gap.NowOrLater.Future_poll_Result_String_String, which is not translated
+// A future of the program over any future beside one over a marker, as aws-smithy-async's NowOrLater, polled by the holder of one with a boxed trait object of the program.
+//@ gap: Endpoint.poll: use of poll_of_a_refused_copy_gap.NowOrLater.Future_poll_Result_String_String_Result_String_String, which is not translated
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -25,7 +25,10 @@ impl<T: Unpin> Future for NowOrLater<T, OnlyReady> {
     }
 }
 
-type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+// A trait object of the program that is a future by what it asks for.
+pub trait Named: Future + Send {}
+impl<F: Future + Send> Named for F {}
+type Boxed<T> = Pin<Box<dyn Named<Output = T>>>;
 pub struct Endpoint(NowOrLater<Result<String, String>, Boxed<Result<String, String>>>);
 impl Endpoint {
     pub fn new(f: impl Future<Output = Result<String, String>> + Send + 'static) -> Self { Self(NowOrLater::new(Box::pin(f))) }

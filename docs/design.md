@@ -1610,7 +1610,7 @@ an enum of borrows of its fields, is never made, as nothing may hold a `&mut`: a
 struct is not written, nor is the struct where the two stand in a `const _`, `self.project().first` is `self.first`, and a `match` on a projection is one on the value (`World.projected`).
 Reported: a projection used as a whole, a `RawWaker`, a `Wake` of a second type.
 
-**`.await` of such a future** (`emit/polled.blood`) asks it in a loop: `Ready` ends the loop, and after a `Pending` the task sleeps outside any
+**`.await` of such a future** (`emit/futures.blood`) asks it in a loop: `Ready` ends the loop, and after a `Pending` the task sleeps outside any
 lock until the waker is called (`rt.waker_new`, `rt.notify_wait`). A wake that comes while the future is asked is kept, and a waker that
 nobody calls is waited for without end, as in Rust. Reported: one that a `timeout`, a `select!` or an `abort` can end, and one in a
 program with a `Wake` of its own.
@@ -1630,6 +1630,13 @@ parameter, a call of an `async fn` that is kept, and an `.await` of a kept block
 these needs effects for a method, the method leaves the trait and is a function that asks each variant. A trait that extends another and
 names its type, `impl<T: Stream> StreamExt for T {}`, has it as a parameter, and its methods are copied for the type they are called on;
 `I::Item` and `I::IntoIter` of an iterator of std are written out in a copy.
+
+**A boxed `dyn Future<Output = T>` kept in a field** (`emit/futures.blood`), as in `NowOrLater<T, BoxFuture<T>>`, is such an enum of the
+program's `Future`, one per `T`: a variant for each future with a `poll` of its own that is made into it, and one for async blocks. That
+one holds a struct `Later_h..`, declared with the trait (`declare_later`), around the `Option` a kept block is, and its `poll` runs the block. An
+async block given to a function that boxes its parameter as `dyn Future`, itself or by one it calls, is kept as well
+(`World.boxes_future`). A `Vec`'s allocator is no part of the enum's name, as rustdoc does not say it. Reported: an async block made into a
+`dyn Future` whose `T` only a body or a type parameter says, and what is reported of any kept block.
 
 `x.project_replace(new)` is `mem::replace(x, new)`, whose arms first end what was pinned and then take the other fields
 (`World.lower_replaced`); the guards that `pin-project-lite` writes for it are left out where nothing else asks for them. `mem::replace` of a
