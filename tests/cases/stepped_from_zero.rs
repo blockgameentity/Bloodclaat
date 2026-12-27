@@ -11,4 +11,9 @@ fn main() {
         print!("{i} ");
     }
     println!();
+    // Here the count has its type already.
+    for i in (1..=11usize).rev().step_by(2) {
+        print!("{i} ");
+    }
+    println!();
 }
