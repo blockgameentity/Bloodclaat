@@ -1083,7 +1083,8 @@ takes, over an enum other than `Option`, that is a gap: Blood lends what such an
 
 A method that needs effects is left out too, since Blood keeps traits pure (`emit/unlisted.blood`): when
 any implementation needs a service, each type has the method as a plain `Type.method` with `needs`, a call
-on a known type goes there and a call on `dyn` to `DynTrait.method`. Which methods move shows only with
+on a known type goes there and a call on `dyn` to `DynTrait.method`. Ending a `Box<dyn Trait>` counts as well: what the
+enum's `dispose` needs is noted before the methods are chosen. Which methods move shows only with
 the whole call graph, so calls and methods are written both ways.
 
 A call on a type parameter reaches a moved method only from a copy of the caller for its types (as for
