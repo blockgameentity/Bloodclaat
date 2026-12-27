@@ -1740,8 +1740,10 @@ struct is **loaned**: `&T` and `&mut T` parameters and locals are the value itse
 taken out of its slot (`handle::lease`, a guard like `RefCell::borrow_mut`'s) and put back by the guard's drop, on
 every way out. A `&*p` that writes nothing is a copy of the value. A borrow within one statement is leased around that statement, once per pointer however often it
 names it; one a `let` holds is leased to the last use of the local. While it is out the slot is empty and a second
-reach, `(*p).field` included, panics with "already mutably borrowed". Gaps: a reference to a loaned struct
-answered, stored, cast to a pointer or bound by a pattern; a borrow through a pointer that is not a local or a field
+reach, `(*p).field` included, panics with "already mutably borrowed". `p.as_mut()` that is opened where it stands (`let else`, `if let`, `match`,
+alone or as part of a tuple) is the null test it is, and what the name reaches is reached through `p`
+(`World.open_tested_pointers`). A `&T` that `Some(x)` takes out of an `Option` is the address stored there.
+Gaps: a reference to a loaned struct answered, stored, cast to a pointer or bound by another pattern; a borrow through a pointer that is not a local or a field
 of one; one answered out of the statement that leased it; one a `let` keeps of an element.
 
 ### A handle in given memory

@@ -42,6 +42,7 @@ priv fn under_address(b: bloodclaat.thir.Body, e: u64, loaned: Set<str>) -> bool
 pub fn World.lower_leases(w: World, mut b: bloodclaat.thir.Body) {
     if w.loaned.len() == 0 || b.exprs.len() == 0 { return }
     let root = b.exprs.len() - 1
+    w.name_addresses(mut b)
     w.kept_addresses(mut b, root)
     w.nested_bindings(mut b)
     // A body is walked from its last expression, which is its whole.
@@ -83,6 +84,64 @@ priv fn World.kept_addresses(w: World, mut b: bloodclaat.thir.Body, root: u64) {
             b.exprs[e].kind = b.exprs[at].kind.clone()
             b.exprs[e].ty = b.exprs[at].ty.clone()
         }
+    }
+}
+
+/// A `&T` of a loaned struct that `Some(x)` takes out of an `Option` is the address stored there: `x` is that pointer, and where the
+/// reference itself is used it is `&*x`. Not one that a closure captures.
+priv fn World.name_addresses(w: World, mut b: bloodclaat.thir.Body) {
+    let ids: Set<u64> = Set.new()
+    let caught: Set<u64> = Set.new()
+    for x in b.exprs { if x.kind is .Closure { upvars, .. } { for u in upvars { if root(b, u) is .Some(id) { let _ = caught.insert(id) } } } }
+    for a in 0..b.arms.len() { bind_address(mut b.arms[a].pat, w.loaned, caught, mut ids) }
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+        bind_address(mut pat, w.loaned, caught, mut ids)
+        b.stmts[s].kind = .Let { pat, init, otherwise }
+    }
+    let size = b.exprs.len()
+    for e in 0..size {
+        let .Is { value, pat } = b.exprs[e].kind.clone() else { continue }
+        bind_address(mut pat, w.loaned, caught, mut ids)
+        b.exprs[e].kind = .Is { value, pat }
+    }
+    if ids.len() == 0 { return }
+    // `*x` is what the pointer leads to.
+    for e in 0..size {
+        let .Deref { of } = b.exprs[e].kind else { continue }
+        let at = of
+        while b.exprs[at].kind is .Wrap { of: inner } { at = inner }
+        let .Var { id } = b.exprs[at].kind else { continue }
+        if !ids.contains(id) || b.exprs[at].ty.kind != .Ref { continue }
+        let held = push(mut b, .Var { id }, pointer_to(b.exprs[at].ty.args[0]), at)
+        b.exprs[e].kind = .Deref { of: held }
+    }
+    for e in 0..size {
+        let .Var { id } = b.exprs[e].kind else { continue }
+        if !ids.contains(id) { continue }
+        let there: bloodclaat.thir.Ty = b.exprs[e].ty.args[0].clone()
+        let held = push(mut b, .Var { id }, pointer_to(there), e)
+        let place = push(mut b, .Deref { of: held }, there, e)
+        b.exprs[e].kind = .Borrow { unique: false, of: place }
+    }
+}
+
+/// Makes the name in `Some(x)`, alone or as part of a tuple, a pointer where it is a `&T` of a loaned struct.
+priv fn bind_address(mut p: bloodclaat.thir.Pat, loaned: Set<str>, caught: Set<u64>, mut ids: Set<u64>) {
+    match p.kind.clone() {
+        .Leaf { subs, fields } => {
+            for i in 0..subs.len() { bind_address(mut subs[i], loaned, caught, mut ids) }
+            p.kind = .Leaf { subs, fields }
+        }
+        .Variant { path, index, subs, fields } => {
+            if path != "std::Option" || subs.len() != 1 { return }
+            let .Bind { id, by_ref: false, sub, .. } = subs[0].kind else { return }
+            if sub.len() > 0 || caught.contains(id) || subs[0].ty.kind != .Ref || !value_ref(subs[0].ty, loaned) { return }
+            subs[0].ty = pointer_to(subs[0].ty.args[0])
+            let _ = ids.insert(id)
+            p.kind = .Variant { path, index, subs, fields }
+        }
+        _ => {}
     }
 }
 
@@ -412,31 +471,6 @@ pub fn kept_back(kept: str, store: str) -> str {
 // `slice::from_raw_parts(self.inner.ptr(), self.inner.len())`. Its bytes are not copied out where only their
 // address or their number is asked, and `deref_mut` is written where it is called, as the slice it makes.
 
-/// Notes the `deref` and `deref_mut` of this crate that make such a slice, by the type and the name.
-pub fn Program.find_memory_views(mut p: Program, o: Open, bodies: Map<u64, str>) {
-    let found: Vec<(str, bloodclaat.thir.Body, u64)> = []
-    {
-        let w = p.world(o)
-        for i in 0..p.krate.fns.len() {
-            let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
-            if !is_deref_impl(f) || f.on.kind != .Adt || f.on.args.len() > 0 || f.generics.len() > 0 { continue }
-            let .Some(path) = bodies.lookup(i) else { continue }
-            if !w.dump.calls_like(path, "::from_raw_parts") { continue }
-            let g = w.named_body(path)
-            if g.params.len() != 1 || !(g.params[0].pat.kind is .Bind { .. }) || memory_made(g, sole_answer(g)) is .None { continue }
-            found.push(("${f.on.name} ${f.name}", g, i))
-        }
-    }
-    // Nothing asks for the `impl` itself where no bound does.
-    let bound = p.krate.fns.any({ f => f.generics.any(asks_deref_mut) }) || p.krate.trait_impls.any({ i => i.generics.any(asks_deref_mut) })
-    for (key, g, i) in move found {
-        p.memory_views.insert(key, g)
-        if bound || p.krate.fns[i].name != "deref_mut" { continue }
-        p.hand_on(i)
-        for j in 0..p.krate.trait_impls.len() { if p.krate.trait_impls[j].at.id == p.krate.fns[i].block && p.krate.trait_impls[j].module == p.krate.fns[i].module { let _ = p.skipped_blocks.insert(j) } }
-    }
-}
-
 /// Keeps the blocks of traits with only constants that a drop asks for: the drop of a struct is written
 /// where nothing makes one, and `BlockRng<ChaChaCore<R8, Legacy>>` ends by a function whose `R8` is `Rounds`.
 pub fn Program.keep_told_blocks(mut p: Program) {
@@ -465,20 +499,6 @@ priv fn Program.told_in(p: Program, t: bloodclaat.thir.Ty, dropped: Set<str>, in
             if t.args[k].kind == .Adt { for b in d.generics[k].bounds { told.insert("${t.args[k].name} ${b.name}") } }
         }
     }
-}
-
-priv fn asks_deref_mut(g: bloodclaat.krate.Generic) -> bool { g.bounds.any { b => b.name == "std::DerefMut" } }
-
-/// The address and the length `e` makes a slice of numbers from.
-priv fn memory_made(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
-    match b.exprs[e].kind {
-        .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => return memory_made(b, of),
-        .Block { id } => return if b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { memory_made(b, b.blocks[id].tail) } else { .None },
-        _ => {}
-    }
-    let .Call { path, args, .. } = b.exprs[e].kind else { return .None }
-    let of = b.exprs[e].ty.peel().to_owned()
-    if args.len() == 2 && short(path) is "core::slice::raw::from_raw_parts" | "core::slice::raw::from_raw_parts_mut" && of.kind == .Slice && of.args[0].kind == .Prim { .Some((args[0], args[1])) } else { .None }
 }
 
 /// Writes those slices out in `b`.

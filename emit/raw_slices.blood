@@ -492,3 +492,85 @@ priv fn as_list(t: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
     if t.kind != .Ref || t.args.len() != 1 || t.args[0].kind != .Slice { return .None }
     .Some(bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [t.args[0].args[0].clone()] })
 }
+
+/// `p.as_mut()` opened where it stands, by `let else`, `if let` or `match`, alone or as a part of a tuple beside other values: the
+/// null test it is, each use of the name being one of `*p`. It runs before structs are chosen for a slot or an address, which then
+/// see what is written through the pointer.
+pub fn World.open_tested_pointers(w: World, mut b: bloodclaat.thir.Body) {
+    if !(b.exprs.any { x => x.kind is .Call { path, .. } && short(path) == "core::ptr::mut_ptr::as_mut" }) { return }
+    let size = b.exprs.len()
+    w.open_pointer_as_mut(mut b)
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+        if init == bloodclaat.thir.NONE || otherwise == bloodclaat.thir.NONE { continue }
+        let pats: Vec<bloodclaat.thir.Pat> = [pat.clone()]
+        open_parts(mut b, init, mut pats)
+        b.stmts[s].kind = .Let { pat: pats[0].clone(), init, otherwise }
+    }
+    for e in 0..size {
+        match b.exprs[e].kind.clone() {
+            .Is { value, pat } => {
+                let pats: Vec<bloodclaat.thir.Pat> = [pat.clone()]
+                open_parts(mut b, value, mut pats)
+                b.exprs[e].kind = .Is { value, pat: pats[0].clone() }
+            }
+            .Match { on, arms, .. } => {
+                let pats: Vec<bloodclaat.thir.Pat> = []
+                for a in arms { pats.push(b.arms[a].pat.clone()) }
+                open_parts(mut b, on, mut pats)
+                for n in 0..arms.len() { b.arms[arms[n]].pat = pats[n].clone() }
+            }
+            _ => {}
+        }
+    }
+    if b.exprs.len() == size { return }
+    // The calls that were replaced are part of nothing: what looks through all expressions is not to see them.
+    let used: Set<u64> = Set.new()
+    for x in within_tree(b, size - 1) { let _ = used.insert(x) }
+    for e in 0..size { if !used.contains(e) && (b.exprs[e].kind is .Call { path, .. } && short(path) == "core::ptr::mut_ptr::as_mut" || b.exprs[e].kind is .Zst { path, .. } && short(path) == "core::ptr::mut_ptr::as_mut") { b.exprs[e].kind = .Tuple { items: [] } } }
+    // The last expression is the body's value.
+    b.exprs.push(b.exprs[size - 1].clone())
+}
+
+/// The parts `p.as_mut()` of the tuple `e`, which `pats` take apart, made `!p.is_null()`.
+priv fn open_parts(mut b: bloodclaat.thir.Body, e: u64, mut pats: Vec<bloodclaat.thir.Pat>) {
+    let tuple = only(b, e)
+    let .Tuple { items } = b.exprs[tuple].kind.clone() else { return }
+    for k in 0..items.len() {
+        let .Some(p) = pointer_opened(b, items[k]) else { continue }
+        let names: Vec<u64> = []
+        if !(pats.all { q => tests_part(q, k) }) { continue }
+        for q in pats { if q.kind is .Leaf { subs, fields } { for n in 0..subs.len() { if fields[n] == k && some_bound(subs[n]) is .Some(id) { names.push(id) } } } }
+        let through = true
+        for id in names { through = through && named_through(mut b, id, p) }
+        if !through { continue }
+        let null = null_test(mut b, p)
+        let yes_no = bloodclaat.thir.Ty.prim("bool")
+        b.exprs[items[k]].kind = .Unary { not: true, arg: null }
+        b.exprs[items[k]].ty = yes_no.clone()
+        b.exprs[tuple].ty.args[k] = yes_no.clone()
+        for q in 0..pats.len() {
+            let .Leaf { subs, fields } = pats[q].kind.clone() else { continue }
+            for n in 0..subs.len() {
+                if fields[n] != k || subs[n].kind is .Wild { continue }
+                let there = subs[n].kind is .Variant { index, .. } && index == 1
+                subs[n].kind = .Const { hex: if there { "0x01" } else { "0x00" } }
+                subs[n].ty = yes_no.clone()
+            }
+            pats[q].kind = .Leaf { subs, fields }
+            if pats[q].ty.args.len() > k { pats[q].ty.args[k] = yes_no.clone() }
+        }
+    }
+}
+
+/// Whether `q` tests part `k` of a tuple only for being `None` or `Some`, with a name for what that holds, or not at all.
+priv fn tests_part(q: bloodclaat.thir.Pat, k: u64) -> bool {
+    if q.kind is .Wild { return true }
+    let .Leaf { subs, fields } = q.kind else { return false }
+    for n in 0..subs.len() {
+        if fields[n] != k || subs[n].kind is .Wild || some_bound(subs[n]) is .Some(_) { continue }
+        let .Variant { subs: held, .. } = subs[n].kind else { return false }
+        if !(held.all { h => h.kind is .Wild }) { return false }
+    }
+    true
+}
