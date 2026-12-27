@@ -542,51 +542,6 @@ pub fn World.atomic_behind(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: s
     atom(seen)
 }
 
-/// `from_raw_parts_mut(p, n)` of numbers or pointers, or `&mut` of an array in memory, handed to a function of the program. Blood
-/// writes through no view made from an address, so the function is given a copy of what is there,
-/// which is written back once it returns: Rust lets nothing else reach the memory meanwhile. Not for
-/// a function that never returns, that answers a borrow, or that may keep the address.
-pub fn World.lend_raw_slice(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: bloodclaat.krate.FnDef, arg: u64, mut pre: str, mut after: str) -> Option<str> {
-    if f.output.kind == .Never || !w.borrows_nothing(f.output, 0) { return .None }
-    if raw_slice(b, arg) is .None && lent_array(b, arg) is .None && raw_cut_lent(b, arg) is .None { return .None }
-    // The address of the slice is not to be kept: what it leads to here is the copy.
-    let kept = true
-    for i in 0..w.krate.fns.len() {
-        let g: view bloodclaat.krate.FnDef = w.krate.fns[i]
-        if g.module != f.module || g.owner != f.owner || g.of_trait != f.of_trait || g.name != f.name { continue }
-        let .Some(body) = w.fn_body.get_cloned(i) else { continue }
-        let looked: Set<str> = Set.new()
-        kept = w.makes_pointer(body, mut looked)
-    }
-    if kept { return .None }
-    let at = c.fresh("at")
-    let len = c.fresh("len")
-    let list = c.fresh("lent")
-    let (from, count, element, size) = w.lent_memory(b, mut c, arg, mut pre) ?? return .None
-    pre.push("let $at = $from\nlet $len = $count\nlet $list: Vec<$element> = ${c.rt(w, "read_list")}<$element>($at, $len, $size)\n")
-    after.push("${c.rt(w, "write_list")}<$element>($at, $list.view_of(), $size)\n")
-    .Some("mut $list.items.slice_mut(0, $len)")
-}
-
-/// Whether the function at `path`, or one of the program that it lends to, makes a raw pointer. A
-/// reference it is given cannot be kept otherwise.
-priv fn World.makes_pointer(w: World, path: str, mut looked: Set<str>) -> bool {
-    if looked.contains(path) { return false }
-    if looked.len() > 24 || !w.has_body(path) { return true }
-    looked.insert(path.clone())
-    let b = w.body(path)
-    if b.exprs.len() == 0 { return true }
-    for x in b.exprs {
-        if x.ty.kind == .Ptr { return true }
-        let .Call { path: called, args, .. } = x.kind else { continue }
-        if !(args.any { a => b.exprs[a].ty.kind is .Ref | .RefMut }) { continue }
-        let .Some(i) = w.fn_at.lookup(called) else { continue }
-        let .Some(next) = w.fn_body.get_cloned(i) else { return true }
-        if w.makes_pointer(next, mut looked) { return true }
-    }
-    false
-}
-
 /// The function a call of `path` reaches, a method of a trait that is one of its own included.
 pub fn World.reached(w: World, path: str, targs: Vec<bloodclaat.thir.Ty>) -> Option<u64> {
     if w.fn_at.lookup(path) is .Some(n) { .Some(n) } else { w.apart_fn(path, targs) }
@@ -597,4 +552,29 @@ pub fn block_number(name: str) -> str {
     let cut = name.len()
     while cut > 0 && name.byte(cut - 1) >= '0' && name.byte(cut - 1) <= '9' { cut -= 1 }
     if cut < name.len() && cut > 0 && name.byte(cut - 1) == '_' { name[cut - 1..].clone() } else { "" }
+}
+
+/// Whether `e` is the reference to a `static`.
+pub fn is_static(b: bloodclaat.thir.Body, e: u64) -> bool { b.exprs[strip(b, e)].kind is .Static { .. } }
+
+/// `e` without wrappers, borrows, dereferences or unsizing: the place itself.
+pub fn place_of(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    if e >= b.exprs.len() { return e }
+    match b.exprs[e].kind {
+        .Wrap { of } => place_of(b, of),
+        // What a raw pointer points at is no place Blood can name.
+        .Deref { of } => if b.exprs[of].ty.kind == .Ptr || is_static(b, of) { e } else { place_of(b, of) },
+        .Borrow { of, .. } => place_of(b, of),
+        .Coerce { of, .. } => place_of(b, of),
+        // A `Vec` or `String` seen as its slice is still the same storage.
+        .Call { path, args, .. } => {
+            let asked = short(path) is "core::convert::AsRef::as_ref" | "core::convert::AsMut::as_mut"
+            if args.len() != 1 || !asked && !short(path).starts_with("core::ops::deref::Deref") { return e }
+            let t = b.exprs[args[0]].ty.peel()
+            let answer: view bloodclaat.thir.Ty = b.exprs[e].ty.peel()
+            let same = t.is_std("Vec") && (!asked || answer.kind == .Slice) || t.is_std("String") && (!asked || answer.kind == .Str)
+            if same { place_of(b, args[0]) } else { e }
+        }
+        _ => e,
+    }
 }

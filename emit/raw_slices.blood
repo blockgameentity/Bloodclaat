@@ -5,8 +5,10 @@ namespace bloodclaat.emit
 
 /// Finds the locals of `b` that hold such a slice, and the expressions that work on them.
 pub fn World.raw_slices_in(w: World, b: bloodclaat.thir.Body, mut c: Cx) {
-    if !(b.exprs.any { x => x.kind is .Call { path, .. } && short(path) == "core::slice::raw::from_raw_parts_mut" }) { return }
+    if !(b.exprs.any { x => x.ty.is_std("RawSlice") || x.kind is .Call { path, .. } && short(path) == "core::slice::raw::from_raw_parts_mut" }) && w.memory_names(b).len() == 0 { return }
     let held: Set<u64> = Set.new()
+    let tested = w.memory_names(b)
+    for id in tested { let _ = held.insert(id) }
     // Every local that would hold one, then those whose uses fit, until none is taken away.
     loop {
         let before = held.len()
@@ -31,14 +33,18 @@ pub fn World.raw_slices_in(w: World, b: bloodclaat.thir.Body, mut c: Cx) {
             let now = w.raw_binds(b, pat, init, held)
             let ids: Vec<u64> = []
             slice_names(pat, mut ids)
-            for id in ids { if held.contains(id) && !now.contains(id) { lost.push(id) } }
+            for id in ids { if held.contains(id) && !now.contains(id) && !tested.contains(id) { lost.push(id) } }
         }
         if lost.len() == 0 { break }
         for id in lost { let _ = held.remove(id.clone()) }
     }
     let direct = w.slices_at_once(b, above, held)
-    if held.len() == 0 && direct.len() == 0 { return }
+    if held.len() == 0 && direct.len() == 0 && !(b.exprs.any { x => x.ty.is_std("RawSlice") || x.ty.args.any { a => a.is_std("RawSlice") } }) { return }
     for id in held.items_view() { let _ = c.raw_vars.insert(id.clone()) }
+    for e in 0..b.exprs.len() {
+        if w.answers_memory(b, e) && w.memory_fits(b, above, e, held) { let _ = c.addressed.insert("memory ${b.path} $e") }
+        if is_answered(b, e) && !w.raw_used(b, above, e, held) && w.only_reads(b, above, e) { let _ = c.addressed.insert("memory view ${b.path} $e") }
+    }
     for e in 0..b.exprs.len() {
         match b.exprs[e].kind {
             .Index { of, .. } => if w.raw_from(b, of, held, direct) { let _ = c.raw_nodes.insert(e) },
@@ -64,7 +70,8 @@ pub fn World.raw_value(w: World, b: bloodclaat.thir.Body, e: u64, held: Set<u64>
         .Coerce { of, .. } | .Borrow { of, .. } => w.raw_value(b, of, held),
         .Block { id } => b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE && w.raw_value(b, b.blocks[id].tail, held),
         .Var { id } => held.contains(id),
-        .Call { path, args, .. } => if cut_of(b, e) is .Some((of, _)) { w.raw_value(b, of, held) } else { args.len() == 2 && short(path) == "core::slice::raw::from_raw_parts_mut" && w.slice_element(b.exprs[e].ty).is_some() },
+        .Call { path, args, .. } => if cut_of(b, e) is .Some((of, _)) { w.raw_value(b, of, held) } else { is_answered(b, e) || args.len() == 2 && short(path) == "core::slice::raw::from_raw_parts_mut" && w.slice_element(b.exprs[e].ty).is_some() },
+        .Match { .. } => is_answered(b, e),
         .Index { .. } => cut_of(b, e) is .Some((of, _)) && w.raw_value(b, of, held),
         _ => false,
     }
@@ -92,6 +99,10 @@ priv fn World.raw_binds(w: World, b: bloodclaat.thir.Body, pat: bloodclaat.thir.
 
 /// Whether the use `e` of a local that holds a slice is one of those that are written out.
 pub fn World.raw_use(w: World, b: bloodclaat.thir.Body, above: Map<u64, u64>, e: u64, held: Set<u64>) -> bool {
+    w.raw_used(b, above, e, held) || w.only_reads(b, above, e)
+}
+
+priv fn World.raw_used(w: World, b: bloodclaat.thir.Body, above: Map<u64, u64>, e: u64, held: Set<u64>) -> bool {
     let u = e
     loop {
         let .Some(p) = above.get_cloned(u) else { return false }
@@ -127,11 +138,12 @@ pub fn World.raw_use(w: World, b: bloodclaat.thir.Body, above: Map<u64, u64>, e:
                     return !(b.exprs[next].kind is .Borrow { unique: true, .. } | .RawBorrow { .. })
                 }
             }
-            .Call { args, .. } => {
+            .Call { path, args, .. } => {
                 if cut_of(b, p) is .Some((of, _)) && of == u {
                     u = p
                     continue
                 }
+                if w.fn_at.lookup(path) is .Some(i) { return args.contains(u) && b.exprs[u].ty.kind is .Ref | .RefMut && b.exprs[u].ty.peel().kind == .Slice && w.returns_memory(i) }
                 let name = call_name(b, p)
                 if args.len() > 0 && args[0] == u {
                     if name is "len" | "is_empty" | "fill" | "as_ptr" | "as_mut_ptr" | "copy_from_slice" { return true }
@@ -149,7 +161,7 @@ pub fn World.raw_use(w: World, b: bloodclaat.thir.Body, above: Map<u64, u64>, e:
 }
 
 /// The element of such a slice: a number or a pointer, with its size.
-priv fn World.slice_element(w: World, slice: bloodclaat.thir.Ty) -> Option<(bloodclaat.thir.Ty, u64)> {
+pub fn World.slice_element(w: World, slice: bloodclaat.thir.Ty) -> Option<(bloodclaat.thir.Ty, u64)> {
     let inner: view bloodclaat.thir.Ty = slice.peel()
     if inner.args.len() == 0 { return .None }
     let of: view bloodclaat.thir.Ty = inner.args[0]
@@ -190,11 +202,13 @@ pub fn World.raw_slice_value(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u6
         .Var { id } => atom(c.names.lookup(id) ?? "UNSUPPORTED"),
         .Call { args, .. } => {
             if cut_of(b, e) is .Some((of, at)) { return w.raw_cut(b, mut c, of, at) }
+            if is_answered(b, e) { return w.memory_itself(b, mut c, e) }
             let p = w.expr(b, mut c, args[0], false)
             let n = w.expr(b, mut c, args[1], true)
             Out { pre: "${p.pre}${n.pre}", s: "${c.rt(w, "Slice")} { at: ${p.under(ATOM)}.addr, len: ${n.s} }", p: ATOM }
         }
         .Index { of, at } => w.raw_cut(b, mut c, of, at),
+        .Match { .. } => w.memory_itself(b, mut c, e),
         _ => c.problem("a slice made from an address, made another way"),
     }
 }
@@ -212,7 +226,7 @@ pub fn World.raw_op(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Out
     let x = b.exprs[e].clone()
     match x.kind {
         .Index { of, at } => {
-            if !b.exprs[at].ty.is_int() { return w.raw_slice_value(b, mut c, e) }
+            if !b.exprs[at].ty.is_int() { return w.memory_view(b, mut c, e) }
             let (ty, size) = w.slice_element(b.exprs[of].ty) ?? return c.problem("an element of a slice made from an address")
             let s = w.raw_slice_value(b, mut c, of)
             let i = w.expr(b, mut c, at, true)
@@ -228,7 +242,7 @@ pub fn World.raw_op(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Out
             w.raw_write(b, mut c, lhs, rhs, sign)
         }
         .Call { args, .. } => {
-            if cut_of(b, e).is_some() { return w.raw_slice_value(b, mut c, e) }
+            if cut_of(b, e).is_some() { return w.memory_view(b, mut c, e) }
             let name = call_name(b, e)
             let slice = if name == "copy_from_slice" && !c.raw_is(b, args[0]) { args[1] } else { args[0] }
             let (ty, size) = w.slice_element(b.exprs[slice].ty) ?? return c.problem("a slice made from an address of these values")
@@ -280,28 +294,17 @@ priv fn World.raw_write(w: World, b: bloodclaat.thir.Body, mut c: Cx, lhs: u64, 
 }
 
 /// Whether `e` is, under what borrows it, such a slice as this function holds or makes.
-priv fn Cx.raw_is(c: Cx, b: bloodclaat.thir.Body, e: u64) -> bool {
+pub fn Cx.raw_is(c: Cx, b: bloodclaat.thir.Body, e: u64) -> bool {
     match b.exprs[e].kind {
         .Wrap { of } | .Deref { of } => c.raw_is(b, of),
         .Coerce { of, .. } | .Borrow { of, .. } => c.raw_is(b, of),
         .Block { id } => b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE && c.raw_is(b, b.blocks[id].tail),
         .Var { id } => c.raw_vars.contains(id),
-        .Call { path, .. } => if cut_of(b, e) is .Some((of, _)) { c.raw_is(b, of) } else { short(path) == "core::slice::raw::from_raw_parts_mut" },
+        .Call { path, .. } => if cut_of(b, e) is .Some((of, _)) { c.raw_is(b, of) } else { short(path) == "core::slice::raw::from_raw_parts_mut" || b.exprs[e].ty.is_std("RawSlice") },
+        .Match { .. } => is_answered(b, e),
         .Index { of, at } => !b.exprs[at].ty.is_int() && c.raw_is(b, of),
         _ => false,
     }
-}
-
-/// Each expression's parent, what a closure takes of the body included.
-pub fn expr_parents(b: bloodclaat.thir.Body) -> Map<u64, u64> {
-    let out: Map<u64, u64> = Map.new()
-    for e in 0..b.exprs.len() {
-        let under: Vec<u64> = []
-        bloodclaat.emit.children(b, e, mut under)
-        if b.exprs[e].kind is .Closure { upvars, .. } { for u in upvars { under.push(u) } }
-        for x in under { if x != bloodclaat.thir.NONE { out.insert(x, e) } }
-    }
-    out
 }
 
 /// `s[a..b]`, which is a call of `index` or `index_mut` or an index expression: what is cut and by what.
@@ -309,29 +312,6 @@ pub fn cut_of(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
     match b.exprs[e].kind {
         .Index { of, at } => if b.exprs[at].ty.is_int() { .None } else { .Some((of, at)) },
         .Call { path, args, .. } => if args.len() == 2 && path.contains("::index::Index") && !b.exprs[args[1]].ty.is_int() { .Some((args[0], args[1])) } else { .None },
-        _ => .None,
-    }
-}
-
-/// The locals `pat` binds, a reference among the halves of a pair included.
-pub fn slice_names(pat: bloodclaat.thir.Pat, mut into: Vec<u64>) {
-    match pat.kind {
-        .Bind { id, .. } => into.push(id),
-        .Leaf { subs, .. } => for s in subs { if s.kind is .Bind { id, .. } { into.push(id) } },
-        _ => {}
-    }
-}
-
-/// The `slice::from_raw_parts_mut` call that `e` is, or borrows again.
-pub fn raw_slice(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
-    if e >= b.exprs.len() { return .None }
-    let at = strip(b, e)
-    match b.exprs[at].kind {
-        .Call { path, args, .. } => if args.len() == 2 && short(path) == "core::slice::raw::from_raw_parts_mut" { .Some(at) } else { .None },
-        // `unsafe { .. }` around it.
-        .Block { id } => if b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { raw_slice(b, b.blocks[id].tail) } else { .None },
-        .Borrow { of, .. } => raw_slice(b, of),
-        .Deref { of } => raw_slice(b, of),
         _ => .None,
     }
 }
@@ -382,131 +362,6 @@ priv fn raw_slices(mut b: bloodclaat.thir.Body) {
     }
 }
 
-/// `from_raw_parts_mut(p, n).copy_from_slice(src)`: the bytes are put there.
-pub fn World.copy_into_raw(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Option<Out> {
-    let call = bloodclaat.emit.raw_slice(b, args[0]) ?? return w.copy_into_numbers(b, mut c, args)
-    let .Call { args: parts, .. } = b.exprs[call].kind.clone() else { return .None }
-    let (element, size) = w.raw_element(mut c, b.exprs[call].ty) ?? return .None
-    let p = w.expr(b, mut c, parts[0], false)
-    let n = w.expr(b, mut c, parts[1], true)
-    let from = w.seen(b, mut c, args, 1)
-    .Some(Out { pre: "${p.pre}${n.pre}", s: "${c.rt(w, "copy_into_list")}<$element>(${p.s}, ${n.s}, $from, $size)", p: ATOM })
-}
-
-/// The element of a `&mut [T]` in memory, where `T` is a number or a pointer, with its size.
-pub fn World.raw_element(w: World, mut c: Cx, slice: bloodclaat.thir.Ty) -> Option<(str, u64)> {
-    let of: view bloodclaat.thir.Ty = slice.args[0].args[0]
-    if !(of.kind == .Ptr || of.kind == .Prim && !(of.name is "u128" | "i128" | "f16" | "f128")) { return .None }
-    let .Some((size, _)) = w.layout(of) else { return .None }
-    .Some((w.ty(mut c, of), size))
-}
-
-/// `&mut s.arr` of an array that lies in memory reached by pointer, as in a struct at its C
-/// address: the array's place, through the reborrows and the coercion to a slice on the way.
-pub fn lent_array(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
-    let at = strip(b, e)
-    match b.exprs[at].kind {
-        .Coerce { of, .. } | .Deref { of } => if b.exprs[of].ty.kind == .Ptr { .None } else { lent_array(b, of) },
-        .Block { id } => if b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { lent_array(b, b.blocks[id].tail) } else { .None },
-        .Borrow { unique, of } => if !unique { .None } else if b.exprs[of].ty.kind == .Array && reached(b, of) { .Some(of) } else { lent_array(b, of) },
-        _ => .None,
-    }
-}
-
-/// The address, length, element type and element size of what a function is lent to write: a
-/// slice made by `from_raw_parts_mut`, or an array in line in memory.
-pub fn World.lent_memory(w: World, b: bloodclaat.thir.Body, mut c: Cx, arg: u64, mut pre: str) -> Option<(str, str, str, u64)> {
-    if raw_slice(b, arg) is .Some(call) {
-        let .Call { args, .. } = b.exprs[call].kind.clone() else { return .None }
-        let (element, size) = w.raw_element(mut c, b.exprs[call].ty) ?? return .None
-        let p = w.expr(b, mut c, args[0], false)
-        let n = w.expr(b, mut c, args[1], true)
-        pre.push("${p.pre}${n.pre}")
-        return .Some((p.s.clone(), n.s.clone(), element, size))
-    }
-    if raw_cut_lent(b, arg) is .Some(cut) {
-        let (element, size) = w.raw_element(mut c, b.exprs[cut].ty) ?? return .None
-        let part = w.raw_slice_value(b, mut c, cut)
-        let held = c.fresh("part")
-        pre.push("${part.pre}let $held = ${part.s}\n")
-        return .Some(("${c.rt(w, "Ptr")} { addr: $held.at }", "$held.len", element, size))
-    }
-    let place = lent_array(b, arg) ?? return .None
-    let ty: view bloodclaat.thir.Ty = b.exprs[place].ty
-    let of: view bloodclaat.thir.Ty = ty.args[0]
-    if !(of.kind == .Ptr || of.kind == .Prim && !(of.name is "u128" | "i128" | "f16" | "f128")) { return .None }
-    let (size, _) = w.layout(of) ?? return .None
-    let at = w.address_at(b, mut c, place, mut pre) ?? return .None
-    .Some((at, ty.name.clone(), w.ty(mut c, of), size))
-}
-
-/// Whether `a` is the bytes of a `str`: lent as they are (`lend_answered_bytes`), or, where `call`
-/// says so, still asked for by `as_bytes`.
-pub fn text_lent(b: bloodclaat.thir.Body, a: u64, call: bool) -> bool {
-    if b.exprs[a].ty.peel().kind != .Slice { return false }
-    let at = a
-    loop {
-        match b.exprs[at].kind.clone() {
-            .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Deref { of } => if b.exprs[of].ty.peel().kind == .Str { return true } else { at = of },
-            .Call { path, .. } => return call && short(path) == "core::str::as_bytes",
-            _ => return false,
-        }
-    }
-}
-
-/// Whether the function at `path` makes a reader of the bytes of a `str` it is given, as
-/// serde_json's `StrRead::new` does, and so reads them apart from their lender.
-pub fn World.reads_text(w: World, path: str) -> bool {
-    let b = w.read_body(path)
-    b.exprs.any { x => x.kind is .Call { path: callee, args, .. } && args.len() == 1 && w.fn_at.lookup(callee) is .Some(i) && w.answers_reader(x.ty) && text_lent(b, args[0], true) }
-}
-
-/// The type of field `k` of struct `i` as the type `t` of it has it.
-pub fn World.field_as(w: World, i: u64, k: u64, t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty {
-    let ty: bloodclaat.thir.Ty = w.krate.types[i].variants[0].fields[k].ty.clone()
-    // Such a field is the struct's own, moved and copied as any other.
-    if ty.kind == .Ref && w.by_value.contains(w.krate.types[i].path) { return ty.peel().to_owned() }
-    if ty.kind != .Param { return ty }
-    for n in 0..w.krate.types[i].generics.len() {
-        if n < t.args.len() && ident(w.krate.types[i].generics[n].name) == param_name(ty.name) { return t.args[n].clone() }
-    }
-    ty
-}
-
-/// A copy of `of`, of the generic struct type `t`, field by field. Blood has no `clone` of such a
-/// struct and takes `of.clone()` for a view of it, which a holder cannot be made of.
-pub fn World.rebuilt(w: World, mut c: Cx, t: bloodclaat.thir.Ty, of: str, mut pre: str) -> Option<str> {
-    let j = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
-    if j == bloodclaat.thir.NONE || w.krate.types[j].is_enum || w.krate.types[j].generics.is_empty() && !w.holds_slice_view(t, mut Set.new()) || w.has_drop(j) { return .None }
-    let d: view bloodclaat.krate.Variant = w.krate.types[j].variants[0]
-    if d.shape != .Named { return .None }
-    let parts: Vec<str> = []
-    for n in 0..d.fields.len() {
-        if w.omitted(j, n) { continue }
-        let field = field_name(d, n)
-        // A view of bytes is made apart from its lender, so that the copy can be handed back.
-        let ty: bloodclaat.thir.Ty = w.field_as(j, n, t)
-        let copy = if bytes_view(ty) { w.apart(mut c, "$of.$field", mut pre) } else if w.holds_slice_view(ty, mut Set.new()) { w.rebuilt(mut c, ty, "$of.$field", mut pre) ?? return .None } else { "$of.$field.clone()" }
-        parts.push("$field: $copy")
-    }
-    .Some("${w.spell(mut c, w.krate.types[j].module, w.type_name(j, t.name))} { ${std.text.join(parts, ", ")} }")
-}
-
-/// Makes the view of a reader taken by value anew, apart from what the caller lent it of: a callee
-/// that writes through such a reader writes through the caller's borrow as Blood counts it, which
-/// refuses `from_str`'s call of serde_json's `from_trait`. Only where the answer holds no view, so
-/// none made here outlives the call.
-pub fn World.reader_apart(w: World, mut c: Cx, id: u64, ty: bloodclaat.thir.Ty, output: bloodclaat.thir.Ty) -> str {
-    // Only one that holds lent bytes: a serializer with a `&'static str` is no reader.
-    if !w.answers_reader(ty) || !w.holds_slice_view(ty, mut Set.new()) || w.holds_slice_view(output, mut Set.new()) { return "" }
-    let name: str = c.names.lookup(id) ?? return ""
-    let pre = ""
-    let copy = w.rebuilt(mut c, ty, name, mut pre) ?? return ""
-    let own = c.fresh(name)
-    c.names.insert(id, own.clone())
-    "${pre}let $own = $copy\n"
-}
-
 /// The rest of the block moves under what the branch node `x` binds, where a name of the branch must
 /// not hide the same name of the rest.
 pub fn rename_bound(mut b: bloodclaat.thir.Body, x: u64) {
@@ -555,6 +410,61 @@ priv fn renamed(move pats: Vec<bloodclaat.thir.Pat>) -> Vec<bloodclaat.thir.Pat>
     pats
 }
 
+/// The `impl` around a method that implements one of Blood's traits.
+pub fn std_impl_text(how: str, generics: str, own: str, head: str, body: str) -> str {
+    let name = match how {
+        "eq" => "std.Eq",
+        "cmp" => "std.Ord",
+        "hash" => "std.Hash",
+        _ => how,
+    }
+    let more = if how == "cmp" { "fn unordered(v: $own) -> bool { false }\n" } else { "" }
+    "impl$generics $name for $own {\n$head {\n$body}\n$more}\n"
+}
+
+/// Whether anything within `at` names a local that `pat` binds.
+priv fn reads_bound(b: bloodclaat.thir.Body, pat: bloodclaat.thir.Pat, at: bloodclaat.thir.Loc) -> bool {
+    b.exprs.any { x => x.kind is .Var { id } && binds(pat, id) && within(x.loc, at) }
+}
+
+priv fn part_type(t: bloodclaat.thir.Ty) -> bool { t.is_std("Range") || t.is_std("RangeTo") || t.is_std("RangeFrom") }
+
+/// Whether `a` is the bytes of a `str`: lent as they are (`lend_answered_bytes`), or, where `call`
+/// says so, still asked for by `as_bytes`.
+pub fn text_lent(b: bloodclaat.thir.Body, a: u64, call: bool) -> bool {
+    if b.exprs[a].ty.peel().kind != .Slice { return false }
+    let at = a
+    loop {
+        match b.exprs[at].kind.clone() {
+            .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Deref { of } => if b.exprs[of].ty.peel().kind == .Str { return true } else { at = of },
+            .Call { path, .. } => return call && short(path) == "core::str::as_bytes",
+            _ => return false,
+        }
+    }
+}
+
+/// Whether the function at `path` makes a reader of the bytes of a `str` it is given, as
+/// serde_json's `StrRead::new` does, and so reads them apart from their lender.
+pub fn World.reads_text(w: World, path: str) -> bool {
+    let b = w.read_body(path)
+    b.exprs.any { x => x.kind is .Call { path: callee, args, .. } && args.len() == 1 && w.fn_at.lookup(callee) is .Some(i) && w.answers_reader(x.ty) && text_lent(b, args[0], true) }
+}
+
+/// Makes the view of a reader taken by value anew, apart from what the caller lent it of: a callee
+/// that writes through such a reader writes through the caller's borrow as Blood counts it, which
+/// refuses `from_str`'s call of serde_json's `from_trait`. Only where the answer holds no view, so
+/// none made here outlives the call.
+pub fn World.reader_apart(w: World, mut c: Cx, id: u64, ty: bloodclaat.thir.Ty, output: bloodclaat.thir.Ty) -> str {
+    // Only one that holds lent bytes: a serializer with a `&'static str` is no reader.
+    if !w.answers_reader(ty) || !w.holds_slice_view(ty, mut Set.new()) || w.holds_slice_view(output, mut Set.new()) { return "" }
+    let name: str = c.names.lookup(id) ?? return ""
+    let pre = ""
+    let copy = w.rebuilt(mut c, ty, name, mut pre) ?? return ""
+    let own = c.fresh(name)
+    c.names.insert(id, own.clone())
+    "${pre}let $own = $copy\n"
+}
+
 /// A trait's method without parameters that answers a `&[T]`, as clap's `ValueEnum::value_variants`, has a
 /// list of its own in the trait and every block: nothing lends it, and Blood takes no view from nothing.
 pub fn own_static_slices(mut program: bloodclaat.emit.Program) {
@@ -578,22 +488,3 @@ priv fn as_list(t: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
     if t.kind != .Ref || t.args.len() != 1 || t.args[0].kind != .Slice { return .None }
     .Some(bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [t.args[0].args[0].clone()] })
 }
-
-/// The `impl` around a method that implements one of Blood's traits.
-pub fn std_impl_text(how: str, generics: str, own: str, head: str, body: str) -> str {
-    let name = match how {
-        "eq" => "std.Eq",
-        "cmp" => "std.Ord",
-        "hash" => "std.Hash",
-        _ => how,
-    }
-    let more = if how == "cmp" { "fn unordered(v: $own) -> bool { false }\n" } else { "" }
-    "impl$generics $name for $own {\n$head {\n$body}\n$more}\n"
-}
-
-/// Whether anything within `at` names a local that `pat` binds.
-priv fn reads_bound(b: bloodclaat.thir.Body, pat: bloodclaat.thir.Pat, at: bloodclaat.thir.Loc) -> bool {
-    b.exprs.any { x => x.kind is .Var { id } && binds(pat, id) && within(x.loc, at) }
-}
-
-priv fn part_type(t: bloodclaat.thir.Ty) -> bool { t.is_std("Range") || t.is_std("RangeTo") || t.is_std("RangeFrom") }
