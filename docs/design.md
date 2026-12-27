@@ -1406,7 +1406,8 @@ in `rt/`, a file for each subject as `runtime/` has them, with the C it is built
 the program's own C (`rt/bc_native.blood`, `rt/statics.c`). Only the items something
 needs are written (`migrate.needed`): one that is named, a method that is called, an `impl` for a type that is needed, and
 what these name in turn. Names are compared as words, so an item may stay that nothing calls; one that is missing is
-refused by `blood check`. The C goes whole. While a program is translated the runtime goes by `KEY.rt`, `KEY` being the root crate's,
+refused by `blood check`. The C goes whole. `main` provides only what the program needs (`migrate.provide_needed`): the
+services in the rows of what it calls, and what the layers of these lie on; the host it always provides. While a program is translated the runtime goes by `KEY.rt`, `KEY` being the root crate's,
 and is given its name as the files are written, in code and not in what a string says (`migrate.respaced`). Not so where
 the root crate has a module `rt` of its own, whose path that is too: there the runtime keeps `KEY.rt`.
 

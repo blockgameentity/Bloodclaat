@@ -29,6 +29,7 @@ pub fn runtime_space(modules: Vec<bloodclaat.krate.Module>) -> str {
 /// all of it goes by `root.rt`.
 pub fn add_runtime(mut files: Vec<bloodclaat.emit.File>, move rt: Vec<Part>, root: str, space: str) needs { std.tasks.Tasks } {
     let was = "$root.rt."
+    provide_needed(mut files, rt)
     let seen = Seen.new()
     let read = std.tasks.par_map_dynamic(files, 1) { f => if f.path.ends_with(".blood") { seen_in(f.text, was) } else { Seen.new() } }
     for one in move read { seen.take(one, false) }
@@ -55,6 +56,72 @@ pub fn add_runtime(mut files: Vec<bloodclaat.emit.File>, move rt: Vec<Part>, roo
         files[i].text = text
         i += 1
     }
+}
+
+/// Has each `main` provide only what the program needs: the services in the rows of the functions it calls,
+/// and those a layer it keeps lies on. A row names all a function needs, however far down.
+fn provide_needed(mut files: Vec<bloodclaat.emit.File>, rt: Vec<Part>) {
+    let rows: Map<str, Vec<str>> = Map.new()
+    for f in files { if f.path.ends_with(".blood") { read_rows(f.text, mut rows) } }
+    for p in rt { read_rows(p.text, mut rows) }
+    for i in 0..files.len() {
+        if files[i].path.ends_with(".blood") && files[i].text.contains(ENTRY) { files[i].text = with_needed(files[i].text, rows) }
+    }
+}
+
+const ENTRY: str = "\npub fn main() -> u8 {\n    provide { "
+
+/// Adds what each function and layer that `text` declares needs, by the last part of its name. Those of one
+/// name are taken together.
+fn read_rows(text: str, mut rows: Map<str, Vec<str>>) {
+    for line in text.split("\n") {
+        let head = line.trim()
+        for word in ["pub ", "priv "] { if head.starts_with(word) { head = head[word.len()..].clone() } }
+        let layer = head.starts_with("layer ")
+        if !layer && !head.starts_with("fn ") { continue }
+        let at = (try head.rfind(" needs { ")).ok() ?? continue
+        let end = head.find_from(" }", at) ?? continue
+        let name: str = head[head.find(" ") ?? 0..head.find("(") ?? head.find(":") ?? head.len()].clone()
+        let bare: str = name[..name.find("<") ?? name.len()].clone()
+        let key = if layer { "layer ${service_of(bare)}" } else { last_word(bare) }
+        let row: str = head[at + 9..end].clone()
+        for s in row.split(", ") { rows.push_entry(key.clone(), service_of(s)) }
+    }
+}
+
+/// The name of the service that an entry of a row or of a `provide` stands for.
+fn service_of(entry: str) -> str {
+    let made: str = entry[..entry.find("(") ?? entry.len()].clone()
+    let name = last_word(if made.ends_with(".Store") { made[..made.len() - 6].clone() } else { made })
+    if name == "PoolTasks" { "Tasks" } else { name }
+}
+
+fn with_needed(text: str, rows: Map<str, Vec<str>>) -> str {
+    let from = (text.find(ENTRY) ?? return text.clone()) + ENTRY.len()
+    let to = text.find_from(" } {\n", from) ?? return text.clone()
+    let end = text.find_from("\n}\n", to) ?? text.len()
+    let needed: Set<str> = Set.new()
+    for word in seen_in(text[to..end], "").words.items_view() {
+        for key in [word.clone(), "layer $word"] { for s in rows.lookup(key) ?? [] { let _ = needed.insert(s.clone()) } }
+    }
+    let given: str = text[from..to].clone()
+    let all = given.split(", ")
+    let kept: Set<str> = Set.new()
+    let more = true
+    while more {
+        more = false
+        for one in all {
+            let s = service_of(one)
+            // The host stands for every service of `std.sys`.
+            if kept.contains(one) || s != "Host" && !needed.contains(s) { continue }
+            let _ = kept.insert(one.clone())
+            for under in rows.lookup("layer $s") ?? [] { let _ = needed.insert(under.clone()) }
+            more = true
+        }
+    }
+    let left: Vec<str> = []
+    for one in all { if kept.contains(one) { left.push(one.clone()) } }
+    "${text[..from]}${std.text.join(left, ", ")}${text[to..]}"
 }
 
 /// The file, without its ending, that the module `path` is written to. The crates of `placed` have
@@ -278,6 +345,19 @@ test "a path is given its new beginning in code alone" {
 }
 
 priv fn part_of(file: str, text: str) -> Part { Part { file: file.clone(), docs: "", text: text.clone() } }
+
+priv fn entry_of(body: str) -> str { "${ENTRY}std.sys.Host, std.Unsafe, std.tasks.PoolTasks, a.rt.Mem, a.rt.Procs, a.rt.Chans.Store(0u64) } {\n        $body\n    }\n}\n" }
+
+test "main provides what the program needs and what that lies on" {
+    let rows: Map<str, Vec<str>> = Map.new()
+    read_rows("pub layer Chans.Store(published: u64): Chans needs { a.rt.Procs } {\npub fn quiet() {}\nfn failed(e: E) -> u8 needs { a.rt.Mem } {\n", mut rows)
+    let quiet = entry_of("rust_main()\n        0")
+    assert with_needed(quiet, rows).contains("provide { std.sys.Host } {\n        rust_main()")
+    let failing = entry_of("match rust_main() { .Ok(_) => 0, .Err(e) => a.rt.failed(e) }")
+    assert with_needed(failing, rows).contains("provide { std.sys.Host, a.rt.Mem } {")
+    read_rows("pub fn rust_main<T>(x: T) needs { a.rt.Chans, std.tasks.Tasks } {", mut rows)
+    assert with_needed(quiet, rows).contains("provide { std.sys.Host, std.tasks.PoolTasks, a.rt.Procs, a.rt.Chans.Store(0u64) } {")
+}
 
 test "of the runtime goes what something needs, item by item" {
     let rt: Vec<Part> = [
