@@ -496,6 +496,8 @@ pub fn lower_raw_locks(mut b: bloodclaat.thir.Body) {
     let size = b.exprs.len()
     for e in 0..size {
         let kind = b.exprs[e].kind.clone()
+        // A box is the value in it: `*b` of a boxed pointer is that pointer, not what it leads to.
+        if kind is .Deref { of } && b.exprs[of].ty.kind == .Ptr && b.exprs[of].ty.told.starts_with("box ") { b.exprs[e].kind = .Wrap { of } }
         if kind is .Const { path, .. } && b.exprs[e].ty.is_std("AtomicU8") && short(path) == "lock_api::mutex::RawMutex::INIT" {
             let free = push(mut b, .Int { digits: "0", neg: false }, bloodclaat.thir.Ty.prim("u8"), e)
             b.exprs[e].kind = .Call { path: "core::sync::atomic::new", targs: [], fun: bloodclaat.thir.NONE, args: [free] }
@@ -538,4 +540,34 @@ pub fn in_memory(b: bloodclaat.thir.Body, e: u64) -> bool {
         .Deref { of } => b.exprs[of].ty.kind == .Ptr && b.exprs[strip(b, of)].kind is .Var { .. },
         _ => false,
     }
+}
+
+/// `s.arr[a..b].copy_from_slice(..)` and `.fill(..)` of an array of numbers that lies in memory reached by a
+/// pointer: the array is the slice that `from_raw_parts_mut` makes of its address, and is written in place as one.
+pub fn cut_arrays(mut b: bloodclaat.thir.Body) {
+    let size = b.exprs.len()
+    for e in 0..size {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if args.len() != 2 || !(short(path) is "core::slice::copy_from_slice" | "core::slice::fill") { continue }
+        let cut = args[0]
+        while cut_of(b, cut) is .None && b.exprs[cut].kind is .Wrap { of } | .Deref { of } | .Borrow { of, .. } { cut = of }
+        let .Some((whole, _)) = cut_of(b, cut) else { continue }
+        // An index written by the compiler names the array itself, a call of `index_mut` borrows it.
+        let place = if b.exprs[whole].ty.kind == .Array && reached(b, whole) { whole } else { lent_array(b, whole) ?? continue }
+        let of: bloodclaat.thir.Ty = b.exprs[place].ty.clone()
+        let n = array_length(of.name)
+        if n == bloodclaat.thir.NONE || !(of.args[0].kind == .Ptr || of.args[0].kind == .Prim && !(of.args[0].name is "u128" | "i128" | "f16" | "f128" | "bool" | "char")) { continue }
+        let at = push(mut b, .RawBorrow { of: place }, pointer_to(of), whole)
+        let first = push(mut b, .Cast { of: at }, pointer_to(of.args[0]), whole)
+        let count = push(mut b, .Int { digits: "$n", neg: false }, bloodclaat.thir.Ty.prim("usize"), whole)
+        let slice = bloodclaat.thir.Ty { kind: .RefMut, args: [bloodclaat.thir.Ty { kind: .Slice, args: [of.args[0].clone()] }] }
+        let made = push(mut b, .Call { path: "core::slice::raw::from_raw_parts_mut", targs: [of.args[0].clone()], fun: bloodclaat.thir.NONE, args: [first, count] }, slice.clone(), whole)
+        match b.exprs[cut].kind.clone() {
+            .Index { at: range, .. } => b.exprs[cut].kind = .Index { of: made, at: range },
+            .Call { path: how, targs, fun, args: given } => b.exprs[cut].kind = .Call { path: how, targs, fun, args: [made, given[1]] },
+            _ => {}
+        }
+    }
+    // The body's value stays the last expression.
+    if b.exprs.len() > size { b.exprs.push(b.exprs[size - 1].clone()) }
 }
