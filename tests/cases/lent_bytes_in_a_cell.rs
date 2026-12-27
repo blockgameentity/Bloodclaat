@@ -3,6 +3,9 @@
 use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Clone, Copy, Debug)]
+pub struct When(u64);
+
+#[derive(Clone, Copy, Debug)]
 pub struct Input<'a> {
     value: &'a [u8],
 }
@@ -25,12 +28,14 @@ pub struct Signed<'a> {
     by: Input<'a>,
 }
 
+/// More parts than Blood shows of a tuple.
 #[derive(Clone, Debug)]
 pub struct Lent<'a> {
     signed: Signed<'a>,
     issuer: Input<'a>,
     point: Option<Input<'a>>,
-    update: u64,
+    update: When,
+    revoked: Input<'a>,
 }
 
 impl Lent<'_> {
@@ -83,7 +88,7 @@ impl List<'_> {
         }
     }
     pub fn update(&self) -> u64 {
-        if let List::Borrowed(l) = self { l.update + l.signed.by.len() as u64 } else if let List::Owned(l) = self { l.update } else { 0 }
+        if let List::Borrowed(l) = self { l.update.0 + l.signed.by.len() as u64 + l.revoked.len() as u64 } else if let List::Owned(l) = self { l.update } else { 0 }
     }
 }
 
@@ -109,7 +114,7 @@ pub struct Session {
 
 fn lent(all: &'static [u8], point: bool) -> Lent<'static> {
     let signed = Signed { data: Input::from(&all[..3]), by: Input::from(&all[3..4]) };
-    Lent { signed, issuer: Input::from(&all[4..]), point: point.then(|| Input::from(&all[1..2])), update: 7 }
+    Lent { signed, issuer: Input::from(&all[4..]), point: point.then(|| Input::from(&all[1..2])), update: When(7), revoked: Input::from(&all[..2]) }
 }
 
 pub fn run() -> String {
