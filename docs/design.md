@@ -338,7 +338,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | `&raw` of an immutable `static` that nothing can change, as one that only serves as an identity | a second copy of its value in C (the initialiser run through where it calls `const fn`s), whose address every `&raw` of the static answers; reads are still the `const`, which the copy equals |
 | `OnceLock`, `OnceCell`, in a value or a `static`, and `once_cell::sync::OnceCell`, which stands for the same type (`stand_filled_once`; of its methods those std has too, the others are gaps) | a slot of the slab that starts empty; `get_or_init` claims the empty slot and runs the initialiser outside the lock, and the others wait; `LazyLock` statics claim theirs the same way. A panic ends the program, so none is left half made. What a function hands on from one, as `INSTANCE.get(T::new)` of a type of the program over it, is a copy as well (`World.hands_on_memo`). A `clone` is a slot of its own (`clones_apart`), and so is that of a `DashMap` |
 | `static` `Mutex`, `RwLock`, `OnceLock` | its slot, made on the first use; `Globals` holds the number, so the static is the lock itself wherever it is named |
-| `task::Waker` | where one type of the program implements `Wake`, its `Arc`: `into` and `From` change nothing, `wake` and `wake_by_ref` call the impl (a `wake_by_ref` it does not give wakes a clone). With several impls it is a gap, as is `cx.waker()`, the waker of a task |
+| `task::Waker` | in a program with a `Wake` of its own an enum, `Waker`: `Task`, the runtime's notification, `Noop`, and one variant for each type of the program that has a `Wake`, which holds its `Arc`. That `Arc` is always a handle, so `will_wake` compares slots and `strong_count` counts the wakers. `clone` and drop are those of any enum, and `wake` and `wake_by_ref` call the `impl` (a `wake_by_ref` it does not give wakes a clone). Without a `Wake` it is the notification alone. A `Wake` of a type with parameters is a gap |
 | `arc_swap`'s `ArcSwap<T>` | a slot that holds the `Arc`, as a lock's is: `from_pointee` and `new` make it, `load` and `load_full` copy the `Arc` out, `store` replaces it. The crate is not translated: it is raw pointers and per-thread lists. Its other calls are gaps |
 | `smallvec::SmallVec<[T; N]>` | a `Vec<T>`, as its `IntoIter` and `Drain` are those of `Vec`; the crate is not translated. A call of its own that `Vec` has too is that of `Vec`, `from_slice` and `from_buf` copy into a list, and `inline_size` answers `N`. `spilled`, `capacity`, `insert_many`, `into_inner` and the rest are gaps. So its items end as those of a `Vec` do, and a list that spilled is freed |
 | an `if` with no `else` that asks `capacity()` and only gives room back (`shrink_to`, `shrink_to_fit`), or calls a function of the program that only reserves (indexmap's `reserve_entries`, itself written empty) | nothing: Blood has no number for the room a list holds, and no other use of it is answered |
@@ -1620,16 +1620,16 @@ future kept in a local to be awaited later, and an async closure, are reported; 
 **Futures polled by hand** (`emit/pins.blood`). A `Pin<P>` is its pointer `P`: `new`, `get_mut` and their kin are the value, `as_mut` a reborrow,
 `set` an assignment, `as_pin_mut` `as_mut`. `Poll` and `Context` are declared as if the program had them, so patterns, `Debug` and copies are
 those of any type; `Context` holds one `Waker`. `Future` is a trait of the program where the program implements it, with `poll` and
-`Output`. A `Waker` is the `Arc` of the program's one `Wake`, and where there is none a `Notify` of the runtime, which keeps a wake until it is
-waited for. `?` of a `Poll<Result<T, E>>` leaves with the error and hands `Pending` on. What `pin_project` makes of a pinned value, a struct or
+`Output`. A `Waker` is the enum over the program's `Wake`s, and where there is none a `Notify` of the runtime, which keeps a wake until it is
+waited for. A `Context` is lent its waker, and ends none. `?` of a `Poll<Result<T, E>>` leaves with the error and hands `Pending` on. What `pin_project` makes of a pinned value, a struct or
 an enum of borrows of its fields, is never made, as nothing may hold a `&mut`: a function that only takes a borrow apart into such a
 struct is not written, nor is the struct where the two stand in a `const _`, `self.project().first` is `self.first`, and a `match` on a projection is one on the value (`World.projected`).
-Reported: a projection used as a whole, a `RawWaker`, a `Wake` of a second type.
+Reported: a projection used as a whole, a `RawWaker`, a `Wake` of a type with parameters.
 
 **`.await` of such a future** (`emit/futures.blood`) asks it in a loop: `Ready` ends the loop, and after a `Pending` the task sleeps outside any
 lock until the waker is called (`rt.waker_new`, `rt.notify_wait`). A wake that comes while the future is asked is kept, and a waker that
-nobody calls is waited for without end, as in Rust. Reported: one that a `timeout`, a `select!` or an `abort` can end, and one in a
-program with a `Wake` of its own.
+nobody calls is waited for without end, as in Rust. Reported: one that a `timeout`, a `select!` or an `abort` can end.
+Beside a `Wake` of the program the task's waker is the `Task` variant, so one place may hold either.
 
 **A closure or an async block kept in a type of the program's** (`emit/polled.blood`), as in `Unfold<T, F, Fut>`: `F` is the stored `dyn Fn` enum
 of the closure's signature, and `Fut` an `Option` of the enum of functions that run once and answer what the block does. A method that calls or
