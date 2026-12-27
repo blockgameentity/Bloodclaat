@@ -20,7 +20,7 @@ impl<T: Tagged> Tagged for &T {
 }
 
 impl Tagged for &[u8] {
-    const TAG: Tag = Tag(4);
+    const TAG: Tag = Tag::Octets;
 }
 
 impl Tagged for u32 {
