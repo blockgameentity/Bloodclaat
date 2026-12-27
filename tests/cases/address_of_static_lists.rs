@@ -26,6 +26,9 @@ fn same(a: &'static [u8], b: &'static [u8]) -> bool {
 }
 
 // These ask nothing of which one it is.
+fn third(s: &Shader) -> u8 {
+    unsafe { *s.container().as_ptr().add(2) }
+}
 fn first(c: &'static [u8]) -> u8 {
     let p = c.as_ptr();
     unsafe { *p }
@@ -36,7 +39,7 @@ fn aligned(c: &'static [u8]) -> bool {
 
 fn main() {
     let (a, b) = (Shader { bytes: &A }, Shader { bytes: &B });
-    println!("{} {}", first(&B), aligned(&A));
+    println!("{} {} {}", third(&a), first(&B), aligned(&A));
     // A static by its name is a place of its own.
     println!("{} {}", A.as_ptr() == A.as_ptr(), A.as_ptr() == B.as_ptr());
     println!("{} {}", at(&A) == at(&B), key(&a) == key(&b));
