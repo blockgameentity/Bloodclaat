@@ -1,12 +1,7 @@
 // A boxed `dyn` of a trait with associated types and its impl of that same trait, as http-body's `BoxBody<D, E>`.
-//@ gap: poll_data on a dyn that is not translated
-//@ gap: is_end_stream on a dyn that is not translated
-//@ gap: a trait with parameters
 //@ gap: blanket implementation of Body
 //@ gap: associated type P_Target_Data
 //@ gap: associated type P_Target_Error
-//@ gap: closure type parameter
-//@ gap: boxed_body_with_parts::MapErr as dyn
 use std::fmt;
 use std::pin::Pin;
 
