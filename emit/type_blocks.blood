@@ -1,0 +1,474 @@
+/// Which impl blocks and functions are written per type because of what they reach: the finding of those blocks,
+/// what asks for their copies, and the generic functions that call into one.
+namespace bloodclaat.emit
+
+/// Whether a method of impl block `j` only has a translation for the types given: it needs one of
+/// the block's parameters, as a function that is copied does, and the block translated as it is
+/// written has a gap. What translates so stays as it is.
+///
+/// Not of a trait with generic methods: those are copied per type from the block as it is written,
+/// and a copy of the block for one type would lose them.
+pub fn Program.block_needs(p: Program, o: Open, j: u64) -> bool {
+    let block: view bloodclaat.krate.Impl = p.krate.trait_impls[j]
+    let n = p.world(o).trait_at(block.of_trait) ?? return false
+    if (p.krate.traits[n].methods.any { m => is_generic_method(m) }) { return false }
+    for k in p.fns_in.lookup(block.module) ?? [] {
+        let f: view bloodclaat.krate.FnDef = p.krate.fns[k]
+        if f.of_trait != block.of_trait || f.block != block.at.id || f.copied { continue }
+        let (direct, calls) = p.needs_of(o, k)
+        let wanted: Vec<str> = direct.clone()
+        // A type whose head is known, as `Slice<A>`, is handed to a copy from generic code too.
+        let bare: Vec<(u64, Vec<bloodclaat.thir.Ty>)> = []
+        for (callee, targs) in calls {
+            let kept = targs.clone()
+            for n in 0..kept.len() { if kept[n].peel().kind != .Param { kept[n] = bloodclaat.thir.Ty { kind: .Other } } }
+            bare.push((callee, kept))
+        }
+        p.spread(bare, f.clone(), [], [], mut wanted)
+        // A `TypeId` is of the whole type, so a known head does not do: `StoreReplace<U>` that reads an `ItemIter<Self>`.
+        if p.asks_id_through(calls, f) { return true }
+        for n in 0..f.generics.len() {
+            if n < f.outer && wanted.contains(f.generics[n].name) {
+                let own = (p.fns_in.lookup(block.module) ?? []).filter({ m => p.krate.fns[m].of_trait == block.of_trait && p.krate.fns[m].block == block.at.id })
+                // What only shows once the effects are known is no gap of a trial yet.
+                let late = own.filter({ m => if p.fn_body.lookup(m) is .Some(path) { p.world(o).loud_on_params(path, 0) } else { false } }).len()
+                return late * 2 >= own.len() && late > 0 || p.world(o).refused_as_written(j, own.len())
+            }
+        }
+    }
+    false
+}
+
+/// Whether impl block `j`, with `methods` of its own, is refused as it is written for at least half
+/// of them. One that mostly translates stays: a copy for a type that cannot be written would take
+/// every method with it.
+pub fn World.refused_as_written(w: World, j: u64, methods: u64) -> bool {
+    let trial = Output.empty()
+    let uses: Set<str> = Set.new()
+    // A call of a parameter's method that will need effects is refused too, once those are known.
+    let blocked = w.impl_alone(j, mut trial, mut uses).stubs.filter({ s => s.refs.any { r => r.starts_with("trait ") && w.loud.contains(r[6..]) } }).len()
+    if blocked > 0 && blocked * 2 >= methods { return true }
+    // Where all that is refused passes a parameter on to a function copied per type, as a method
+    // calling another of its own type does, nothing short of a copy translates it.
+    trial.problems.len() > 0 && (trial.problems.len() * 2 >= methods || (trial.problems.all { p => p.what == UNNAMED }))
+}
+
+/// Where `type_blocks` holds the blanket impls over what can be called, which have no type's name.
+pub const CALLED: str = "#fn"
+
+/// Whether `block` is for every type that can be called so, as `impl<F: Fn() -> W, W> Make for F`.
+pub fn World.over_callables(w: World, block: bloodclaat.krate.Impl) -> bool {
+    block.self_ty.kind == .Param && w.trait_at(block.of_trait).is_some()
+        && (block.generics.any { g => g.name == block.self_ty.name && (g.bounds.any { b => b.name is "std::Fn" | "std::FnMut" | "std::FnOnce" }) })
+}
+
+/// Asks for the impls of a trait over what can be called that `of`'s arguments are bounded by: each
+/// is written for the pointer type given, which is then a struct that the impl can name.
+pub fn World.ask_callable_blocks(w: World, mut c: Cx, of: bloodclaat.thir.Ty) {
+    if w.type_def(of.name) == bloodclaat.thir.NONE { return }
+    for n in 0..of.args.len() {
+        let given: view bloodclaat.thir.Ty = of.args[n].peel() // `fn(&str)` is no `fn(str)`.
+        if given.kind != .FnPtr || !closed(given) { continue }
+        for j in w.type_blocks.lookup(CALLED) ?? [] {
+            let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+            if w.returned_of(block, given).is_none() || !w.bounds_argument(of.name, n, block.of_trait) { continue }
+            c.uses.insert("#I $j ${written(given)}")
+            w.pointer_as_struct(mut c, given)
+        }
+    }
+}
+
+/// Whether some impl for the type `name` bounds its `n`th argument by the trait `path`.
+pub fn World.bounds_argument(w: World, name: str, n: u64, path: str) -> bool {
+    for block in w.krate.trait_impls {
+        if block.self_ty.kind != .Adt || block.self_ty.name != name || n >= block.self_ty.args.len() || block.self_ty.args[n].kind != .Param { continue }
+        for g in block.generics {
+            if g.name == block.self_ty.args[n].name && (g.bounds.any { b => w.trait_at(b.name) == w.trait_at(path) }) { return true }
+        }
+    }
+    false
+}
+
+/// What stands for the parameters of `block`, one over what can be called, where that is the pointer
+/// type `given`. Nothing where it takes another number of arguments.
+pub fn World.returned_of(w: World, block: bloodclaat.krate.Impl, given: bloodclaat.thir.Ty) -> Option<Map<str, bloodclaat.thir.Ty>> {
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    with.insert(block.self_ty.name.clone(), given.clone())
+    for g in block.generics {
+        if g.name != block.self_ty.name { continue }
+        for bound in g.bounds {
+            if !(bound.name is "std::Fn" | "std::FnMut" | "std::FnOnce") { continue }
+            // What the bound lists is the arguments, then the result.
+            if bound.args.len() != given.args.len() { return .None }
+            if !w.matches(bound.args[bound.args.len() - 1], given.args[given.args.len() - 1], block.generics.map({ p => p.name.clone() }), mut with) { return .None }
+        }
+    }
+    for g in block.generics { if !with.contains(g.name) { return .None } }
+    .Some(with)
+}
+
+/// Where `type_blocks` holds these, which have no type's name.
+pub const BOUND: str = "#for"
+
+/// Whether `block` is such an impl: `Self` is its only parameter, or fixes the others, and it writes
+/// a method.
+pub fn World.over_bound(w: World, block: bloodclaat.krate.Impl) -> bool {
+    if block.self_ty.kind != .Param || w.fixed_by_self(block.clone()).is_none() { return false }
+    let n = w.trait_at(block.of_trait) ?? return false
+    if w.renderer(block.of_trait).is_some() || w.is_extension(block, w.krate.traits[n]) { return false }
+    let bounds = w.self_bounds(block)
+    // One bounded by its own trait is for a `Box<M>` or an `Arc<M>`, which are read as `M`.
+    if bounds.len() == 0 || (bounds.any { b => w.trait_at(b) == .Some(n) }) { return false }
+    // One with only a type to say, as `SmallSizeUser`, is what a bound by its trait asks for.
+    if w.krate.traits[n].methods.len() == 0 && block.types.len() > 0 { return true }
+    (w.fns_in.lookup(block.module) ?? []).any { k => w.krate.fns[k].of_trait == block.of_trait && w.krate.fns[k].block == block.at.id } || w.has_constants(block)
+}
+
+/// Asks for these impls of `of`: a struct, a primitive or text. One with arguments only takes those that
+/// fix a second parameter, or all where a `dyn` holds it (`held`), and only of a known associated type.
+pub fn World.ask_bound_blocks(w: World, mut c: Cx, of: bloodclaat.thir.Ty, held: bool) {
+    if !(of.kind is .Prim | .Str) && (of.kind != .Adt || !closed(of) || w.type_def(of.name) == bloodclaat.thir.NONE) { return }
+    // Every use of a type asks, and what answers does not change while a function is written.
+    if !c.bound_asked.insert("$held ${written(of)}") { return }
+    let bound: view Vec<u64> = w.type_blocks.get_view(BOUND) ?? w.none
+    for j in bound.view_of() {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if !w.bound_covers(block, of, held) { continue }
+        c.uses.insert("#I $j ${written(of.clone())}")
+    }
+}
+
+/// Asks for those that only say a type for `of`, which another type is made over: a bound of that one asks for
+/// them, though no value of `of` may be anywhere, as `Hmac<Sha256>` does.
+pub fn World.ask_named_blocks(w: World, mut c: Cx, of: bloodclaat.thir.Ty) {
+    if of.kind != .Adt || of.args.len() > 0 || w.type_def(of.name) == bloodclaat.thir.NONE { return }
+    let bound: view Vec<u64> = w.type_blocks.get_view(BOUND) ?? w.none
+    for j in bound.view_of() {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        let n = w.trait_at(block.of_trait) ?? continue
+        if w.krate.traits[n].methods.len() == 0 && w.bounds_met(block, of, 0) { c.uses.insert("#I $j ${written(of.clone())}") }
+    }
+}
+
+/// Finds these blocks among those of the modules `from..to`, while their dump is open.
+pub fn Program.find_type_blocks(mut p: Program, o: Open, from: u64, to: u64) {
+    let here: Set<str> = Set.new()
+    for m in from..to { here.insert(p.krate.modules[m].path.clone()) }
+    let found: Vec<u64> = []
+    let w = p.world(o)
+    for j in 0..w.krate.trait_impls.len() {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        // One that nothing reaches has no copies either: what only it calls is left out.
+        if w.skipped_blocks.contains(j) { continue }
+        if here.contains(block.module) && (w.over_own_parameters(block) && (w.shows_parameter(block) || w.beside_closed(j) || (block.generics.any { g => twice_bounded(g) }) || p.block_needs(o, j)) || w.over_callables(block) || w.over_bound(block.clone()) && !w.one_of_blankets(j)) { found.push(j) }
+    }
+    for j in found {
+        let name: str = if p.krate.trait_impls[j].self_ty.kind != .Param { p.krate.trait_impls[j].self_ty.name.clone() } else if p.world(o).over_callables(p.krate.trait_impls[j].clone()) { CALLED } else { BOUND }
+        add(mut p.type_blocks, name, j)
+        // Written as it stands where nothing asks for a copy (`specialise`).
+        if p.krate.trait_impls[j].self_ty.kind != .Param && !p.world(o).shows_parameter(p.krate.trait_impls[j].clone()) && !p.world(o).beside_closed(j) { add(mut p.type_blocks, NEEDING, j) }
+    }
+}
+
+/// Asks for the copies that the calls and types of the body at `path` need, as the dump has it: for a
+/// function that ends as a stub, of whose body nothing, or only a part, was written. What a program
+/// calls is counted whether or not its caller translates.
+pub fn World.asked_by(w: World, path: str, f: bloodclaat.krate.FnDef, mut c: Cx) {
+    let quiet = Cx.new(f.module, c.item.clone())
+    quiet.declared = f.generics.clone()
+    w.ask_in(path, mut quiet)
+    for u in quiet.uses.items_view() { if u.starts_with("#") { c.uses.insert(u.clone()) } }
+}
+
+priv fn World.ask_in(w: World, path: str, mut q: Cx) {
+    if !w.has_body(path) { return }
+    let b = w.read_body(path)
+    for x in b.exprs {
+        let _ = w.ty(mut q, x.ty)
+        match x.kind {
+            .Closure { path: inner } => w.ask_in(inner, mut q),
+            .Zst { path: named, targs } => w.ask_for(named, targs, mut q),
+            .Call { path: callee, targs, .. } => w.ask_for(callee, targs, mut q),
+            _ => {}
+        }
+    }
+}
+
+/// Asks for the copy that a call of `callee` with `targs` reaches, if it reaches one.
+priv fn World.ask_for(w: World, callee: str, targs: Vec<bloodclaat.thir.Ty>, mut q: Cx) {
+    if callee is "core::convert::From::from" | "core::convert::Into::into" && targs.len() == 2 {
+        let into = callee == "core::convert::Into::into"
+        let from = targs[if into { 0u64 } else { 1u64 }].clone()
+        let to = targs[if into { 1u64 } else { 0u64 }].clone()
+        if w.from_fn(mut Cx.new(q.module, q.item), from.clone(), to.clone()) is .Ok(found) && found is .Some(g) && w.is_copied(g) && w.conversion_types(g, from, to) is .Some(all) { let _ = w.asked_copy(mut q, g, all) }
+        return
+    }
+    if w.fn_at.lookup(callee) is .Some(g) {
+        if w.is_copied(g) { let _ = w.asked_copy(mut q, g, targs) }
+        return
+    }
+    let .Some((i, name)) = w.trait_item(callee) else { return }
+    if w.copied_run_method(i, name, targs) is .Some((k, types)) {
+        let _ = w.asked_copy(mut q, k, types)
+        return
+    }
+    for m in w.krate.traits[i].methods {
+        if m.name != name || !(is_generic_method(m) || w.extends(w.krate.traits[i])) { continue }
+        if w.generic_target(i, m, targs) is .Ok(target) && target.at != bloodclaat.thir.NONE && w.is_copied(target.at) { let _ = w.asked_copy(mut q, target.at, target.targs.clone()) }
+    }
+}
+
+/// `io::copy` between any two sides: 8 KiB at a time, `Interrupted` tried again, and no flush.
+pub fn World.io_copy(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<u64>) -> Out {
+    // Each side is named in the loop, so it may not be a value made there.
+    for k in 0..2 {
+        let .Borrow { of, .. } = b.exprs[strip(b, args[k])].kind else { continue }
+        if !is_place(b, of) && !b.exprs[of].ty.is_std("Sink") { return c.problem("`io::copy` from or into a value made for the call") }
+    }
+    let (buf, got, total, done) = (c.fresh("buffer"), c.fresh("got"), c.fresh("total"), c.fresh("copied"))
+    let .Call { args: read_on, .. } = b.exprs[args[2]].kind.clone() else { return c.problem("`io::copy`") }
+    let .Call { args: written_on, .. } = b.exprs[args[3]].kind.clone() else { return c.problem("`io::copy`") }
+    let .Var { id: whole } = b.exprs[read_on[1]].kind else { return c.problem("`io::copy`") }
+    let .Var { id: part } = b.exprs[written_on[1]].kind else { return c.problem("`io::copy`") }
+    let answered: bloodclaat.thir.Ty = b.exprs[args[2]].ty.clone()
+    let error = w.ty(mut c, answered.args[1].clone())
+    // A fifth argument is the count a `take` has left (`lower_copy_of_take`): no read goes past it.
+    let left: str = if args.len() == 5 { w.value(b, mut c, args[4], true).s } else { "" }
+    let room = if args.len() == 5 { c.fresh("room") } else { "" }
+    let bound: str = if args.len() == 5 { "if $left == 0 { break Result.Ok($total) }\nlet $room: u64 = if $left < 8192 { $left } else { 8192 }\n" } else { "" }
+    let spend: str = if args.len() == 5 { "$left -= $got\n" } else { "" }
+    c.names.insert(whole, "$buf[..$room]")
+    let by_write = b.exprs[args[3]].kind is .Call { path, .. } && last_name(path) == "write"
+    let at = c.fresh("at")
+    c.names.insert(part, if by_write { "$buf[$at..$got]" } else { "$buf[..$got]" })
+    let read = w.value(b, mut c, args[2], true)
+    let sunk = b.exprs[args[1]].ty.peel().is_std("Sink") // It takes all and keeps nothing.
+    let write = if sunk { atom("") } else { w.value(b, mut c, args[3], true) }
+    let written: str = if sunk { "" } else if !by_write { "${write.pre}if ${write.flat()} is .Err(e) { break Result.Err(e) }\n" } else {
+        let failed = c.fresh("failed")
+        "${w.write_loop(mut c, write, at, got, failed, error)}if $failed is .Err(e) { break Result.Err(e) }\n"
+    }
+    let pre = "let $buf: Vec<u8> = Vec.new()\nfor _ in 0..8192 { $buf.push(0u8) }\nlet $total: u64 = 0\nlet $done: Result<u64, $error> = loop {\n$bound${read.pre}let $got: u64 = match ${read.flat()} {\n.Ok(n) => n,\n.Err(e) => {\nif e.kind == .Interrupted { continue }\nbreak Result.Err(e)\n}\n}\nif $got == 0 { break Result.Ok($total) }\n$spend$written$total += $got\n}\n"
+    // A block of its own, so that what it answers is a value and may be given away.
+    Out { pre: "", s: "{\n${pre}move $done\n}", p: ATOM }
+}
+
+/// What the copy of a generic function that calls `io::copy` needs for its two sides.
+pub fn World.io_copy_needs(w: World, targs: Vec<bloodclaat.thir.Ty>, f: bloodclaat.krate.FnDef, mut direct: Vec<str>, mut calls: Vec<(u64, Vec<bloodclaat.thir.Ty>)>) {
+    let sides = [(0u64, "read"), (1u64, "write_all"), (1u64, "write"), (1u64, "flush")]
+    for (k, name) in sides {
+        // A `take` over a lent reader is read as that reader is.
+        let given: view bloodclaat.thir.Ty = targs[k]
+        let of: bloodclaat.thir.Ty = if given.is_std("Take") && given.args.len() == 1 { given.args[0].clone() } else { targs[k].clone() }
+        if w.io_method(of, name) is .Some(g) { calls.push((g, w.block_args(g, of.clone()))) } else if of.peel().kind == .Param { params_in(of, f, mut direct) }
+    }
+}
+
+/// A trait's generic default method as one implementation has it: a function of its type that the
+/// package writes, with what `Self` and the trait's names stand for in the body.
+pub struct Defaulted {
+    pub key: str
+    /// The key of the block's defaults, less the method's name.
+    pub block: str
+    pub path: str
+    pub f: bloodclaat.krate.FnDef
+    pub with: Map<str, bloodclaat.thir.Ty>
+    pub lent: bool
+    /// The parameters every copy is for.
+    pub given: Vec<str>
+}
+
+/// The generic default methods that the implementations in crates `from..to` take.
+pub fn Program.generic_defaults(p: Program, o: Open, from: u64, to: u64) -> Vec<Defaulted> {
+    let here: Set<str> = Set.new()
+    for m in from..to { here.insert(p.krate.modules[m].path.clone()) }
+    let w = p.world(o)
+    let all: Vec<Defaulted> = []
+    for block in p.krate.trait_impls {
+        if !here.contains(block.module) { continue }
+        let n = w.trait_at(block.of_trait) ?? continue
+        let t: view bloodclaat.krate.Trait = w.krate.traits[n]
+        let extension = w.is_extension(block, t); let over = !extension && w.over_bound(block.clone())
+        if !has_own_type(block) && !extension && !over { continue }
+        for m in t.methods {
+            let path = "${t.path}::${m.name}"
+            if !(is_generic_method(m) || extension) || !t.defaults.contains(m.name) || !w.has_body(path) { continue }
+            let written = false
+            for k in w.fns_in.lookup(block.module) ?? [] {
+                let f: view bloodclaat.krate.FnDef = w.krate.fns[k]
+                written = written || f.of_trait == block.of_trait && f.block == block.at.id && f.name == m.name
+            }
+            if written { continue }
+            let quiet = Cx.new(block.module, "")
+            let on = w.ty(mut quiet, block.self_ty)
+            let with = standing(block, t)
+            let renamed = renamed_params(block, m)
+            for key in renamed.keys_view() { if renamed.lookup(key) is .Some(ty) { with.insert(key.clone(), ty.clone()) } }
+            // A default of a `&mut` impl takes `self` as that reference, which leaves the caller the value.
+            if w.for_mut_ref(block, t) { with.insert("Self", bloodclaat.thir.Ty { kind: .RefMut, args: [block.self_ty.clone()] }) }
+            let f = w.default_method(block, t, m, on)
+            // A run is called as an argument, as the methods of its impl are.
+            let lent = is_lent_run(block.self_ty)
+            if lent {
+                f.has_self = false
+                f.owner = ""
+            }
+            // An extension trait's method takes `Self` as a type to be copied for, and so does a generic one of a blanket.
+            let given: Vec<str> = []
+            if extension || over {
+                f.has_self = false
+                f.owner = ""
+                f.name = "${t.name}_${m.name}"
+                given.push(block.self_ty.name.clone())
+            }
+            all.push(Defaulted { key: default_key(block, m.name), block: "${block.module} ${block.at.id}", path, f, with, lent, given })
+        }
+    }
+    all
+}
+
+/// Finds the generic functions and the blocks that call, for a type over their own parameters, a method whose block
+/// is only written per type, as `self.year()` of a `DateTime<Tz>`: Blood has no impl for the open type, so they are
+/// copied for the types given as that block is.
+pub fn Program.find_block_users(mut p: Program, o: Open, from: u64, to: u64) needs { std.tasks.Tasks } {
+    if p.type_blocks.len() == 0 { return }
+    let open: Vec<u64> = []
+    let here: Set<str> = Set.new()
+    for m in from..to {
+        here.insert(p.krate.modules[m].path.clone())
+        for n in p.fns_in.lookup(p.krate.modules[m].path) ?? [] {
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[n]
+            if f.foreign || f.copied || !(f.generics.any { g => !g.is_const }) || p.world(o).is_const_fn(f) { continue }
+            open.push(n)
+        }
+    }
+    let found = std.tasks.par_map_dynamic(open, 8) { n => p.reached_by(o, n) }
+    // Those that need types only for this. What the others need was known when the blocks were found.
+    let fresh: Set<u64> = Set.new()
+    loop {
+        let grew = false
+        for k in 0..open.len() {
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[open[k]]
+            let wanted: Vec<str> = []
+            for (i, on) in found[k].0 { if p.world(o).only_per_type(i, on) { params_in(on, f, mut wanted) } }
+            p.spread(found[k].1.filter({ call => fresh.contains(call.0) }), f, [], [], mut wanted)
+            if wanted.len() == 0 { continue }
+            if f.of_trait.len() == 0 || p.world(o).method_apart(f) {
+                let had: Vec<str> = p.needs.lookup(open[k]) ?? []
+                let all: Vec<str> = []
+                for g in f.generics { if had.contains(g.name) || wanted.contains(g.name) || g.is_const { all.push(g.name.clone()) } }
+                if all.len() <= had.len() { continue }
+                p.needs.insert(open[k], all)
+                let _ = fresh.insert(open[k])
+                grew = true
+                continue
+            }
+            let block = p.open_block_of(o, open[k]) ?? continue
+            let name: str = p.krate.trait_impls[block].self_ty.name.clone()
+            if (p.type_blocks.lookup(name) ?? []).contains(block) { continue }
+            for key in [name, NEEDING] { add(mut p.type_blocks, key.clone(), block) }
+            grew = true
+        }
+        if !grew { break }
+    }
+}
+
+/// The impl block of method `n`, where it is for a generic type of the program and can be copied per type.
+priv fn Program.open_block_of(p: Program, o: Open, n: u64) -> Option<u64> {
+    let f: view bloodclaat.krate.FnDef = p.krate.fns[n]
+    let w = p.world(o)
+    for j in w.blocks_of(f.of_trait) {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if block.module != f.module || block.at.id != f.block { continue }
+        let t = w.trait_at(block.of_trait) ?? return .None
+        // Those are copied per type from the block as it is written.
+        if !w.over_own_parameters(block) || w.skipped_blocks.contains(j) || (w.krate.traits[t].methods.any { m => is_generic_method(m) }) { return .None }
+        return .Some(j)
+    }
+    .None
+}
+
+/// Whether trait `i` is written for `on`, a type with parameters in it, by a block that is copied per type.
+priv fn World.only_per_type(w: World, i: u64, on: bloodclaat.thir.Ty) -> bool {
+    (w.type_blocks.lookup(on.name) ?? []).any { j => w.trait_at(w.krate.trait_impls[j].of_trait) == .Some(i) }
+}
+
+/// What function `n` asks of types with parameters in them, each with the trait it asks, and the functions it calls.
+priv fn Program.reached_by(p: Program, o: Open, n: u64) -> (Vec<(u64, bloodclaat.thir.Ty)>, Vec<(u64, Vec<bloodclaat.thir.Ty>)>) {
+    let asked: Vec<(u64, bloodclaat.thir.Ty)> = []
+    let calls: Vec<(u64, Vec<bloodclaat.thir.Ty>)> = []
+    let path = p.fn_body.lookup(n) ?? return (asked, calls)
+    if o.dump.has(path) { p.world(o).reached_in(path, mut asked, mut calls) }
+    (asked, calls)
+}
+
+priv fn World.reached_in(w: World, path: str, mut asked: Vec<(u64, bloodclaat.thir.Ty)>, mut calls: Vec<(u64, Vec<bloodclaat.thir.Ty>)>) {
+    let b = w.read_body(path)
+    for x in b.exprs {
+        let (callee, targs) = match x.kind {
+            .Closure { path: inner } => {
+                if w.has_body(inner) { w.reached_in(inner, mut asked, mut calls) }
+                continue
+            }
+            .Zst { path: named, targs } => (named.clone(), targs.clone()),
+            .Call { path: named, targs, .. } => (named.clone(), targs.clone()),
+            _ => continue,
+        }
+        if w.fn_at.lookup(callee) is .Some(g) {
+            let of: view bloodclaat.krate.FnDef = w.krate.fns[g]
+            calls.push((g, targs.clone()))
+            if of.generics.len() != targs.len() { continue }
+            // What it is given for a parameter has to have the traits that one is bounded by.
+            for k in 0..targs.len() {
+                if !open_type(targs[k]) { continue }
+                for bound in of.generics[k].bounds { if w.trait_at(bound.name) is .Some(i) { asked.push((i, targs[k].peel().to_owned())) } }
+            }
+        } else if targs.len() > 0 && open_type(targs[0]) && w.trait_item(callee) is .Some((i, _)) { asked.push((i, targs[0].peel().to_owned())) }
+    }
+}
+
+/// Whether `t` is a generic type with parameters of the function it stands in among its arguments.
+priv fn open_type(t: bloodclaat.thir.Ty) -> bool {
+    let of: view bloodclaat.thir.Ty = t.peel()
+    of.kind == .Adt && of.args.len() > 0 && is_generic(of.to_owned())
+}
+
+/// Whether a call of trait `i` with `targs` is on a known type while what the trait is given has a parameter in it, as
+/// `x.as_()` of an `f32` under `where f32: AsPrimitive<T>`, and no impl is for every such argument. Blood bounds
+/// parameters only, so just a copy for the types given knows the impl.
+pub fn World.impl_by_given(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> bool {
+    let count = w.krate.traits[i].generics.len()
+    if count == 0 || targs.len() < 1 + count || is_generic(targs[0].clone()) { return false }
+    if !(targs[1..1 + count].any { t => is_generic(t.clone()) }) { return false }
+    for j in w.blocks_of(w.krate.traits[i].path) {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if block.trait_args.len() != count { continue }
+        let params: Vec<str> = block.generics.map({ g => g.name.clone() })
+        let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+        if !w.matches(block.self_ty, targs[0].peel(), params.clone(), mut with) { continue }
+        let fits = true
+        for n in 0..count { fits = fits && w.matches(block.trait_args[n], targs[1 + n], params.clone(), mut with) }
+        if fits { return false }
+    }
+    true
+}
+
+/// Whether another block of the trait of block `j`, one over parameters, is for a type that block `j` would be for but
+/// for its bounds, as `impl Pow<i8> for Rgb<i8>` beside `impl<T: Float> Pow<T> for Rgb<T>`. Blood does not ask the
+/// bounds and refuses the two, so the open one is only written for the types given.
+pub fn World.beside_closed(w: World, j: u64) -> bool {
+    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+    if w.trait_at(block.of_trait).is_none() || !(block.generics.any { g => !g.is_const }) || w.is_type_copy(j) { return false }
+    let params: Vec<str> = block.generics.map({ g => g.name.clone() })
+    for k in w.blocks_of(block.of_trait) {
+        let other: view bloodclaat.krate.Impl = w.krate.trait_impls[k]
+        let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+        if k == j || other.generics.len() > 0 || w.is_type_copy(k) || other.trait_args.len() != block.trait_args.len() { continue }
+        if !w.matches(block.self_ty, other.self_ty, params.clone(), mut with) || !w.matches_all(block.trait_args, other.trait_args, params.clone(), mut with) { continue }
+        // A parameter named twice stands for one type.
+        let same = written(substituted(block.self_ty.clone(), with)) == written(other.self_ty.clone())
+        for n in 0..block.trait_args.len() { same = same && written(substituted(block.trait_args[n].clone(), with)) == written(other.trait_args[n].clone()) }
+        if same { return true }
+    }
+    false
+}

@@ -25,6 +25,11 @@ impl Decoder {
         }
         Ok(n)
     }
+
+    fn codes(&self, at: usize) -> Result<usize, String> {
+        let table = self.tables.get(at).as_ref().ok_or_else(|| format!("no place {at}"))?.as_ref().ok_or("no table")?;
+        Ok(table.codes.len())
+    }
 }
 
 fn main() {
@@ -33,5 +38,6 @@ fn main() {
     decoder.wanted.push(1);
     println!("{:?}", decoder.check());
     decoder.wanted[2] = 9;
+    println!("{:?} {:?} {:?}", decoder.codes(0), decoder.codes(2), decoder.codes(7));
     println!("{:?}", decoder.check());
 }
