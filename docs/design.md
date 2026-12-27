@@ -1066,7 +1066,11 @@ takes, over an enum other than `Option`, that is a gap: Blood lends what such an
   The trait's parameters and associated types are what the `impl` gives it, in the closures too. An
   associated type the block's bounds fix (`F::Error` with `F: Parser<I, Error = E>`) is the fixed type.
 - A trait method declares `from { params }` only for a result holding a reference. A type an
-  implementer chooses, returned by value, is owned: a body that reads it out of `self` clones it.
+  implementer chooses, returned by value, is owned: a body that reads it out of `self` clones it. Where it
+  shares a lifetime with a parameter, as `Self::Reader<'a>` or `Box<dyn Reader + 'a>` with `input: &'a [u8]`,
+  it borrows from that one, whichever implementer answers (`World.from_row`). A generic function that answers
+  such a type of a parameter of its own, `C::Reader<'a>`, is refused by Blood, and so is a method that changes
+  itself on a `dyn` whose value holds a view.
 - A value of an implementer's type passed by value is `move`d, or cloned where Rust copies it. Of a
   type parameter it goes through `rt.owned`: Blood counts what `clone` answers there as borrowed.
 
