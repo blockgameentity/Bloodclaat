@@ -309,6 +309,8 @@ Two types that two blocks of one function declare under one name are told apart 
 | a struct that is boxed and made raw (`Box::into_raw(Box::new(T { .. }))`) | its address in C memory, the one representation of `&T`, `&mut T` and pointers to it in the whole program (`emit/resident.blood`); a raw pointer to it may be what a std function that only hands it on is given (`then_some`, `mem::replace`); see "Structs at their C address" |
 | the same of a struct without a C layout that is made elsewhere, as `give<T>(value: T)` does | a handle too, where every use of a value of it only moves it, also through `Option`, `Result` and `?`: one borrowed, read by a field or taken apart where it is owned is still a gap |
 | `Box::into_raw` / `Box::from_raw` of another struct or enum, without a C layout or not made raw where it is boxed, one declared in a function without a `repr`, or a `Result`, whose pointer C takes as `void *` or an integer | the value in a slot, the pointer the address of a cell that names it; `from_raw` takes it out once, from any thread, and panics on a second time or a pointer that is not of one. `&*p`, `(*p).field` and `p.as_ref()` of a struct with no parameters, whose fields nothing changes in place but cells (atomics, locks, `Arc`), are a copy out of the slot that shares those cells. Any other use through the pointer anywhere (a write, `&mut`, a cast to another type, C given it as a pointer to the type, the address of a `&T` of it) is a gap at both calls, which name the place |
+| `let new = Box::new(S { .. });`, read through (`&*new.status`) and then made raw by one `Box::into_raw(new)` that runs whenever its block does | made raw where it is made, and read through the pointer (`raw_early`) |
+| `if a && let Some(x) = lock.as_mut() { y } else { n }`, a guard taken by the chain | nested `if`s without an `else`, which note that they ran or hold what they answer; `n` runs after them, so the guard has ended there (`part_chain`). One whose answer lends something is a gap |
 | `Box::into_raw` / `Box::from_raw` of a number, a `bool` or a pointer | memory of its own that holds it; `from_raw` reads it out and frees that memory |
 | `handle.as_ref()` on a pointer to such a struct, also in a generic function as `get<T>`, which is then written per type | the pointer itself, or `None` for a null one: what is read through the answer is read from the slot the handle names, so a second handle sees it |
 | a `repr(C, align(16))` `Copy` struct that raw pointers lead to, as `CONTEXT` | `&T` and `&mut T` of it are `rt.Ptr` in the whole program, and a borrowed local is a C block aligned as Rust says; the value stays the plain record, written `@repr(C)` with what it holds (`emit/memory.blood`) |
@@ -1812,7 +1814,7 @@ rejected, since earlier crates were not looked at with it in mind. Where a use d
 fit, nothing changes, and the gap at `into_raw` names the first such use.
 
 A struct without `repr(C)` is a handle where it fits one (see the row of `Box::into_raw`). Where it does not, as one with
-a lock, a list or a `Drop` in it, it lies at an address all the same (`why_unfit`), in the layout `repr(C)` would give its
+a lock, a list or a `Drop` in it, or as one whose field's address is taken or which is read where it is owned, it lies at an address all the same (`why_unfit`, and `scan_resident` where a body shows it), in the layout `repr(C)` would give its
 fields: C has none to go by and only hands the pointer back, and every read is of a field by name. A cast of the pointer
 that counts on offsets of its own is not seen.
 
@@ -1843,6 +1845,9 @@ code read more than the first word of some objects; nothing moves out of it but 
   and `from_raw` change nothing; a value that ends runs its drop work and is freed; a `Copy` or
   `clone` is new memory. So `Box<T>` need not be told apart from `T`, and a local, parameter, answer
   or field of a type stops being a reason against it.
+- **A `Box` of a `repr(C)` struct in a field.** In a struct with a layout of ours the value lies in line, as one without the
+  box: its address stays as long as its owner does, and `&*s.status` is it. Taking the box out of its owner copies the value,
+  which then has another address. In a `repr(C)` struct C finds a pointer there, which is not made yet: a gap that names the field.
 - **Nested by value.** The inner struct lies at its offset. A move into the field copies the bytes
   there and frees the memory they came from; a move out does the reverse. `&outer.inner` is the
   outer address and the offset. An inner struct that is plain data elsewhere stays plain data: it is

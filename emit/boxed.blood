@@ -566,3 +566,95 @@ pub fn number_locks(mut b: bloodclaat.thir.Body) {
         }
     }
 }
+
+/// `let new = Box::new(T { .. });`, read through and then made raw by the one `Box::into_raw(new)` that every way out
+/// of its block passes: the box is made raw where it is made, and what reads it goes through the pointer.
+pub fn raw_early(mut b: bloodclaat.thir.Body) {
+    let raws: Vec<(u64, u64)> = []
+    for e in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[e].kind else { continue }
+        if args.len() != 1 || short(path) != "alloc::boxed::into_raw" { continue }
+        if b.exprs[strip(b, args[0])].kind is .Var { id } { raws.push((e, id)) }
+    }
+    if raws.len() == 0 { return }
+    let above = expr_parents(b)
+    let size = b.exprs.len()
+    for (e, id) in raws {
+        let .Some((block, init, line)) = boxed_there(b, id) else { continue }
+        if !always_reached(b, above, e, block) { continue }
+        let until = b.exprs[e].loc.line
+        if (b.exprs.any { x => x.kind is .Return { .. } | .Break { .. } | .Continue { .. } && x.loc.line >= line && x.loc.line <= until }) { continue }
+        let uses: Vec<u64> = []
+        let fits = true
+        for u in 0..size {
+            if !(b.exprs[u].kind is .Var { id: v } && v == id) { continue }
+            uses.push(u)
+            let up = above.get_cloned(u)
+            while up is .Some(x) && b.exprs[x].kind is .Wrap { .. } { up = above.get_cloned(x) }
+            let .Some(x) = up else { fits = false; continue }
+            if x != e && !(b.exprs[x].kind is .Field { .. } | .Deref { .. }) { fits = false }
+        }
+        if !fits { continue }
+        let of = b.exprs[init].ty.clone()
+        let pointer = b.exprs[e].ty.clone()
+        // The call that makes it raw goes round what makes the box, and `into_raw` is left with the pointer.
+        let made = push(mut b, .Call { path: "alloc::boxed::into_raw", targs: [of.clone()], fun: bloodclaat.thir.NONE, args: [init] }, pointer.clone(), init)
+        for s in 0..b.stmts.len() {
+            let .Let { pat, init: from, otherwise } = b.stmts[s].kind.clone() else { continue }
+            if from != init { continue }
+            let .Bind { id: v, .. } = pat.kind else { continue }
+            if v != id { continue }
+            pat.ty = pointer.clone()
+            b.stmts[s].kind = .Let { pat, init: made, otherwise }
+        }
+        if b.exprs[e].kind is .Call { fun, .. } && fun != bloodclaat.thir.NONE { b.exprs[fun].kind = .Tuple { items: [] } }
+        for u in uses {
+            let up = above.get_cloned(u)
+            let between: Vec<u64> = [u]
+            while up is .Some(x) && b.exprs[x].kind is .Wrap { .. } {
+                between.push(x)
+                up = above.get_cloned(x)
+            }
+            let .Some(x) = up else { continue }
+            if x == e || b.exprs[x].kind is .Deref { .. } {
+                for n in between { b.exprs[n].ty = pointer.clone() }
+                if x == e { b.exprs[e].kind = .Wrap { of: u } }
+                continue
+            }
+            let held = push(mut b, .Var { id }, pointer.clone(), u)
+            b.exprs[u].kind = .Deref { of: held }
+        }
+    }
+    // The body's value stays the last expression.
+    if b.exprs.len() > size { b.exprs.push(b.exprs[size - 1].clone()) }
+}
+
+/// Where local `id` is bound to a `Box::new` of a struct written out: the block, what it is bound to, and the line.
+fn boxed_there(b: bloodclaat.thir.Body, id: u64) -> Option<(u64, u64, u64)> {
+    for k in 0..b.blocks.len() {
+        for s in b.blocks[k].stmts {
+            let .Let { pat, init, .. } = b.stmts[s].kind else { continue }
+            if init == bloodclaat.thir.NONE { continue }
+            let .Bind { id: v, sub, .. } = pat.kind else { continue }
+            if v != id || sub.len() > 0 { continue }
+            let made = call_of(b, init, "alloc::boxed::new") ?? return .None
+            let literal = strip(b, made)
+            if !(b.exprs[literal].kind is .Adt { .. }) || b.exprs[literal].ty.kind != .Adt { return .None }
+            return .Some((k, init, b.stmts[s].loc.line))
+        }
+    }
+    .None
+}
+
+/// Whether `e` runs whenever block `block` runs to its end: only blocks and calls lie between.
+fn always_reached(b: bloodclaat.thir.Body, above: Map<u64, u64>, e: u64, block: u64) -> bool {
+    let at = e
+    loop {
+        at = above.get_cloned(at) ?? return false
+        match b.exprs[at].kind {
+            .Block { id } => if id == block { return true },
+            .Wrap { .. } | .Call { .. } | .Cast { .. } | .Coerce { .. } | .Tuple { .. } | .Adt { .. } => {}
+            _ => return false,
+        }
+    }
+}

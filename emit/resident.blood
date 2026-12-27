@@ -40,21 +40,7 @@ pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, fro
     }
     // One without a `repr` first: what it nests is kept at its place only where it is in memory itself.
     made = p.world(o).plain_last(made)
-    let next = 0
-    while next < made.len() {
-        let name: str = made[next].clone()
-        next += 1
-        if p.tentative.contains(name) || p.rejected.contains(name) { continue }
-        // Crates before this one have been looked at without it, which is right only where
-        // none of them can name it.
-        match p.why_unfit(o, here, name) {
-            .Some(why) => p.rejected.insert(name.clone(), why),
-            .None => {
-                let _ = p.tentative.insert(name.clone())
-                if p.own_layout.contains(name) { p.world(o).nest_closure(mut made) }
-            }
-        }
-    }
+    p.choose_made(o, here, mut made)
     let written = p.world(o).written_in_place(skipped)
     for name in written {
         if p.given.contains(name) || p.rejected.contains(name) { continue }
@@ -75,7 +61,55 @@ pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, fro
     for name in p.tentative.items_view() { chosen.push(name.clone()) }
     chosen.sort()
     if chosen.len() == 0 { return }
-    let seen = std.tasks.par_map_dynamic(numbers, 8) { i => p.world(o).pointer_uses(o.dump.order[i], chosen, skipped) }
+    let failed = p.keep_fitting(o, numbers, chosen, skipped)
+    // A handle that some use does not fit lies in memory all the same, where every use fits that.
+    for name in failed {
+        if p.world(o).lies_in_c(name) || p.given.contains(name) { continue }
+        let why: str = p.rejected.lookup(name) ?? continue
+        let _ = p.own_layout.insert(name.clone())
+        let lent = p.loaned.remove(name)
+        let nest: Vec<str> = [name.clone()]
+        p.world(o).nest_closure(mut nest)
+        let _ = p.rejected.remove(name)
+        p.choose_made(o, here, mut nest)
+        let tried: Vec<str> = []
+        for n in nest { if p.tentative.contains(n) && !chosen.contains(n) || n == name { tried.push(n.clone()) } }
+        let fits = nest.all({ n => p.tentative.contains(n) }) && p.keep_fitting(o, numbers, tried, skipped).len() == 0
+        if fits { continue }
+        for n in tried {
+            let _ = p.tentative.remove(n)
+            if !p.rejected.contains(n) { p.rejected.insert(n.clone(), why.clone()) }
+        }
+        let _ = p.own_layout.remove(name)
+        p.rejected.insert(name.clone(), why)
+        if lent { p.loaned.insert(name.clone()) }
+    }
+    p.part_nests(o)
+}
+
+/// Takes up those of `made` that can be kept, and what each one nests.
+priv fn Program.choose_made(mut p: Program, o: Open, here: Set<str>, mut made: Vec<str>) {
+    let next = 0
+    while next < made.len() {
+        let name: str = made[next].clone()
+        next += 1
+        if p.tentative.contains(name) || p.rejected.contains(name) { continue }
+        // Crates before this one have been looked at without it, which is right only where
+        // none of them can name it.
+        match p.why_unfit(o, here, name) {
+            .Some(why) => p.rejected.insert(name.clone(), why),
+            .None => {
+                let _ = p.tentative.insert(name.clone())
+                if p.own_layout.contains(name) { p.world(o).nest_closure(mut made) }
+            }
+        }
+    }
+}
+
+/// Rejects each of `chosen` that some body has a use of which does not fit, and answers those.
+priv fn Program.keep_fitting(mut p: Program, o: Open, numbers: Vec<u64>, chosen: Vec<str>, skipped: Set<str>) -> Vec<str> needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    let seen = std.tasks.par_map_dynamic(numbers.clone(), 8) { i => p.world(o).pointer_uses(o.dump.order[i], chosen, skipped) }
     let why: Vec<str> = Vec.filled<str>(chosen.len(), "")
     let borrowed: Set<u64> = Set.new()
     for one in seen {
@@ -89,10 +123,11 @@ pub fn Program.scan_resident(mut p: Program, o: Open, bodies: Map<u64, str>, fro
         if why[n].len() > 0 {
             let _ = p.tentative.remove(name)
             p.rejected.insert(name.clone(), why[n].clone())
+            out.push(name.clone())
         }
         if borrowed.contains(n) && !p.given.contains(name) && !p.world(o).lies_in_c(name) { p.loaned.insert(name.clone()) }
     }
-    p.part_nests(o)
+    out
 }
 
 /// Changes the signatures to match what was chosen, once every crate has been looked at.
@@ -184,6 +219,8 @@ priv fn World.unfit_own(w: World, name: str) -> Option<str> {
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     if d.is_enum || w.unfit_params(d) || !(d.repr.kind == "c" || w.table_lies_first(name) || w.own_layout.contains(name)) || d.repr.packed != 0 || d.repr.align != 0 { return .Some("it is not a plain `repr(C)` struct") }
     if d.derives.len() > 0 { return .Some("it derives ${d.derives[0]}") }
+    // C finds a pointer there; the value in the box would lie in its place.
+    if d.repr.kind is "c" | "transparent" { for f in d.variants[0].fields { if f.ty.told.starts_with("box ") { return .Some("its field `${f.name}` is a `Box`") } } }
     for block in w.krate.trait_impls {
         if block.self_ty.kind == .Adt && block.self_ty.name == d.path && !(block.of_trait is "std::Send" | "std::Sync" | "std::Drop") && !w.trait_at_address(block) { return .Some("it implements ${block.of_trait}") }
     }
@@ -320,6 +357,10 @@ pub fn World.kept_at_address(w: World, t: bloodclaat.thir.Ty) -> bool {
 /// The body `b` with resident structs as their addresses.
 pub fn World.lower_resident(w: World, mut b: bloodclaat.thir.Body) {
     if w.resident.len() == 0 { return }
+    // A box in a field of such a struct is the value in it, which lies there: `*s.status` is `s.status`.
+    for e in 0..b.exprs.len() {
+        if b.exprs[e].kind is .Deref { of } && b.exprs[of].ty.kind == .Adt && b.exprs[of].ty.told.starts_with("box ") && w.owns_memory(b.exprs[of].ty.name) && b.exprs[strip(b, of)].kind is .Field { .. } { b.exprs[e].kind = .Wrap { of } }
+    }
     w.read_none_only(mut b)
     w.lower_rows(mut b)
     w.lower_owned(mut b)
