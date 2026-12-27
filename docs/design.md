@@ -885,7 +885,8 @@ and one bounded by `Into<X>` of a number, a `String` or an `Option` of a `Copy` 
 caller makes one of what it has.
 `where` clauses are merged into the parameter list, those of a method on its `impl`'s parameters
 and on associated types included, `impl Trait` arguments become named parameters,
-type aliases are expanded, `PhantomData` is `()`, and a call spells its type arguments only when no
+type aliases are expanded, `Infallible` as an argument of a type is the runtime's, also where a dump spells it `!`,
+`PhantomData` is `()`, and a call spells its type arguments only when no
 parameter's type settles them.
 
 Blood counts a copy of a parameter's value as borrowed, since the parameter may stand for a type with a view, so it
@@ -1086,7 +1087,8 @@ takes, over an enum other than `Option`, that is a gap: Blood lends what such an
 A method that needs effects is left out too, since Blood keeps traits pure (`emit/unlisted.blood`): when
 any implementation needs a service, each type has the method as a plain `Type.method` with `needs`, a call
 on a known type goes there and a call on `dyn` to `DynTrait.method`. Ending a `Box<dyn Trait>` counts as well: what the
-enum's `dispose` needs is noted before the methods are chosen. Which methods move shows only with
+enum's `dispose` needs is noted before the methods are chosen. A `dispose` whose `Drop` has no translation is a
+stub that stops, as any function that calls what is not there (`World.glue_stub`). Which methods move shows only with
 the whole call graph, so calls and methods are written both ways.
 
 A call on a type parameter reaches a moved method only from a copy of the caller for its types (as for
