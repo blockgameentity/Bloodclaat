@@ -1,5 +1,6 @@
 //! An implementation that forwards to the one of a parameter, with that one's error for its own, and a method that
 //! has no translation: it stops where it is reached, under the signature the trait asks for.
+//! An `UnsafeCell` of a text has no translation; one of a number has (`unsafe_cell_forwarded`).
 //@ gap: type std::UnsafeCell
 use std::cell::UnsafeCell;
 use std::pin::Pin;
@@ -8,7 +9,7 @@ pub trait Sink<Item> {
     type Error;
     fn ready(&mut self) -> bool;
     fn start_send(self: Pin<&mut Self>, item: Item) -> Result<(), Self::Error>;
-    fn count_in(&mut self, item: Item, at: &UnsafeCell<u32>) -> Result<(), Self::Error>;
+    fn count_in(&mut self, item: Item, at: &UnsafeCell<String>) -> Result<(), Self::Error>;
     fn send_all(&mut self, items: Vec<Item>) -> Result<usize, Self::Error>;
 }
 
@@ -23,8 +24,8 @@ impl Sink<u32> for Kept {
         self.get_mut().0.push(item);
         Ok(())
     }
-    fn count_in(&mut self, item: u32, at: &UnsafeCell<u32>) -> Result<(), String> {
-        unsafe { *at.get() += item };
+    fn count_in(&mut self, item: u32, at: &UnsafeCell<String>) -> Result<(), String> {
+        unsafe { (*at.get()).push_str(&item.to_string()) };
         Ok(())
     }
     fn send_all(&mut self, items: Vec<u32>) -> Result<usize, String> {
@@ -47,8 +48,8 @@ impl<'a> Sink<&'a [u8]> for Copied {
         self.get_mut().0.extend_from_slice(item);
         Ok(())
     }
-    fn count_in(&mut self, item: &'a [u8], at: &UnsafeCell<u32>) -> Result<(), u8> {
-        unsafe { *at.get() += item.len() as u32 };
+    fn count_in(&mut self, item: &'a [u8], at: &UnsafeCell<String>) -> Result<(), u8> {
+        unsafe { (*at.get()).push_str(&item.len().to_string()) };
         Ok(())
     }
     fn send_all(&mut self, items: Vec<&'a [u8]>) -> Result<usize, u8> {
@@ -71,7 +72,7 @@ impl<S: Sink<Item>, Item> Sink<Item> for Fuse<S> {
         let this = unsafe { self.get_unchecked_mut() };
         unsafe { Pin::new_unchecked(&mut this.inner) }.start_send(item)
     }
-    fn count_in(&mut self, item: Item, at: &UnsafeCell<u32>) -> Result<(), Self::Error> {
+    fn count_in(&mut self, item: Item, at: &UnsafeCell<String>) -> Result<(), Self::Error> {
         self.inner.count_in(item, at)
     }
     fn send_all(&mut self, items: Vec<Item>) -> Result<usize, Self::Error> {
