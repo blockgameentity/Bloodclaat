@@ -1,4 +1,4 @@
-//@ gap: a `poll` of what may be an async block, whose `Pending` is not handed straight on
+//@ gap: a `poll` of what may be an async block or a receiver, or beside one, whose `Pending` is not handed straight on
 // Which of two kept blocks is ready first: they would run one after the other.
 use std::future::Future;
 use std::pin::Pin;
