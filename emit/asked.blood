@@ -491,8 +491,8 @@ pub fn World.maker_body(w: World, i: u64) -> Option<bloodclaat.thir.Body> {
 /// Ends the local `place`, a struct with a `&mut` field and a `Drop` of its own, where it is: what its `Drop` writes
 /// through the field goes back to the owner with the rest, which a copy given to `dispose` would lose.
 pub fn World.end_holder(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> Option<str> {
-    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
-    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || !w.has_drop(i) || !w.holds_mut(i) { return .None }
+    if !w.ends_with_loan(t) { return .None }
+    let i = w.type_def(t.name)
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     c.called(d.module, "${d.name}.drop")
     let lines = w.call_drop(mut c, i, if t.args.len() > 0 { t } else { bloodclaat.thir.Ty { kind: .Other } })
@@ -504,11 +504,80 @@ pub fn World.end_holder(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) 
     .Some(lines)
 }
 
+/// Whether `t` is a struct with a `&mut` field and a `Drop` of its own, which ends where it is.
+pub fn World.ends_with_loan(w: World, t: bloodclaat.thir.Ty) -> bool {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && w.has_drop(i) && w.holds_mut(i)
+}
+
+/// What goes back where local `id`, of type `t`, is dropped by name at `at` on only some paths. The lines `back` run at the
+/// end of its block, so nothing here, or a copy where a way out leaves from there. None where the owner is named after it.
+pub fn World.back_so_far(w: World, b: bloodclaat.thir.Body, c: Cx, id: u64, at: bloodclaat.thir.Loc, back: str, t: bloodclaat.thir.Ty) -> Option<str> {
+    let owner = first_word(back)
+    let leaves = false
+    let inner: Option<bloodclaat.thir.Loc> = .None
+    // The block that declares the local may be one made for a `while let`, which lies nowhere in the source.
+    let whole: Set<u64> = Set.new()
+    for e in 0..b.exprs.len() {
+        let .Block { id: k } = b.exprs[e].kind else { continue }
+        if (b.blocks[k].stmts.any { s => b.stmts[s].kind is .Let { pat, .. } && pat.kind is .Bind { id: own, .. } && own == id }) { for x in within_tree(b, e) { let _ = whole.insert(x) } }
+    }
+    for k in b.blocks {
+        if k.loc.line == 0 || !within(at, k.loc) { continue }
+        if inner is .Some(l) { if within(k.loc, l) { inner = .Some(k.loc.clone()) } } else { inner = .Some(k.loc.clone()) }
+    }
+    if whole.len() == 0 { return .None }
+    let near = inner ?? return .None
+    // What the drops at a way out name is no use of the owner: they run after what goes back here.
+    let ended: Set<u64> = Set.new()
+    for x in b.exprs { if x.kind is .Dispose { of, .. } { let _ = ended.insert(strip(b, ended_local(b, of))) } }
+    for e in 0..b.exprs.len() {
+        let x: view bloodclaat.thir.Expr = b.exprs[e]
+        if !(x.loc.line > at.end_line || x.loc.line == at.end_line && x.loc.col >= at.end_col) { continue }
+        if x.kind is .Return { .. } | .Break { .. } | .Continue { .. } && within(x.loc, near) { leaves = true }
+        if x.kind is .Var { id: v } && whole.contains(e) && !ended.contains(e) && first_word(c.names.lookup(v) ?? "") == owner { return .None }
+    }
+    if !leaves { return .Some("") }
+    // The copy is the value itself, written back once more at the end: one with work of its own to end would end twice.
+    let i = w.type_def(t.name)
+    for n in 0..w.krate.types[i].variants[0].fields.len() {
+        let of = w.field_as(i, n, t)
+        if of.kind == .RefMut && (w.needs_drop(of.peel()) || w.holds_interior(of.peel(), mut Set.new())) { return .None }
+    }
+    let lines = ""
+    for line in back.trim().split("\n") {
+        let cut = line.find(" = move ") ?? return .None
+        let from = line[cut + 8..]
+        if from.contains(" ") || from.contains("(") { return .None }
+        lines.push("${line[..cut]} = $from.clone()\n")
+    }
+    .Some(lines)
+}
+
+/// `let _ = x` of a local reads nothing and moves nothing, so the local is not named by it.
+pub fn drop_idle_mentions(mut b: bloodclaat.thir.Body) {
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise, .. } = b.stmts[s].kind else { continue }
+        if !(pat.kind is .Wild) || init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE { continue }
+        let at = strip(b, init)
+        if !(b.exprs[at].kind is .Var { .. }) { continue }
+        b.exprs[at].kind = .Tuple { items: [] }
+        b.exprs[at].ty = bloodclaat.thir.Ty { kind: .Tuple }
+        b.exprs[init].ty = bloodclaat.thir.Ty { kind: .Tuple }
+        b.stmts[s].kind = .Let { pat: bloodclaat.thir.Pat { kind: .Wild, ty: bloodclaat.thir.Ty { kind: .Tuple }, loc: pat.loc }, init, otherwise }
+    }
+}
+
+/// The local that a `.Dispose` of `of` ends, out of the flag that a `drop` of it on only some paths lowers.
+pub fn ended_local(b: bloodclaat.thir.Body, of: u64) -> u64 {
+    if b.exprs[strip(b, of)].kind is .Moved { of: held, .. } && b.exprs[strip(b, held)].kind is .Var { .. } { strip(b, held) } else { of }
+}
+
 /// Whether local `id`, a struct with a `&mut` field, has a `Drop` of its own that is written on every way out of its
 /// block: the value goes back right after it there, before the `Drop` of what lent it runs.
 pub fn World.ends_itself(w: World, b: bloodclaat.thir.Body, id: u64, t: bloodclaat.thir.Ty) -> bool {
     let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
-    i != bloodclaat.thir.NONE && w.has_drop(i) && b.exprs.any({ x => x.kind is .Dispose { of, flag: bloodclaat.thir.NONE } && b.exprs[strip(b, of)].kind is .Var { id: own } && own == id })
+    i != bloodclaat.thir.NONE && w.has_drop(i) && b.exprs.any({ x => x.kind is .Dispose { of, .. } && b.exprs[strip(b, ended_local(b, of))].kind is .Var { id: own } && own == id })
 }
 
 /// Whether every impl of the struct at `path` leaves its parameter `g` open, and asks no more of it than a list and
