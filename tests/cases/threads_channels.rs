@@ -45,8 +45,8 @@ fn main() {
     drop(rx);
     println!("{}", tx.send(8).is_err());
 
-    for bound in [0, 1, 3] {
-        let (tx, rx) = mpsc::sync_channel::<u64>(bound);
+    for bound in [0, 1, 3u64] {
+        let (tx, rx) = mpsc::sync_channel::<u64>(bound as usize);
         let done = Arc::new(Mutex::new(0u64));
         let sent = done.clone();
         let sender = thread::spawn(move || {
@@ -55,6 +55,10 @@ fn main() {
                 *sent.lock().unwrap() = i + 1;
             }
         });
+        // On a busy machine the sender may start late.
+        while *done.lock().unwrap() < bound {
+            thread::sleep(Duration::from_millis(1));
+        }
         thread::sleep(Duration::from_millis(20));
         println!("bound {bound}: {} sent before a receive", *done.lock().unwrap());
         let mut all = Vec::new();
