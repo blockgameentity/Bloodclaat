@@ -557,6 +557,9 @@ A generic function given such a struct by value, as a visitor is given a `MapAcc
 own for that type, which takes it as `mut` (`emit/holders.blood`): the caller names it, lends it and
 hands the value back as for any local. The copy must only use it as a local holder may be used:
 keeping it, dropping it or answering it is a gap, as is a trait's default method given one.
+A method that takes it by value may answer it beside a value, as serde_json's `variant_seed(self, seed)` does in `Ok((val, self))`: the struct stays
+where it was lent, the tuple has `()` in its place, and the name a caller gives that part is the local it lent (`answer_beside`). A tuple of
+that kind that is kept whole or made of another such struct is a gap. The error of such a call is copied where an arm names it.
 
 Where the value holds a function, Blood keeps every copy of it lent, so the maker takes it by `move` and
 its caller moves it in, as clap's `Parser::new` does a `Command`; a caller that itself only borrows it is
