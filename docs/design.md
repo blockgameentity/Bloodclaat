@@ -1533,7 +1533,7 @@ those of any type; `Context` holds one `Waker`. `Future` is a trait of the progr
 `Output`. A `Waker` is the `Arc` of the program's one `Wake`, and where there is none a `Notify` of the runtime, which keeps a wake until it is
 waited for. `?` of a `Poll<Result<T, E>>` leaves with the error and hands `Pending` on. What `pin_project` makes of a pinned value, a struct or
 an enum of borrows of its fields, is never made, as nothing may hold a `&mut`: a function that only takes a borrow apart into such a
-struct is not written, `self.project().first` is `self.first`, and a `match` on a projection is one on the value (`World.projected`).
+struct is not written, nor is the struct where the two stand in a `const _`, `self.project().first` is `self.first`, and a `match` on a projection is one on the value (`World.projected`).
 Reported: a projection used as a whole, `project_replace`, a `RawWaker`, a `Wake` of a second type.
 
 **`.await` of such a future** (`emit/polled.blood`) asks it in a loop: `Ready` ends the loop, and after a `Pending` the task sleeps outside any
