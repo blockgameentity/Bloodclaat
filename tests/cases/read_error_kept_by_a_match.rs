@@ -34,7 +34,7 @@ pub fn run() -> String {
     std::fs::write(&at, "alphabet").unwrap();
     let mut file = BufReader::new(File::open(&at).unwrap());
     let mut out = format!("{:?} {:?} {:?} ", plain(&mut file), given(&mut file), plain(&mut file));
-    for text in ["alphabet", "bet", "alpha", ""] { out += &format!("{:?} ", sized(&mut text.as_bytes())); }
+    for text in ["alphabet", "bet", "alpha", ""] { out += &format!("{:?} ", sized(&mut std::io::Cursor::new(text.as_bytes().to_vec()))); }
     let mut held = Held { from: BufReader::new(File::open(&at).unwrap()), seen: 0 };
     while let Some(r) = held.next() { out += &format!("{r:?} "); }
     std::fs::remove_file(&at).unwrap();
