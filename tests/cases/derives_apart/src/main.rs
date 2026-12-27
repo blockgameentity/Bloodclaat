@@ -4,6 +4,7 @@
 //@ file-has: disk.blood pub struct Tally
 //@ file-has: disk.blood pub struct Config
 //@ file-lacks: disk.blood __Visitor
+//@ file-lacks: disk.blood Show
 //@ file-has: disk.derived.blood __Visitor
 //@ file-has: disk.derived.blood of this module: Deserialize
 //@ file-lacks: disk.derived.blood fn read
