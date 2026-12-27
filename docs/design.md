@@ -703,7 +703,7 @@ callback spawns reaches the starter.
 A struct with atomics of which a reference is kept (in a field for good, in an `AtomicPtr`, or answered by a function), as
 `tracing`'s `DefaultCallsite` is, is held another way. Its atomics are `rt.Atom` cells (see Atomic fields), which
 every copy of the struct reaches, so its static is a value made on first use in `Globals`, as a `LazyLock` is,
-and whoever holds the reference holds a copy, also the one a function answers of an element of an array of them, or of a static made of locks. Any initialiser will do, since it runs. A `dyn` of one is still the
+and whoever holds the reference holds a copy, also the one a function answers of an element of an array of them, or of a static made of locks. A trait's method without parameters that answers such a static answers the value, and one that hands that on as a `&dyn Trait` in every implementation answers the `dyn`. Any initialiser will do, since it runs. A `dyn` of one is still the
 variant without a value, which makes or reads that value, so its methods answer everything; those that have to
 leave their trait for it do. A `const` may not call that function, so a `static` or `const` that holds a plain
 reference to such a static is refused by `blood check`. A type with a `const` of its own, a `repr` or anything
@@ -1236,6 +1236,7 @@ those as parameters too (`Core<BufferKind, BufferKind_Pos>`, `Program.nested_typ
 A conversion whose source or answer alone names an associated type (`From<&Managed<P>> for Lent<P::T>`) is copied for its
 own parameters (`World.said_apart`), and found by what it converts from where its answer has lost them
 (`World.said_by_source`).
+What a function pointer lends as a `&mut` list is copied where it is only read as a slice, since Blood takes the slice for a second use of the argument; a list with cells there is a gap.
 A function pointer kept as a number calls the closures that are written: one whose function is a stub is left out, its
 number stays (`World.closures_gone`).
 An impl block whose parameter is bounded by one trait twice, as `N: IsLess<U8> + IsLess<U16>`, is written for each type that
