@@ -1391,6 +1391,13 @@ The translator takes a crate with its dependencies and writes one package. Each 
 namespace, its key: the crate's name, or `name_2` for a second build of the same name. Crates are read
 dependencies first.
 
+The package is that of the program, whatever order the list has (`crates.lead`): the crate no other needs that is a
+program, or the one `--program` names, and else the library asked for. Its modules lie at the top as in the Rust source,
+its root in `main.blood`. The library of the same Cargo package lies beside them, its root in `lib.blood`, and the
+package has its name; a program that shares that name has the namespace `name_main`. Another program of the Cargo package
+is under `bin`. Every other crate, one of the same workspace too, is under `extern-crates`. Where two modules would share
+a file, the program's is under `main` (`migrate.file_of`).
+
 An item's identity is its key and definition path, which is what DefIds and rustdoc's `paths` print (the
 crate hash in a DefId tells two builds apart). Types, constructors and patterns in a dump are printed by a
 path the item is reachable at instead; `crates.blood` follows those through `use` items and the direct
