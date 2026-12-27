@@ -1,7 +1,6 @@
 //! Where a `char` or a type spelled like another one would be shown or dispatched as that other
 //! one, the translation says so. `char_method.rs` has the ways that are right.
 //@ gap: a default method that formats its type parameter
-//@ gap: a generic call that would run a trait's impl for another type
 //@ gap: as dyn char_method_gap::Kind
 //@ gap: to_string of
 

@@ -1047,7 +1047,12 @@ one, as of `u64` and `NonZeroU64`, stay two functions; a request for a copy carr
 
 A generic call whose type argument has two impls that are one type here is refused only where the callee can run one
 of them: not where no call or closure of its body is given the parameter and nothing is made a `dyn` there, as
-serde's `visit_none` (`World.runs_nothing_of`).
+serde's `visit_none` (`World.runs_nothing_of`). Elsewhere it goes to a copy of the callee for that type
+(`World.copied_for_hidden`): `char` and `u32` have one impl of zerovec's `AsULE` here, and in the copy the bound is
+gone and the methods are the functions of the impl set apart. So are a function named as a value and `==` of a generic
+type whose own `eq` asks such a trait. Where no copy can stand for it (a `dyn`, a default method that formats its
+type, a comparison within an `Option` or a derived one, a std trait but `PartialEq` written by hand over such a
+bound) it is a gap, never the other type's impl.
 
 A holder of views of bytes handed back to its owner field by field has its views assigned last (`back_by_field`):
 Blood refuses to overwrite one while the holder that carried it is still read.
