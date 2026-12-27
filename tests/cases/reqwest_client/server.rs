@@ -27,18 +27,21 @@ fn certificate(dir: &Path, name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `openssl s_server` answering with the file `page`, which holds the whole response. `timeout` ends it.
+/// `openssl s_server` answering with the file `page`, which holds the whole response. The shell
+/// waits on a pipe that only this program holds, so both end with it, however it ends, and the files go.
 fn tls_server(dir: &Path, more: &[&str]) -> std::io::Result<u16> {
     let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-    Command::new("timeout")
-        .args(["600", "openssl", "s_server", "-quiet", "-HTTP", "-cert", "server.pem", "-key", "server.key", "-accept"])
+    let mut shell = Command::new("sh")
+        .args(["-c", "openssl \"$@\" < /dev/null & cat; kill $!; rm -rf \"$PWD\"", "sh"])
+        .args(["s_server", "-quiet", "-HTTP", "-cert", "server.pem", "-key", "server.key", "-accept"])
         .arg(format!("127.0.0.1:{port}"))
         .args(more)
         .current_dir(dir)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
+    std::mem::forget(shell.stdin.take());
     for _ in 0..200 {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             break;
