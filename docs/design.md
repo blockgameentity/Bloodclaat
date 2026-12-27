@@ -164,7 +164,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | `Option` and `Result` methods | `match`, closure bodies spliced in; a closure that returns early stays a function |
 | `xs.get(r)` where `r` is a `Range`, `RangeFrom` or `RangeTo` held in a field or a local (`World.ends_of`) | its ends are read from it. A gap: one that a call answers, or a `RangeInclusive` that is held |
 | `impl<F> GetFeature<F> for Features where Values: GetFeature<F>`, its body asking `Values`, a concrete type that has the trait once for each argument, as `ring` asks what a processor can | the method is copied for each argument it is asked with, where it is known which block is meant (`World.asked_by_argument`) |
-| a parameter that only a bound of an `impl` names, as the `Response` of `impl<S: Service<Req>, Req> Debug for State<S, Req>` | left out with that bound where no function of the `impl` has a use for it: Blood finds no type for it. Else all the bounds stay. A bound by a trait that is for functions, as `F: FnOnce1<A>`, is left out too where no function of the `impl` touches a value over `F` (`without_function_bounds`) |
+| a parameter that only a bound of an `impl` names, as the `Response` of `impl<S: Service<Req>, Req> Debug for State<S, Req>` | left out with that bound where no function of the `impl` has a use for it: Blood finds no type for it. Else all the bounds stay. A bound by a trait that is for functions, as `F: FnOnce1<A>`, is left out too where no function of the `impl` touches a value over `F` (`without_function_bounds`), with those above it that are for functions and a parameter that nothing else names |
 | `#[derive(PartialEq, Hash)]` of an enum that keeps a view (h2's `Name<'a>`) | written out, by variant and then field by field; of a generic one a gap |
 | a `&[u8]` field of an enum that holds itself and is cloned (serde's `Content::Bytes`), or of an enum a struct holds by value (`Unexpected::Bytes`) | a list of its own, as `&str` is a `str`: Blood takes a clone of an enum that keeps a view for a view of the source. One copy for each value made. `as_ptr` or `ptr::eq` on a binding of it is a gap; other enums over bytes keep the view |
 | `panic!` | `rt.panic`, which stops the program. It writes the message with `dbg`, which only a `blood build --dev` keeps: a release build stops without it |
@@ -1177,7 +1177,9 @@ So is a block whose trait puts a value of its own parameter in what a `&mut` len
 
 A `where` on a type of the program, `Inner<A, A::Item>: Trait`, asks `A` for what the one impl of `Trait` for `Inner` asks
 of its parameters (`krate.take_over_bounds`), since Blood bounds parameters alone. Where that impl is for `Flat<F, F::Ok>` and this type
-holds a `Flat<A, B>`, `B` is what `A` says `Ok` is: `A: Fut<Ok = B>`. Where the impl a call relies on was itself refused, the call is a gap that names it (`Impls.lacks`, an asked name
+holds a `Flat<A, B>`, `B` is what `A` says `Ok` is: `A: Fut<Ok = B>`. The trait asked for may only stand below the
+one that has the type, as `Done: Steps`, and `Flat<Map<S, F>, U>` says of `F` what it answers (`says_type`). `<Flat<S, U> as Steps>::Item` is
+what that impl binds, in a body too (`World.name_projections`). Where the impl a call relies on was itself refused, the call is a gap that names it (`Impls.lacks`, an asked name
 that begins with `?`); no case shows that yet.
 
 A blanket `impl<M: Bound> Trait for M` of the program with a method of its own is written once for each
