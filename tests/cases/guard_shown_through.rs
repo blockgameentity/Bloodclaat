@@ -1,6 +1,6 @@
 // Guards that hold a pointer to what they lend, shown as that, which is read from memory of no known layout: spin's.
 //@ gap: std::UnsafeCell::new
-//@ gap: read through a raw pointer to T
+//@ gap: call to core::ops::deref::DerefMut::deref_mut
 use std::cell::UnsafeCell;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
