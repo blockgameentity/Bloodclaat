@@ -1,6 +1,5 @@
-// A constant typed by a struct that keeps an associated type of `Self`: no impl can name that type
-// in its signature, so the constant is a gap and the program still loads.
-//@ gap: associated type Ule
+// A constant typed by a struct that keeps an associated type of `Self`: the trait cannot name that type, so it
+// declares no such constant, and each type keeps its own, which is read there (`constant_table_read_per_type`).
 trait AsUle {
     type Ule;
 }
