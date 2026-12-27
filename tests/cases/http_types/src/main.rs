@@ -7,6 +7,7 @@ mod derived;
 mod iter;
 mod message;
 mod parts;
+mod target;
 
 fn show(map: &HeaderMap) {
     println!("{} {:?}", map.len(), map);
@@ -51,6 +52,7 @@ fn main() {
     println!("{:?}", StatusCode::IM_A_TEAPOT.canonical_reason());
     message::run();
     parts::run();
+    target::run();
     iter::run();
     iter::compare();
     derived::run();
