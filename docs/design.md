@@ -1,7 +1,7 @@
 # Design
 
 Input: rustc's typed bodies (`-Zunpretty=thir-flat`) and rustdoc JSON (items). Output: one Blood package.
-Two types that two blocks of one function declare under one name are told apart only by rustc's verbose dump, taken where the plain one shows it (`tools/names-apart`): the later ones are named `Name__1`.
+Two types that two blocks of one function declare under one name are told apart only by rustc's verbose dump, taken where the plain one shows it (`tools/names-apart`): the later ones are named `Name__1`. A type is told apart on every line, also beside a `DefId(..)`, as that of a projection.
 
 ## Rules
 
