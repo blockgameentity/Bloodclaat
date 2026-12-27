@@ -1589,7 +1589,10 @@ three fetches on a pool, also under `timeout`, `Row::get` and `try_get` by name 
 error's `code`, `constraint` and message; `begin`, `commit`, `rollback`, a transaction inside a transaction (a savepoint), `acquire`, and
 `PgConnection` as a parameter or an executor. A transaction or a connection of one's own is the number of a connection held, the depth
 it was begun at and whether it gives the connection back; dropping it sends `ROLLBACK` (or the savepoint's) without waiting for the
-answer. `begin`, `commit` and `acquire` under `timeout` are not mapped. Differences: a pool's connections are closed when a pool is next used, not by a task in
+answer. `migrate!` writes a `Migrator` out as `sqlx` does, and its `run` on a pool or a connection keeps `sqlx`'s own table, checksums and advisory lock
+(also that a run that failed leaves the lock on its connection), so that either program goes on where the other stopped; `iter`,
+`version_exists` and `MigrateError` are there, `undo`, `Migrator::new` and the setters are not. `begin`, `commit`, `acquire` and `run` under
+`timeout` are not mapped. Differences: a pool's connections are closed when a pool is next used, not by a task in
 the background; `PGSERVICE`, which `sqlx` ignores, is still read by libpq; `verify-ca` and `verify-full` are refused; the `Debug`
 of an `Error` whose cause is another crate's stops the program; TLS is the system library's, not rustls; a query a `timeout`
 ends has its connection closed, where `sqlx` gives it back and reads the answer away; a connection dropped with an answer still unread

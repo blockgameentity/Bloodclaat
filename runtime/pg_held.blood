@@ -1,0 +1,407 @@
+/// A connection held by the program, a transaction on it, and `sqlx::migrate` over one; the lists and times of a column.
+namespace bloodclaat.rt
+
+/// A connection held: a `PoolConnection` or `PgConnection` (`level` 0), or a `Transaction` at its
+/// depth. The one that took it from the pool `owns` it and gives it back when it ends.
+pub struct PgHeld { n: u64, level: u64, owns: bool }
+
+/// What a query runs on: `&PgPool`, or `&mut PgConnection`.
+pub enum PgOn { Pooled(PgPool), Held(PgHeld) }
+
+pub fn pg_on_pool(pool: PgPool) -> PgOn { .Pooled(pool) }
+pub fn pg_on(c: PgHeld) -> PgOn { .Held(PgHeld { n: c.n, level: c.level, owns: c.owns }) }
+
+fn pg_run(on: PgOn, move q: PgQuery, watch: Watch) -> Option<Result<(Vec<PgRow>, u64), PgError>> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    match on {
+        .Pooled(pool) => pg_run_pool(pool, move q, watch),
+        .Held(c) => {
+            let .Some(taken) = bloodclaat.rt.Pools.lend(c.n) else { return .Some(.Err(.WorkerCrashed)) }
+            let conn = move taken
+            let out = pg_run_on(mut conn, q, watch)
+            // An answer left unread stays: the next statement reads it first, as `sqlx` does.
+            let gave_up = out.is_err() && conn.unread && pg_gave_up(watch)
+            bloodclaat.rt.Pools.back(c.n, move conn)
+            if gave_up { .None } else { .Some(move out) }
+        }
+    }
+}
+
+/// `BEGIN`, `COMMIT` and their like, sent as text as `sqlx` sends them.
+fn pg_command(mut c: PgConn, sql: str) -> Result<bool, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    if c.unread {
+        match pg_finish_answers(mut c, watch_none()) { .Ok(_) => {}, .Err(e) => return .Err(move e) }
+    }
+    c.unread = true
+    let text = pg_ended(sql)
+    if bloodclaat.rt.Pg.send_text(c.h, text) == 0i32 { return .Err(.Io(pg_message(c.h))) }
+    let status = match pg_answer(c.h, watch_none()) { .Ok(s) => s, .Err(e) => return .Err(move e) }
+    let why: Option<PgError> = if status == 1i32 { .None } else { .Some(pg_server_error(c.h)) }
+    match pg_finish_answers(mut c, watch_none()) { .Ok(_) => {}, .Err(e) => return .Err(move e) }
+    bloodclaat.rt.Pg.clear(c.h)
+    if why is .Some(_) { return .Err(why.unwrap_or(.WorkerCrashed)) }
+    .Ok(true)
+}
+
+fn pg_command_held(n: u64, sql: str) -> Result<bool, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    let .Some(taken) = bloodclaat.rt.Pools.lend(n) else { return .Err(.WorkerCrashed) }
+    let conn = move taken
+    let out = pg_command(mut conn, sql)
+    bloodclaat.rt.Pools.back(n, move conn)
+    out
+}
+
+pub fn pgpool_acquire(pool: PgPool) -> Result<PgHeld, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    match pg_acquire(pool, watch_none()) {
+        .Ok(c) => .Ok(PgHeld { n: bloodclaat.rt.Pools.hold(pool.n, move c, 0u64), level: 0, owns: true }),
+        .Err(e) => .Err(move e),
+    }
+}
+
+pub fn pgpool_begin(pool: PgPool) -> Result<PgHeld, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    let conn = match pg_acquire(pool, watch_none()) { .Ok(c) => c, .Err(e) => return .Err(move e) }
+    if pg_command(mut conn, "BEGIN") is .Err(e) {
+        pg_release(pool, move conn)
+        return .Err(e.clone())
+    }
+    .Ok(PgHeld { n: bloodclaat.rt.Pools.hold(pool.n, move conn, 1u64), level: 1, owns: true })
+}
+
+/// A transaction of a connection already held, or a savepoint inside one.
+pub fn pgheld_begin(c: PgHeld) -> Result<PgHeld, PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    let depth = bloodclaat.rt.Pools.depth(c.n)
+    match pg_command_held(c.n, if depth == 0 { "BEGIN" } else { "SAVEPOINT _sqlx_savepoint_$depth" }) {
+        .Ok(_) => {
+            bloodclaat.rt.Pools.deepen(c.n, depth + 1)
+            .Ok(PgHeld { n: c.n, level: depth + 1, owns: false })
+        }
+        .Err(e) => .Err(move e),
+    }
+}
+
+fn pg_end(move c: PgHeld, all: str, one: str) -> Result<(), PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    let inner = c.level - 1
+    let out = pg_command_held(c.n, if c.level == 1 { all.clone() } else { "$one _sqlx_savepoint_$inner" })
+    // A command that failed leaves the depth: the end of `c` rolls back.
+    if out.is_ok() { bloodclaat.rt.Pools.deepen(c.n, inner) }
+    pgheld_close(move c)
+    match move out { .Ok(_) => .Ok(()), .Err(e) => .Err(move e) }
+}
+
+pub fn pgheld_commit(move c: PgHeld) -> Result<(), PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    pg_end(move c, "COMMIT", "RELEASE SAVEPOINT")
+}
+
+pub fn pgheld_rollback(move c: PgHeld) -> Result<(), PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    pg_end(move c, "ROLLBACK", "ROLLBACK TO SAVEPOINT")
+}
+
+/// The end of a `PoolConnection` or `Transaction`. What is not committed is rolled back: the command
+/// is sent and its answer left unread, so that no end waits for the server.
+pub fn pgheld_close(move c: PgHeld) needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Chans, std.sys.Clock } {
+    if c.level > 0 && bloodclaat.rt.Pools.depth(c.n) >= c.level {
+        let inner = c.level - 1
+        if bloodclaat.rt.Pools.lend(c.n) is .Some(taken) {
+            let conn = taken.clone()
+            let text = pg_ended(if c.level == 1 { "ROLLBACK" } else { "ROLLBACK TO SAVEPOINT _sqlx_savepoint_$inner" })
+            // With an answer already unread the command cannot follow it: the connection is given up.
+            if conn.unread || bloodclaat.rt.Pg.send_text(conn.h, text) == 0i32 {
+                bloodclaat.rt.Pg.finish(conn.h)
+            } else {
+                let _ = bloodclaat.rt.Pg.flush(conn.h)
+                conn.unread = true
+                bloodclaat.rt.Pools.back(c.n, move conn)
+            }
+        }
+        bloodclaat.rt.Pools.deepen(c.n, inner)
+    }
+    if !c.owns { return }
+    let pool = PgPool { n: bloodclaat.rt.Pools.lender(c.n) }
+    let lent = bloodclaat.rt.Pools.lend(c.n)
+    bloodclaat.rt.Pools.free(c.n)
+    if lent is .Some(conn) { pg_release(pool, conn.clone()) }
+}
+
+/// `Migrator`, as `migrate!` writes it out.
+pub struct PgMigrator { migrations: Vec<PgMigration>, ignore_missing: bool, locking: bool, no_tx: bool }
+
+/// `Migration`: one file, by the number and the words of its name, with the SHA-384 of its text.
+pub struct PgMigration { version: i64, description: str, migration_type: PgMigrationType, sql: str, checksum: Vec<u8>, no_tx: bool }
+
+@derive(Copy)
+pub enum PgMigrationType { Simple, ReversibleUp, ReversibleDown }
+
+/// `MigrateError`, its variants in the order `sqlx` declares them.
+pub enum PgMigrateError {
+    Execute(PgError),
+    ExecuteMigration(PgError, i64),
+    Source(str),
+    VersionMissing(i64),
+    VersionMismatch(i64),
+    VersionNotPresent(i64),
+    VersionTooOld(i64, i64),
+    VersionTooNew(i64, i64),
+    ForceNotSupported,
+    InvalidMixReversibleAndSimple,
+    Dirty(i64),
+}
+
+pub fn pgmigrateerror_text(e: PgMigrateError) -> str {
+    match e {
+        .Execute(why) => "while executing migrations: ${pgerror_text(why)}",
+        .ExecuteMigration(why, v) => "while executing migration $v: ${pgerror_text(why)}",
+        .Source(why) => "while resolving migrations: $why",
+        .VersionMissing(v) => "migration $v was previously applied but is missing in the resolved migrations",
+        .VersionMismatch(v) => "migration $v was previously applied but has been modified",
+        .VersionNotPresent(v) => "migration $v is not present in the migration source",
+        .VersionTooOld(v, last) => "migration $v is older than the latest applied migration $last",
+        .VersionTooNew(v, last) => "migration $v is newer than the latest applied migration $last",
+        .ForceNotSupported => "database driver does not support force-dropping a database (Only PostgreSQL)",
+        .InvalidMixReversibleAndSimple => "cannot mix reversible migrations with simple migrations. All migrations should be reversible or simple migrations",
+        .Dirty(v) => "migration $v is partially applied; fix and remove row from `_sqlx_migrations` table",
+    }
+}
+
+impl Display for PgMigrateError {
+    fn fmt_display(this: PgMigrateError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> { f.write_str(pgmigrateerror_text(this)) }
+}
+
+/// `derive(Debug)`'s text; of `Source`, whose cause is another crate's error, the program stops.
+impl Debug for PgMigrateError {
+    fn fmt_debug(this: PgMigrateError, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> {
+        match this {
+            .Execute(why) => {
+                let d = debug_tuple(mut f, "Execute")
+                pg_debug_entry(mut d, mut f, why)
+                d.finish(mut f)
+            }
+            .ExecuteMigration(why, v) => {
+                let d = debug_tuple(mut f, "ExecuteMigration")
+                pg_debug_entry(mut d, mut f, why)
+                pg_debug_entry(mut d, mut f, v)
+                d.finish(mut f)
+            }
+            .Source(why) => panic<Result<(), bloodclaat.rt.FmtError>>("Debug of this MigrateError is not translated: $why"),
+            .VersionMissing(v) => pg_debug_versions(mut f, "VersionMissing", [v]),
+            .VersionMismatch(v) => pg_debug_versions(mut f, "VersionMismatch", [v]),
+            .VersionNotPresent(v) => pg_debug_versions(mut f, "VersionNotPresent", [v]),
+            .VersionTooOld(v, last) => pg_debug_versions(mut f, "VersionTooOld", [v, last]),
+            .VersionTooNew(v, last) => pg_debug_versions(mut f, "VersionTooNew", [v, last]),
+            .ForceNotSupported => f.write_str("ForceNotSupported"),
+            .InvalidMixReversibleAndSimple => f.write_str("InvalidMixReversibleAndSimple"),
+            .Dirty(v) => pg_debug_versions(mut f, "Dirty", [v]),
+        }
+    }
+}
+
+fn pg_debug_versions(mut f: bloodclaat.rt.Formatter, name: str, versions: [i64]) -> Result<(), bloodclaat.rt.FmtError> {
+    let d = debug_tuple(mut f, name)
+    for v in versions { pg_debug_entry(mut d, mut f, v) }
+    d.finish(mut f)
+}
+
+fn pg_debug_entry<T: bloodclaat.rt.Debug>(mut d: bloodclaat.rt.Builder, mut f: bloodclaat.rt.Formatter, value: T) {
+    if d.entry(mut f) {
+        let r = value.fmt_debug(mut f)
+        d.end(mut f, r)
+    }
+}
+
+pub fn pgmigrationtype_is_up_migration(t: PgMigrationType) -> bool { !(t is .ReversibleDown) }
+pub fn pgmigrationtype_is_down_migration(t: PgMigrationType) -> bool { t is .ReversibleDown }
+
+pub fn pgmigrator_version_exists(m: PgMigrator, version: i64) -> bool { m.migrations.any { one => one.version == version } }
+
+/// `Migrator::run`. The lock of a run that failed stays on its connection, as `sqlx` leaves it.
+pub fn pgmigrator_run(m: PgMigrator, on: PgOn) -> Result<(), PgMigrateError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    match on {
+        .Held(c) => pg_migrate(m, c),
+        .Pooled(pool) => match pgpool_acquire(pool) {
+            .Ok(c) => {
+                let held = move c
+                let out = pg_migrate(m, held)
+                pgheld_close(move held)
+                out
+            }
+            .Err(e) => .Err(.Execute(move e)),
+        },
+    }
+}
+
+fn pg_migrate(m: PgMigrator, c: PgHeld) -> Result<(), PgMigrateError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    if m.locking && pg_migrate_lock(c, "SELECT pg_advisory_lock($$1)") is .Some(e) { return .Err(.Execute(e.clone())) }
+    let table = "\nCREATE TABLE IF NOT EXISTS _sqlx_migrations (\n    version BIGINT PRIMARY KEY,\n    description TEXT NOT NULL,\n    installed_on TIMESTAMPTZ NOT NULL DEFAULT now(),\n    success BOOLEAN NOT NULL,\n    checksum BYTEA NOT NULL,\n    execution_time BIGINT NOT NULL\n);\n"
+    if pg_script(c.n, table) is .Some(e) { return .Err(.Execute(e.clone())) }
+    match pg_scalar_optional<i64>(pg_query("SELECT version FROM _sqlx_migrations WHERE success = false ORDER BY version LIMIT 1"), pg_on(c)) {
+        .Ok(found) => if found is .Some(v) { return .Err(.Dirty(v)) }
+        .Err(e) => return .Err(.Execute(move e)),
+    }
+    let rows = match pg_fetch_all(pg_query("SELECT version, checksum FROM _sqlx_migrations ORDER BY version"), pg_on(c)) {
+        .Ok(rows) => rows,
+        .Err(e) => return .Err(.Execute(move e)),
+    }
+    let applied: Map<i64, Vec<u8>> = Map.new()
+    let missing: Option<i64> = .None
+    for row in rows {
+        let v = match pg_try_get_at<i64>(row, 0u64) { .Ok(v) => v, .Err(e) => return .Err(.Execute(move e)) }
+        let sum = match pg_try_get_at<Vec<u8>>(row, 1u64) { .Ok(s) => s, .Err(e) => return .Err(.Execute(move e)) }
+        applied.insert(v, move sum)
+        if missing is .None && !m.ignore_missing && !pgmigrator_version_exists(m, v) { missing = .Some(v) }
+    }
+    if missing is .Some(v) { return .Err(.VersionMissing(v)) }
+    for one in m.migrations {
+        if one.migration_type is .ReversibleDown { continue }
+        match applied.lookup(one.version) {
+            .Some(sum) => if sum != one.checksum { return .Err(.VersionMismatch(one.version)) }
+            .None => if pg_migrate_apply(c, one) is .Some(e) { return .Err(e.clone()) }
+        }
+    }
+    if m.locking && pg_migrate_lock(c, "SELECT pg_advisory_unlock($$1)") is .Some(e) { return .Err(.Execute(e.clone())) }
+    .Ok(())
+}
+
+/// Runs one migration and notes it, both in one transaction unless its file says `-- no-transaction`.
+fn pg_migrate_apply(c: PgHeld, one: PgMigration) -> Option<PgMigrateError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    if one.no_tx {
+        if pg_migrate_execute(c, one) is .Some(e) { return .Some(e.clone()) }
+    } else {
+        let tx = match pgheld_begin(c) { .Ok(t) => t, .Err(e) => return .Some(.Execute(move e)) }
+        if pg_migrate_execute(tx, one) is .Some(e) {
+            pgheld_close(move tx)
+            return .Some(e.clone())
+        }
+        if pgheld_commit(move tx) is .Err(e) { return .Some(.Execute(e.clone())) }
+    }
+    let took = (std.sys.Clock.now() - start).to_i64()
+    let timed = pg_bind<i64>(pg_bind<i64>(pg_query("\n    UPDATE _sqlx_migrations\n    SET execution_time = $$1\n    WHERE version = $$2\n"), took), one.version)
+    match pg_execute(move timed, pg_on(c)) { .Ok(_) => .None, .Err(e) => .Some(.Execute(move e)) }
+}
+
+fn pg_migrate_execute(c: PgHeld, one: PgMigration) -> Option<PgMigrateError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    if pg_script(c.n, one.sql) is .Some(e) { return .Some(.ExecuteMigration(e.clone(), one.version)) }
+    let noted = pg_query("\n    INSERT INTO _sqlx_migrations ( version, description, success, checksum, execution_time )\n    VALUES ( $$1, $$2, TRUE, $$3, -1 )\n")
+    let bound = pg_bind_bytes(pg_bind<str>(pg_bind<i64>(move noted, one.version), one.description), one.checksum)
+    match pg_execute(move bound, pg_on(c)) { .Ok(_) => .None, .Err(e) => .Some(.Execute(move e)) }
+}
+
+/// Takes or gives back the lock of the database's own number.
+fn pg_migrate_lock(c: PgHeld, sql: str) -> Option<PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    let name = match pg_scalar_one<str>(pg_query("SELECT current_database()"), pg_on(c)) { .Ok(n) => n, .Err(e) => return .Some(move e) }
+    let id = (0x3d32ad9eu64 * pg_crc32(std.bytes.of_str(name)).to_u64()).to_i64()
+    match pg_execute(pg_bind<i64>(pg_query(sql), id), pg_on(c)) { .Ok(_) => .None, .Err(e) => .Some(move e) }
+}
+
+/// CRC-32/ISO-HDLC.
+fn pg_crc32(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for b in bytes {
+        crc = crc ^ b.to_u32()
+        for _i in 0..8u64 { crc = if crc & 1u32 == 1u32 { (crc >> 1) ^ 0xEDB88320u32 } else { crc >> 1 } }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+/// Runs a text of several statements, up to the first that fails. A connection a `COPY` waits on is given up:
+/// what it waits for never comes.
+fn pg_script(n: u64, sql: str) -> Option<PgError> needs { bloodclaat.rt.Pg, bloodclaat.rt.Pools, bloodclaat.rt.Procs, bloodclaat.rt.Chans, bloodclaat.rt.Threads, bloodclaat.rt.Signals, std.sys.Clock } {
+    if sql.contains("\0") { return .Some(.Protocol("the statement holds a NUL")) }
+    let .Some(taken) = bloodclaat.rt.Pools.lend(n) else { return .Some(.WorkerCrashed) }
+    let c = move taken
+    let why: Option<PgError> = .None
+    if c.unread && pg_finish_answers(mut c, watch_none()) is .Err(e) { why = .Some(e.clone()) }
+    if why is .None {
+        c.unread = true
+        let text = pg_ended(sql)
+        if bloodclaat.rt.Pg.send_text(c.h, text) == 0i32 { why = .Some(.Io(pg_message(c.h))) }
+        while c.unread && why is .None {
+            match pg_answer(c.h, watch_none()) {
+                .Ok(status) => if status < 0i32 {
+                    c.unread = false
+                } else if status == 3i32 || status == 4i32 || status == 8i32 {
+                    bloodclaat.rt.Pg.finish(c.h)
+                    return .Some(.Protocol("COPY is not run by a query"))
+                } else if status > 2i32 {
+                    why = .Some(pg_server_error(c.h))
+                }
+                .Err(e) => why = .Some(move e),
+            }
+        }
+        if c.unread && pg_finish_answers(mut c, watch_none()) is .Err(e) { why = .Some(e.clone()) }
+        if !c.unread { bloodclaat.rt.Pg.clear(c.h) }
+    }
+    bloodclaat.rt.Pools.back(n, move c)
+    why
+}
+
+// The lists and times a column may hold.
+
+impl PgValue for Vec<bool> {
+    fn pg_oid() -> u32 { 1000u32 }
+    fn pg_array() -> u32 { 0u32 }
+    fn pg_put(x: Vec<bool>, mut out: Vec<u8>) { pg_put_array<bool>(x, mut out) }
+    fn pg_take(kind: u32, value: Option<[u8]>) -> Result<Vec<bool>, str> { pg_take_array<bool>(kind, value, "alloc::vec::Vec<bool>", "BOOL[]") }
+}
+impl PgValue for Vec<i16> {
+    fn pg_oid() -> u32 { 1005u32 }
+    fn pg_array() -> u32 { 0u32 }
+    fn pg_put(x: Vec<i16>, mut out: Vec<u8>) { pg_put_array<i16>(x, mut out) }
+    fn pg_take(kind: u32, value: Option<[u8]>) -> Result<Vec<i16>, str> { pg_take_array<i16>(kind, value, "alloc::vec::Vec<i16>", "INT2[]") }
+}
+impl PgValue for Vec<i32> {
+    fn pg_oid() -> u32 { 1007u32 }
+    fn pg_array() -> u32 { 0u32 }
+    fn pg_put(x: Vec<i32>, mut out: Vec<u8>) { pg_put_array<i32>(x, mut out) }
+    fn pg_take(kind: u32, value: Option<[u8]>) -> Result<Vec<i32>, str> { pg_take_array<i32>(kind, value, "alloc::vec::Vec<i32>", "INT4[]") }
+}
+impl PgValue for Vec<i64> {
+    fn pg_oid() -> u32 { 1016u32 }
+    fn pg_array() -> u32 { 0u32 }
+    fn pg_put(x: Vec<i64>, mut out: Vec<u8>) { pg_put_array<i64>(x, mut out) }
+    fn pg_take(kind: u32, value: Option<[u8]>) -> Result<Vec<i64>, str> { pg_take_array<i64>(kind, value, "alloc::vec::Vec<i64>", "INT8[]") }
+}
+impl PgValue for Vec<f32> {
+    fn pg_oid() -> u32 { 1021u32 }
+    fn pg_array() -> u32 { 0u32 }
+    fn pg_put(x: Vec<f32>, mut out: Vec<u8>) { pg_put_array<f32>(x, mut out) }
+    fn pg_take(kind: u32, value: Option<[u8]>) -> Result<Vec<f32>, str> { pg_take_array<f32>(kind, value, "alloc::vec::Vec<f32>", "FLOAT4[]") }
+}
+impl PgValue for Vec<f64> {
+    fn pg_oid() -> u32 { 1022u32 }
+    fn pg_array() -> u32 { 0u32 }
+    fn pg_put(x: Vec<f64>, mut out: Vec<u8>) { pg_put_array<f64>(x, mut out) }
+    fn pg_take(kind: u32, value: Option<[u8]>) -> Result<Vec<f64>, str> { pg_take_array<f64>(kind, value, "alloc::vec::Vec<f64>", "FLOAT8[]") }
+}
+impl PgValue for Vec<str> {
+    fn pg_oid() -> u32 { 1009u32 }
+    fn pg_array() -> u32 { 0u32 }
+    fn pg_put(x: Vec<str>, mut out: Vec<u8>) { pg_put_array<str>(x, mut out) }
+    fn pg_take(kind: u32, value: Option<[u8]>) -> Result<Vec<str>, str> { pg_take_array<str>(kind, value, "alloc::vec::Vec<alloc::string::String>", "TEXT[]") }
+}
+
+impl PgValue for Vec<Option<str>> {
+    fn pg_oid() -> u32 { 1009u32 }
+    fn pg_array() -> u32 { 0u32 }
+    fn pg_put(x: Vec<Option<str>>, mut out: Vec<u8>) { pg_put_array<Option<str>>(x, mut out) }
+    fn pg_take(kind: u32, value: Option<[u8]>) -> Result<Vec<Option<str>>, str> { pg_take_array<Option<str>>(kind, value, "alloc::vec::Vec<core::option::Option<alloc::string::String>>", "TEXT[]") }
+}
+
+/// The two answers of a decoded row, for a place where nothing else says their type.
+pub fn pg_ok<T>(move value: T) -> Result<T, bloodclaat.rt.PgError> { .Ok(move value) }
+pub fn pg_err<T>(move failed: bloodclaat.rt.PgError) -> Result<T, bloodclaat.rt.PgError> { .Err(move failed) }
+
+/// The bytes of a time of `chrono`'s, which `sqlx` reads as microseconds or days since 2000.
+pub fn pg_put_time(value: i64, n: u64, mut out: Vec<u8>) { pg_number(mut out, value.to_u64(), n) }
+
+pub fn pg_take_time(oid: u32, rust: str, sql: str, kind: u32, value: Option<[u8]>) -> Result<i64, str> {
+    let bytes = match pg_taken(kind == oid, rust, sql, kind, value) { .Ok(b) => b, .Err(e) => return .Err(move e) }
+    .Ok(if bytes.len() == 4 { pg_big(bytes).to_i32().to_i64() } else { pg_big(bytes).to_i64() })
+}
+
+/// The seconds and nanoseconds of the Unix time `since` microseconds after 2000, the least of them
+/// all for what is past counting, as `infinity` is.
+pub fn pg_unix_time(since: i64) -> (i64, u32) {
+    let us = if since > 4_000_000_000_000_000_000i64 || since < -4_000_000_000_000_000_000i64 { -9_000_000_000_000_000_000i64 } else { since + 946_684_800_000_000i64 }
+    let secs = us / 1_000_000i64
+    let rest = us % 1_000_000i64
+    if rest < 0i64 { (secs - 1i64, ((rest + 1_000_000i64) * 1000i64).to_u64().to_u32()) } else { (secs, (rest * 1000i64).to_u64().to_u32()) }
+}

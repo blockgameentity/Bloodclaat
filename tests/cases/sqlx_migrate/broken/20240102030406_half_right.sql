@@ -1,0 +1,2 @@
+CREATE TABLE half (n INT);
+INSERT INTO nowhere VALUES (1);
