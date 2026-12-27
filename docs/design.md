@@ -1849,6 +1849,8 @@ code read more than the first word of some objects; nothing moves out of it but 
   and `from_raw` change nothing; a value that ends runs its drop work and is freed; a `Copy` or
   `clone` is new memory. So `Box<T>` need not be told apart from `T`, and a local, parameter, answer
   or field of a type stops being a reason against it.
+  An `Option`, a `Result` or both may hold one: `?`, `ok_or`, `unwrap` and the like hand the address on (`hands_whole`), and
+  one that is not taken out ends there. `as_ref`, `map` and other calls on such an `Option`, and a list or tuple of them, are gaps.
 - **A `Box` of a `repr(C)` struct in a field.** In a struct with a layout of ours the value lies in line, as one without the
   box: its address stays as long as its owner does, and `&*s.status` is it. Taking the box out of its owner copies the value,
   which then has another address. In a `repr(C)` struct C finds a pointer there, which is not made yet: a gap that names the field.
