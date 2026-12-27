@@ -66,14 +66,34 @@ impl Below<u32> for u16 {
     }
 }
 
-trait Finish {
-    fn finish(&mut self, out: &mut Vec<u64>);
+trait Kind {
+    type Pos: Default + Copy + Debug;
+}
+struct Eager;
+impl Kind for Eager {
+    type Pos = u8;
 }
 
-trait Core {
+trait KindUser {
+    type Kind: Kind;
+}
+
+struct Buf<K: Kind> {
+    pos: K::Pos,
+    data: Vec<u64>,
+}
+
+trait Finish: KindUser {
+    fn finish(&mut self, buf: &mut Buf<Self::Kind>, out: &mut Vec<u64>);
+}
+
+trait Core: KindUser {
     fn sum(&self) -> u64;
 }
 struct Adds(u64);
+impl KindUser for Adds {
+    type Kind = Eager;
+}
 impl Core for Adds {
     fn sum(&self) -> u64 {
         self.0
@@ -85,8 +105,14 @@ struct Out<T, S> {
     size: S,
 }
 
+impl<T: Core, S: Below<u8> + Below<u32> + Debug> KindUser for Out<T, S> {
+    type Kind = T::Kind;
+}
+
 impl<T: Core, S: Below<u8> + Below<u32> + Debug> Finish for Out<T, S> {
-    fn finish(&mut self, out: &mut Vec<u64>) {
+    fn finish(&mut self, buf: &mut Buf<Self::Kind>, out: &mut Vec<u64>) {
+        out.append(&mut buf.data);
+        buf.pos = Default::default();
         let small = self.size.below(&9u8) as u64 + 2 * self.size.below(&70000u32) as u64;
         out.push(self.inner.sum() + small);
     }
@@ -94,12 +120,14 @@ impl<T: Core, S: Below<u8> + Below<u32> + Debug> Finish for Out<T, S> {
 
 struct Hash {
     core: Out<Adds, u16>,
+    buf: Buf<Eager>,
 }
 
 impl Hash {
     fn end(&mut self) -> Vec<u64> {
         let mut out = vec![];
-        Finish::finish(&mut self.core, &mut out);
+        Finish::finish(&mut self.core, &mut self.buf, &mut out);
+        out.push(self.buf.pos as u64);
         out
     }
 }
@@ -111,6 +139,6 @@ fn main() {
     println!("{}", lent.bytes());
     unsafe { drop(Box::from_raw(ptr)) };
     println!("{} {}", Nonce::of([3; 12]).0 .0[11], Nonce::lent(&[4; 12]).0 .0.len());
-    let mut hash = Hash { core: Out { inner: Adds(40), size: 300 } };
+    let mut hash = Hash { core: Out { inner: Adds(40), size: 300 }, buf: Buf { pos: 7, data: vec![5] } };
     println!("{:?}", hash.end());
 }

@@ -1333,9 +1333,9 @@ itself, lent or taken apart, are walked as lists made at once. `==` and `!=` of 
 
 The JSON names an impl block by an id and the dump by its place in the source, `{impl#4}`. `emit/join.blood` pairs whole blocks: a block's
 bodies belong to the item block whose names, signatures, `Self` type, lines and literal constants all agree. Where two blocks fit equally
-well, the items stay gaps, except for `fmt` blocks on one type, which both sides number in source order, Blocks alike in all but the bounds of their methods, as the `per_t` of time-core's units, are told apart
+well, the items stay gaps, except for `fmt` blocks on one type, which both sides number in source order,
+and items whose candidate bodies are all one and the same code, any of which is right (`pair_alike`). Blocks alike in all but the bounds of their methods, as the `per_t` of time-core's units, are told apart
 by what a body needs: it is that of the one block whose bounds do not contradict it (`pair_named`).
-and methods whose candidate bodies are all empty, which are all alike.
 
 rustdoc leaves some blocks out altogether: an external trait's for a type alias, and those inside a body. `emit/unlisted.blood` reads such a
 block off its bodies: the trait and lifetimes off the `impl` line above them, `Self` off the signatures, the associated types off the
