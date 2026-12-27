@@ -14,6 +14,10 @@ fn sum(parts: [u8; 8]) -> u32 {
     parts.iter().map(|&p| p as u32).sum()
 }
 
+fn lent(list: &GenericArray<u8, U8>) -> &[u8; 8] {
+    list.as_ref()
+}
+
 fn joined(names: [String; 2]) -> String {
     names.join("-")
 }
@@ -26,6 +30,8 @@ fn main() {
     let mut out = block.clone_in();
     out.copy_from_slice(&data.to_be_bytes());
     println!("{:?} {}", out.as_slice(), u64::from_le_bytes(out.into()));
+    // Lent as the array, as aes reads its key.
+    println!("{}", sum(*lent(&block.0)));
     let names: GenericArray<String, U2> = [String::from("a"), String::from("b")].into();
     println!("{} {}", joined(names.clone().into()), names.len());
 }
