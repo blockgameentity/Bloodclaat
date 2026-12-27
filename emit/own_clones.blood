@@ -500,3 +500,74 @@ pub fn World.shares(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool
     for v in w.krate.types[i].variants { for f in v.fields { if w.shares(f.ty, mut seen) { return true } } }
     false
 }
+
+/// The field that `e`, some bytes, were cut from through locals: `let rest = self.rest; let rest = &rest[n..];`.
+priv fn cut_from_field(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let from = strip(b, e)
+    let turns = b.stmts.len()
+    loop {
+        match b.exprs[from].kind {
+            .Field { .. } => return if turns < b.stmts.len() { .Some(from) } else { .None },
+            .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } | .Index { of, .. } => from = of,
+            .Call { path, args, .. } => if short(path) == "core::ops::index::Index::index" { from = args[0] } else { return .None },
+            .Var { id } => {
+                let made = bloodclaat.thir.NONE
+                for s in b.stmts { if s.kind is .Let { pat, init, .. } && pat.kind is .Bind { id: own, .. } && own == id { made = init } }
+                if made == bloodclaat.thir.NONE || turns == 0 { return .None }
+                turns -= 1
+                from = made
+            }
+            _ => return .None,
+        }
+    }
+}
+
+/// Whether `e`, bytes that a `let` is about to take apart by `pat`, were cut from a field so and one of the parts is put
+/// back into it, `self.rest = rest`.
+pub fn put_back(b: bloodclaat.thir.Body, e: u64, pat: bloodclaat.thir.Pat) -> bool {
+    let from = cut_from_field(b, e) ?? return false
+    b.exprs.any({ x => x.kind is .Assign { lhs, rhs } && same_storage(b, lhs, from) && parts_named(b, pat, rhs) })
+}
+
+priv fn parts_named(b: bloodclaat.thir.Body, pat: bloodclaat.thir.Pat, e: u64) -> bool {
+    let .Leaf { subs, .. } = pat.kind else { return false }
+    let .Var { id } = b.exprs[place_of(b, e)].kind else { return false }
+    subs.any({ p => p.kind is .Bind { id: own, .. } && own == id })
+}
+
+/// Whether `e` is such a part.
+pub fn part_put_back(b: bloodclaat.thir.Body, e: u64) -> bool { bytes_view(b.exprs[e].ty) && b.stmts.any({ s => let_split(b, s) is .Some((of, pat)) && put_back(b, of, pat) && parts_named(b, pat, e) }) }
+
+/// Whether `e` are bytes cut from a field that such a part is put back into. The locals between are views without a lender, and
+/// Blood takes a part of what a local holds for a loan of the local: put into a struct, it is made apart too.
+pub fn cut_beside(b: bloodclaat.thir.Body, e: u64) -> bool {
+    if !bytes_view(b.exprs[e].ty) { return false }
+    let at = cut_from_field(b, e) ?? return false
+    b.stmts.any({ s => let_split(b, s) is .Some((of, pat)) && put_back(b, of, pat) && cut_from_field(b, of) is .Some(cut) && same_storage(b, at, cut) })
+}
+
+/// What `let (a, b) = bytes.split_at(n)` takes apart, and by which pattern.
+priv fn let_split(b: bloodclaat.thir.Body, s: bloodclaat.thir.Stmt) -> Option<(u64, bloodclaat.thir.Pat)> {
+    let .Let { pat, init, .. } = s.kind else { return .None }
+    if init == bloodclaat.thir.NONE { return .None }
+    let .Call { path, args, .. } = b.exprs[strip(b, init)].kind else { return .None }
+    if path.ends_with("::split_at") { .Some((args[0], pat.clone())) } else { .None }
+}
+
+/// Whether a function answers a list of the enum `d`, one that has text or a list of its own beside the bytes it is lent: Blood
+/// puts no value with both into a `Vec`.
+pub fn Program.listed_beside_text(p: Program, d: bloodclaat.krate.TypeDef) -> bool {
+    d.variants.any({ v => v.fields.any({ f => bytes_view(f.ty) }) && v.fields.any({ f => f.ty.is_std("String") || f.ty.is_std("Vec") || f.ty.name.ends_with("::PathBuf") }) }) && p.krate.fns.any({ f => lists_of(f.output, d.path) })
+}
+
+priv fn lists_of(t: bloodclaat.thir.Ty, path: str) -> bool { t.is_std("Vec") && t.args[0].kind == .Adt && t.args[0].name == path || t.args.any({ a => lists_of(a, path) }) }
+
+/// `r.strip_prefix(end)` or its fellow, an `Option` of type `ty`. Blood lends the answer of a call by all it is given, so with an
+/// `end` made for the call nothing could answer with what is left: only its length is taken then.
+pub fn World.stripped(w: World, mut c: Cx, name: str, r: str, end: str, ty: bloodclaat.thir.Ty) -> Out {
+    if !end.starts_with("std.bytes.of_str(") || r.contains("(") { return atom("${c.rt(w, name)}($r, $end)") }
+    let cut = c.fresh("cut")
+    let left = c.fresh("left")
+    let (asked, part) = if name == "strip_prefix" { ("starts_with", "$r[$cut.len()..]") } else { ("ends_with", "$r[..$r.len() - $cut.len()]") }
+    Out { pre: "let $cut = $end\nlet $left: ${w.ty(mut c, ty)} = if ${c.rt(w, asked)}($r, $cut) { .Some($part) } else { .None }\n", s: left, p: ATOM }
+}
