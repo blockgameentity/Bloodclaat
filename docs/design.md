@@ -1223,6 +1223,11 @@ own parameters (`World.said_apart`), and found by what it converts from where it
 (`World.said_by_source`).
 A function pointer kept as a number calls the closures that are written: one whose function is a stub is left out, its
 number stays (`World.closures_gone`).
+An impl block whose parameter is bounded by one trait twice, as `N: IsLess<U8> + IsLess<U16>`, is written for each type that
+is asked for alone (`Program.find_type_blocks`). A trait that says nothing and has a blanket is one of `()` as well, which
+stands for each number of `typenum`. A constant of `&[u8]` that the block for `Vec<T>` says otherwise is written where it is
+read (`World.lent_const`). A `TryFrom` or `From` of an array of any length has a function for each length, `try_from_of_2`.
+A derived order over a field that is a view is written out (`World.writes_order`).
 
 A blanket impl for references to a wrapper of its parameter, whose method only calls a method of the parameter's trait, is
 written at the calls too: clap's `value_parser!` picks a parser for a type by how deep the reference is that it calls on,

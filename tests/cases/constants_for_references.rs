@@ -1,3 +1,4 @@
+//@ gap-beside: Listed
 // A trait of constants alone, for `&str`, `&[u8]`, `String` and whatever is lent.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Tag {
@@ -42,6 +43,19 @@ impl Kept for &'_ [u8] {
     const KEPT: bool = false;
 }
 
+// One that a list of its own says otherwise.
+trait Listed {
+    const AS: Tag;
+}
+
+impl Listed for &'_ [u8] {
+    const AS: Tag = Tag::Bytes;
+}
+
+impl<T> Listed for Vec<T> {
+    const AS: Tag = Tag::Flag;
+}
+
 trait DynTagged {
     fn tag(&self) -> Tag;
 }
@@ -61,5 +75,6 @@ fn main() {
     println!("{:?} {:?} {}", <String as Tagged>::TAG, <&bool as Tagged>::TAG, <&&bool as Tagged>::LONG);
     println!("{:?} {:?}", check::<&[u8]>(Tag::Bytes), check::<&str>(Tag::Bytes));
     println!("{:?} {:?}", check::<String>(Tag::Text), check::<&bool>(Tag::Text));
+    println!("{:?} {:?}", <&[u8] as Listed>::AS, <Vec<u8> as Listed>::AS);
     println!("{} {:?}", <&[u8] as Kept>::KEPT, true.tag());
 }

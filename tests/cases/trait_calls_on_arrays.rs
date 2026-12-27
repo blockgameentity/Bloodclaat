@@ -71,6 +71,23 @@ impl Zeroize for Key {
 }
 
 
+trait Hex {
+    fn hex(&self, from: usize) -> String;
+}
+
+impl Hex for [u8] {
+    fn hex(&self, from: usize) -> String {
+        self.iter().map(|b| format!("{from}:{b:02x} ")).collect()
+    }
+}
+
+// The bytes of a text go to the slice's own block.
+impl Hex for str {
+    fn hex(&self, from: usize) -> String {
+        self.as_bytes().hex(from)
+    }
+}
+
 pub fn run() -> String {
     let mut a = Key { bytes: [1, 2, 3, 4], limbs: [5, 6, 7] };
     let b = Key { bytes: [1, 2, 3, 5], limbs: [5, 6, 7] };
@@ -80,5 +97,6 @@ pub fn run() -> String {
     a.zeroize();
     let mut left = [3u8; 2];
     left.zeroize();
+    let shown = format!("{shown} {}{}", "ab".hex(2), a.bytes[..1].hex(3));
     format!("{shown} {:?} {:?} {left:?}", a.bytes, a.limbs)
 }
