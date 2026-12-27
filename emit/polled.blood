@@ -507,6 +507,12 @@ pub fn lower_atomic_wakers(mut b: bloodclaat.thir.Body) {
     for e in 0..b.exprs.len() {
         let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
         let called = short(path)
+        if called.starts_with("futures_task::noop_waker::noop_waker") {
+            let noop = plain_call("core::task::wake::noop", [])
+            let own = b.exprs[e].ty.clone()
+            b.exprs[e].kind = if own.kind == .Ref { noop } else { .Call { path: "core::clone::Clone::clone", targs: [own.clone()], fun: bloodclaat.thir.NONE, args: [push_node(mut b, e, noop, bloodclaat.thir.Ty { kind: .Ref, args: [own] })] } }
+            continue
+        }
         let at = called.rfind("::") ?? continue
         if !is_atomic_waker(called[..at]) { continue }
         let waker = bloodclaat.thir.Ty { kind: .Adt, name: "std::Waker" }
@@ -546,3 +552,45 @@ pub fn lower_atomic_wakers(mut b: bloodclaat.thir.Body) {
 
 /// Whether `module` is where an `AtomicWaker` is declared.
 pub fn is_atomic_waker(module: str) -> bool { module is "atomic_waker" | "futures_core::task::__internal::atomic_waker" }
+
+/// Whether `t` has a `Wake`, so that an `Arc` of it may be a waker.
+pub fn World.wakes(w: World, t: bloodclaat.thir.Ty) -> bool {
+    if t.kind != .Adt { return false }
+    let i = w.type_def(WAKER)
+    i != bloodclaat.thir.NONE && w.krate.types[i].variants.any { v => woken_type(v) == t.name }
+}
+
+/// Makes a `Waker` of an `Arc` the variant for its type.
+pub fn World.lower_wakers(w: World, mut b: bloodclaat.thir.Body) {
+    let i = w.type_def(WAKER)
+    if i == bloodclaat.thir.NONE { return }
+    for e in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        let called = short(path)
+        // Lent by the `Arc` that it names: nothing ends it (`World.lent_waker`).
+        if called == "futures_task::waker_ref::waker_ref" && b.exprs[args[0]].ty.peel().shared && w.wakes(b.exprs[args[0]].ty.peel().to_owned()) { b.exprs[e].kind = plain_call("bc::lent_waker", args) }
+        if !b.exprs[e].ty.is_std("Waker") || args.len() != 1 || !(called is "core::convert::From::from" | "core::convert::Into::into" | "futures_task::waker::waker") { continue }
+        let from: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
+        if !from.shared { continue }
+        for v in 0..w.krate.types[i].variants.len() {
+            if woken_type(w.krate.types[i].variants[v]) != from.name { continue }
+            b.exprs[e].kind = .Adt { path: WAKER, variant: v, fields: [bloodclaat.thir.FieldInit { field: 0, value: args[0] }], base: bloodclaat.thir.NONE }
+            break
+        }
+    }
+}
+
+/// A waker that is read and not ended here: a copy of the one that `args[0]` lends, or the one that an `Arc` of the
+/// program would be, as `waker_ref` makes it.
+pub fn World.lent_waker(w: World, b: bloodclaat.thir.Body, mut c: Cx, arg: u64) -> Out {
+    let t: view bloodclaat.thir.Ty = b.exprs[arg].ty.peel()
+    let v = w.expr(b, mut c, arg, true)
+    let copy = w.cloned(b, mut c, arg, v.under(ATOM))
+    let i = w.type_def(WAKER)
+    if is_counted(t) && i != bloodclaat.thir.NONE {
+        for variant in w.krate.types[i].variants {
+            if woken_type(variant) == t.args[0].name { return Out { pre: v.pre.clone(), s: "${w.spell(mut c, w.krate.types[i].module, w.krate.types[i].name)}.${variant.name}($copy)", p: ATOM } }
+        }
+    }
+    Out { pre: v.pre.clone(), s: copy, p: ATOM }
+}
