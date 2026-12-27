@@ -1694,6 +1694,8 @@ waited for. A `Context` is lent its waker, and ends none. `?` of a `Poll<Result<
 an enum of borrows of its fields, is never made, as nothing may hold a `&mut`: a function that only takes a borrow apart into such a
 struct is not written, nor is the struct where the two stand in a `const _`, `self.project().first` is `self.first`, and a `match` on a projection is one on the value (`World.projected`).
 Reported: a projection used as a whole, a `RawWaker`, a `Wake` of a type with parameters.
+A trait for `Pin<P>` of any `P: DerefMut` whose target has it, as `Stream`, is not written: a pin of a `T` calls the method of `T`
+(`over_pins`). Where a pointer of the program has the trait itself, the block and each pin of such a pointer are gaps (`pins_apart`).
 
 **`.await` of such a future** (`emit/futures.blood`) asks it in a loop: `Ready` ends the loop, and after a `Pending` the task sleeps outside any
 lock until the waker is called (`rt.waker_new`, `rt.notify_wait`). A wake that comes while the future is asked is kept, and a waker that
