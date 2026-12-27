@@ -287,6 +287,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | `as_ptr` of numbers or pointers nothing ever writes: a constant, an immutable `static`, or what a `&'static` parameter leads to; and the address of one row of such a list of arrays of numbers (`&IIDS[1]`) | the address of a permanent copy in C memory, one for each content |
 | `as_ptr`, `as_mut_ptr` of a list that is then forgotten, or of a `Box::leak` used for nothing else, outside a loop; or of `v.leak()` and `Box::leak(..)` where they are called | the address of a copy in C memory that is never freed |
 | `Box::leak(v.into_boxed_slice())` that is at once a `&[T]` of numbers or pointers | the list itself: each holder has a copy, and `as_ptr` of a `&'static` one is the address of a lasting copy, one for each content |
+| `Read` and `Write` of `&TcpStream`, `&UnixStream` and `&File` | done on the descriptor alone, by the functions for a file: what is lent cannot be a `mut` argument, and the number says all |
 | `Box::leak(s.into_boxed_str())`, `String::leak` | the string itself: a `&'static str` is an owned `str` where it is kept, so each holder has a copy of the bytes, which nothing changes |
 | `Box::leak(Box::new(v))` seen as a `&'static`, where the struct has only atomics, locks and plain values, is no generic, derives or implements no `Clone` or `Drop`, and references to it are kept (inside the type of a static, in a field for good, or answered as a `&'static`) | the value: every copy reaches the same cells and slots, so `&T` of it is the struct itself wherever it is kept (`Program.hold_leaked`). Nothing ends it. Its address is that of its first atomic's cell; the address of one of locks alone, one that owns a list or text, and a leaked value used as `&mut` are gaps |
 | `arr.as_ptr()` of `u8` or `i8` handed to `CStr::from_ptr`, directly or through a function that does nothing else with it | the address of a permanent copy of the bytes before the first NUL, one for each content: `from_ptr` reads no further and copies (`rt.text_of_u8`, `text_of_i8`) |
@@ -1120,7 +1121,8 @@ So is a block whose trait puts a value of its own parameter in what a `&mut` len
 
 A `where` on a type of the program, `Inner<A, A::Item>: Trait`, asks `A` for what the one impl of `Trait` for `Inner` asks
 of its parameters (`krate.take_over_bounds`), since Blood bounds parameters alone. Where that impl is for `Flat<F, F::Ok>` and this type
-holds a `Flat<A, B>`, `B` is what `A` says `Ok` is: `A: Fut<Ok = B>`.
+holds a `Flat<A, B>`, `B` is what `A` says `Ok` is: `A: Fut<Ok = B>`. Where the impl a call relies on was itself refused, the call is a gap that names it (`Impls.lacks`, an asked name
+that begins with `?`); no case shows that yet.
 
 A blanket `impl<M: Bound> Trait for M` of the program with a method of its own is written once for each
 struct without parameters that satisfies the bounds, as an `impl` of its own (`emit/trait_calls.blood`,
