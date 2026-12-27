@@ -1,0 +1,440 @@
+/// Values that `Box::into_raw` turns into a pointer nothing lays out in memory: each is kept in the slab of
+/// its type, and the pointer is the address of a cell that names the slot, until `Box::from_raw` takes the
+/// value back. What is looked for in the bodies before that is chosen is here too.
+namespace bloodclaat.emit
+
+/// Whether `t` is a type of the standard library whose box may be made raw so: one without a layout that C or
+/// another pointer could count on. An `Option` is not: that of a pointer or a function is one in memory.
+pub fn boxed_std(t: bloodclaat.thir.Ty) -> bool { t.is_std("Result") }
+
+/// What tells the cell of a boxed `t` from that of another type.
+fn World.boxed_tag(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> u64 {
+    // Closures share a tag: only a cast that Rust forbids could mistake one signature for another.
+    if t.kind == .Dyn { return handle_tag(0u64) - 1u64 }
+    if boxed_std(t) { fnv(w.cell_name(mut c, t)) } else { handle_tag(w.type_def(t.name)) }
+}
+
+/// `Box::into_raw` and `from_raw` of a number, a `bool` or a pointer: memory of its own.
+fn World.boxed_number(w: World, b: bloodclaat.thir.Body, mut c: Cx, t: bloodclaat.thir.Ty, taken: bool, arg: u64) -> Option<Out> {
+    if !(t.kind is .Prim | .Ptr) { return .None }
+    let (size, align) = w.kept_layout(t) ?? return .None
+    if size == 0 { return .None }
+    c.need("${w.krate.name}.rt.Mem")
+    c.need("std.Unsafe")
+    let _ = c.rt(w, "Mem")
+    let layout = "${c.rt(w, "Layout")} { size: $size, align: $align }"
+    let spelled = w.ty(mut c, t)
+    let at = c.fresh("boxed")
+    let v = if taken { w.expr(b, mut c, arg, false) } else { w.value(b, mut c, arg, true) }
+    if !taken {
+        return .Some(Out { pre: "${v.pre}let $at = ${c.rt(w, "alloc")}($layout)\n${c.rt(w, "write")}<$spelled>($at, ${v.s})\n", s: at, p: ATOM })
+    }
+    let read = c.fresh("read")
+    .Some(Out { pre: "${v.pre}let $at = ${v.s}\nlet $read = ${c.rt(w, "read")}<$spelled>($at)\n${c.rt(w, "dealloc")}($at, $layout)\n", s: read, p: ATOM })
+}
+
+/// `Box::into_raw` and `from_raw` of a value that no pointer reads: it is kept in the slab of its
+/// type and the pointer is a cell that names it, until it is taken back.
+pub fn World.boxed_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
+    let taken = short(path) == "alloc::boxed::from_raw"
+    if args.len() != 1 || !taken && short(path) != "alloc::boxed::into_raw" { return .None }
+    let t: view bloodclaat.thir.Ty = if taken { b.exprs[e].ty } else { b.exprs[args[0]].ty }
+    if w.boxed_number(b, mut c, t.to_owned(), taken, args[0]) is .Some(o) { return .Some(o) }
+    if t.kind != .Adt || !w.boxed_seen.contains(t.name) || w.resident.contains(t.name) || w.given.contains(t.name) { return .None }
+    let named: str = t.name.clone()
+    if w.read_through.contains(t.name) {
+        if w.box_in_memory(b, mut c, t.to_owned(), taken, args[0]) is .Some(o) { return .Some(o) }
+        let used: str = w.read_through.lookup(t.name) ?? "a body"
+        let kept = if w.rejected.lookup(named) is .Some(reason) { "; nor is it kept at its C address, as $reason" } else { "" }
+        let why = "call to $path: $named is not boxed behind a raw pointer, as it is used through one in $used$kept"
+        return .Some(c.problem(why))
+    }
+    // A copy of what the slot holds would not share an atomic that is no cell.
+    if !boxed_std(t) && w.krate.types[w.type_def(t.name)].variants.any({ v => v.fields.any({ f => atomic_of(f.ty).len() > 0 && !is_cell(f.ty) }) }) {
+        let kept = if w.rejected.lookup(named) is .Some(reason) { ", as $reason" } else { "" }
+        return .Some(c.problem("call to $path: $named has an atomic, and is not kept at its C address$kept"))
+    }
+    let _ = c.rt(w, "Mem")
+    c.need("${w.krate.name}.rt.Mem")
+    c.need("std.Unsafe")
+    let tag = w.boxed_tag(mut c, t.to_owned())
+    if !taken {
+        let v = w.value(b, mut c, args[0], true)
+        let put = w.cell_op(mut c, t.to_owned(), "put")
+        return .Some(Out { pre: v.pre.clone(), s: "${c.rt(w, "boxed_new")}($put(${v.s}).at, $tag)", p: ATOM })
+    }
+    let p = w.expr(b, mut c, args[0], false)
+    let release = w.cell_op(mut c, t.to_owned(), "release")
+    let slot = "${c.rt(w, "boxed_take")}(${p.s}, $tag, \"${last_name(t.name)}\")"
+    .Some(Out { pre: p.pre.clone(), s: "${c.rt(w, "unwrap")}($release(${c.rt(w, "Handle")} { at: $slot }))", p: ATOM })
+}
+
+/// The box made raw of any value of a struct that is held behind a handle: the value moves into
+/// its slot, wherever it was made.
+pub fn World.handle_made(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
+    if made_raw(b, e) is .Some(found) { return .Some(found) }
+    let boxed = call_of(b, e, "alloc::boxed::into_raw") ?? return .None
+    let inner = strip(b, boxed)
+    let value = call_of(b, inner, "alloc::boxed::new") ?? return .None
+    let of: view bloodclaat.thir.Ty = b.exprs[value].ty
+    if of.kind == .Adt && w.behind_handle(of.name) { .Some((inner, value)) } else { .None }
+}
+
+/// `*p` and `p.as_ref()` of a boxed value's pointer, where the whole program only reads through
+/// it: a copy of what its slot holds, as a struct behind a handle is read.
+pub fn World.lower_boxed(w: World, mut b: bloodclaat.thir.Body) {
+    // Empty while the crates are scanned, which must see the pointers as they are written.
+    if w.boxed_copy.len() == 0 { return }
+    // A crate scanned before the box was seen may write through one: that stays a gap.
+    let written = written_derefs(b)
+    for e in 0..b.exprs.len() {
+        let (how, of) = match b.exprs[e].kind.clone() {
+            .Deref { of } => if written.contains(e) { continue } else { ("=handle::get", of) },
+            .Call { path, args, .. } => if args.len() == 1 && asks_ref(short(path)) { ("=handle::asked", args[0]) } else { continue },
+            _ => continue,
+        }
+        let .Some(name) = pointee(b.exprs[of].ty) else { continue }
+        // Cast from a pointer to another struct, it reads no value of its own: a header's whole, a prefix.
+        if recast(b, of, name) { continue }
+        if !w.boxed_copy.contains(name) || w.resident.contains(name) || w.given.contains(name) || !w.copy_read(name) { continue }
+        let held: bloodclaat.thir.Ty = b.exprs[of].ty.args[0].clone()
+        b.exprs[e].kind = .Call { path: how, targs: [held], fun: bloodclaat.thir.NONE, args: [of] }
+    }
+}
+
+/// `p.as_ref()` of a boxed value's pointer: nothing for null, else the copy of what its slot holds.
+pub fn World.boxed_asked(w: World, mut c: Cx, p: Out, of: bloodclaat.thir.Ty, tag: u64) -> Out {
+    let asked = c.fresh("asked")
+    let found = c.fresh("found")
+    let read = w.handle_read(mut c, atom(asked.clone()), of, tag)
+    Out { pre: "${p.pre}let $asked = ${p.s}\nlet $found: Option<${w.ty(mut c, of)}> = if $asked.addr == 0u64 {\n.None\n} else {\n${read.pre}.Some(move ${read.s})\n}\n", s: found, p: ATOM }
+}
+
+/// Whether all `b` answers is `p.as_ref()` of boxed values, or nothing: copies, which no one lends.
+pub fn answers_boxed(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let answers: Vec<u64> = []
+    answers_of(b, e, mut answers)
+    for x in b.exprs { if x.kind is .Return { value } && value != bloodclaat.thir.NONE { answers_of(b, value, mut answers) } }
+    (answers.any { x => b.exprs[x].kind is .Call { path, .. } && path == "=handle::asked" })
+        && (answers.all { x => b.exprs[x].kind is .Call { path, .. } && path == "=handle::asked" || b.exprs[x].kind is .Adt { fields, .. } && fields.len() == 0 })
+}
+
+/// The structs the body at `path` boxes and makes raw, or makes raw or takes back as a box.
+pub fn World.boxed_raw(w: World, path: str, mine: Map<str, u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let (called, _) = w.dump.calls(path)
+    if !w.boxes_raw(path) && !(called.any { c => w.dump.has(c) && w.boxes_raw(c) }) { return out }
+    let b = w.read_body(path)
+    for e in 0..b.exprs.len() {
+        if made_raw(b, e) is .Some((_, literal)) { out.push(b.exprs[literal].ty.name.clone()) }
+        let .Call { path: how, targs, args, .. } = b.exprs[e].kind else { continue }
+        // A generic function may make raw, or take back, a box of a type that only its caller names.
+        if targs.len() > 0 && mine.lookup(how) is .Some(g) { w.boxed_by(how, g, targs, mut out) }
+        // A box that was made elsewhere, as one handed to a function is.
+        if args.len() != 1 { continue }
+        let t: view bloodclaat.thir.Ty = if short(how) == "alloc::boxed::into_raw" && b.exprs[e].ty.kind == .Ptr { b.exprs[e].ty.args[0] }
+            else if short(how) == "alloc::boxed::from_raw" && b.exprs[args[0]].ty.kind == .Ptr { b.exprs[args[0]].ty.args[0] } else { continue }
+        if t.kind == .Adt && (w.type_def(t.name) != bloodclaat.thir.NONE || boxed_std(t)) { out.push(t.name.clone()) }
+    }
+    out
+}
+
+pub fn World.boxes_raw(w: World, path: str) -> bool { w.dump.calls_like(path, "::leak") && w.dump.calls_like(path, "::from") || w.dump.calls_like(path, "::into_raw") || w.dump.calls_like(path, "::from_raw") || w.dump.calls_like(path, "_ptr::{impl#0}::as_ref") }
+
+/// The structs among `targs` whose box the generic function at `path` makes raw or takes back.
+priv fn World.boxed_by(w: World, path: str, g: u64, targs: Vec<bloodclaat.thir.Ty>, mut out: Vec<str>) {
+    if !w.boxes_raw(path) { return }
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[g]
+    let b = w.read_body(path)
+    for x in b.exprs {
+        let .Call { path: how, args, .. } = x.kind else { continue }
+        if !(args.len() == 1 && (short(how) is "alloc::boxed::into_raw" | "alloc::boxed::from_raw" || asks_ref(short(how)))) { continue }
+        let pointer: view bloodclaat.thir.Ty = if short(how) == "alloc::boxed::into_raw" { x.ty } else { b.exprs[args[0]].ty }
+        if !(pointer.kind == .Ptr && pointer.args[0].kind == .Param) { continue }
+        for i in 0..f.generics.len() {
+            if i >= targs.len() || !pointer.args[0].name.starts_with("${f.generics[i].name}/") && pointer.args[0].name != f.generics[i].name { continue }
+            if targs[i].kind == .Adt && w.type_def(targs[i].name) != bloodclaat.thir.NONE { out.push(targs[i].name.clone()) }
+        }
+    }
+}
+
+/// `Box::into_raw(Box::new(T { .. }))`: the two calls, as `Box::new`'s and the literal.
+fn made_raw(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, u64)> {
+    let boxed = call_of(b, e, "alloc::boxed::into_raw") ?? return .None
+    let inner = strip(b, boxed)
+    let literal = strip(b, call_of(b, inner, "alloc::boxed::new") ?? return .None)
+    if !(b.exprs[literal].kind is .Adt { .. }) || b.exprs[literal].ty.kind != .Adt { return .None }
+    .Some((inner, literal))
+}
+
+/// The one argument of `e`, a call of `name`.
+pub fn call_of(b: bloodclaat.thir.Body, e: u64, name: str) -> Option<u64> {
+    let .Call { path, args, .. } = b.exprs[under(b, e)].kind else { return .None }
+    if args.len() == 1 && short(path) == name { .Some(args[0]) } else { .None }
+}
+
+/// `drop(Box::from_raw(p))`: the pointer.
+pub fn ended(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let dropped = call_of(b, e, "core::mem::drop") ?? return .None
+    call_of(b, dropped, "alloc::boxed::from_raw")
+}
+
+/// Where the body at `path` uses one of `names` through a pointer to it as no copy can stand for,
+/// or hands such a pointer to what may: the address of a boxed value is no memory of it.
+pub fn World.reads_through(w: World, path: str, names: Vec<str>, skipped: Set<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if skipped.contains(path) || !(names.any { n => w.dump.names_word(path, last_name(n)) }) { return out }
+    let b = w.read_body(path)
+    let written = written_derefs(b)
+    for e in 0..b.exprs.len() {
+        let used: Vec<str> = []
+        match b.exprs[e].kind.clone() {
+            .Deref { of } => if pointee(b.exprs[of].ty) is .Some(name) && (written.contains(e) || !w.copy_read(name)) { used.push(name) },
+            .Cast { of } => {
+                if pointee(b.exprs[of].ty) is .Some(name) && !opaque(b.exprs[e].ty, name) { used.push(name) }
+                // The address of a reference is the copy's, not the value's.
+                if b.exprs[e].ty.kind == .Ptr && referred_name(b.exprs[of].ty) is .Some(name) { used.push(name) }
+            }
+            .Coerce { of, .. } => if b.exprs[e].ty.kind == .Ptr && referred_name(b.exprs[of].ty) is .Some(name) { used.push(name) },
+            .Call { path: how, args, .. } => {
+                let f = short(how)
+                // An address the standard library answers is memory: no cell names a value there.
+                if pointee(b.exprs[e].ty) is .Some(name) && name == "std::Result" && f != "alloc::boxed::into_raw" && !f.starts_with("core::ptr::") && w.fn_at.lookup(how) is .None && !w.dump.has(how) && !hands_on(how) { used.push(name) }
+                let moves = f is "alloc::boxed::from_raw" | "=handle::get" | "core::ptr::eq" | "core::ptr::const_ptr::is_null" | "core::ptr::mut_ptr::is_null" || hands_on(how)
+                let casts = f is "core::ptr::const_ptr::cast" | "core::ptr::mut_ptr::cast" | "core::ptr::const_ptr::cast_mut" | "core::ptr::mut_ptr::cast_const"
+                for a in args {
+                    if f is "core::ptr::from_ref" | "core::ptr::from_mut" | "core::ptr::eq" && referred_name(b.exprs[a].ty) is .Some(name) { used.push(name) }
+                    let .Some(name) = pointee(b.exprs[a].ty) else { continue }
+                    if casts && opaque(b.exprs[e].ty, name) || moves || asks_ref(f) && w.copy_read(name) || !casts && !(f.starts_with("core::") || f.starts_with("alloc::") || f.starts_with("std::")) && w.has_body(how) && w.foreign(how) is .None { continue }
+                    used.push(name)
+                }
+            }
+            _ => {}
+        }
+        for name in move used {
+            if names.contains(name) { out.push((name.clone(), "$path at ${b.exprs[e].loc.file}:${b.exprs[e].loc.line}")) }
+        }
+    }
+    out
+}
+
+/// A copy of what the slot holds that the cell at `p` names, taken once no one has it lent.
+pub fn World.handle_read(w: World, mut c: Cx, p: Out, of: bloodclaat.thir.Ty, tag: u64) -> Out {
+    let cell = c.fresh("cell")
+    let got = c.fresh("got")
+    let attempt = w.cell_op(mut c, of, "try_copy")
+    let slot = "${c.rt(w, "Handle")} { at: ${c.rt(w, "handle_at")}($cell, $tag) }"
+    let wait = c.rt(w, "pause")
+    Out { pre: "${p.pre}let $cell = ${p.s}\nlet $got: ${w.ty(mut c, of)} = loop {\nif $attempt($slot) is .Some(found) { break found }\n$wait()\n}\n", s: got, p: ATOM }
+}
+
+/// `=handle::new`, `get` and `free`, which `lower_resident` wrote.
+pub fn World.handle_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, of: bloodclaat.thir.Ty, arg: u64) -> Out {
+    let _ = c.rt(w, "Mem")
+    c.need("${w.krate.name}.rt.Mem")
+    c.need("std.Unsafe")
+    let tag = w.boxed_tag(mut c, of)
+    if path == "=handle::new" {
+        let v = w.value(b, mut c, arg, true)
+        let put = w.cell_op(mut c, of, "put")
+        return Out { pre: v.pre.clone(), s: "${c.rt(w, "handle_new")}($put(${v.s}).at, $tag)", p: ATOM }
+    }
+    if path == "=handle::lease" {
+        let p = w.expr(b, mut c, arg, false)
+        let take = w.cell_op(mut c, of, "borrow_mut")
+        return Out { pre: p.pre.clone(), s: "$take(${c.rt(w, "Handle")} { at: ${c.rt(w, "handle_at")}(${p.s}, $tag) })", p: ATOM }
+    }
+    let p = w.expr(b, mut c, arg, false)
+    if path == "=handle::get" && w.recalled.contains(of.name) { return Out { pre: p.pre.clone(), s: w.identity_at(mut c, of, p.under(ATOM)) ?? "", p: ATOM } }
+    if path == "=handle::get" { return w.handle_read(mut c, p, of, tag) }
+    if path == "=handle::asked" { return w.boxed_asked(mut c, p, of, tag) }
+    if path == "=handle::found" {
+        let asked = c.fresh("asked")
+        return Out { pre: "${p.pre}let $asked = ${p.s}\n", s: "(if $asked.addr == 0 { .None } else { .Some($asked) })", p: ATOM }
+    }
+    let call = "${w.cell_op(mut c, of, "release")}(${c.rt(w, "Handle")} { at: ${c.rt(w, "handle_end")}(${p.s}, $tag) })"
+    // A closure that owns a value with drop work ends it here.
+    let gone = c.fresh("gone")
+    let end = if of.kind == .Dyn && w.needs_drop(of) { "if $call is .Some($gone) {\n${w.dispose(mut c, of, gone)}}\n" } else { "let _ = $call\n" }
+    Out { pre: p.pre.clone(), s: "{\n$end}", p: ATOM }
+}
+
+/// Whether a `&T` of the boxed struct at `name` may be a copy of what its slot holds: every field is
+/// one that nothing changes in place, or a cell, which the copy shares.
+pub fn World.copy_read(w: World, name: str) -> bool {
+    let i = w.type_def(name)
+    if i == bloodclaat.thir.NONE { return name == "std::Result" }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    !d.is_enum && d.generics.len() == 0 && d.variants[0].fields.all { f => atomic_of(f.ty).len() > 0 || !w.holds_interior(f.ty, mut Set.new()) }
+}
+
+/// The `*pointer`s of `b` that something is written into, or whose address or a `&mut` is taken.
+pub fn written_derefs(b: bloodclaat.thir.Body) -> Set<u64> {
+    let places: Vec<u64> = []
+    for e in 0..b.exprs.len() {
+        match b.exprs[e].kind.clone() {
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => places.push(lhs),
+            .Borrow { unique: true, of } => places.push(of),
+            .RawBorrow { of } => places.push(of),
+            .Coerce { of, .. } | .Cast { of } => if b.exprs[e].ty.kind == .Ptr && b.exprs[strip(b, of)].kind is .Borrow { of: place, .. } { places.push(place) },
+            // A pattern that binds by `ref mut` writes into what it matches.
+            .Match { on, arms, .. } => if (arms.any { a => !native(b.arms[a].pat) }) { places.push(on) },
+            .Is { value, pat } => if !native(pat) { places.push(value) },
+            _ => {}
+        }
+    }
+    for s in b.stmts { if s.kind is .Let { pat, init, .. } && init != bloodclaat.thir.NONE && !native(pat) { places.push(init) } }
+    let out: Set<u64> = Set.new()
+    for place in places {
+        let at: u64 = place
+        loop {
+            match b.exprs[at].kind {
+                .Wrap { of } | .Coerce { of, .. } | .Borrow { of, .. } | .Field { of, .. } | .Index { of, .. } => at = of,
+                .Deref { of } => {
+                    if b.exprs[of].ty.kind == .Ptr {
+                        let _ = out.insert(at)
+                        break
+                    }
+                    at = of
+                }
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
+/// The type a raw pointer of type `t` leads to, where it has a name.
+pub fn pointee(t: bloodclaat.thir.Ty) -> Option<str> {
+    if t.kind == .Ptr && t.args.len() == 1 && t.args[0].kind == .Adt { .Some(t.args[0].name.clone()) } else { .None }
+}
+
+/// The place `e` as fields of what a pointer or reference leads to: that pointer, and the
+/// field expressions, the outermost first.
+pub fn written_through(b: bloodclaat.thir.Body, e: u64) -> Option<(u64, Vec<u64>)> {
+    let fields: Vec<u64> = []
+    let at = under(b, e)
+    while b.exprs[at].kind is .Field { of, .. } {
+        fields.push(at)
+        at = under(b, of)
+        if b.exprs[at].kind is .Deref { of: pointer } {
+            return if b.exprs[pointer].ty.kind is .Ref | .RefMut | .Ptr { .Some((pointer, fields)) } else { .None }
+        }
+    }
+    .None
+}
+
+/// `(*p).field = v` and `+= v` of a handle struct, as `=handle::write`.
+pub fn World.write_handles(w: World, mut b: bloodclaat.thir.Body) {
+    for e in 0..b.exprs.len() {
+        if !(b.exprs[e].kind is .Assign { .. } | .OpAssign { .. }) { continue }
+        let (op, lhs, rhs) = match b.exprs[e].kind.clone() {
+            .Assign { lhs, rhs } => ("", lhs, rhs),
+            .OpAssign { op, lhs, rhs } => (op.clone(), lhs, rhs),
+            _ => continue,
+        }
+        let .Some((pointer, fields)) = written_through(b, lhs) else { continue }
+        if !w.kept_at_address(b.exprs[pointer].ty) || !w.behind_handle(b.exprs[pointer].ty.args[0].name) { continue }
+        let held = b.exprs[pointer].ty.args[0].clone()
+        b.exprs[e].kind = .Call { path: "=handle::write$op", targs: [held], fun: bloodclaat.thir.NONE, args: [pointer, lhs, rhs] }
+    }
+}
+
+/// `=handle::write`: the value is taken out of its slot, the field changed and the value put
+/// back, so that no other write of it is lost and no reader sees it in between.
+pub fn World.handle_write(w: World, b: bloodclaat.thir.Body, mut c: Cx, op: str, of: bloodclaat.thir.Ty, args: Vec<u64>) -> Out {
+    let _ = c.rt(w, "Mem")
+    c.need("std.Unsafe")
+    let .Some((_, fields)) = written_through(b, args[1]) else { return c.problem("write through a handle") }
+    if w.none_only_place(b, args[1]) && !is_none(b, args[2]) { return c.problem("a reference put into a struct held behind a handle") }
+    let path = ""
+    for k in 0..fields.len() {
+        let .Field { of, index, .. } = b.exprs[fields[fields.len() - 1 - k]].kind else { return c.problem("write through a handle") }
+        let on: view bloodclaat.thir.Ty = b.exprs[of].ty.peel()
+        if on.kind == .Tuple {
+            path.push(".$index")
+            continue
+        }
+        let i = if on.kind == .Adt { w.type_def(on.name) } else { bloodclaat.thir.NONE }
+        if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || index >= w.krate.types[i].variants[0].fields.len() || w.numbered_field(i, index) || w.cut_field(i, index) || w.omitted(i, index) { return c.problem("write of a field of ${on.name} through a handle") }
+        path.push(".${field_name(w.krate.types[i].variants[0], index)}")
+    }
+    let plain: view str = if op.ends_with("Assign") { op[..op.len() - 6] } else { "" }
+    let (sign, known) = if op.len() == 0 { ("", 1u64) } else { op_text(plain) }
+    if known == 0 || op.len() > 0 && !(b.exprs[args[1]].ty.kind == .Prim && (b.exprs[args[1]].ty.is_int() || b.exprs[args[1]].ty.is_float())) { return c.problem("operator $op through a handle") }
+    if op.len() > 0 && b.exprs[args[1]].ty.is_int() && plain is "Add" | "Sub" | "Mul" | "Shl" | "Shr" { c.wraps = true }
+    // Worked out before the value is taken: it may read the value itself.
+    let v = if w.none_only_place(b, args[1]) { atom("Option.None") } else if plain is "Shl" | "Shr" { w.shift_count(b, mut c, b.exprs[args[1]].ty.clone(), args[2]) } else { w.value(b, mut c, args[2], true) }
+    let p = w.expr(b, mut c, args[0], false)
+    let given = c.fresh("given")
+    let slot = c.fresh("slot")
+    let held = c.fresh("held")
+    let tag = handle_tag(w.type_def(of.name))
+    let attempt = w.cell_op(mut c, of, "try_lock")
+    let back = w.cell_op(mut c, of, "back")
+    let shift = plain is "Shl" | "Shr"
+    // The `None` such a field takes is of the value the field holds, not of the view the value is typed with.
+    let spelled = w.ty(mut c, b.exprs[args[1]].ty)
+    let annotated = if shift { "" } else if w.none_only_place(b, args[1]) { ": Option<${spelled[12..]}" } else { ": $spelled" }
+    let wait = c.rt(w, "pause")
+    let lease = "${c.rt(w, "Lease")}<${w.ty(mut c, of)}>"
+    let pre = "${v.pre}let $given$annotated = ${v.s}\n${p.pre}let $slot = ${c.rt(w, "Handle")} { at: ${c.rt(w, "handle_at")}(${p.s}, $tag) }\nlet $held: $lease = loop {\nif $attempt($slot) is .Some(got) { break got }\n$wait()\n}\n$held.value$path $sign= $given\n$back(move $held)\n"
+    Out { pre, s: "()", p: ATOM }
+}
+
+/// Whether the std function at `path` only hands on what an `Option` or a `Result` holds; one that
+/// lends it is refused where the borrow is written.
+pub fn hands_on(path: str) -> bool {
+    let p = short(path)
+    p.starts_with("core::result::") || p.starts_with("core::option::") || p.starts_with("core::ops::try_trait::") || asks_ref(p)
+}
+
+/// Whether the std function at `path` is `as_ref` of a raw pointer.
+pub fn asks_ref(path: str) -> bool { path is "core::ptr::const_ptr::as_ref" | "core::ptr::mut_ptr::as_ref" }
+
+/// Tells the cell of one struct from that of another, and from one whose value is gone.
+pub fn handle_tag(i: u64) -> u64 { 7521962890000000000u64 + i }
+
+/// Notes which of `added`, structs declared inside a function, are boxed and made raw: no list names them
+/// before their crate is opened, and no other crate can. One with a `repr` is left out, as C may read it.
+pub fn Program.box_hidden(mut p: Program, o: Open, added: Set<str>) {
+    let names: Vec<str> = []
+    for path in o.dump.order {
+        if !p.world(o).boxes_raw(path) { continue }
+        for name in p.world(o).boxed_raw(path, Map.new()) {
+            if added.contains(name) && !names.contains(name) && !p.world(o).says_repr(path, name) { names.push(name.clone()) }
+        }
+    }
+    if names.len() == 0 { return }
+    let used: Map<str, str> = Map.new()
+    for path in o.dump.order { for (name, at) in p.world(o).reads_through(path, names, Set.new()) { if !used.contains(name) { used.insert(name.clone(), at.clone()) } } }
+    for name in names {
+        let _ = p.boxed_seen.insert(name.clone())
+        if used.lookup(name) is .Some(at) { p.read_through.insert(name.clone(), at.clone()) } else { let _ = p.boxed_copy.insert(name.clone()) }
+    }
+}
+
+/// Whether the struct `name`, declared in the function around the body `path`, has a `repr`; so said too
+/// where its declaration is not found.
+fn World.says_repr(w: World, path: str, name: str) -> bool {
+    let at = body_loc(w.dump, path[..path.find("::{closure#") ?? path.len()])
+    let bare: str = bare_local(name) ?? last_name(name)
+    for n in at.line..at.end_line + 1 {
+        let line = w.line(at.file, n)
+        let found = line.find("struct $bare") ?? continue
+        let after = found + "struct ".len() + bare.len()
+        if after < line.len() && in_a_name(line.byte(after)) { continue }
+        let above = n
+        while above > at.line {
+            let text = w.line(at.file, above).trim()
+            if text.contains("repr(") { return true }
+            if above < n && !(text.starts_with("#") || text.starts_with("//")) { return false }
+            above -= 1
+        }
+        return false
+    }
+    true
+}
+
+/// Whether the byte `b` may be part of a name.
+pub fn in_a_name(b: u8) -> bool { b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 128 }
