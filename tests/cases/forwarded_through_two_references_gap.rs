@@ -63,7 +63,7 @@ fn feed<T: Sink>(mut to: T, name: &str) -> usize {
 }
 
 fn twice<T: Sink>(mut to: T) -> usize {
-    feed(&mut to, "a") + feed(&mut to, "b")
+    feed(&mut to, "a") + feed(&mut &mut to, "b")
 }
 
 fn main() {
