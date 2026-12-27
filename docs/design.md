@@ -828,6 +828,7 @@ from the slot is a copy. What a function answers of a `static` it makes once the
 A trait's method that answers the value itself, since copies of it reach the same cells (`own_celled_answers`), is
 answered so by each implementation, and a function or a `deref` that only hands that value on, as a default instance
 kept in a `Lazy` is, answers it too (`World.answers_value`). A `Deref` of a type with parameters is copied per type.
+Given as a function pointer that lends, such a function is a gap: a `fn` that answers a view has nowhere to keep the copy.
 
 A `Condvar` is a slot holding who waits, each by a ticket drawn while the lock is still held. `wait` lets
 the lock go, pauses until the ticket is woken and takes the lock again. Nothing else wakes a waiter, which
