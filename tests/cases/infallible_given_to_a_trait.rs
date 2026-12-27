@@ -88,6 +88,46 @@ fn drain(from: &mut dyn Source<Error = Infallible>) -> usize {
     n
 }
 
+trait Writes {
+    type Error;
+    fn lent(&self) -> Option<Result<&str, (Self::Error, &str)>>;
+    fn text(&self) -> Result<String, (Self::Error, String)> {
+        match self.lent() {
+            Some(Ok(s)) => Ok(s.to_string()),
+            Some(Err((e, s))) => Err((e, s.to_string())),
+            None => Ok("none".to_string()),
+        }
+    }
+}
+
+struct Plain(String);
+
+impl Writes for Plain {
+    type Error = Infallible;
+    fn lent(&self) -> Option<Result<&str, (Infallible, &str)>> {
+        if self.0.is_empty() { None } else { Some(Ok(&self.0)) }
+    }
+    fn text(&self) -> Result<String, (Infallible, String)> {
+        Ok(self.0.clone())
+    }
+}
+
+struct Checked(String);
+
+impl Writes for Checked {
+    type Error = usize;
+    fn lent(&self) -> Option<Result<&str, (usize, &str)>> {
+        Some(if self.0.len() > 2 { Err((self.0.len(), &self.0)) } else { Ok(&self.0) })
+    }
+}
+
+fn written<W: Writes>(of: &W) -> String {
+    match of.text() {
+        Ok(s) => format!("{s} {}", of.lent().is_some()),
+        Err((_, s)) => format!("not {s}"),
+    }
+}
+
 trait Reports {
     type Fault;
     fn check(&self) -> Result<u8, Self::Fault>;
@@ -129,7 +169,7 @@ pub fn run() -> String {
     let list = List { of: vec!['x'] };
     let none = List::<u32> { of: vec![] };
     format!(
-        "{} {} {} {} {:?} {:?} {:?} {:?} {} {} {} {} {}",
+        "{} {} {} {} {:?} {:?} {:?} {:?} {} {} {} {} {} {} {} {}",
         told::<u32>(300),
         told::<char>(65),
         told::<u8>(300),
@@ -143,5 +183,8 @@ pub fn run() -> String {
         report(&Fine(2)),
         report(&Fine(9)),
         report(&Always),
+        written(&Plain("ab".to_string())),
+        written(&Checked("ab".to_string())),
+        written(&Checked("abc".to_string())),
     )
 }
