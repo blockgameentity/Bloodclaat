@@ -1,0 +1,469 @@
+/// Futures awaited where they are made, which are then never made: one that keeps a `&mut`, as futures-util's `Next`, is
+/// its `poll` in a loop over what it is made of, and one run within a guard, as tracing's `Instrumented`, is the guard,
+/// the future's own `.await` and the guard's end. Also here: the methods of extension traits that only hand on, as
+/// `poll_unpin`.
+namespace bloodclaat.emit
+
+/// What a function answers that only puts its parameters into a struct: the struct's place in `krate.types` and for each
+/// field the parameter, by number. Without a struct, `NONE`, it answers the parameter itself.
+pub struct Made { pub of: u64, pub fields: Vec<(u64, u64)> }
+
+/// Whether type `t` is a future of the program that keeps a `&mut`, and does nothing as it ends.
+pub fn World.is_lent_future(w: World, t: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[t]
+    !d.is_enum && d.variants.len() == 1 && (d.variants[0].fields.any { f => f.ty.kind == .RefMut }) && (w.krate.trait_impls.any { j => j.of_trait == "rust::Future" && j.self_ty.name == d.path }) && !w.has_drop(t)
+}
+
+/// What the function with its body at `path` makes, as `fn next(&mut self) -> Next<'_, Self> { assert_future(Next::new(self)) }`.
+pub fn World.made_by(w: World, path: str, depth: u64) -> Option<Made> {
+    if depth > 6 || !w.has_body(path) { return .None }
+    let g = w.named_body(path)
+    if g.exprs.len() == 0 { return .None }
+    let params: Vec<u64> = []
+    for p in g.params { params.push(bound_as(p.pat)?) }
+    w.made_at(g, sole_answer(g), params, depth)
+}
+
+pub fn World.made_at(w: World, g: bloodclaat.thir.Body, e: u64, params: Vec<u64>, depth: u64) -> Option<Made> {
+    let at = strip(g, e)
+    match g.exprs[at].kind.clone() {
+        .Var { id } => .Some(Made { of: bloodclaat.thir.NONE, fields: [(0, (try params.index_of(id)).ok()?)] }),
+        // `&mut *self`
+        .Borrow { of, .. } => if g.exprs[strip(g, of)].kind is .Deref { of: from } { w.made_at(g, from, params, depth) } else { .None },
+        .Adt { path, fields, base, .. } => {
+            let of = w.type_def(path)
+            if of == bloodclaat.thir.NONE || w.krate.types[of].is_enum || base != bloodclaat.thir.NONE { return .None }
+            let out: Vec<(u64, u64)> = []
+            for f in fields { if !is_marker(g.exprs[f.value].ty) { out.push((f.field, w.param_at(g, f.value, params, depth)?)) } }
+            .Some(Made { of, fields: out })
+        }
+        .Call { path, args, .. } => {
+            let made = w.made_by(w.fn_body.lookup(w.fn_at.lookup(path) ?? bloodclaat.thir.NONE) ?? path.clone(), depth + 1)?
+            // One that answers its argument, which may be the struct.
+            if made.of == bloodclaat.thir.NONE { return if made.fields[0].1 < args.len() { w.made_at(g, args[made.fields[0].1], params, depth) } else { .None } }
+            let given: Vec<u64> = []
+            for a in args { given.push(w.param_at(g, a, params, depth)?) }
+            let out: Vec<(u64, u64)> = []
+            for (field, k) in made.fields { if k >= given.len() { return .None }; out.push((field, given[k])) }
+            .Some(Made { of: made.of, fields: out })
+        }
+        _ => .None,
+    }
+}
+
+/// Whether a `t` holds nothing.
+pub fn is_marker(t: bloodclaat.thir.Ty) -> bool { t.name is "std::PhantomData" | "std::PhantomPinned" }
+
+/// The parameter that `e` is, by number.
+pub fn World.param_at(w: World, g: bloodclaat.thir.Body, e: u64, params: Vec<u64>, depth: u64) -> Option<u64> {
+    let made = w.made_at(g, e, params, depth)?
+    if made.of == bloodclaat.thir.NONE { .Some(made.fields[0].1) } else { .None }
+}
+
+/// The call `made` as what such a future is made of, with what the call is given.
+pub fn World.lent_future(w: World, b: bloodclaat.thir.Body, made: u64) -> Option<(Made, Vec<u64>, bloodclaat.thir.Ty)> {
+    let at = strip(b, made)
+    let .Call { path, args, .. } = b.exprs[at].kind.clone() else { return .None }
+    let t = w.type_def(b.exprs[at].ty.name)
+    if b.exprs[at].ty.kind != .Adt || t == bloodclaat.thir.NONE || !w.is_lent_future(t) { return .None }
+    let k = w.made_by(w.fn_body.lookup(w.fn_at.lookup(path) ?? bloodclaat.thir.NONE) ?? path.clone(), 0)?
+    if k.of != t || k.fields.len() != w.krate.types[t].variants[0].fields.filter({ f => !is_marker(f.ty) }).len() { return .None }
+    // A copy of the struct for its arguments, `Cancellation#u32`, has the `poll` written for them all.
+    let held = b.exprs[at].ty.clone()
+    held.name = uncopied(held.name)
+    .Some((k, args, held))
+}
+
+/// The `poll` of such a future, asked with the context `by`; what is no place of the caller's is a local of `first`.
+pub fn World.poll_here(w: World, mut b: bloodclaat.thir.Body, e: u64, kept: (Made, Vec<u64>, bloodclaat.thir.Ty), by: u64, mut first: Vec<u64>) -> Option<u64> {
+    let (made, args, held) = kept
+    let i = bloodclaat.thir.NONE
+    for n in 0..w.krate.fns.len() { if is_poll_of(w.krate.fns[n], held.name) { i = n; break } }
+    if i == bloodclaat.thir.NONE { return .None }
+    let (m, with) = w.plain_body(i, held, w.fn_body.lookup(i))?
+    w.lower_pins(mut m)
+    if m.params.len() != 2 { return .None }
+    let from = UNFOLDED + e * 4 * ROOM
+    let u = Unfolding { me: bound_as(m.params[0].pat)?, by: from, fields: [], of: held.clone(), at: made.of, with, writes: [], like: e }
+    u.places.insert(bound_as(m.params[1].pat)? + from, by)
+    for k in 0..args.len() {
+        // Each is made once, in the order it stands.
+        let local = from + ROOM + k
+        if only_names(b, args[k]) && b.exprs[args[k]].ty.kind == .RefMut { u.places.insert(local, args[k]) } else {
+            first.push(let_polled(mut b, e, "kept", local, b.exprs[args[k]].ty.clone(), args[k]))
+        }
+    }
+    for (field, k) in made.fields { u.fields.push((field, from + ROOM + k)) }
+    w.copied(mut b, m, m.exprs.len() - 1, u)
+}
+
+pub fn is_poll_of(f: bloodclaat.krate.FnDef, on: str) -> bool { f.of_trait == "rust::Future" && f.name == "poll" && f.on.name == on }
+
+/// Leaves out each such future that the whole program only awaits where it is made, with the functions that make it.
+pub fn Program.skip_lent_futures(mut p: Program, opens: Vec<Open>, found: Vec<Claims>, graphs: Vec<Graph>) {
+    if opens.len() == 0 { return }
+    let gone: Vec<(u64, Set<u64>, Set<str>)> = []
+    for t in 0..p.krate.types.len() {
+        let path = p.krate.types[t].path.clone()
+        if !p.world(opens[0]).is_lent_future(t) && !p.forwards.contains("within $path") { continue }
+        let makers: Set<str> = Set.new()
+        let own: Set<u64> = Set.new()
+        for i in 0..p.krate.fns.len() { if p.krate.fns[i].on.name == path { own.insert(i) } }
+        for claims in found { claims.fn_at.for_each { at, i => if p.forwards.contains("within $path $at") { let _ = own.insert(i) } } }
+        let defaults: Set<str> = Set.new()
+        for n in 0..opens.len() {
+            let w = p.world(opens[n])
+            w.fn_at = found[n].fn_at.clone()
+            w.fn_body = found[n].fn_body.clone()
+            for i in found[n].fn_body.keys_view() {
+                let at = found[n].fn_body.lookup(i) ?? continue
+                if p.krate.fns[i].output.name == path && (p.forwards.contains("around $at") || (if w.made_by(at, 0) is .Some(k) { k.of == t } else { false })) { makers.insert(at); own.insert(i) }
+            }
+            for x in p.krate.traits {
+                for m in x.methods {
+                    let at = "${x.path}::${m.name}"
+                    if m.output.name == path && x.defaults.contains(m.name) && (p.forwards.contains("around $at") || (if w.made_by(at, 0) is .Some(k) { k.of == t } else { false })) { makers.insert(at.clone()); defaults.insert(at) }
+                }
+            }
+        }
+        let hidden = hidden_with(own, found)
+        if p.asked_beside(path, own, makers, defaults, hidden, opens, graphs) { continue }
+        // And what only those make: the struct of pins that `pin_project!` takes such a one apart as.
+        let parts: Set<str> = Set.new()
+        for i in own.items_view() { let u: view bloodclaat.thir.Ty = p.krate.fns[i].output.peel(); if u.name != path && p.krate.type_at.contains(u.name) { parts.insert(u.name.clone()) } }
+        for u in parts.items_view() { if p.krate.type_at.lookup(u) is .Some(n) && !p.asked_beside(u, own, Set.new(), Set.new(), hidden, opens, graphs) { gone.push((n, Set.new(), Set.new())) } }
+        for h in hidden { p.forwards.insert("hidden $h", "") }
+        gone.push((t, own, defaults))
+    }
+    for (t, own, defaults) in gone {
+        p.skipped_types.insert(t)
+        for i in own.items_view() { p.hand_on(i) }
+        for j in 0..p.krate.trait_impls.len() { if p.krate.trait_impls[j].self_ty.name == p.krate.types[t].path { p.skipped_blocks.insert(j) } }
+        for d in defaults.items_view() { p.lent_makers.insert(d.clone()) }
+        p.leave_out_defaults(defaults)
+    }
+}
+
+/// Whether anything but `own` names the type `path`, other than to await at once what one of `makers` made of it.
+priv fn Program.asked_beside(p: Program, path: str, own: Set<u64>, makers: Set<str>, defaults: Set<str>, hidden: Vec<str>, opens: Vec<Open>, graphs: Vec<Graph>) -> bool {
+    let asked = p.krate.types.any { d => d.path != path && (d.variants.any { v => v.fields.any { f => names_type(f.ty, path) } }) }
+    for i in 0..p.krate.fns.len() { if !own.contains(i) && (names_type(p.krate.fns[i].output, path) || p.krate.fns[i].params.any { q => names_type(q, path) }) { asked = true } }
+    for x in p.krate.traits { for m in x.methods { if names_type(m.output, path) && !defaults.contains("${x.path}::${m.name}") { asked = true } } }
+    let word = last_word(path)
+    for n in 0..opens.len() {
+        for k in 0..graphs[n].bodies.len() {
+            let g: view Edges = graphs[n].bodies[k]
+            if asked || within_hidden(g.owner, { h => hidden.contains(h) }, { at => graphs[n].fn_at.lookup(at) is .Some(i) && !own.contains(i) }) || !g.words.contains(word) || makers.contains(g.owner) || own.contains(graphs[n].fn_at.lookup(g.owner) ?? bloodclaat.thir.NONE) { continue }
+            asked = !only_awaited(p.world(opens[n]).named_body(opens[n].dump.order[k]), path, makers)
+        }
+    }
+    asked
+}
+
+/// The unnamed constants that functions of `own` stand in, as `pin_project!` writes: nothing outside can name what is in one.
+priv fn hidden_with(own: Set<u64>, found: Vec<Claims>) -> Vec<str> {
+    let out: Vec<str> = []
+    for claims in found {
+        for at in claims.fn_at.keys_view() {
+            if !(claims.fn_at.lookup(at) is .Some(i) && own.contains(i)) { continue }
+            let from = at.find("::_::") ?? at.find("::_#") ?? continue
+            let rest: view str = at[from + 2..]
+            let whole = at[..from + 2 + (rest.find("::") ?? continue)].clone()
+            if !out.contains(whole) { out.push(whole) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Whether the body at `path` stands in such a constant and in no function that `stays`.
+priv fn within_hidden(path: str, hidden: str -> bool, stays: str -> bool) -> bool {
+    let at: str = path.clone()
+    while at.len() > 0 {
+        if stays(at) { return false }
+        if hidden(at) { return true }
+        at = at[..at.rfind("::") ?? 0].clone()
+    }
+    false
+}
+
+/// Whether the body at `path` is gone with a type that is awaited where it is made.
+pub fn Program.gone_within(p: Program, path: str) -> bool {
+    within_hidden(path, { h => p.forwards.contains("hidden $h") }, { at => p.fn_at.lookup(at) is .Some(i) && !p.handed_on.contains(i) })
+}
+
+/// Whether `b` names the type `path` only as what a call of one of `makers` answers that is awaited there.
+priv fn only_awaited(b: bloodclaat.thir.Body, path: str, makers: Set<str>) -> bool {
+    if b.exprs.len() == 0 { return true }
+    let all = within_tree(b, b.exprs.len() - 1)
+    let known: Set<u64> = Set.new()
+    for e in all {
+        let .Call { path: "bc::await", args, .. } = b.exprs[e].kind.clone() else { continue }
+        let into = strip(b, args[0])
+        let .Call { args: of, fun, .. } = b.exprs[into].kind.clone() else { continue }
+        if of.len() != 1 { continue }
+        let made = strip(b, of[0])
+        let .Call { path: by, fun: called, .. } = b.exprs[made].kind.clone() else { continue }
+        if !makers.contains(by) { continue }
+        for x in [into, strip(b, fun), made, strip(b, called)] { known.insert(x) }
+    }
+    !(all.any { e => !known.contains(e) && !(b.exprs[e].kind is .Wrap { .. }) && (names_type(b.exprs[e].ty, path) || b.exprs[e].kind is .Call { path: by, .. } | .Zst { path: by, .. } && makers.contains(by)) })
+}
+
+/// Whether an `.await` asks for the body of function `i`: it makes such a future, is its `poll`, or answers what it is given.
+pub fn World.helps_await(w: World, i: u64) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if f.params.len() == 1 && f.output.kind == .Param && f.params[0] == f.output { return true }
+    let t = w.type_def(if f.of_trait == "rust::Future" { f.on.name } else { f.output.name })
+    t != bloodclaat.thir.NONE && w.is_lent_future(t)
+}
+
+/// Adds to `with` the parameters of `generics` that only a bound of another one says, once that one is known: the `Item`
+/// of `Fut: Future<Output = Option<(Item, T)>>` and the `Fut` of `F: FnMut(T) -> Fut`.
+pub fn World.said_by_bounds(w: World, generics: Vec<bloodclaat.krate.Generic>, mut with: Map<str, bloodclaat.thir.Ty>) {
+    let before = with.len() + 1
+    while with.len() != before {
+        before = with.len()
+        let open: Vec<str> = []
+        for g in generics { if !with.contains(g.name) { open.push(g.name.clone()) } }
+        if open.len() == 0 { return }
+        for g in generics {
+            let ty = with.lookup(g.name) ?? continue
+            for b in g.bounds {
+                if is_boxed_fn(ty) && b.name is "std::Fn" | "std::FnMut" | "std::FnOnce" {
+                    for n in 0..std.num.min(b.args.len(), ty.args.len()) { let _ = w.matches(substituted(b.args[n].clone(), with), ty.args[n], open, mut with) }
+                }
+                for a in b.args {
+                    if a.kind != .Other || a.args.len() != 1 { continue }
+                    let is = w.associated_at(b.name, [], a.name, ty, 1)
+                    if is.kind != .Other { let _ = w.matches(substituted(a.args[0].clone(), with), is, open, mut with) }
+                }
+            }
+        }
+    }
+}
+
+priv fn lends_one(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let .Tuple { items } = b.exprs[e].kind.clone() else { return false }
+    items.any { i => b.exprs[strip(b, i)].kind is .Borrow { unique: true, of } && !(b.exprs[of].ty.peel().kind is .Slice | .Str | .Dyn | .Closure) }
+}
+
+// `f(x).instrument(span).await` of tracing: a struct of a future and a value whose `poll` only takes a guard of the value
+// and hands the poll on, so awaited where it is made it is that guard, the future's own `.await` and the guard's end.
+
+/// The guard that the body at `path`, a `poll` or a `drop` of the type `on`, takes of the field of type `value` before
+/// it does the one thing `last`, on the future: the function that makes it, and those that only take `on` apart.
+priv fn World.guards(w: World, path: str, value: str, last: str) -> Option<(str, Vec<str>)> {
+    let b = w.named_body(path)
+    if b.exprs.len() == 0 { return .None }
+    let (guard, done) = ("", 0u64)
+    let helpers: Vec<str> = []
+    for s in b.stmts {
+        let .Let { pat, init, .. } = s.kind else { continue }
+        if init == bloodclaat.thir.NONE { return .None }
+        let .Call { path: by, args, .. } = b.exprs[strip(b, init)].kind.clone() else { continue }
+        if args.len() != 1 || b.exprs[args[0]].ty.peel().name != value || lends_only(b.exprs[strip(b, init)].ty) { continue }
+        let made = w.type_def(b.exprs[strip(b, init)].ty.name)
+        if guard.len() > 0 || made == bloodclaat.thir.NONE || !w.has_drop(made) || !(pat.kind is .Bind { .. }) { return .None }
+        guard = by
+    }
+    for x in b.exprs {
+        match x.kind {
+            .Call { path: by, .. } => if is_last(by, last) {
+                done += 1
+            } else if by != guard && !w.taken_apart(by) {
+                if !lends_only(x.ty) { return .None }
+                if w.fn_at.contains(by) { if !w.takes_apart_only(by) { return .None }; helpers.push(by.clone()) }
+            },
+            .Assign { .. } | .OpAssign { .. } | .If { .. } | .Match { .. } | .Loop { .. } | .Return { .. } | .Closure { .. } => return .None,
+            _ => {}
+        }
+    }
+    let whole = strip(b, b.exprs.len() - 1)
+    while b.exprs[whole].kind is .Block { id } && b.blocks[id].tail != bloodclaat.thir.NONE { whole = strip(b, b.blocks[id].tail) }
+    // The `poll` is what the body answers.
+    let ends = last == "core::mem::manually_drop::drop" || b.exprs[whole].kind is .Call { path: by, .. } && is_last(by, last)
+    if guard.len() > 0 && done == 1 && ends { .Some((guard, helpers)) } else { .None }
+}
+
+/// Whether `by` is what such a body does at the end: `drop` of the future, or for `FUTURE` its `poll`, by either name.
+priv fn is_last(by: str, last: str) -> bool { short(by) == last || last == FUTURE && (by == "rust::Future::poll" || short(by) == "core::future::future::Future::poll") }
+
+/// Whether a `t` is nothing but references, pinned or not.
+priv fn lends_only(t: bloodclaat.thir.Ty) -> bool { t.kind is .Ref | .RefMut || t.kind == .Tuple && t.args.len() > 0 && t.args.all { a => lends_only(a) } || t.is_std("Pin") }
+
+/// Whether the function at `path` calls nothing of the program's.
+priv fn World.takes_apart_only(w: World, path: str) -> bool {
+    let at = w.fn_body.lookup(w.fn_at.lookup(path) ?? bloodclaat.thir.NONE) ?? return false
+    w.has_body(at) && w.named_body(at).exprs.all { x => !(x.kind is .Call { path: by, .. } && w.fn_at.contains(by)) && !(x.kind is .Assign { .. } | .OpAssign { .. }) }
+}
+
+/// Notes such types, `within T`, and the functions that make one of a future and a value, `around f`: the guard's maker,
+/// whether the end of the future takes the guard once more, and which argument is the future.
+pub fn Program.find_guarded(mut p: Program, opens: Vec<Open>, found: Vec<Claims>) {
+    let types: Vec<(str, str, bool, u64, u64)> = []
+    let helping: Vec<str> = []
+    for n in 0..opens.len() {
+        let w = p.world(opens[n])
+        w.fn_at = found[n].fn_at.clone()
+        w.fn_body = found[n].fn_body.clone()
+        for i in found[n].fn_body.keys_view() {
+            let path = found[n].fn_body.lookup(i) ?? continue
+            let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+            let t = if f.name == "poll" && f.of_trait is "rust::Future" | "std::Future" { w.type_def(f.on.name) } else { bloodclaat.thir.NONE }
+            if t != bloodclaat.thir.NONE && w.guarded_type(t, path) is .Some((guard, again, future, helpers)) {
+                types.push((w.krate.types[t].path.clone(), "$guard|$again|$future", again, future, n))
+                for h in helpers { helping.push("within ${w.krate.types[t].path} $h") }
+            }
+        }
+    }
+    for key in helping { p.forwards.insert(key.clone(), "") }
+    for (of, how, again, future, n) in types {
+        p.forwards.insert("within $of", how.clone())
+        let made: Vec<str> = []
+        let w = p.world(opens[n])
+        for path in found[n].fn_body.values() { if w.puts_together(path, of, future, again) { made.push(path.clone()) } }
+        for x in w.krate.traits { for m in x.methods { if m.output.name == of && x.defaults.contains(m.name) && w.puts_together("${x.path}::${m.name}", of, future, again) { made.push("${x.path}::${m.name}") } } }
+        for path in made { p.forwards.insert("around $path", how.clone()) }
+    }
+}
+
+/// The guard of type `t`, whose `poll` is at `path`, whether its drop takes it too, and which field is the future.
+priv fn World.guarded_type(w: World, t: u64, path: str) -> Option<(str, bool, u64, Vec<str>)> {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[t]
+    if d.is_enum || d.variants.len() != 1 || d.generics.len() != 1 || d.variants[0].fields.len() != 2 { return .None }
+    let one: view bloodclaat.thir.Ty = d.variants[0].fields[0].ty
+    let other: view bloodclaat.thir.Ty = d.variants[0].fields[1].ty
+    let future: u64 = if closed(other) { 0 } else { 1 }
+    let (inner, value) = if future == 0 { (one.to_owned(), other.to_owned()) } else { (other.to_owned(), one.to_owned()) }
+    let again = inner.is_std("ManuallyDrop")
+    if again { inner = inner.args[0].clone() }
+    // Without a drop of its own the future has to end before the value.
+    if inner.kind != .Param || value.kind != .Adt || !closed(value) || again != w.has_drop(t) || !again && future != 0 { return .None }
+    let (guard, helpers) = w.guards(path, value.name, FUTURE)?
+    if !again { return .Some((guard, false, future, helpers)) }
+    // `drop` itself, or the function in it that `pin_project!` writes.
+    let ends = ""
+    for i in w.fn_body.keys_view() { if w.krate.fns[i].of_trait == "std::Drop" && w.krate.fns[i].on.name == d.path { ends = w.fn_body.lookup(i) ?? "" } }
+    if ends.len() == 0 { return .None }
+    let ways: Vec<str> = [ends.clone()]
+    for x in w.named_body(ends).exprs { if x.kind is .Call { path: by, .. } { let at = w.fn_body.lookup(w.fn_at.lookup(by) ?? bloodclaat.thir.NONE) ?? by.clone(); if w.has_body(at) { ways.push(at) } } }
+    let all = helpers.clone()
+    for at in ways {
+        if w.guards(at, value.name, "core::mem::manually_drop::drop") is .Some((by, more)) && by == guard {
+            for h in more { all.push(h.clone()) }
+            return .Some((guard, true, future, all))
+        }
+    }
+    .None
+}
+
+/// Whether the function at `path` makes an `of` of its two parameters, the future first, and does nothing else.
+priv fn World.puts_together(w: World, path: str, of: str, future: u64, wrapped: bool) -> bool {
+    if !w.has_body(path) { return false }
+    let g = w.named_body(path)
+    if g.exprs.len() == 0 || g.params.len() != 2 { return false }
+    let .Adt { path: made, fields, .. } = g.exprs[sole_answer(g)].kind.clone() else { return false }
+    if made != of || fields.len() != 2 { return false }
+    fields.all { f =>
+        let at = strip(g, f.value)
+        if f.field == future && wrapped && g.exprs[at].kind is .Call { path: by, args, .. } && short(by) == "core::mem::manually_drop::new" { at = strip(g, args[0]) }
+        g.exprs[at].kind is .Var { id } && bound_as(g.params[if f.field == future { 0u64 } else { 1u64 }].pat) == .Some(id)
+    }
+}
+
+/// Makes `e`, which awaits what such a function `made`, the guard, the future's own `.await` and the guard's end.
+pub fn World.lower_guarded(w: World, mut b: bloodclaat.thir.Body, mut run: Set<u64>, e: u64, made: u64, spare: u64, watched: bool) -> bool {
+    let .Call { path, args, .. } = b.exprs[made].kind.clone() else { return false }
+    let how = w.forwards.lookup("around $path") ?? return false
+    let parts: Vec<str> = how.split("|")
+    let g: view bloodclaat.krate.FnDef = w.krate.fns[w.fn_at.lookup(parts[0]) ?? return false]
+    let answer = b.exprs[e].ty.clone()
+    let held = b.exprs[args[1]].ty.clone()
+    let ids = (3u64 << 43) + e * 32
+    let first: Vec<u64> = []
+    let inner = strip(b, args[0])
+    let runs = b.exprs[inner].kind is .Closure { .. } || w.makes_future(b, inner)
+    // What the future is made of is worked out before the value the guard is of.
+    if !runs && !inert(b, inner) {
+        let ty = b.exprs[inner].ty.clone()
+        first.push(let_polled(mut b, e, "future", ids, ty, inner))
+        inner = push_node(mut b, e, .Var { id: ids }, ty)
+    }
+    let gap = watched || args.len() > 24
+    if runs && b.exprs[inner].kind.clone() is .Call { path: by, targs, fun, args: given } {
+        let kept = given.clone()
+        for k in 0..kept.len() {
+            if inert(b, kept[k]) || b.exprs[strip(b, kept[k])].kind is .Borrow { of, .. } && inert(b, of) { continue }
+            let ty = b.exprs[kept[k]].ty.clone()
+            if ty.kind is .RefMut | .Closure | .Callable { gap = true; continue }
+            first.push(let_polled(mut b, e, "given", ids + 8 + k, ty, kept[k]))
+            kept[k] = push_node(mut b, e, .Var { id: ids + 8 + k }, ty)
+        }
+        b.exprs[inner].kind = .Call { path: by, targs, fun, args: kept }
+    }
+    if gap {
+        let _ = run.insert(inner)
+        b.exprs[e].kind = .Unknown { name: if watched { "a future run within a guard that a `timeout`, a `select!` or an `abort` can end" } else { "a future run within a guard and given a `&mut` that has to be worked out first" } }
+        return true
+    }
+    first.push(let_polled(mut b, e, "value", ids + 1, held, args[1]))
+    let ran = push_node(mut b, e, .Tuple { items: [] }, answer)
+    w.lower_run(mut b, mut run, ran, inner, spare, false)
+    let within = push_node(mut b, e, .Tuple { items: [] }, answer)
+    let entered = w.enter_guard(mut b, e, g, parts[0], ids + 1, ids + 2, held)
+    into_block(mut b, within, [entered], ran)
+    first.push(let_polled(mut b, e, "answer", ids + 3, answer, within))
+    if parts[1] == "true" {
+        let over = push_node(mut b, e, .Tuple { items: [] }, bloodclaat.thir.Ty { kind: .Tuple })
+        let again = w.enter_guard(mut b, e, g, parts[0], ids + 1, ids + 4, held)
+        into_block(mut b, over, [again], bloodclaat.thir.NONE)
+        b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: over }, loc: bloodclaat.thir.no_loc() })
+        first.push(b.stmts.len() - 1)
+    }
+    let last = push_node(mut b, e, .Var { id: ids + 3 }, answer)
+    into_block(mut b, e, first, last)
+    true
+}
+
+/// `let guard = value.enter()`, for the locals `value` and `id`.
+priv fn World.enter_guard(w: World, mut b: bloodclaat.thir.Body, e: u64, g: bloodclaat.krate.FnDef, path: str, value: u64, id: u64, held: bloodclaat.thir.Ty) -> u64 {
+    let _ = w
+    let on = push_node(mut b, e, .Var { id: value }, held)
+    let unique = g.params[0].kind == .RefMut
+    let lent = push_node(mut b, e, .Borrow { unique, of: on }, bloodclaat.thir.Ty { kind: if unique { .RefMut } else { .Ref }, args: [held.clone()] })
+    let guard = push_node(mut b, e, plain_call(path, [lent]), g.output)
+    let_polled(mut b, e, "guard", id, g.output, guard)
+}
+
+/// The methods of extension traits that do nothing but hand their arguments on to a method of the type's own trait, as
+/// futures-util's `fn poll_unpin(&mut self, cx) { Pin::new(self).poll(cx) }`, each with that one: on a type parameter, which has
+/// no `impl` of the extension, that is what is called.
+pub fn World.extensions_handing_on(w: World) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for t in w.krate.traits {
+        if t.defaults.len() == 0 || !w.extends(t) { continue }
+        for m in t.methods {
+            let path = "${t.path}::${m.name}"
+            if is_generic_method(m) || !m.has_self || !t.defaults.contains(m.name) || w.forwards.contains("on $path") || !w.has_body(path) { continue }
+            let b = w.thir(path)
+            if b.exprs.len() == 0 { continue }
+            let .Call { path: to, targs, args, .. } = b.exprs[through_wraps(b, b.exprs.len() - 1)].kind.clone() else { continue }
+            if to.len() == 0 || targs.len() != 1 || targs[0].kind != .Param || param_base(targs[0].name) != "Self" || args.len() != b.params.len() { continue }
+            let same = true
+            for k in 0..args.len() {
+                let at = below_refs(b, args[k])
+                if k == 0 && b.exprs[at].kind is .Call { path: pin, args: held, .. } && held.len() == 1 && pin.starts_with("core::pin::") && pin.ends_with("::new") { at = below_refs(b, held[0]) }
+                if !(b.exprs[at].kind is .Var { id } && b.params[k].pat.kind is .Bind { id: own, .. } && own == id) { same = false }
+            }
+            if same { out.push(("on $path", to)) }
+        }
+    }
+    out
+}
+
+/// What a call of `path` on a type parameter is instead, where `path` only hands on.
+pub fn World.handed_to(w: World, path: str, targs: Vec<bloodclaat.thir.Ty>) -> Option<str> {
+    if targs.len() != 1 || targs[0].kind != .Param || param_base(targs[0].name) == "Self" { return .None }
+    w.forwards.lookup("on ${short(path)}")
+}

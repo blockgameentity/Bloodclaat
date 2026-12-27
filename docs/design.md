@@ -1740,6 +1740,13 @@ type of the program is `std.mem.replace` where all its parameters own what they 
 copied out (`World.stored_or_copied`). A future that keeps a `&mut` and is awaited where it is made, `stream.next().await`, is never made: its
 `poll` is written at the `.await` (`World.lent_future`). Reported: one kept in a local, or whose `poll` does more than ask what it keeps.
 
+A future run within a guard, as tracing's `f(x).instrument(span)`, a struct of a future and a value whose `poll` only takes a guard of the value
+and hands the poll on, is never made either where it is awaited at once (`Program.find_guarded`, by what the bodies do, not by name). The `.await`
+is the guard, the future's own `.await` and the guard's end (`World.lower_guarded`), then the guard once more where the type's `drop` takes one to
+end the future. What `pin_project!` writes for the type goes with it. A wait holds the thread here, so the guard is taken once and not
+at each poll: a subscriber sees one enter where Rust's may show several. Reported: one that a `timeout`, a `select!` or an `abort` can end, one given
+a `&mut` that has to be worked out first. One kept in a local or spawned is a type as any other.
+
 A method that answers `Pin<Box<dyn Future<Output = T>>>`, as `async_trait` writes an `async fn` of a trait, is read as that
 `async fn`: its signature answers `T` and its body is the block it boxes. So is one a trait declares, without a body, to answer
 `impl Future<Output = T>`, whose impls write an `async fn`. One of an `impl` or with a default body that is written so is a gap.
