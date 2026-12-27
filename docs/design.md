@@ -1109,7 +1109,8 @@ So is a block whose trait puts a value of its own parameter in what a `&mut` len
 `FromStreamPriv<T> for Vec<T>`, `fills_from_argument`): only a function can say that the value is `std.Storable`.
 
 A `where` on a type of the program, `Inner<A, A::Item>: Trait`, asks `A` for what the one impl of `Trait` for `Inner` asks
-of its parameters (`krate.take_over_bounds`), since Blood bounds parameters alone.
+of its parameters (`krate.take_over_bounds`), since Blood bounds parameters alone. Where that impl is for `Flat<F, F::Ok>` and this type
+holds a `Flat<A, B>`, `B` is what `A` says `Ok` is: `A: Fut<Ok = B>`.
 
 A blanket `impl<M: Bound> Trait for M` of the program with a method of its own is written once for each
 struct without parameters that satisfies the bounds, as an `impl` of its own (`emit/trait_calls.blood`,
