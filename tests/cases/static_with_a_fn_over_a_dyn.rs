@@ -47,11 +47,12 @@ pub struct Curve {
 
 pub struct Algorithm {
     curve: &'static Curve,
+    valid: fn(point: &[u8]) -> bool,
     agree: fn(out: &mut [u8], mine: &[u8], cpu: Features) -> Result<(), Unspecified>,
 }
 
 static SMALL: Curve = Curve { seed_len: 4, check: small_check, generate: small_generate };
-pub static AGREE: Algorithm = Algorithm { curve: &SMALL, agree: small_agree };
+pub static AGREE: Algorithm = Algorithm { curve: &SMALL, valid: |point| point.len() == 4, agree: small_agree };
 
 fn small_check(bytes: &[u8], _: Features) -> Result<(), Unspecified> {
     if bytes.len() == 4 { Ok(()) } else { Err(Unspecified) }
@@ -85,6 +86,9 @@ impl Group for KxGroup {
         let curve = self.algorithm.curve;
         (curve.generate)(&System, &mut seed[..curve.seed_len], cpu)?;
         (curve.check)(&seed, cpu)?;
+        if !(self.algorithm.valid)(&seed) {
+            return Err(Unspecified);
+        }
         let mut out = [0u8; 4];
         (self.algorithm.agree)(&mut out, &seed, cpu)?;
         Ok(out.to_vec())
@@ -98,6 +102,17 @@ struct Provider {
 }
 
 static PROVIDER: OnceLock<Arc<Provider>> = OnceLock::new();
+
+struct Shown<T> {
+    of: T,
+    long: fn(&T) -> bool,
+}
+
+impl<T> Shown<T> {
+    fn long(&self) -> bool {
+        (self.long)(&self.of)
+    }
+}
 
 struct Step<T> {
     over: T,
@@ -117,6 +132,7 @@ fn fill_with(n: &u8, out: &mut [u8], _: Features) -> Result<(), Unspecified> {
 
 fn main() {
     let mut three = [0u8; 3];
+    println!("{}", Shown { of: 7u8, long: |n: &u8| *n > 6 }.long());
     println!("{} {:?}", Step { over: 7u8, run: fill_with }.go(&mut three), three);
     let provider = PROVIDER.get_or_init(|| Arc::new(Provider { groups: vec![GROUP] }));
     for g in &provider.groups {
