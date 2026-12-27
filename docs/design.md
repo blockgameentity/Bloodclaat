@@ -366,7 +366,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | `ref mut` into an enum variant, or a variant within one | the arm takes the value out, leaves a variant that holds nothing (or the same one with an empty list, map or string), moves what it held and stores it back through `defer`, so a write costs no copy of what is there; where nothing empty can be left, and where the match is stored back after a call or assigns the matched place, it binds copies; refused where the arm could reach the matched place another way or let the reference out, which what a call through a closure is given does not; the same for `Some(Variant(..))` of a `get_mut`, `last_mut` or `find` of a list or map, the element tested in place |
 | such an arm with a guard that reads nothing the pattern binds | the guard is kept on the arm; a name for all of a `&mut` scrutinee beside it (`s => *s = value`) is the place itself. Clap's derived `update_from_arg_matches_mut` is these: a derive gives all it writes one place in the source, so what an arm or a guard holds is walked, not told by where it stands |
 | such an arm that matches on a call, which alone is handed what was taken | the copy is stored back once the call has answered, before its answer is taken apart, so the arm may write the matched place |
-| such an arm that assigns the matched place a new value, as a state machine does | the copy is stored back on the ways out that have not assigned it; refused where the old value has drop work |
+| such an arm, or the branch of an `if let`, that assigns the matched place a new value, as a state machine does | the copy is stored back on the ways out that have not assigned it; refused where the old value has drop work |
 | `*(if c { &mut a } else { &mut b }) = v` | the assignment goes into each branch |
 | `f(if c { &mut a } else { &mut b }, x)`, a method of such a choice, and `match` alike | the call is written in each branch; a closure call too; its other arguments must be inert, and those before the chosen one literals or shared references |
 | `let x = if c { &mut a } else { &mut b }`, or a `match` of places | the number of the branch is kept; `x` is a copy of the value there, stored back through `defer`. A branch may run statements before it answers, where it declares nothing, before the release of a guard that leads to a branch's place, and only where that branch took it |
@@ -1504,6 +1504,15 @@ A future does nothing until it is awaited, and runs once, so one awaited where i
 `f(x)`, `async fn f(a) -> T` is `fn f(a) -> T` (its body is the block the Rust function only makes), an async block awaited where it is
 written is that block, and `futures::executor::block_on` runs what it is given (`emit/tasks.blood`). Nothing is started early: a
 future kept to be awaited later, and an async closure, are reported.
+
+**Futures polled by hand** (`emit/pins.blood`). A `Pin<P>` is its pointer `P`: `new`, `get_mut` and their kin are the value, `as_mut` a reborrow,
+`set` an assignment, `as_pin_mut` `as_mut`. `Poll` and `Context` are declared as if the program had them, so patterns, `Debug` and copies are
+those of any type; `Context` holds one `Waker`. `Future` is a trait of the program where the program implements it, with `poll` and
+`Output`. A `Waker` is the `Arc` of the program's one `Wake`, and where there is none a `Notify` of the runtime, which keeps a wake until it is
+waited for. `?` of a `Poll<Result<T, E>>` leaves with the error and hands `Pending` on. What `pin_project` makes of a pinned value, a struct or
+an enum of borrows of its fields, is never made, as nothing may hold a `&mut`: a function that only takes a borrow apart into such a
+struct is not written, `self.project().first` is `self.first`, and a `match` on a projection is one on the value (`World.projected`).
+Reported: a projection used as a whole, `project_replace`, a `RawWaker`, a `Wake` of a second type.
 
 A method that answers `Pin<Box<dyn Future<Output = T>>>`, as `async_trait` writes an `async fn` of a trait, is read as that
 `async fn`: its signature answers `T` and its body is the block it boxes. So is one a trait declares, without a body, to answer
