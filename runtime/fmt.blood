@@ -35,6 +35,11 @@ pub struct Formatter {
     pub spec: bloodclaat.rt.Spec
 }
 
+/// What a derived `Debug` prints in place of a name Blood spells otherwise, and whether a struct is a tuple in Rust.
+pub struct DebugAttrs { pub name: str = "", pub tuple: bool = false }
+
+/// `#[derive(Debug)]`: each field through its own `fmt_debug`, slices and arrays as lists.
+@deriver(bloodclaat.rt.derive_debug, attrs: bloodclaat.rt.DebugAttrs, uses: [bloodclaat.rt.debug_struct, bloodclaat.rt.debug_tuple, bloodclaat.rt.debug_slice, bloodclaat.rt.Formatter.write_str, bloodclaat.rt.Builder, bloodclaat.rt.Builder.field, bloodclaat.rt.Builder.entry, bloodclaat.rt.Builder.end, bloodclaat.rt.Builder.finish])
 pub trait Debug { fn fmt_debug(this: Self, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> }
 pub trait Display { fn fmt_display(this: Self, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> }
 pub trait LowerHex { fn fmt_lower_hex(this: Self, mut f: bloodclaat.rt.Formatter) -> Result<(), bloodclaat.rt.FmtError> }
@@ -494,4 +499,90 @@ pub fn str_part_to_ascii(mut s: str, from: u64, to: u64, upper: bool) {
     let part: str = s[from..to].clone()
     let turned = if upper { str_to_ascii_uppercase(part) } else { str_to_ascii_lowercase(part) }
     s = "${s[..from]}$turned${s[to..]}"
+}
+
+// What `@derive(rt.Debug)` writes, made while the program is compiled.
+
+/// The name Rust prints: the one of the attribute, or the one written.
+priv fn rust_name(attrs: Vec<std.meta.AttrArg>, written: str) -> str fails { std.meta.Refused } {
+    let given = std.meta.attr_str(attrs, "name", "")?
+    if given == "" { written.clone() } else { given }
+}
+
+/// A call that writes one value to the formatter.
+priv fn debug_value(mut b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty, value: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let f = std.meta.param(mut b, 1)
+    let debug = s.trait_def
+    match std.meta.ty_node(s, ty) {
+        .Slice { .. } => {
+            let list = std.meta.declared_use(s, "bloodclaat.rt.debug_slice")?
+            quote { $list(mut $f, $value) }
+        }
+        .Array { .. } => {
+            let list = std.meta.declared_use(s, "bloodclaat.rt.debug_slice")?
+            quote { $list(mut $f, $value[0u64..]) }
+        }
+        .View { elem } => debug_value(mut b, s, elem, value)?,
+        _ => quote { $debug.fmt_debug($value, mut $f) },
+    }
+}
+
+/// A struct or one variant: its name, and its fields between brackets of their kind.
+priv fn debug_fields(mut b: std.meta.Builder, s: std.meta.Schema, name: str, positional: bool, fields: Vec<std.meta.Field>, values: Vec<std.meta.Operand>) -> std.meta.Expr fails { std.meta.Refused } {
+    let f = std.meta.param(mut b, 1)
+    if fields.len() == 0 && !positional {
+        let write = std.meta.declared_use(s, "bloodclaat.rt.Formatter.write_str")?
+        return quote { $write(mut $f, $name) }
+    }
+    let start = std.meta.declared_use(s, if positional { "bloodclaat.rt.debug_tuple" } else { "bloodclaat.rt.debug_struct" })?
+    let group = std.meta.local(mut b, "group")
+    let result = std.meta.trait_fns(s)?[0].return_type
+    let open = std.meta.declared_use(s, if positional { "bloodclaat.rt.Builder.entry" } else { "bloodclaat.rt.Builder.field" })?
+    let end = std.meta.declared_use(s, "bloodclaat.rt.Builder.end")?
+    let finish = std.meta.declared_use(s, "bloodclaat.rt.Builder.finish")?
+    let steps: Vec<std.meta.Expr> = []
+    for i in 0..fields.len() {
+        let field: std.meta.Field = fields[i]
+        let read = std.meta.read_op(mut b, values[i])
+        let written = debug_value(mut b, s, field.ty, read)?
+        let label = rust_name(field.attrs, field.name)?
+        let opened = if positional { quote { $open(mut $group, mut $f) } } else { quote { $open(mut $group, mut $f, $label) } }
+        steps.push(quote { if $opened { let done: $(result) = $written; $end(mut $group, mut $f, done) } else { () } })
+    }
+    let all = quote { ..$steps; }
+    let made = quote { $start(mut $f, $name) }
+    let last = quote { $all; $finish($group, mut $f) }
+    let of = std.meta.named_ty(mut b, std.meta.declared_use(s, "bloodclaat.rt.Builder")?)
+    std.meta.let_expr(mut b, "group", of, made, last)
+}
+
+@budget(max_steps: 500000)
+pub fn derive_debug(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let b = std.meta.builder(s)
+        let info = std.meta.def_info(s, s.target)
+        let body = match info.shape {
+            .Enum { variants, .. } => {
+                let arms: Vec<std.meta.MatchArm> = []
+                for v in variants {
+                    let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "of_", v.fields)
+                    let name = rust_name(v.attrs, v.name)?
+                    let written = debug_fields(mut b, s, name, v.positional, v.fields, std.meta.local_ops("of_", v.fields))?
+                    arms.push(std.meta.arm(mut b, pat, written))
+                }
+                let this = std.meta.param(mut b, 0)
+                quote { match $this { ..$arms } }
+            }
+            _ => {
+                let fields = s.fields()
+                let tuple = std.meta.attr_bool(std.meta.def_attrs(s, s.target), "tuple")?
+                let name = rust_name(std.meta.def_attrs(s, s.target), info.name)?
+                debug_fields(mut b, s, name, tuple, fields, std.meta.struct_ops(0, fields))?
+            }
+        }
+        std.meta.emit_one(b, "fmt_debug", std.meta.OverflowMode.Default, body)
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
 }
