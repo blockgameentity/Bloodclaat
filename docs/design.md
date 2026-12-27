@@ -1095,6 +1095,9 @@ A function that hands on what a call lends, but answers a value itself, takes a 
 reference that calls another function, and the `&T` of a generic one given a type that is a value behind a reference. Only
 where the body is that call alone.
 
+A derived `==` of a struct without parameters whose field names a type that is not translated, as one over a generic union,
+stops with that said (`World.equal_field`): there is no `Eq` to call. The type itself is the gap that is counted.
+
 A holder of views of bytes handed back to its owner field by field has its views assigned last (`back_by_field`):
 Blood refuses to overwrite one while the holder that carried it is still read.
 
