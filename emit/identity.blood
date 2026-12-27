@@ -482,3 +482,50 @@ priv fn key_names(t: bloodclaat.thir.Ty, of_std: bool, mut out: Set<str>) {
     if t.kind == .Adt && t.args.len() > 0 && (of_std || !t.name.starts_with("std::")) && (t.name.ends_with("Map") || t.name.ends_with("Set")) && t.args[0].kind == .Adt { let _ = out.insert(t.args[0].name.clone()) }
     for a in t.args { key_names(a, of_std, mut out) }
 }
+
+/// The atomic call `name` on the lock `at`, with the number `n` it takes and the order at place `order` of the enum.
+priv fn raw_atomic(mut b: bloodclaat.thir.Body, name: str, at: u64, n: u64, order: u64, ty: bloodclaat.thir.Ty) -> u64 {
+    let byte = push(mut b, .Int { digits: "$n", neg: false }, bloodclaat.thir.Ty.prim("u8"), at)
+    let how = push(mut b, .Adt { path: "std::AtomicOrdering", variant: order, fields: [], base: bloodclaat.thir.NONE }, bloodclaat.thir.Ty { kind: .Adt, name: "std::AtomicOrdering" }, at)
+    push(mut b, .Call { path: "core::sync::atomic::$name", targs: [], fun: bloodclaat.thir.NONE, args: [at, byte, how] }, ty, at)
+}
+
+/// `parking_lot`'s `RawMutex`, a lock without a guard, is the atomic byte it is there: 1 while it is held. Taking it
+/// asks for the byte again until it was 0, as every wait for a slot does; letting go stores 0, from any thread.
+pub fn lower_raw_locks(mut b: bloodclaat.thir.Body) {
+    let size = b.exprs.len()
+    for e in 0..size {
+        let kind = b.exprs[e].kind.clone()
+        if kind is .Const { path, .. } && b.exprs[e].ty.is_std("AtomicU8") && short(path) == "lock_api::mutex::RawMutex::INIT" {
+            let free = push(mut b, .Int { digits: "0", neg: false }, bloodclaat.thir.Ty.prim("u8"), e)
+            b.exprs[e].kind = .Call { path: "core::sync::atomic::new", targs: [], fun: bloodclaat.thir.NONE, args: [free] }
+            continue
+        }
+        let .Call { path, fun, args, .. } = kind else { continue }
+        if args.len() != 1 || !path.starts_with("lock_api::mutex::RawMutex::") || !b.exprs[args[0]].ty.peel().is_std("AtomicU8") { continue }
+        if fun != bloodclaat.thir.NONE { b.exprs[fun].kind = .Tuple { items: [] } }
+        match last_name(path) {
+            "lock" | "try_lock" => {
+                let was = raw_atomic(mut b, "swap", args[0], 1, 2, bloodclaat.thir.Ty.prim("u8"))
+                let free = push(mut b, .Int { digits: "0", neg: false }, bloodclaat.thir.Ty.prim("u8"), e)
+                if last_name(path) == "try_lock" { b.exprs[e].kind = .Binary { op: "Eq", lhs: was, rhs: free } } else {
+                    let got = push(mut b, .Binary { op: "Eq", lhs: was, rhs: free }, bloodclaat.thir.Ty.prim("bool"), e)
+                    b.exprs[e].kind = .Call { path: "=raw::lock", targs: [], fun: bloodclaat.thir.NONE, args: [got] }
+                }
+            }
+            "unlock" => {
+                let done = raw_atomic(mut b, "store", args[0], 0, 1, b.exprs[e].ty.clone())
+                b.exprs[e].kind = .Wrap { of: done }
+            }
+            _ => {}
+        }
+    }
+    // The body's value stays the last expression.
+    if b.exprs.len() > size { b.exprs.push(b.exprs[size - 1].clone()) }
+}
+
+/// Tries `got` until it is so.
+pub fn World.raw_lock(w: World, b: bloodclaat.thir.Body, mut c: Cx, got: u64) -> Out {
+    let o = w.expr(b, mut c, got, true)
+    Out { pre: "loop {\n${o.pre}if ${o.flat()} { break }\n${c.rt(w, "pause")}()\n}\n", s: "()", p: ATOM }
+}

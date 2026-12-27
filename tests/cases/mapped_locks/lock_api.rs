@@ -28,6 +28,13 @@ pub fn untranslatable(x: &u32) -> usize {
 pub mod mutex {
     use super::*;
 
+    pub unsafe trait RawMutex {
+        const INIT: Self;
+        fn lock(&self);
+        fn try_lock(&self) -> bool;
+        unsafe fn unlock(&self);
+    }
+
     pub struct Mutex<R, T> {
         raw: PhantomData<R>,
         data: std::sync::Mutex<T>,
@@ -142,7 +149,7 @@ pub mod rwlock {
     }
 }
 
-pub use mutex::{Mutex, MutexGuard};
+pub use mutex::{Mutex, MutexGuard, RawMutex};
 pub use rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// What a raw lock of one's own says it can do.
