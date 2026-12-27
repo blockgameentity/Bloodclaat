@@ -88,7 +88,32 @@ pub fn is_io_trait(path: str) -> bool { path is "std::Read" | "std::BufRead" | "
 /// clone of one is still borrowed to Blood, which the trait says the answer is not.
 pub fn reads_a_parameter(f: bloodclaat.krate.FnDef, body: str) -> bool {
     let text = body.trim()
-    f.output.kind == .Param && f.has_self && f.params.len() > 0 && f.params[0].kind == .Ref && text.starts_with("this.") && !text.contains("\n") && (text.ends_with(".clone()") || !text.contains("("))
+    f.output.kind == .Param && f.has_self && f.params.len() > 0 && f.params[0].kind == .Ref && text.starts_with("this.") && !text.contains("\n") && (text.ends_with(".clone()") || text.ends_with("]") || !text.contains("("))
+}
+
+/// Whether `body` shows a value of a type parameter that its function lends in Rust and answers by value here, a
+/// `Copy` one: without a copy of it Blood holds the answer for borrowed wherever the call is.
+pub fn copies_a_parameter(f: bloodclaat.krate.FnDef, ret: str, body: str) -> bool {
+    f.output.kind == .Ref && f.output.args[0].kind == .Param && ret.starts_with(" -> ") && !ret.contains("view ") && f.has_self && f.params.len() > 0 && f.params[0].kind == .Ref && body.trim().starts_with("this.") && !body.trim().contains("\n")
+}
+
+/// Whether `body` of a trait's method makes a `Copy` struct of items of a lent list of a type parameter, as
+/// `Rgb([part[0], part[1], part[2]])` of `part: &[T]`: such an item is still borrowed to Blood, and so the struct.
+pub fn World.made_of_items(w: World, f: bloodclaat.krate.FnDef, ret: str, body: str) -> bool {
+    let text = body.trim()
+    if text.contains("\n") || !text.ends_with("}") || !text.contains("]") || ret.contains("view ") || !(f.params.any { p => p.kind == .Ref && p.args[0].kind is .Slice | .Array && p.args[0].args[0].kind == .Param }) { return false }
+    let to: view bloodclaat.thir.Ty = if f.output.kind == .Param { f.on } else { f.output }
+    let i = if to.kind == .Adt { w.type_def(to.name) } else { bloodclaat.thir.NONE }
+    i != bloodclaat.thir.NONE && w.krate.types[i].derives.contains("std::Copy") && text.starts_with("${w.type_name(i, to.name)} {")
+}
+
+/// `body` of a trait's method with a copy of the local it ends with, a `T: Copy` read out of its borrowed `self`.
+pub fn World.local_owned(w: World, mut c: Cx, f: bloodclaat.krate.FnDef, ty: bloodclaat.thir.Ty, body: str) -> Option<str> {
+    let text = body.trim()
+    let cut = text.rfind("\n") ?? return .None
+    let last = text[cut + 1..].trim()
+    if ty.kind != .Param || !ty.name.ends_with("/c") || !f.has_self || f.params.len() == 0 || f.params[0].kind != .Ref || last.len() == 0 || !names_only(last) { return .None }
+    .Some("${text[..cut]}\n${c.rt(w, "owned")}($last)\n")
 }
 
 /// Whether `body` of a trait's method puts a copy of its borrowed `self`, a type with parameters, into a struct it
@@ -477,4 +502,58 @@ pub fn World.walks_own_field(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -
     if !f.has_self || targs.len() < f.outer || w.is_copied(i) { return false }
     for k in 0..f.outer { if targs[k].kind == .Adt && w.type_def(targs[k].name) != bloodclaat.thir.NONE && listed_type(f.generics[k]) is .Some(to) && to.name == "std::IntoIter" { return true } }
     false
+}
+
+/// Whether every impl of the struct at `path` leaves its parameter `g` open, and asks no more of it than a list and
+/// its slice both give.
+pub fn World.only_read(w: World, path: str, g: u64) -> bool {
+    !(w.krate.fns.any { f => !left_open(f.on, f.generics, path, g) || f.params.any { p => p.kind != .Param && names_written_out(p, path, g) } }) && !(w.krate.trait_impls.any { i => !left_open(i.self_ty, i.generics, path, g) })
+}
+
+priv fn left_open(on: bloodclaat.thir.Ty, generics: Vec<bloodclaat.krate.Generic>, path: str, g: u64) -> bool {
+    if on.kind != .Adt || on.name != path { return true }
+    if g >= on.args.len() || on.args[g].kind != .Param { return false }
+    let name = param_base(on.args[g].name)
+    !(generics.any { q => param_base(q.name) == name && (q.bounds.any { x => !(x.name is "std::AsRef" | "std::Sized" | "std::Clone" | "std::Debug") }) })
+}
+
+/// Whether `t` names the struct at `path` over a type written out.
+priv fn names_written_out(t: bloodclaat.thir.Ty, path: str, g: u64) -> bool {
+    t.kind == .Adt && t.name == path && g < t.args.len() && t.args[g].kind != .Param || t.args.any { a => names_written_out(a, path, g) }
+}
+
+/// Whether each `was` of the body is one made over a whole list, and stays in it.
+pub fn World.lends_everywhere(w: World, b: bloodclaat.thir.Body, was: bloodclaat.thir.Ty, from: bloodclaat.thir.Ty, g: u64) -> bool {
+    if holds_type(b.exprs[b.exprs.len() - 1].ty, was) || b.params.any({ p => holds_type(p.ty, was) }) { return false }
+    for i in 0..b.exprs.len() {
+        match b.exprs[i].kind {
+            .Closure { .. } => return false,
+            .Return { value } => if value != bloodclaat.thir.NONE && holds_type(b.exprs[value].ty, was) { return false },
+            // One made of anything but a whole list, or answered by a function whose signature names the type.
+            .Call { path, args, .. } => {
+                if b.exprs[i].ty == was && args.any({ x => b.exprs[x].ty == from && whole_slice(b, x).is_none() }) { return false }
+                if w.fn_at.lookup(path) is .Some(n) && names_written_out(w.krate.fns[n].output, was.name, g) { return false }
+            }
+            .Adt { fields, .. } => if b.exprs[i].ty == was || !holds_type(b.exprs[i].ty, was) && fields.any({ x => holds_type(b.exprs[x.value].ty, was) }) { return false },
+            .Field { of, .. } => if b.exprs[of].ty.peel() == was { return false },
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn holds_type(t: bloodclaat.thir.Ty, was: bloodclaat.thir.Ty) -> bool { t == was || t.args.any { a => holds_type(a, was) } }
+
+/// The type arguments of a call of `path` with `now` for `was`, and for the parameter such a struct is made over.
+pub fn World.targs_over(w: World, path: str, targs: Vec<bloodclaat.thir.Ty>, was: bloodclaat.thir.Ty, now: bloodclaat.thir.Ty, g: u64) -> Vec<bloodclaat.thir.Ty> {
+    let out = targs.clone()
+    for k in 0..out.len() { swap_type(mut out[k], was, now) }
+    let n = w.fn_at.lookup(path) ?? return out
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if out.len() != f.generics.len() { return out }
+    for t in [f.on.clone(), f.output.clone()] {
+        if t.kind != .Adt || t.name != was.name || g >= t.args.len() || t.args[g].kind != .Param { continue }
+        for k in 0..out.len() { if param_base(f.generics[k].name) == param_base(t.args[g].name) && out[k] == was.args[g] { out[k] = now.args[g].clone() } }
+    }
+    out
 }
