@@ -15,7 +15,8 @@ pub struct Ops {
 impl Ops {
     fn run(&self, m: &Meter, list: &[u32]) -> u32 {
         let mut sum = self.common.seed;
-        for x in (self.twice)(&list[..self.common.limbs]) { sum += (self.spend)(m, x); }
+        let doubled = (self.twice)(&list[..self.common.limbs]);
+        for x in &doubled { sum += (self.spend)(m, *x); }
         sum
     }
 }
