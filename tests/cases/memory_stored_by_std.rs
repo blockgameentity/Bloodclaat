@@ -25,6 +25,10 @@
 //@ gap: captured: call to core::slice::raw::from_raw_parts_mut
 //@ gap: taken_apart: call to core::slice::raw::from_raw_parts_mut
 //@ gap: spawned: call to core::slice::raw::from_raw_parts_mut
+//@ gap: in_writer: call to core::slice::raw::from_raw_parts_mut
+//@ gap: in_ended: call to core::slice::raw::from_raw_parts_mut
+//@ gap: in_cursor: call to core::slice::raw::from_raw_parts_mut
+//@ gap: in_once: call to core::slice::raw::from_raw_parts_mut
 //@ gap: push_named: call to core::slice::raw::from_raw_parts_mut
 //@ gap: replace_named: call to core::slice::raw::from_raw_parts_mut
 //@ gap: set_named: call to core::slice::raw::from_raw_parts_mut
@@ -32,7 +36,8 @@
 //@ gap: send_named: call to core::slice::raw::from_raw_parts_mut
 //@ gap: write_named: call to core::slice::raw::from_raw_parts_mut
 //@ gap: from_named: call to core::slice::raw::from_raw_parts_mut
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::io::{BufWriter, Cursor};
 use std::ptr::NonNull;
 use std::slice::from_raw_parts_mut;
 use std::sync::mpsc::{Sender, channel};
@@ -200,6 +205,48 @@ fn taken_apart(p: *mut u8, k: &mut Kept) {
     do_take_apart(k, unsafe { from_raw_parts_mut(p, 4) });
 }
 
+// An owner of std holds a borrow where what it is made over does.
+fn do_writer<'a>(w: &mut Option<BufWriter<Lent<'a>>>, b: Lent<'a>) {
+    kept_out!();
+    *w = Some(BufWriter::new(b));
+}
+fn in_writer(p: *mut u8, w: &mut Option<BufWriter<Lent>>) {
+    do_writer(w, unsafe { from_raw_parts_mut(p, 4) });
+}
+
+// What is written over has an end of its own, which runs first.
+struct Ended<'a> {
+    held: Lent<'a>,
+}
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        println!("end of {}", self.held.len());
+    }
+}
+fn do_ended<'a>(e: &mut Ended<'a>, b: Lent<'a>) {
+    kept_out!();
+    *e = Ended { held: b };
+}
+fn in_ended(p: *mut u8, e: &mut Ended) {
+    do_ended(e, unsafe { from_raw_parts_mut(p, 4) });
+}
+
+fn do_cursor<'a>(all: &mut Vec<Cursor<Lent<'a>>>, b: Lent<'a>) {
+    kept_out!();
+    all.push(Cursor::new(b));
+}
+fn in_cursor(p: *mut u8, all: &mut Vec<Cursor<Lent>>) {
+    do_cursor(all, unsafe { from_raw_parts_mut(p, 4) });
+}
+
+fn do_once<'a>(c: &OnceCell<Lent<'a>>, b: Lent<'a>) -> bool {
+    kept_out!();
+    c.set(b).is_ok()
+}
+fn in_once(p: *mut u8, c: &OnceCell<Lent>) -> bool {
+    do_once(c, unsafe { from_raw_parts_mut(p, 4) })
+}
+
 // Nor is the call the end of it where a thread has the slice.
 fn do_spawn(b: &'static mut [u8]) -> bool {
     kept_out!();
@@ -297,6 +344,17 @@ fn main() {
     );
     taken_apart(p, &mut k);
     println!("{} {} {}", slot.is_some(), items.len(), spawned(p));
+    let mut w = None;
+    in_writer(p, &mut w);
+    in_ended(p, &mut Ended { held: &mut [] });
+    let mut cursors = Vec::new();
+    in_cursor(p, &mut cursors);
+    println!(
+        "{} {} {}",
+        w.is_some(),
+        cursors.len(),
+        in_once(p, &OnceCell::new())
+    );
     push_named(p.cast(), &mut Vec::new(), Vec::push);
     replace_named(p.cast(), &mut &mut [1i16][..], std::mem::replace);
     set_named(p.cast(), &Cell::new(&mut [1u32][..]), Cell::set);
