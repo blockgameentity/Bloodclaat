@@ -38,6 +38,9 @@ fn World.boxed_number(w: World, b: bloodclaat.thir.Body, mut c: Cx, t: bloodclaa
 pub fn World.boxed_call(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Option<Out> {
     let taken = short(path) == "alloc::boxed::from_raw"
     if args.len() != 1 || !taken && short(path) != "alloc::boxed::into_raw" { return .None }
+    if block_taken(b, e) is .Some((name, _, _)) {
+        return .Some(c.problem("a boxed slice of ${name} taken from memory${if w.rejected.lookup(name) is .Some(why) { ", as $why" } else { "" }}"))
+    }
     let t: view bloodclaat.thir.Ty = if taken { b.exprs[e].ty } else { b.exprs[args[0]].ty }
     if w.boxed_number(b, mut c, t.to_owned(), taken, args[0]) is .Some(o) { return .Some(o) }
     if t.kind != .Adt || !w.boxed_seen.contains(t.name) || w.resident.contains(t.name) || w.given.contains(t.name) { return .None }
@@ -126,6 +129,8 @@ pub fn World.boxed_raw(w: World, path: str, mine: Map<str, u64>) -> Vec<str> {
     if !w.boxes_raw(path) && !(called.any { c => w.dump.has(c) && w.boxes_raw(c) }) { return out }
     let b = w.read_body(path)
     for e in 0..b.exprs.len() {
+        // Told apart by the bracket: these lie side by side in memory that is taken as a boxed slice.
+        if block_taken(b, e) is .Some((name, _, _)) { out.push("[$name") }
         if made_raw(b, e) is .Some((_, literal)) { out.push(b.exprs[literal].ty.name.clone()) }
         let .Call { path: how, targs, args, .. } = b.exprs[e].kind else { continue }
         // A generic function may make raw, or take back, a box of a type that only its caller names.
@@ -395,59 +400,8 @@ pub fn asks_ref(path: str) -> bool { path is "core::ptr::const_ptr::as_ref" | "c
 /// Tells the cell of one struct from that of another, and from one whose value is gone.
 pub fn handle_tag(i: u64) -> u64 { 7521962890000000000u64 + i }
 
-/// Notes which of `added`, structs declared inside a function, are boxed and made raw: no list names them
-/// before their crate is opened, and no other crate can. One with a `repr` is left out, as C may read it.
-pub fn Program.box_hidden(mut p: Program, o: Open, added: Set<str>) {
-    let names: Vec<str> = []
-    for path in o.dump.order {
-        if !p.world(o).boxes_raw(path) { continue }
-        for name in p.world(o).boxed_raw(path, Map.new()) {
-            if added.contains(name) && !names.contains(name) && !p.world(o).says_repr(path, name) { names.push(name.clone()) }
-        }
-    }
-    if names.len() == 0 { return }
-    let used: Map<str, str> = Map.new()
-    for path in o.dump.order { for (name, at) in p.world(o).reads_through(path, names, Set.new()) { if !used.contains(name) { used.insert(name.clone(), at.clone()) } } }
-    for name in names {
-        let _ = p.boxed_seen.insert(name.clone())
-        if used.lookup(name) is .Some(at) { p.read_through.insert(name.clone(), at.clone()) } else { let _ = p.boxed_copy.insert(name.clone()) }
-    }
-}
-
-/// Whether the struct `name`, declared in the function around the body `path`, has a `repr`; so said too
-/// where its declaration is not found.
-fn World.says_repr(w: World, path: str, name: str) -> bool {
-    let at = body_loc(w.dump, path[..path.find("::{closure#") ?? path.len()])
-    let bare: str = bare_local(name) ?? last_name(name)
-    for n in at.line..at.end_line + 1 {
-        let line = w.line(at.file, n)
-        let found = line.find("struct $bare") ?? continue
-        let after = found + "struct ".len() + bare.len()
-        if after < line.len() && in_a_name(line.byte(after)) { continue }
-        let above = n
-        while above > at.line {
-            let text = w.line(at.file, above).trim()
-            if text.contains("repr(") { return true }
-            if above < n && !(text.starts_with("#") || text.starts_with("//")) { return false }
-            above -= 1
-        }
-        return false
-    }
-    true
-}
-
 /// Whether the byte `b` may be part of a name.
 pub fn in_a_name(b: u8) -> bool { b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 128 }
-
-/// `=bits::read`, which `lower_bits` wrote.
-pub fn World.read_bits(w: World, b: bloodclaat.thir.Body, mut c: Cx, have: bloodclaat.thir.Ty, want: bloodclaat.thir.Ty, arg: u64) -> Out {
-    let a = w.value(b, mut c, arg, true)
-    let out = if want.kind == .Prim { w.transmute(mut c, a.clone(), have, want) } else {
-        let bits = if have.is_float() { "${a.under(ATOM)}.to_bits()" } else if have.is_signed() { "${a.under(ATOM)}.to_u${have.bits()}()" } else { a.flat() }
-        atom("${w.number_rt(mut c, "to_le_bytes", "u${have.bits()}")}($bits)")
-    }
-    Out { pre: "${a.pre}${out.pre}", s: out.s.clone(), p: out.p }
-}
 
 /// The address of a lock, `&s.lock as *const _ as usize` or `MutexGuard::mutex(&guard) as *const _ as usize`, that is
 /// made a number at once only says which lock it is: the number of its slot (`identity`), one for the lock and for
@@ -589,4 +543,45 @@ pub fn World.lent_errors(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, 
         .Variant { subs, .. } => { for s in subs { w.lent_errors(b, mut c, on, arms, guarded, s) } }
         _ => {}
     }
+}
+
+/// Notes which of `added`, structs declared inside a function, are boxed and made raw: no list names them
+/// before their crate is opened, and no other crate can. One with a `repr` is left out, as C may read it.
+pub fn Program.box_hidden(mut p: Program, o: Open, added: Set<str>) {
+    let names: Vec<str> = []
+    for path in o.dump.order {
+        if !p.world(o).boxes_raw(path) { continue }
+        for name in p.world(o).boxed_raw(path, Map.new()) {
+            if added.contains(name) && !names.contains(name) && !p.world(o).says_repr(path, name) { names.push(name.clone()) }
+        }
+    }
+    if names.len() == 0 { return }
+    let used: Map<str, str> = Map.new()
+    for path in o.dump.order { for (name, at) in p.world(o).reads_through(path, names, Set.new()) { if !used.contains(name) { used.insert(name.clone(), at.clone()) } } }
+    for name in names {
+        let _ = p.boxed_seen.insert(name.clone())
+        if used.lookup(name) is .Some(at) { p.read_through.insert(name.clone(), at.clone()) } else { let _ = p.boxed_copy.insert(name.clone()) }
+    }
+}
+
+/// Whether the struct `name`, declared in the function around the body `path`, has a `repr`; so said too
+/// where its declaration is not found.
+fn World.says_repr(w: World, path: str, name: str) -> bool {
+    let at = body_loc(w.dump, path[..path.find("::{closure#") ?? path.len()])
+    let bare: str = bare_local(name) ?? last_name(name)
+    for n in at.line..at.end_line + 1 {
+        let line = w.line(at.file, n)
+        let found = line.find("struct $bare") ?? continue
+        let after = found + "struct ".len() + bare.len()
+        if after < line.len() && in_a_name(line.byte(after)) { continue }
+        let above = n
+        while above > at.line {
+            let text = w.line(at.file, above).trim()
+            if text.contains("repr(") { return true }
+            if above < n && !(text.starts_with("#") || text.starts_with("//")) { return false }
+            above -= 1
+        }
+        return false
+    }
+    true
 }

@@ -16,7 +16,9 @@ pub trait DerOrd {
 
 impl<T: Encode + ValueOrd> DerOrd for T {
     fn der_cmp(&self, other: &Self) -> Ordering {
-        self.len().cmp(&other.len()).then_with(|| self.value_cmp(other))
+        self.len()
+            .cmp(&other.len())
+            .then_with(|| self.value_cmp(other))
     }
 }
 

@@ -79,7 +79,11 @@ const _: () = {
 
 fn main() {
     for text in ["7", "71", "x"] {
-        println!("{:?} {:?}", Half::read(true, Text(text)), Half::read(false, Text(text)));
+        println!(
+            "{:?} {:?}",
+            Half::read(true, Text(text)),
+            Half::read(false, Text(text))
+        );
         println!("{:?}", Whole::read(true, Text(text)));
     }
 }

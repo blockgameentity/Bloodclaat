@@ -27,6 +27,9 @@ pub fn World.nest_closure(w: World, mut made: Vec<str>) {
     }
 }
 
+/// Whether a `t` that is declared holds a `name` itself: a block of them is a list of addresses.
+priv fn World.held_whole(w: World, t: bloodclaat.thir.Ty, name: str) -> bool { let seen = t.clone(); block_address(mut seen, w.blocks, false); by_value(seen, name) }
+
 /// Why the struct at `name` cannot be kept at its address for what holds it by value: each holder
 /// has to be one that nests it and can be kept so itself.
 pub fn World.unfit_held(w: World, name: str) -> Option<str> {  // A `static` of it is C data, no holder.
@@ -34,13 +37,20 @@ pub fn World.unfit_held(w: World, name: str) -> Option<str> {  // A `static` of 
     for t in w.krate.types {
         for v in t.variants {
             for f in v.fields {
-                if !by_value(f.ty, name) { continue }
+                let kept = f.ty.clone()
+                block_address(mut kept, w.blocks, false)
+                if owns_block(kept, name) { return .Some("${t.path} keeps a block of it, whose memory would have to be freed") }
+                if !w.held_whole(f.ty, name) { continue }
                 if t.is_enum || !(in_line(f.ty).kind == .Adt && in_line(f.ty).name == name) || !(w.laid_out(t.path) || w.own_layout.contains(t.path)) { return .Some("${t.path} holds it by value") }
                 if w.unfit(t.path) is .Some(why) { return .Some("${t.path} holds it by value, of which $why") }
             }
         }
     }
-    for c in w.krate.consts { if by_value(c.ty, name) && !(c.is_static && !c.mutable && c.ty.kind == .Adt && c.ty.name == name) { return .Some("${c.name} holds it by value") } }
+    for c in w.krate.consts {
+        let kept = c.ty.clone()
+        block_address(mut kept, w.blocks, false)
+        if owns_block(kept, name) && (!c.is_static || c.mutable) { return .Some("${c.name}, no `static` that stays as it is, keeps a block of it") }
+        if w.held_whole(c.ty, name) && !(c.is_static && !c.mutable && c.ty.kind == .Adt && c.ty.name == name) { return .Some("${c.name} holds it by value") } }
     .None
 }
 
@@ -184,7 +194,7 @@ pub fn World.lower_slabs(w: World, mut b: bloodclaat.thir.Body) {
 }
 
 /// A node added to `b`, placed as `like` is.
-priv fn slab_node(mut b: bloodclaat.thir.Body, like: u64, kind: bloodclaat.thir.Kind, ty: bloodclaat.thir.Ty) -> u64 {
+pub fn slab_node(mut b: bloodclaat.thir.Body, like: u64, kind: bloodclaat.thir.Kind, ty: bloodclaat.thir.Ty) -> u64 {
     let x = b.exprs[like].clone()
     x.kind = kind.clone()
     x.ty = ty.clone()
@@ -231,64 +241,6 @@ pub fn World.slab_peek(w: World, b: bloodclaat.thir.Body, mut c: Cx, path: str, 
     let op = w.cell_op(mut c, list, if path == "=slab::item" { "item" } else { "len" })
     Out { pre, s: "$op(${cell.under(ATOM)}$at)", p: ATOM }
 }
-
-/// What the array `t` is of, how many, and the size of one, where it is an array of structs of C's layout
-/// that lie in the struct holding it.
-pub fn World.struct_row(w: World, t: bloodclaat.thir.Ty) -> Option<(bloodclaat.thir.Ty, u64, u64)> {
-    if t.kind != .Array || t.args.len() != 1 || !w.nested(t.args[0]) { return .None }
-    let count = std.text.parse_u64(t.name) ?? return .None
-    let (size, _) = w.kept_layout(t.args[0]) ?? return .None
-    .Some((t.args[0].clone(), count, size))
-}
-
-/// What of a field of type `t` lies in the struct itself: the field, or each item of an array.
-pub fn in_line(t: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty { if t.kind == .Array && t.args.len() == 1 { t.args[0].clone() } else { t.clone() } }
-
-/// Whether `t` is an array or a slice of the struct `name`.
-pub fn row_of(t: bloodclaat.thir.Ty, name: str) -> bool { t.kind is .Array | .Slice && t.args.len() == 1 && t.args[0].kind == .Adt && t.args[0].name == name }
-
-/// Whether `t` only refers to a row of `name`, or goes over one by reference.
-pub fn refers_to_row(t: bloodclaat.thir.Ty, name: str) -> bool {
-    t.kind is .Ref | .RefMut && t.args.len() == 1 && row_of(t.args[0], name) || t.name is "std::Iter" | "std::IterMut" && t.args.len() == 1 && t.args[0].kind == .Adt && t.args[0].name == name
-}
-
-/// Whether the std function `path`, given `t` as a type, only goes over a row of `name`, or makes one.
-pub fn over_a_row(path: str, t: bloodclaat.thir.Ty, name: str) -> bool {
-    let at = short(path)
-    if at is "core::slice::iter" | "core::slice::iter_mut" | "core::slice::len" | "core::slice::is_empty" | "core::array::from_fn" { return true }
-    !holds_one(t, name, true) && !(t.kind == .Adt && t.name == name) && !row_of(t, name) && (at.starts_with("core::iter::") || at.starts_with("core::slice::iter::"))
-}
-
-/// Whether `e` is a row where it lies: behind a reference or a pointer, or a field.
-pub fn row_in_place(b: bloodclaat.thir.Body, e: u64) -> bool { b.exprs[strip(b, e)].kind is .Deref { .. } | .Field { .. } }
-
-/// A reference to a row of one of `rowed`, in `t`, made one to the list of the addresses of its items. That list
-/// is never written: what is written is what the addresses lead to.
-pub fn row_address(mut t: bloodclaat.thir.Ty, rowed: Set<str>) {
-    if rowed.len() == 0 { return }
-    for i in 0..t.args.len() {
-        let a = t.args[i].clone()
-        row_address(mut a, rowed)
-        t.args[i] = a
-    }
-    if t.args.len() != 1 { return }
-    let refers = t.kind is .Ref | .RefMut
-    if refers && !in_row(t.args[0], rowed) { return }
-    let item: bloodclaat.thir.Ty = if refers { t.args[0].args[0].clone() } else { t.args[0].clone() }
-    if item.kind != .Adt || !rowed.contains(item.name) || !refers_to_row(t, item.name) { return }
-    let to = bloodclaat.thir.Ty { kind: .Ptr, name: "mut", args: [item] }
-    if t.kind == .Adt {
-        t.name = "std::Iter"
-        t.args = [to]
-    } else {
-        t.kind = .Ref
-        let list = t.args[0].clone()
-        list.args = [to]
-        t.args = [list]
-    }
-}
-
-priv fn in_row(t: bloodclaat.thir.Ty, rowed: Set<str>) -> bool { t.kind is .Array | .Slice && t.args.len() == 1 && t.args[0].kind == .Adt && rowed.contains(t.args[0].name) }
 
 /// Keeps the value of `b`, which had `n` expressions, its last one.
 pub fn value_last(mut b: bloodclaat.thir.Body, n: u64) {
