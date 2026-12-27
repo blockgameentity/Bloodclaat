@@ -459,3 +459,77 @@ pub fn World.write_kept(w: World, mut c: Cx, ty: bloodclaat.thir.Ty, value: str,
     let written = w.write_value(mut c, held, "$lease.value", how, f)
     .Some("{\nlet $lease = $borrow($value)\nlet $done = $written\n$back(move $lease)\n$done\n}")
 }
+
+/// `match &self.counter { Some(c) => c.seen.get(), .. }` of an `Option` whose value keeps a `Cell` in place: Blood makes
+/// `c` a copy, which such a value has none of. The pattern only asks whether it is there, and each use of `c` names what
+/// `self.counter` lends, as `self.counter.as_ref().unwrap()` does. A closure that takes `c` is a gap.
+pub fn World.lend_cell_payloads(w: World, mut b: bloodclaat.thir.Body) {
+    let named: Map<u64, u64> = Map.new()
+    for e in 0..b.exprs.len() {
+        match b.exprs[e].kind.clone() {
+            .Is { value, pat } => {
+                if !w.lends_cells(b, value) { continue }
+                let asked = pat.clone()
+                if payload_unnamed(b, mut asked, value, mut named) { b.exprs[e].kind = .Is { value, pat: asked } }
+            }
+            .Match { on, arms, .. } => {
+                if !w.lends_cells(b, on) { continue }
+                for a in arms {
+                    let asked = b.arms[a].pat.clone()
+                    if payload_unnamed(b, mut asked, on, mut named) { b.arms[a].pat = asked }
+                }
+            }
+            _ => {}
+        }
+    }
+    if named.len() == 0 { return }
+    let captured: Set<u64> = Set.new()
+    for x in b.exprs { if x.kind is .Closure { upvars, .. } { for u in upvars { let _ = captured.insert(place_of(b, u)) } } }
+    for e in 0..b.exprs.len() {
+        let .Var { id } = b.exprs[e].kind else { continue }
+        let on = named.lookup(id) ?? continue
+        if captured.contains(e) {
+            b.exprs[e].kind = .Unknown { name: "what an `Option` lends that keeps a cell, taken into a closure" }
+            continue
+        }
+        let place = place_of(b, on)
+        let held: bloodclaat.thir.Ty = b.exprs[place].ty.peel().to_owned()
+        let lent = kept_node(mut b, e, .Borrow { unique: false, of: place }, bloodclaat.thir.Ty { kind: .Ref, args: [held.clone()] })
+        let shared = bloodclaat.thir.Ty { kind: .Adt, name: held.name.clone(), args: [bloodclaat.thir.Ty { kind: .Ref, args: [held.args[0].clone()] }] }
+        let asked = kept_node(mut b, e, .Call { path: "core::option::as_ref", targs: [held.args[0].clone()], fun: bloodclaat.thir.NONE, args: [lent] }, shared)
+        b.exprs[e].kind = .Call { path: "core::option::unwrap", targs: [bloodclaat.thir.Ty { kind: .Ref, args: [held.args[0].clone()] }], fun: bloodclaat.thir.NONE, args: [asked] }
+    }
+}
+
+/// Whether `e` is a place that nothing runs for, or a borrow of one, of an `Option` whose value keeps a `Cell`.
+priv fn World.lends_cells(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let t: view bloodclaat.thir.Ty = b.exprs[e].ty.peel()
+    if !t.is_std("Option") || t.args.len() != 1 || t.args[0].kind != .Adt || !w.keeps_cell(t.args[0], mut Set.new()) { return false }
+    let at = place_of(b, e)
+    while b.exprs[at].kind is .Field { of, .. } { at = place_of(b, of) }
+    b.exprs[at].kind is .Var { .. }
+}
+
+/// Takes the name out of `Some(c)` where `c` is a reference, and notes that it is what `on` holds.
+priv fn payload_unnamed(b: bloodclaat.thir.Body, mut p: bloodclaat.thir.Pat, on: u64, mut named: Map<u64, u64>) -> bool {
+    match p.kind.clone() {
+        .Deref { sub } => {
+            let inner = sub.clone()
+            if inner.len() != 1 || !payload_unnamed(b, mut inner[0], on, mut named) { return false }
+            p.kind = .Deref { sub: inner }
+            true
+        }
+        .Variant { path, index, subs, fields } => {
+            if path != "std::Option" || subs.len() != 1 { return false }
+            let .Bind { id, mutable: false, sub, .. } = subs[0].kind else { return false }
+            let read = b.exprs.filter({ x => x.kind is .Var { id: of } && of == id })
+            if sub.len() > 0 || read.len() == 0 || !(read.all { x => x.ty.kind == .Ref }) { return false }
+            named.insert(id, on)
+            let none = subs.clone()
+            none[0].kind = .Wild
+            p.kind = .Variant { path, index, subs: none, fields: fields.clone() }
+            true
+        }
+        _ => false,
+    }
+}
