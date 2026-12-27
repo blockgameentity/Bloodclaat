@@ -888,7 +888,8 @@ An `impl` whose type does not name a parameter its trait does, as `impl<T> Visit
 written at the trait's default for it, since Blood has nothing that binds one. Where an associated
 type names it, as `impl<E> IntoDeserializer<E> for String` has `type Deserializer =
 StringDeserializer<E>`, no default stands for every caller: the methods are generic functions, which
-a call whose types are known reaches.
+a call whose types are known reaches. So are those of a block for a reference that names no parameter,
+as serde's for `&str` and `&[u8]`, whose value is the reference (`known_ref`).
 
 ### Const generics
 
