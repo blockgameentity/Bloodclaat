@@ -6,7 +6,9 @@ namespace bloodclaat.emit
 
 /// The names of the types and the trait declared here. `thir` reads std's paths of them as these.
 pub const POLL: str = "rust::Poll"
+
 const CONTEXT: str = "rust::Context"
+
 const FUTURE: str = "rust::Future"
 
 /// Declares what of `Poll`, `Context` and `Future` the program's items name.
@@ -68,6 +70,7 @@ priv fn called_future(mut t: bloodclaat.thir.Ty, declared: bool, mut named: Set<
     if t.name == "std::Future" && declared { t.name = FUTURE }
     if t.name is "rust::Poll" | "rust::Context" { let _ = named.insert(t.name.clone()) }
     for i in 0..t.args.len() { called_future(mut t.args[i], declared, mut named) }
+    bloodclaat.thir.bind_dyn(mut t)
 }
 
 /// Runs `f` on each type that the items of `k` say.
@@ -127,8 +130,8 @@ pub fn World.lower_pins(w: World, mut b: bloodclaat.thir.Body) {
     let some = false
     for e in 0..size {
         match b.exprs[e].kind {
-            .Call { path, .. } => if path.starts_with("core::pin::") || path.starts_with("core::task::") || path.contains("::pin") || path.starts_with("core::future::future::") || w.projected(path) is .Some(_) { some = true },
-            .Zst { path, .. } => if w.projected(path) is .Some(_) { some = true },
+            .Call { path, .. } => if path.starts_with("core::pin::") || path.starts_with("core::task::") || path.contains("::pin") || path.starts_with("core::future::future::") || w.taken_apart(path) { some = true },
+            .Zst { path, .. } => if w.taken_apart(path) { some = true },
             .Var { .. } => if b.exprs[e].ty.is_std("Waker") || b.exprs[e].ty.peel().name == CONTEXT || b.exprs[e].ty.name == POLL { some = true },
             _ => {}
         }
@@ -138,13 +141,15 @@ pub fn World.lower_pins(w: World, mut b: bloodclaat.thir.Body) {
     if !some { return }
     w.unhanded_polls(mut b)
     for e in 0..size { lower_pin(mut b, e) }
+    for e in 0..size { w.lower_picked(mut b, e) }
+    for e in 0..size { w.lower_replaced(mut b, e) }
     for e in 0..size { w.lower_projection(mut b, e) }
     w.take_projected(mut b)
     // One that is used as a whole has no form: what makes it is not written.
     for e in 0..size {
         let path = match b.exprs[e].kind.clone() { .Call { path, .. } | .Zst { path, .. } => path, _ => continue }
         // A function handed on is written by its type.
-        if w.projected(path) is .Some(_) { if b.exprs[e].ty.kind == .FnDef { b.exprs[e].ty = bloodclaat.thir.Ty { kind: .Other } }; b.exprs[e].kind = .Unknown { name: "a pinned projection used other than by its fields" } }
+        if w.taken_apart(path) { if b.exprs[e].ty.kind == .FnDef { b.exprs[e].ty = bloodclaat.thir.Ty { kind: .Other } }; b.exprs[e].kind = .Unknown { name: "a pinned projection used other than by its fields" } }
     }
     // A body's last expression is the whole of it.
     if b.exprs.len() > size { b.exprs.push(b.exprs[size - 1].clone()) }
@@ -161,7 +166,9 @@ priv fn lent_pointer(b: bloodclaat.thir.Body, e: u64) -> bool {
     let .Call { path, args, .. } = b.exprs[e].kind else { return false }
     if !path.starts_with("core::ops::deref::Deref") || args.len() != 1 { return false }
     let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty
-    on.args.len() == 1 && (on == b.exprs[e].ty || on.args[0].kind is .Ref | .RefMut && on.args[0].args[0] == b.exprs[e].ty.peel())
+    // `Pin<Box<dyn T>>` and what it points at are one here, but for the mark that it was in a box.
+    let to: view bloodclaat.thir.Ty = b.exprs[e].ty
+    on.args.len() == 1 && (on == to || on.kind is .Ref | .RefMut && on.args[0].kind == .Dyn && to.args.len() == 1 && on.args[0].shared == to.args[0].shared && on.args[0].name == to.args[0].name && on.args[0].args == to.args[0].args || on.args[0].kind is .Ref | .RefMut && on.args[0].args[0] == b.exprs[e].ty.peel())
 }
 
 /// The place behind `e`, a reference to a pointer: what the pointer points at. A pointer to a box is the box.
@@ -232,7 +239,7 @@ priv fn lower_pin(mut b: bloodclaat.thir.Body, e: u64) {
     }
 }
 
-priv fn any_pat(ty: bloodclaat.thir.Ty, kind: bloodclaat.thir.PatKind) -> bloodclaat.thir.Pat { bloodclaat.thir.Pat { kind: kind.clone(), ty: ty.clone(), loc: bloodclaat.thir.no_loc() } }
+pub fn any_pat(ty: bloodclaat.thir.Ty, kind: bloodclaat.thir.PatKind) -> bloodclaat.thir.Pat { bloodclaat.thir.Pat { kind: kind.clone(), ty: ty.clone(), loc: bloodclaat.thir.no_loc() } }
 
 priv fn poll_pat(ty: bloodclaat.thir.Ty, index: u64, subs: Vec<bloodclaat.thir.Pat>) -> bloodclaat.thir.Pat {
     let fields: Vec<u64> = []
@@ -270,288 +277,6 @@ priv fn map_ready(mut b: bloodclaat.thir.Body, e: u64, args: Vec<u64>, how: str)
     b.exprs[e].kind = .Match { on: args[0], arms, for_loop: false }
 }
 
-/// What a function makes of a pinned `self`: for each variant, the pattern that takes the value apart,
-/// and which of its bindings each field of the made one borrows.
-pub struct Projection {
-    pub of: str
-    pub arms: Vec<ProjectedArm>
-}
-
-pub struct ProjectedArm {
-    pub variant: u64
-    pub pat: bloodclaat.thir.Pat
-    /// A field of what is made, and the binding.
-    pub fields: Vec<(u64, u64)>
-}
-
-/// What the function at `path` makes, where it does nothing but take a borrow apart into borrows of its fields.
-pub fn World.projected(w: World, path: str) -> Option<Projection> {
-    let i = w.fn_at.lookup(path) ?? return .None
-    w.projected_by(i, w.fn_body.lookup(i) ?? path.clone())
-}
-
-/// The same of function `i` with its body at `at`.
-pub fn World.projected_by(w: World, i: u64, at: str) -> Option<Projection> {
-    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
-    if f.params.len() != 1 || !(f.params[0].kind is .RefMut | .Ref) || f.output.kind != .Adt || f.output.name.starts_with("std::") { return .None }
-    if !w.has_body(at) { return .None }
-    let g = w.named_body(at)
-    if g.exprs.len() == 0 || g.params.len() != 1 { return .None }
-    let .Bind { id: me, .. } = g.params[0].pat.kind else { return .None }
-    let whole = under_blocks(g, g.exprs.len() - 1)
-    // The body says the type: the JSON calls one declared in a `const _` by its bare name.
-    let out = Projection { of: g.exprs[whole].ty.name.clone(), arms: [] }
-    match g.exprs[whole].kind.clone() {
-        .Block { id } => {
-            let k = g.blocks[id].clone()
-            if k.stmts.len() != 1 || k.tail == bloodclaat.thir.NONE { return .None }
-            let .Let { pat, init, otherwise } = g.stmts[k.stmts[0]].kind.clone() else { return .None }
-            if otherwise != bloodclaat.thir.NONE || !is_pinned_self(g, init, me) { return .None }
-            out.arms.push(made_of(g, pat, k.tail, out.of)?)
-        }
-        .Match { on, arms, .. } => {
-            if !is_pinned_self(g, on, me) { return .None }
-            for a in arms {
-                if g.arms[a].guard != bloodclaat.thir.NONE { return .None }
-                out.arms.push(made_of(g, g.arms[a].pat, g.arms[a].body, out.of)?)
-            }
-        }
-        _ => return .None,
-    }
-    // `match self { A(_) => Kind::A }` of a plain reference is a function like any other.
-    if !(out.arms.any { a => a.fields.len() > 0 }) || !(g.exprs.any { x => x.kind is .Call { path: how, .. } && short(how).starts_with("core::pin::") }) { return .None }
-    .Some(out)
-}
-
-/// `e` under blocks that hold nothing else.
-priv fn under_blocks(g: bloodclaat.thir.Body, e: u64) -> u64 {
-    let at = strip(g, e)
-    while g.exprs[at].kind is .Block { id } && g.blocks[id].stmts.len() == 0 && g.blocks[id].tail != bloodclaat.thir.NONE { at = strip(g, g.blocks[id].tail) }
-    at
-}
-
-/// Whether `e` is the pinned `self`, local `me`, or what leads to the same.
-priv fn is_pinned_self(g: bloodclaat.thir.Body, e: u64, me: u64) -> bool {
-    match g.exprs[under_blocks(g, e)].kind {
-        .Var { id } => id == me,
-        .Borrow { of, .. } | .Deref { of } => is_pinned_self(g, of, me),
-        .Call { path, args, .. } => args.len() == 1 && short(path) is "core::pin::get_unchecked_mut" | "core::pin::get_mut" | "core::pin::get_ref" | "core::pin::as_mut" | "core::pin::as_ref" && is_pinned_self(g, args[0], me),
-        _ => false,
-    }
-}
-
-/// The arm that makes `body`, a value of the type `of` whose every field is a borrow that `pat` binds.
-priv fn made_of(g: bloodclaat.thir.Body, pat: bloodclaat.thir.Pat, body: u64, of: str) -> Option<ProjectedArm> {
-    let .Adt { path, variant, fields, base } = g.exprs[under_blocks(g, body)].kind.clone() else { return .None }
-    if path != of || base != bloodclaat.thir.NONE { return .None }
-    let borrowed: Vec<(u64, u64)> = []
-    for f in fields {
-        let at = under_blocks(g, f.value)
-        loop {
-            match g.exprs[at].kind.clone() {
-                .Call { path: how, args, .. } if args.len() == 1 && short(how) is "core::pin::new_unchecked" | "core::pin::new" => at = under_blocks(g, args[0]),
-                .Borrow { of: again, .. } if g.exprs[strip(g, again)].kind is .Deref { .. } => {
-                    let .Deref { of: from } = g.exprs[strip(g, again)].kind else { return .None }
-                    at = under_blocks(g, from)
-                }
-                _ => break,
-            }
-        }
-        let .Var { id } = g.exprs[at].kind else { return .None }
-        borrowed.push((f.field, id))
-    }
-    .Some(ProjectedArm { variant, pat: pat.clone(), fields: borrowed })
-}
-
-/// Whether `e` names a place and does nothing else.
-priv fn only_names(b: bloodclaat.thir.Body, e: u64) -> bool {
-    match b.exprs[strip(b, e)].kind {
-        .Var { .. } => true,
-        .Field { of, .. } | .Borrow { of, .. } | .Deref { of } => only_names(b, of),
-        _ => false,
-    }
-}
-
-/// The projection that `e` calls, and what it is called on.
-priv fn World.projection_at(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<(Projection, u64)> {
-    let .Call { path, args, .. } = b.exprs[strip(b, e)].kind.clone() else { return .None }
-    if args.len() != 1 || !(b.exprs[args[0]].ty.kind is .RefMut | .Ref) || !only_names(b, args[0]) { return .None }
-    .Some((w.projected(path)?, args[0]))
-}
-
-/// A `match`, an `if let` or a field of a projection asks that of the value itself.
-priv fn World.lower_projection(w: World, mut b: bloodclaat.thir.Body, e: u64) {
-    match b.exprs[e].kind.clone() {
-        .Match { on, arms, for_loop } => {
-            let .Some((p, of)) = w.projection_at(b, on) else { return }
-            let pats: Vec<bloodclaat.thir.Pat> = []
-            for a in arms { pats.push(p.taken(b.arms[a].pat, b.exprs[of].ty) ?? return) }
-            for i in 0..arms.len() { b.arms[arms[i]].pat = pats[i].clone() }
-            b.exprs[e].kind = .Match { on: p.asked(mut b, on, of), arms, for_loop }
-        }
-        .Is { value, pat } => {
-            let .Some((p, of)) = w.projection_at(b, value) else { return }
-            let own = p.taken(pat, b.exprs[of].ty) ?? return
-            b.exprs[e].kind = .Is { value: p.asked(mut b, value, of), pat: own }
-        }
-        .Field { of: made, index, .. } => {
-            let .Some((p, of)) = w.projection_at(b, made) else { return }
-            let _ = p.field(mut b, e, of, index)
-        }
-        _ => {}
-    }
-}
-
-/// `let this = self.project()`, of which each use is one of its fields, and `let Projection { a, b } = self.project()`.
-priv fn World.take_projected(w: World, mut b: bloodclaat.thir.Body) {
-    for k in 0..b.blocks.len() {
-        let kept: Vec<u64> = []
-        for s in b.blocks[k].stmts.clone() {
-            kept.push(s)
-            let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
-            if init == bloodclaat.thir.NONE { continue }
-            let .Some((p, of)) = w.projection_at(b, init) else { continue }
-            let .Bind { id, sub, .. } = pat.kind else {
-                let own = p.taken(pat, b.exprs[of].ty) ?? continue
-                b.stmts[s].kind = .Let { pat: own, init: p.asked(mut b, init, of), otherwise }
-                continue
-            }
-            if sub.len() > 0 || p.arms.len() != 1 { continue }
-            let uses = 0u64
-            for x in b.exprs { if x.kind is .Var { id: v } && v == id { uses += 1 } }
-            let fields: Vec<(u64, u64)> = []
-            for e in 0..b.exprs.len() { if b.exprs[e].kind is .Field { of: on, index, .. } && b.exprs[strip(b, on)].kind is .Var { id: v } && v == id { fields.push((e, index)) } }
-            if fields.len() != uses { continue }
-            if (fields.any { f => !p.has_field(f.1) }) { continue }
-            for (e, index) in fields { let _ = p.field(mut b, e, of, index) }
-            kept.truncate(kept.len() - 1)
-        }
-        b.blocks[k].stmts = kept
-    }
-}
-
-/// What the patterns of a projection are asked of: the borrow it was made from, or what that leads to.
-pub fn Projection.asked(p: Projection, mut b: bloodclaat.thir.Body, like: u64, from: u64) -> u64 {
-    let of = named_again(mut b, like, from)
-    if p.arms.len() > 0 && p.arms[0].pat.kind is .Deref { .. } { return of }
-    let inner = b.exprs[of].ty.args[0].clone()
-    push_node(mut b, of, .Deref { of }, inner)
-}
-
-/// The place `of` named once more where `like` stands: what looks at a mention goes by where it is.
-priv fn named_again(mut b: bloodclaat.thir.Body, like: u64, of: u64) -> u64 {
-    let ty = b.exprs[of].ty.clone()
-    let kind: bloodclaat.thir.Kind = match b.exprs[of].kind.clone() {
-        .Wrap { of: inner } => return named_again(mut b, like, inner),
-        .Field { of: inner, variant, index } => .Field { of: named_again(mut b, like, inner), variant, index },
-        .Borrow { unique, of: inner } => .Borrow { unique, of: named_again(mut b, like, inner) },
-        .Deref { of: inner } => .Deref { of: named_again(mut b, like, inner) },
-        kind => kind,
-    }
-    push_node(mut b, like, kind, ty)
-}
-
-/// The place in the value of what binding `id` of `pat` borrows.
-priv fn place_bound(pat: bloodclaat.thir.Pat, id: u64) -> Option<u64> {
-    let (subs, fields) = match pat.kind.clone() {
-        .Deref { sub } => return place_bound(sub[0], id),
-        .Leaf { subs, fields } => (subs, fields),
-        .Variant { subs, fields, .. } => (subs, fields),
-        _ => return .None,
-    }
-    for i in 0..subs.len() { if subs[i].kind is .Bind { id: own, .. } && own == id { return .Some(fields[i]) } }
-    .None
-}
-
-priv fn Projection.has_field(p: Projection, index: u64) -> bool {
-    let (_, id) = p.arms[0].fields.find { f => f.0 == index } ?? return false
-    place_bound(p.arms[0].pat, id) is .Some(_)
-}
-
-/// Makes `e`, field `index` of the projection of `of`, the borrow of the field it borrows.
-pub fn Projection.field(p: Projection, mut b: bloodclaat.thir.Body, e: u64, of: u64, index: u64) -> bool {
-    if p.arms.len() != 1 || b.exprs[e].ty.args.len() != 1 { return false }
-    let (_, id) = p.arms[0].fields.find { f => f.0 == index } ?? return false
-    let place = place_bound(p.arms[0].pat, id) ?? return false
-    let whole = b.exprs[of].ty.args[0].clone()
-    let from = named_again(mut b, e, of)
-    let on = push_node(mut b, e, .Deref { of: from }, whole)
-    let field = b.exprs[e].ty.args[0].clone()
-    let lent = push_node(mut b, e, .Field { of: on, variant: 0, index: place }, field)
-    b.exprs[e].kind = .Borrow { unique: b.exprs[e].ty.kind == .RefMut, of: lent }
-    true
-}
-
-/// `pat`, which takes a projection apart, as the pattern that takes the value of type `on` itself apart.
-pub fn Projection.taken(p: Projection, pat: bloodclaat.thir.Pat, on: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Pat> {
-    let (variant, subs, fields) = match pat.kind.clone() {
-        .Wild => return .Some(pat.clone()),
-        .Or { pats } => {
-            let each: Vec<bloodclaat.thir.Pat> = []
-            for one in pats { each.push(p.taken(one, on)?) }
-            let whole = pat.clone()
-            whole.kind = .Or { pats: each }
-            return .Some(whole)
-        }
-        .Leaf { subs, fields } => (0u64, subs, fields),
-        .Variant { index, subs, fields, .. } => (index, subs, fields),
-        _ => return .None,
-    }
-    let arm = (p.arms.find { a => a.variant == variant }) ?? return .None
-    let named: Map<u64, bloodclaat.thir.Pat> = Map.new()
-    for (field, id) in arm.fields {
-        let at: Option<u64> = (try fields.index_of(field)).ok()
-        named.insert(id, if at is .Some(i) { subs[i].clone() } else { any_pat(bloodclaat.thir.Ty { kind: .Other }, .Wild) })
-    }
-    renamed_pat(arm.pat, named, on)
-}
-
-/// `pat` with each binding called what `named` calls it.
-priv fn renamed_pat(pat: bloodclaat.thir.Pat, named: Map<u64, bloodclaat.thir.Pat>, on: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Pat> {
-    let out = pat.clone()
-    match pat.kind.clone() {
-        .Deref { sub } => {
-            out.ty = on.clone()
-            out.kind = .Deref { sub: [renamed_pat(sub[0], named, on.args[0])?] }
-        }
-        .Leaf { subs, fields } => {
-            out.ty = on.peel().to_owned()
-            let own: Vec<bloodclaat.thir.Pat> = []
-            for s in subs { own.push(taken_binding(s, named)?) }
-            out.kind = .Leaf { subs: own, fields }
-        }
-        .Variant { path, index, subs, fields } => {
-            out.ty = on.peel().to_owned()
-            let own: Vec<bloodclaat.thir.Pat> = []
-            for s in subs { own.push(taken_binding(s, named)?) }
-            out.kind = .Variant { path, index, subs: own, fields }
-        }
-        .Wild => {}
-        _ => return .None,
-    }
-    .Some(out)
-}
-
-priv fn taken_binding(s: bloodclaat.thir.Pat, named: Map<u64, bloodclaat.thir.Pat>) -> Option<bloodclaat.thir.Pat> {
-    let out = s.clone()
-    match s.kind.clone() {
-        .Wild => return .Some(out),
-        .Bind { id, by_ref, .. } => {
-            let given = named.lookup(id) ?? { out.kind = .Wild; return .Some(out) }
-            match given.kind.clone() {
-                .Wild => out.kind = .Wild,
-                .Bind { name, id: own, by_ref: false, sub, .. } if sub.len() == 0 => {
-                    out.kind = .Bind { name, id: own, by_ref, mutable: s.kind is .Bind { mutable: true, .. }, sub: [] }
-                    out.ty = if s.ty.kind is .Ref | .RefMut || given.ty.args.len() != 1 { given.ty.clone() } else { given.ty.args[0].clone() }
-                }
-                _ => return .None,
-            }
-        }
-        _ => return .None,
-    }
-    .Some(out)
-}
-
 /// The method `name` of a `Waker` that is the runtime's own.
 pub fn World.kept_waker(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>) -> Option<Out> {
     if name is "noop" | "waker_new" { return .Some(atom("${c.rt(w, if name == "noop" { "notify_new" } else { name })}()")) }
@@ -570,4 +295,268 @@ pub fn World.kept_waker(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str,
 pub fn World.kept_field(w: World, p: bloodclaat.thir.Pat, index: u64, field: u64) -> Option<bloodclaat.krate.Field> {
     let v: view bloodclaat.krate.Variant = w.krate.types[w.local_type(p.ty)].variants[index]
     if field < v.fields.len() && v.fields[field].lent_by.len() > 0 { .Some(v.fields[field].clone()) } else { .None }
+}
+
+/// Where the locals and labels made here are numbered from.
+const AWAITED: u64 = 1u64 << 39
+
+/// Whether a value of type `t` has a `poll` of the program's.
+pub fn World.polls(w: World, t: bloodclaat.thir.Ty) -> bool {
+    if w.trait_at("rust::Future") is .None { return false }
+    match t.kind {
+        .RefMut => t.args.len() == 1 && w.polls(t.args[0]),
+        .Param => true,
+        .Adt => w.blocks_of("rust::Future").any { i => w.krate.trait_impls[i].self_ty.name == t.name },
+        _ => false,
+    }
+}
+
+/// Makes `e` the answer of the future `made`, which it waits for. A waker is a notification that is
+/// kept until it is waited for, so one that is called while the future is asked is not lost, and one
+/// that nobody ever calls is waited for without end, as in Rust.
+pub fn World.lower_polled(w: World, mut b: bloodclaat.thir.Body, e: u64, made: u64, watched: bool) {
+    if watched {
+        b.exprs[e].kind = .Unknown { name: "`.await` of a future with a `poll` of its own that a `timeout`, a `select!` or an `abort` can end" }
+        return
+    }
+    if (w.krate.fns.any { f => f.of_trait == "std::Wake" }) {
+        b.exprs[e].kind = .Unknown { name: "`.await` of a future with a `poll` of its own beside a `Wake` of the program's" }
+        return
+    }
+    let none = bloodclaat.thir.NONE
+    let answer = b.exprs[e].ty.clone()
+    let unit = bloodclaat.thir.Ty { kind: .Tuple }
+    let held = b.exprs[made].ty.clone()
+    let waker = bloodclaat.thir.Ty { kind: .Adt, name: "std::Waker" }
+    let context = bloodclaat.thir.Ty { kind: .Adt, name: "rust::Context" }
+    let poll = bloodclaat.thir.Ty { kind: .Adt, name: "rust::Poll", args: [answer.clone()] }
+    let (own, cx, got) = (AWAITED + 4 * e, AWAITED + 4 * e + 1, AWAITED + 4 * e + 2)
+
+    // `let mut awaited = made; let mut cx = Context { waker };`, or what it was made of where it keeps a `&mut`.
+    let kept = w.lent_future(b, made)
+    let first: Vec<u64> = if kept is .Some(_) { [] } else { [let_polled(mut b, e, "awaited", own, held, made)] }
+    let woken = push_node(mut b, e, plain_call("core::task::wake::waker_new", []), waker)
+    let asking = push_node(mut b, e, .Adt { path: "rust::Context", variant: 0, fields: [bloodclaat.thir.FieldInit { field: 0, value: woken }], base: none }, context)
+    let second = let_polled(mut b, e, "asking", cx, context, asking)
+
+    // `awaited.poll(&mut cx)`
+    let on = push_node(mut b, e, .Var { id: own }, held)
+    let target = held.clone()
+    while target.kind == .RefMut {
+        let inner = target.args[0].clone()
+        on = push_node(mut b, e, .Deref { of: on }, inner)
+        target = inner
+    }
+    let lent = push_node(mut b, e, .Borrow { unique: true, of: on }, bloodclaat.thir.Ty { kind: .RefMut, args: [target.clone()] })
+    let with = push_node(mut b, e, .Var { id: cx }, context)
+    let by = push_node(mut b, e, .Borrow { unique: true, of: with }, bloodclaat.thir.Ty { kind: .RefMut, args: [context.clone()] })
+    let asked = if kept is .Some(k) {
+        w.poll_here(mut b, e, k, by, mut first) ?? { b.exprs[e].kind = .Unknown { name: "`.await` of a future that keeps a `&mut`, whose `poll` does more than ask what it keeps" }; return }
+    } else { push_node(mut b, e, .Call { path: "rust::Future::poll", targs: [target], fun: none, args: [lent, by] }, poll) }
+    b.exprs[asked].ty = poll.clone()
+
+    // `Ready(v) => break v, Pending => wait`
+    let label = AWAITED + 4 * e + 3
+    let value = push_node(mut b, e, .Var { id: got }, answer)
+    let left = push_node(mut b, e, .Break { label, value }, bloodclaat.thir.Ty { kind: .Never })
+    let over = waker_of(mut b, e, cx, context, waker)
+    let ended = push_node(mut b, e, plain_call("core::task::wake::waker_end", [over]), unit)
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: ended }, loc: bloodclaat.thir.no_loc() })
+    let done = push_node(mut b, e, .Tuple { items: [] }, bloodclaat.thir.Ty { kind: .Never })
+    into_block(mut b, done, [b.stmts.len() - 1], left)
+    let seen = waker_of(mut b, e, cx, context, waker)
+    let sleep = push_node(mut b, e, plain_call("bc::notified_wait", [seen]), unit)
+    let nowhere = bloodclaat.thir.no_loc()
+    let bound = bloodclaat.thir.Pat { kind: .Bind { name: "ready", id: got, by_ref: false, mutable: false, sub: [] }, ty: answer.clone(), loc: nowhere.clone() }
+    let ready = bloodclaat.thir.Pat { kind: .Variant { path: "rust::Poll", index: 0, subs: [bound], fields: [0] }, ty: poll.clone(), loc: nowhere.clone() }
+    let pending = bloodclaat.thir.Pat { kind: .Variant { path: "rust::Poll", index: 1, subs: [], fields: [] }, ty: poll.clone(), loc: nowhere.clone() }
+    let loc = b.exprs[e].loc.clone()
+    b.arms.push(bloodclaat.thir.Arm { pat: ready, guard: none, body: done, loc: loc.clone() })
+    b.arms.push(bloodclaat.thir.Arm { pat: pending, guard: none, body: sleep, loc })
+    let arms: Vec<u64> = [b.arms.len() - 2, b.arms.len() - 1]
+    let turn = push_node(mut b, e, .Match { on: asked, arms, for_loop: false }, unit)
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: turn }, loc: nowhere })
+    let round = push_node(mut b, e, .Tuple { items: [] }, unit)
+    into_block(mut b, round, [b.stmts.len() - 1], none)
+    let whole = push_node(mut b, e, .Loop { body: round }, answer)
+    b.exprs[whole].scope = label
+    first.push(second)
+    into_block(mut b, e, first, whole)
+}
+
+/// `&cx.waker`, of the local `cx`.
+priv fn waker_of(mut b: bloodclaat.thir.Body, like: u64, cx: u64, context: bloodclaat.thir.Ty, waker: bloodclaat.thir.Ty) -> u64 {
+    let on = push_node(mut b, like, .Var { id: cx }, context)
+    let held = push_node(mut b, like, .Field { of: on, variant: 0, index: 0 }, waker)
+    push_node(mut b, like, .Borrow { unique: false, of: held }, bloodclaat.thir.Ty { kind: .Ref, args: [waker.clone()] })
+}
+
+/// `let mut name = init`, for local `id`.
+priv fn let_polled(mut b: bloodclaat.thir.Body, like: u64, name: str, id: u64, ty: bloodclaat.thir.Ty, init: u64) -> u64 {
+    let loc = b.exprs[like].loc.clone()
+    let pat = bloodclaat.thir.Pat { kind: .Bind { name: name.clone(), id, by_ref: false, mutable: true, sub: [] }, ty: ty.clone(), loc: loc.clone() }
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat, init, otherwise: bloodclaat.thir.NONE }, loc })
+    b.stmts.len() - 1
+}
+
+/// What a function answers that only puts its parameters into a struct: the struct's place in `krate.types` and for each
+/// field the parameter, by number. Without a struct, `NONE`, it answers the parameter itself.
+pub struct Made { pub of: u64, pub fields: Vec<(u64, u64)> }
+
+/// Whether type `t` is a future of the program that keeps a `&mut`, and does nothing as it ends.
+pub fn World.is_lent_future(w: World, t: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[t]
+    !d.is_enum && d.variants.len() == 1 && (d.variants[0].fields.any { f => f.ty.kind == .RefMut }) && (w.krate.trait_impls.any { j => j.of_trait == "rust::Future" && j.self_ty.name == d.path }) && !w.has_drop(t)
+}
+
+/// What the function with its body at `path` makes, as `fn next(&mut self) -> Next<'_, Self> { assert_future(Next::new(self)) }`.
+pub fn World.made_by(w: World, path: str, depth: u64) -> Option<Made> {
+    if depth > 6 || !w.has_body(path) { return .None }
+    let g = w.named_body(path)
+    if g.exprs.len() == 0 { return .None }
+    let params: Vec<u64> = []
+    for p in g.params { params.push(bound_as(p.pat)?) }
+    w.made_at(g, sole_answer(g), params, depth)
+}
+
+priv fn World.made_at(w: World, g: bloodclaat.thir.Body, e: u64, params: Vec<u64>, depth: u64) -> Option<Made> {
+    let at = strip(g, e)
+    match g.exprs[at].kind.clone() {
+        .Var { id } => .Some(Made { of: bloodclaat.thir.NONE, fields: [(0, (try params.index_of(id)).ok()?)] }),
+        // `&mut *self`
+        .Borrow { of, .. } => if g.exprs[strip(g, of)].kind is .Deref { of: from } { w.made_at(g, from, params, depth) } else { .None },
+        .Adt { path, fields, base, .. } => {
+            let of = w.type_def(path)
+            if of == bloodclaat.thir.NONE || w.krate.types[of].is_enum || base != bloodclaat.thir.NONE { return .None }
+            let out: Vec<(u64, u64)> = []
+            for f in fields { out.push((f.field, w.param_at(g, f.value, params, depth)?)) }
+            .Some(Made { of, fields: out })
+        }
+        .Call { path, args, .. } => {
+            let made = w.made_by(w.fn_body.lookup(w.fn_at.lookup(path) ?? bloodclaat.thir.NONE) ?? path.clone(), depth + 1)?
+            // One that answers its argument, which may be the struct.
+            if made.of == bloodclaat.thir.NONE { return if made.fields[0].1 < args.len() { w.made_at(g, args[made.fields[0].1], params, depth) } else { .None } }
+            let given: Vec<u64> = []
+            for a in args { given.push(w.param_at(g, a, params, depth)?) }
+            let out: Vec<(u64, u64)> = []
+            for (field, k) in made.fields { if k >= given.len() { return .None }; out.push((field, given[k])) }
+            .Some(Made { of: made.of, fields: out })
+        }
+        _ => .None,
+    }
+}
+
+/// The parameter that `e` is, by number.
+priv fn World.param_at(w: World, g: bloodclaat.thir.Body, e: u64, params: Vec<u64>, depth: u64) -> Option<u64> {
+    let made = w.made_at(g, e, params, depth)?
+    if made.of == bloodclaat.thir.NONE { .Some(made.fields[0].1) } else { .None }
+}
+
+/// The call `made` as what such a future is made of, with what the call is given.
+priv fn World.lent_future(w: World, b: bloodclaat.thir.Body, made: u64) -> Option<(Made, Vec<u64>, bloodclaat.thir.Ty)> {
+    let at = strip(b, made)
+    let .Call { path, args, .. } = b.exprs[at].kind.clone() else { return .None }
+    let t = w.type_def(b.exprs[at].ty.name)
+    if b.exprs[at].ty.kind != .Adt || t == bloodclaat.thir.NONE || !w.is_lent_future(t) { return .None }
+    let k = w.made_by(w.fn_body.lookup(w.fn_at.lookup(path) ?? bloodclaat.thir.NONE) ?? path.clone(), 0)?
+    if k.of == t && k.fields.len() == w.krate.types[t].variants[0].fields.len() { .Some((k, args, b.exprs[at].ty.clone())) } else { .None }
+}
+
+/// The `poll` of such a future, asked with the context `by`; what is no place of the caller's is a local of `first`.
+priv fn World.poll_here(w: World, mut b: bloodclaat.thir.Body, e: u64, kept: (Made, Vec<u64>, bloodclaat.thir.Ty), by: u64, mut first: Vec<u64>) -> Option<u64> {
+    let (made, args, held) = kept
+    let i = bloodclaat.thir.NONE
+    for n in 0..w.krate.fns.len() { if is_poll_of(w.krate.fns[n], held.name) { i = n; break } }
+    if i == bloodclaat.thir.NONE { return .None }
+    let (m, with) = w.plain_body(i, held, w.fn_body.lookup(i))?
+    w.lower_pins(mut m)
+    if m.params.len() != 2 { return .None }
+    let from = UNFOLDED + e * 4 * ROOM
+    let u = Unfolding { me: bound_as(m.params[0].pat)?, by: from, fields: [], of: held.clone(), at: made.of, with, writes: [], like: e }
+    u.places.insert(bound_as(m.params[1].pat)? + from, by)
+    for k in 0..args.len() {
+        // Each is made once, in the order it stands.
+        let local = from + ROOM + k
+        if only_names(b, args[k]) && b.exprs[args[k]].ty.kind == .RefMut { u.places.insert(local, args[k]) } else {
+            first.push(let_polled(mut b, e, "kept", local, b.exprs[args[k]].ty.clone(), args[k]))
+        }
+    }
+    for (field, k) in made.fields { u.fields.push((field, from + ROOM + k)) }
+    w.copied(mut b, m, m.exprs.len() - 1, u)
+}
+
+priv fn is_poll_of(f: bloodclaat.krate.FnDef, on: str) -> bool { f.of_trait == "rust::Future" && f.name == "poll" && f.on.name == on }
+
+/// Leaves out each such future that the whole program only awaits where it is made, with the functions that make it.
+pub fn Program.skip_lent_futures(mut p: Program, opens: Vec<Open>, found: Vec<Claims>, graphs: Vec<Graph>) {
+    if opens.len() == 0 { return }
+    let gone: Vec<(u64, Set<u64>, Set<str>)> = []
+    for t in 0..p.krate.types.len() {
+        if !p.world(opens[0]).is_lent_future(t) { continue }
+        let path = p.krate.types[t].path.clone()
+        let makers: Set<str> = Set.new()
+        let own: Set<u64> = Set.new()
+        for i in 0..p.krate.fns.len() { if p.krate.fns[i].on.name == path { own.insert(i) } }
+        let defaults: Set<str> = Set.new()
+        for n in 0..opens.len() {
+            let w = p.world(opens[n])
+            w.fn_at = found[n].fn_at.clone()
+            w.fn_body = found[n].fn_body.clone()
+            for i in found[n].fn_body.keys_view() {
+                let at = found[n].fn_body.lookup(i) ?? continue
+                if p.krate.fns[i].output.name == path && w.made_by(at, 0) is .Some(k) && k.of == t { makers.insert(at); own.insert(i) }
+            }
+            for x in p.krate.traits {
+                for m in x.methods {
+                    let at = "${x.path}::${m.name}"
+                    if m.output.name == path && x.defaults.contains(m.name) && w.made_by(at, 0) is .Some(k) && k.of == t { makers.insert(at.clone()); defaults.insert(at) }
+                }
+            }
+        }
+        let asked = p.krate.types.any { d => d.path != path && (d.variants.any { v => v.fields.any { f => names_type(f.ty, path) } }) }
+        for i in 0..p.krate.fns.len() { if !own.contains(i) && (names_type(p.krate.fns[i].output, path) || p.krate.fns[i].params.any { q => names_type(q, path) }) { asked = true } }
+        for x in p.krate.traits { for m in x.methods { if names_type(m.output, path) && !defaults.contains("${x.path}::${m.name}") { asked = true } } }
+        let word = last_word(path)
+        for n in 0..opens.len() {
+            for k in 0..graphs[n].bodies.len() {
+                let g: view Edges = graphs[n].bodies[k]
+                if asked || !g.words.contains(word) || makers.contains(g.owner) || own.contains(graphs[n].fn_at.lookup(g.owner) ?? bloodclaat.thir.NONE) { continue }
+                asked = !only_awaited(p.world(opens[n]).named_body(opens[n].dump.order[k]), path, makers)
+            }
+        }
+        if !asked { gone.push((t, own, defaults)) }
+    }
+    for (t, own, defaults) in gone {
+        p.skipped_types.insert(t)
+        for i in own.items_view() { p.hand_on(i) }
+        for j in 0..p.krate.trait_impls.len() { if p.krate.trait_impls[j].self_ty.name == p.krate.types[t].path { p.skipped_blocks.insert(j) } }
+        for d in defaults.items_view() { p.lent_makers.insert(d.clone()) }
+        p.leave_out_defaults(defaults)
+    }
+}
+
+/// Whether `b` names the type `path` only as what a call of one of `makers` answers that is awaited there.
+priv fn only_awaited(b: bloodclaat.thir.Body, path: str, makers: Set<str>) -> bool {
+    if b.exprs.len() == 0 { return true }
+    let all = within_tree(b, b.exprs.len() - 1)
+    let known: Set<u64> = Set.new()
+    for e in all {
+        let .Call { path: "bc::await", args, .. } = b.exprs[e].kind.clone() else { continue }
+        let into = strip(b, args[0])
+        let .Call { args: of, fun, .. } = b.exprs[into].kind.clone() else { continue }
+        if of.len() != 1 { continue }
+        let made = strip(b, of[0])
+        let .Call { path: by, fun: called, .. } = b.exprs[made].kind.clone() else { continue }
+        if !makers.contains(by) { continue }
+        for x in [into, strip(b, fun), made, strip(b, called)] { known.insert(x) }
+    }
+    !(all.any { e => !known.contains(e) && !(b.exprs[e].kind is .Wrap { .. }) && (names_type(b.exprs[e].ty, path) || b.exprs[e].kind is .Call { path: by, .. } | .Zst { path: by, .. } && makers.contains(by)) })
+}
+
+/// Whether an `.await` asks for the body of function `i`: it makes such a future, is its `poll`, or answers what it is given.
+pub fn World.helps_await(w: World, i: u64) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if f.params.len() == 1 && f.output.kind == .Param && f.params[0] == f.output { return true }
+    let t = w.type_def(if f.of_trait == "rust::Future" { f.on.name } else { f.output.name })
+    t != bloodclaat.thir.NONE && w.is_lent_future(t)
 }

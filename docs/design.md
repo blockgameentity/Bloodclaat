@@ -1571,7 +1571,7 @@ those of any type; `Context` holds one `Waker`. `Future` is a trait of the progr
 waited for. `?` of a `Poll<Result<T, E>>` leaves with the error and hands `Pending` on. What `pin_project` makes of a pinned value, a struct or
 an enum of borrows of its fields, is never made, as nothing may hold a `&mut`: a function that only takes a borrow apart into such a
 struct is not written, nor is the struct where the two stand in a `const _`, `self.project().first` is `self.first`, and a `match` on a projection is one on the value (`World.projected`).
-Reported: a projection used as a whole, `project_replace`, a `RawWaker`, a `Wake` of a second type.
+Reported: a projection used as a whole, a `RawWaker`, a `Wake` of a second type.
 
 **`.await` of such a future** (`emit/polled.blood`) asks it in a loop: `Ready` ends the loop, and after a `Pending` the task sleeps outside any
 lock until the waker is called (`rt.waker_new`, `rt.notify_wait`). A wake that comes while the future is asked is kept, and a waker that
@@ -1588,13 +1588,25 @@ parameter, of a `dyn` or of what may hold such a block is a counted gap (`World.
 its futures one after the other. Reported too: a closure that changes what it captured, unless it runs once, a signature that names a type
 parameter, a call of an `async fn` that is kept, and an `.await` of a kept block that a `timeout`, a `select!` or an `abort` can end.
 
+**A `dyn` trait with an associated type said**, as `Pin<Box<dyn Stream<Item = T> + Send>>`, is an enum of its own for each type said
+(`emit/dyn.blood`), with a variant for each type made into it, the per-type copies of `Unfold`, `Once` and `Chain` among them. Where one of
+these needs effects for a method, the method leaves the trait and is a function that asks each variant. A trait that extends another and
+names its type, `impl<T: Stream> StreamExt for T {}`, has it as a parameter, and its methods are copied for the type they are called on;
+`I::Item` and `I::IntoIter` of an iterator of std are written out in a copy.
+
+`x.project_replace(new)` is `mem::replace(x, new)`, whose arms first end what was pinned and then take the other fields
+(`World.lower_replaced`); the guards that `pin-project-lite` writes for it are left out where nothing else asks for them. `mem::replace` of a
+type of the program is `std.mem.replace` where all its parameters own what they are given in the whole program, else the old value is
+copied out (`World.stored_or_copied`). A future that keeps a `&mut` and is awaited where it is made, `stream.next().await`, is never made: its
+`poll` is written at the `.await` (`World.lent_future`). Reported: one kept in a local, or whose `poll` does more than ask what it keeps.
+
 A method that answers `Pin<Box<dyn Future<Output = T>>>`, as `async_trait` writes an `async fn` of a trait, is read as that
 `async fn`: its signature answers `T` and its body is the block it boxes. So is one a trait declares, without a body, to answer
 `impl Future<Output = T>`, whose impls write an `async fn`. One of an `impl` or with a default body that is written so is a gap.
 
 `tokio` is a mapped crate. `#[tokio::main]` makes no runtime: the block it would run runs in `main`, and `tools/crate-tests` runs a
 `#[tokio::test]` as the `tokio::main` that makes the same runtime. `tokio::spawn` of an async block
-written there, or of a call of an `async fn` with what the task may own, starts a thread (below), `.await` on its handle joins it, and `tokio::time::sleep` sleeps the thread. `tokio::sync`'s
+written there, or of a call of an `async fn` with what the task may own, starts a thread (below), `.await` on its handle joins it, and `tokio::time::sleep` sleeps the thread, `yield_now` yields it. `tokio::sync`'s
 A `Semaphore` is the runtime's own, serving its waiters in the order they came, and a permit is
 given back where Rust drops it; `interval` ticks as `tokio`'s default does, missed ticks at once.
 A signal is counted by a handler and a wait for one looks again every 20 ms.

@@ -16,10 +16,10 @@ namespace bloodclaat.emit
 // panics with its place, leaves the call as it is, and that is a gap.
 
 /// Where the locals made here are numbered from; a body's own are far below.
-const UNFOLDED: u64 = 1u64 << 60
+pub const UNFOLDED: u64 = 1u64 << 60
 
-/// How many numbers one body copied in has to itself.
-const ROOM: u64 = 1u64 << 32
+/// How many numbers one body copied in has to itself: a local is numbered by its function too (`thir.hir_id`).
+pub const ROOM: u64 = 1u64 << 40
 
 /// A body being written into another.
 struct Unfolding {
@@ -29,6 +29,8 @@ struct Unfolding {
     by: u64
     /// The local that stands for each field.
     fields: Vec<(u64, u64)>
+    /// The locals that are only another name of a place, each with the expression of `b` that names it.
+    places: Map<u64, u64> = Map.new()
     /// The struct's type as the caller has it, and its place in `krate.types`.
     of: bloodclaat.thir.Ty
     at: u64
@@ -125,7 +127,7 @@ priv fn World.unfolded(w: World, b: bloodclaat.thir.Body, e: u64, fn_at: Map<str
 
 /// The body of function `i`, one with nothing of its own to be told, and what the parameters of its
 /// block are for a struct of type `of`.
-priv fn World.plain_body(w: World, i: u64, of: bloodclaat.thir.Ty, path: Option<str>) -> Option<(bloodclaat.thir.Body, Map<str, bloodclaat.thir.Ty>)> {
+pub fn World.plain_body(w: World, i: u64, of: bloodclaat.thir.Ty, path: Option<str>) -> Option<(bloodclaat.thir.Body, Map<str, bloodclaat.thir.Ty>)> {
     let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
     if f.generics.len() != f.outer || f.asynchronous || f.tracks || f.on.kind != .Adt || f.on.name != of.name || f.on.args.len() != of.args.len() { return .None }
     let with: Map<str, bloodclaat.thir.Ty> = Map.new()
@@ -138,13 +140,13 @@ priv fn World.plain_body(w: World, i: u64, of: bloodclaat.thir.Ty, path: Option<
 }
 
 /// The local a parameter is, where its pattern is only a name.
-priv fn bound_as(p: bloodclaat.thir.Pat) -> Option<u64> {
+pub fn bound_as(p: bloodclaat.thir.Pat) -> Option<u64> {
     let .Bind { id, by_ref: false, sub, .. } = p.kind else { return .None }
     if sub.len() == 0 && id < ROOM / 2 { .Some(id) } else { .None }
 }
 
 /// `let` of local `id`, named as `pat` is, to expression `init`.
-priv fn let_local(mut b: bloodclaat.thir.Body, like: u64, pat: bloodclaat.thir.Pat, id: u64, ty: bloodclaat.thir.Ty, init: u64) -> u64 {
+pub fn let_local(mut b: bloodclaat.thir.Body, like: u64, pat: bloodclaat.thir.Pat, id: u64, ty: bloodclaat.thir.Ty, init: u64) -> u64 {
     let name: str = match pat.kind { .Bind { name, .. } => name.clone(), _ => "kept" }
     let mutable = pat.kind is .Bind { mutable: true, .. }
     let own = bloodclaat.thir.Pat { kind: .Bind { name, id, by_ref: false, mutable, sub: [] }, ty: ty.clone(), loc: b.exprs[like].loc.clone() }
@@ -181,6 +183,7 @@ pub fn World.copied(w: World, mut b: bloodclaat.thir.Body, g: bloodclaat.thir.Bo
         .Var { id } => {
             // The struct as a whole has no name here.
             if id == u.me || id >= ROOM / 2 { return .None }
+            if u.places.lookup(id + u.by) is .Some(place) { return .Some(named_again(mut b, u.like, place)) }
             .Var { id: id + u.by }
         }
         .Bool { yes } => .Bool { yes },
@@ -195,6 +198,7 @@ pub fn World.copied(w: World, mut b: bloodclaat.thir.Body, g: bloodclaat.thir.Bo
         .Field { of, variant, index } => {
             if u.me != bloodclaat.thir.NONE && is_me(g, of, u.me) {
                 let (_, local) = u.fields.find { f => f.0 == index } ?? return .None
+                if u.places.lookup(local) is .Some(place) { return .Some(named_again(mut b, u.like, place)) }
                 .Var { id: local }
             } else {
                 .Field { of: w.copied(mut b, g, of, u)?, variant, index }
@@ -205,6 +209,11 @@ pub fn World.copied(w: World, mut b: bloodclaat.thir.Body, g: bloodclaat.thir.Bo
         .Coerce { of, how } => .Coerce { of: w.copied(mut b, g, of, u)?, how },
         .Unary { not, arg } => .Unary { not, arg: w.copied(mut b, g, arg, u)? },
         .Logic { and, lhs, rhs } => .Logic { and, lhs: w.copied(mut b, g, lhs, u)?, rhs: w.copied(mut b, g, rhs, u)? },
+        .Is { value, pat } => {
+            let own = pat.clone()
+            if !moved_pat(mut own, u) { return .None }
+            .Is { value: w.copied(mut b, g, value, u)?, pat: own }
+        }
         .Assign { lhs, rhs } => .Assign { lhs: w.copied(mut b, g, lhs, u)?, rhs: w.copied(mut b, g, rhs, u)? },
         .Tuple { items } => .Tuple { items: w.copied_all(mut b, g, items, u)? },
         .Adt { path, variant, fields, base } => {
@@ -359,20 +368,6 @@ pub fn World.answered_by(w: World, b: bloodclaat.thir.Body, mut c: Cx, arms: Vec
         if !t.is_unit() && t.kind != .Never { return "<${w.ty(mut c, t)}>" }
     }
     ""
-}
-
-/// `e` and every expression under it. A macro gives all it writes one place in the source, so what
-/// a guard of a derived function holds cannot be told by where it stands.
-pub fn within_tree(b: bloodclaat.thir.Body, e: u64) -> Vec<u64> {
-    let out: Vec<u64> = [e]
-    let at: u64 = 0
-    while at < out.len() {
-        let under: Vec<u64> = []
-        children(b, out[at], mut under)
-        for x in under { if x != bloodclaat.thir.NONE { out.push(x) } }
-        at += 1
-    }
-    out
 }
 
 /// Whether the source at `guard` may assign, borrow mutably, call something that needs a service or
