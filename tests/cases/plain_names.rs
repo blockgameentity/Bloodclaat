@@ -75,7 +75,22 @@ fn loops(words: &[&str]) -> Vec<(usize, String)> {
     all.iter().filter(|(n, _)| *n > 2).map(|(n, w)| (n * 2, w.to_uppercase())).collect()
 }
 
+// The words that made-up names have, bound again further in while the made-up ones are still read after.
+fn bound_again(texts: &[&str]) -> usize {
+    let first = Command::new("outer").arg(texts[0]).run();
+    let mut n = 0;
+    for t in texts {
+        let made = Command::new(t).arg("inner").arg("b").run();
+        let held = Command::new(t).args.len();
+        let lent = [made, held, first];
+        n += lent.iter().map(|made| { let held = made + Command::new("c").arg("d").run(); held * lent.len() }).sum::<usize>();
+        println!("{made} {held} {lent:?} {n}");
+    }
+    n + first
+}
+
 fn main() {
+    println!("{}", bound_again(&["p", "q"]));
     println!("{}", chained("x"));
     println!("{:?} {:?}", fields(9), Command::default());
     println!("{}", dropped());
