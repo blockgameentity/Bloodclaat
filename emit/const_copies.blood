@@ -1,0 +1,458 @@
+/// Constants: their numbers, the copies of those an argument of a trait or a parameter gives, and which are
+/// left to the place that asks. See `docs/design.md`.
+namespace bloodclaat.emit
+
+/// Constant `name` of trait `i`, whose type an argument of the trait gives, for `targs`, which are all known: what the one
+/// impl for them says, a number or a text. Nothing where an impl over a parameter may be meant.
+pub fn World.open_const(w: World, mut c: Cx, i: u64, name: str, targs: Vec<bloodclaat.thir.Ty>) -> Option<Out> {
+    if !(targs.all { t => closed(t) }) { return .None }
+    let found: Vec<u64> = []
+    for j in w.blocks_of(w.krate.traits[i].path) {
+        let b: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if b.generics.len() > 0 || b.trait_args.len() + 1 != targs.len() { return .None }
+        let same = same_type(b.self_ty, targs[0])
+        for k in 0..b.trait_args.len() { same = same && same_type(b.trait_args[k], targs[k + 1]) }
+        if same { found.push(j) }
+    }
+    if found.len() != 1 { return .None }
+    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[found[0]]
+    for k in w.consts_in.lookup(block.module) ?? [] {
+        let d: view bloodclaat.krate.ConstDef = w.krate.consts[k]
+        if d.block != block.at.id || d.name != name { continue }
+        // Blocks of a macro alike in all but the number are told apart by what rustdoc prints of each.
+        let b = if w.const_body.lookup(k) is .Some(path) && w.has_body(path) { w.body(path) } else { printed_number(d) ?? return .None }
+        if b.exprs.len() == 0 || !(b.exprs[strip(b, b.exprs.len() - 1)].kind is .Int { .. } | .Float { .. } | .Bool { .. } | .Text { .. }) { return .None }
+        return .Some(atom(w.const_value(b, mut c)))
+    }
+    .None
+}
+
+/// The body of constant `d` where rustdoc prints it as a plain decimal number.
+priv fn printed_number(d: bloodclaat.krate.ConstDef) -> Option<bloodclaat.thir.Body> {
+    let neg = d.value.starts_with("-")
+    let digits: str = d.value[if neg { 1u64 } else { 0u64 }..].clone()
+    if d.ty.kind != .Prim || digits.len() == 0 || digits.byte(0) < '0' || digits.byte(0) > '9' { return .None }
+    let points = 0u64
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b == '.' { points += 1 } else if b != '_' && (b < '0' || b > '9') { return .None }
+    }
+    let float = d.ty.name is "f32" | "f64"
+    if points > (if float { 1u64 } else { 0u64 }) || !float && !(d.ty.name.starts_with("i") || d.ty.name.starts_with("u")) { return .None }
+    let kind: bloodclaat.thir.Kind = if float { .Float { digits, neg } } else { .Int { digits: digits.replace("_", ""), neg } }
+    let x = bloodclaat.thir.Expr { kind, ty: d.ty.clone(), scope: 0, loc: bloodclaat.thir.Loc { file: d.at.file.clone(), line: d.at.line, col: 0, end_line: d.at.end, end_col: 0, expanded: true, src_line: 0, src_col: 0, src_end_line: 0, src_end_col: 0 } }
+    .Some(bloodclaat.thir.Body { path: "${d.module}::${d.name}", is_const: true, params: [], exprs: [x], stmts: [], arms: [], blocks: [] })
+}
+
+/// Whether block `i`, for `&str` or `&[u8]`, gives its trait only constants, and each other block for what Blood has as
+/// the same type, as that for `String`, gives the same: then it is an `impl` for `str` or `[u8]`.
+pub fn World.lent_constants(w: World, i: u64) -> bool {
+    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[i]
+    if !is_lent_run(block.self_ty) || block.generics.len() > 0 || block.trait_args.len() > 0 { return false }
+    let n = w.trait_at(block.of_trait) ?? return false
+    let t: view bloodclaat.krate.Trait = w.krate.traits[n]
+    if t.methods.len() > 0 || t.types.len() > 0 || t.consts.len() == 0 { return false }
+    let own = w.constants_said(i)
+    w.blocks_of(block.of_trait).all { j =>
+        let other: view bloodclaat.thir.Ty = w.krate.trait_impls[j].self_ty
+        let same = names_text(block.self_ty) && names_text(other) || !names_text(block.self_ty) && (other.peel().kind == .Slice || other.peel().is_std("Vec"))
+        j == i || !same || w.constants_said(j) == own
+    }
+}
+
+/// The constants block `i` writes, as Blood has them.
+priv fn World.constants_said(w: World, i: u64) -> str {
+    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[i]
+    let quiet = Output.empty()
+    let uses: Set<str> = Set.new()
+    let said: Vec<str> = []
+    for k in w.consts_in.lookup(block.module) ?? [] {
+        let d: view bloodclaat.krate.ConstDef = w.krate.consts[k]
+        if d.owner.len() == 0 || d.block != block.at.id { continue }
+        said.push(match w.const_body.lookup(k) { .Some(path) => w.associated(block, d.name, d.ty, w.body(path), mut quiet, mut uses), .None => "$k" })
+    }
+    said.sort()
+    std.text.join(said, "\n")
+}
+
+/// Whether `block`, for `&T`, says each constant of trait `t` to be that of `T`: `const TAG: Tag = T::TAG`.
+pub fn World.hands_constants_on(w: World, block: bloodclaat.krate.Impl, t: bloodclaat.krate.Trait) -> bool {
+    if t.consts.len() == 0 { return true }
+    if !(block.self_ty.kind is .Ref | .RefMut) { return false }
+    let found = 0u64
+    for k in w.consts_in.lookup(block.module) ?? [] {
+        let d: view bloodclaat.krate.ConstDef = w.krate.consts[k]
+        if d.owner.len() == 0 || d.block != block.at.id { continue }
+        let b = w.body(w.const_body.lookup(k) ?? return false)
+        if b.exprs.len() == 0 { return false }
+        let .Const { path, targs } = b.exprs[strip(b, only(b, b.exprs.len() - 1))].kind.clone() else { return false }
+        if path != "${t.path}::${d.name}" || targs.len() == 0 || targs[0].kind != .Param || block.self_ty.args[0].kind != .Param || param_base(targs[0].name) != block.self_ty.args[0].name { return false }
+        found += 1
+    }
+    found == t.consts.len()
+}
+
+/// Whether only copies of `f` are written: it takes const generics, or its type does.
+pub fn World.is_const_fn(w: World, f: bloodclaat.krate.FnDef) -> bool {
+    for g in f.generics { if g.is_const { return true } }
+    if f.on.kind != .Adt || f.owner.contains("#") { return false }
+    if f.of_trait.len() > 0 && w.per_type.contains(f.on.name) && !w.said_apart(f) { return !is_generic_method(f) || w.trait_at(f.of_trait).is_none() }
+    let i = w.declared(f.on.name)
+    i != bloodclaat.thir.NONE && w.is_const_type(i)
+}
+
+/// The copy of function `i` that `targs` names, asked for, and those of `targs` it still takes.
+pub fn World.const_copy(w: World, mut c: Cx, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> Option<(bloodclaat.krate.FnDef, Vec<bloodclaat.thir.Ty>)> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    let values: Vec<str> = []
+    let kept: Vec<bloodclaat.thir.Ty> = []
+    for k in 0..targs.len() {
+        if k >= f.generics.len() || !f.generics[k].is_const {
+            kept.push(targs[k].clone())
+            continue
+        }
+        if targs[k].kind != .Const || !bloodclaat.thir.is_literal(targs[k].name) { return .None }
+        values.push(targs[k].name.clone())
+    }
+    let copy = w.fn_copy(f, values) ?? return .None
+    // A std trait's method of a chosen type was copied with its type: the call names that one.
+    if f.of_trait.len() > 0 && w.per_type.contains(f.on.name) && targs.len() == f.generics.len() && values.len() == 0 {
+        let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+        for k in 0..targs.len() { with.insert(f.generics[k].name.clone(), targs[k].clone()) }
+        let on = w.named_with(f.on, with)
+        // Nothing else may name the type, and a conversion is called by what it is made from.
+        if on.name.contains("#") && w.ask_type_copy(mut c, on) {
+            for k in 0..copy.trait_args.len() { copy.trait_args[k] = w.named_with(copy.trait_args[k], with) }
+            copy.on = on
+            copy.owner = copy.on.name.clone()
+            return .Some((copy, []))
+        }
+    }
+    c.uses.insert("#F $i ${std.text.join(values, ",")}")
+    .Some((copy, kept))
+}
+
+/// The same for a type with const generics, `Format<24>`, whose copy `Format#24` has the methods of a block for
+/// `Format<HOURS>`: a function of the copy, which is the only place it is written.
+pub fn World.home_of_const_copy(w: World, t: bloodclaat.krate.Trait, name: str, on: bloodclaat.thir.Ty) -> Option<(str, str, str)> {
+    let cut = (try on.name.find("#")).ok() ?? return .None
+    let of: str = on.name[..cut].clone()
+    if on.kind != .Adt || w.per_type.contains(of) { return .None }
+    let values: Vec<str> = []
+    for one in on.name[cut + 1..].clone().split(",") { values.push("$one") }
+    let found: Vec<u64> = []
+    for j in w.blocks_of(t.path) {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if w.skipped_blocks.contains(j) || block.self_ty.kind != .Adt || block.self_ty.name != of && block.self_ty.name != on.name || t.generics.len() > 0 { continue }
+        // A block for these very numbers, which are in its name.
+        if block.self_ty.name == on.name { found.push(j)
+            continue }
+        if block.self_ty.args.len() != values.len() { continue }
+        let fits = true
+        for n in 0..values.len() {
+            let a: view bloodclaat.thir.Ty = block.self_ty.args[n]
+            // Another value, or one that is not worked out, is not this copy's block.
+            if a.name != values[n] && !(block.generics.any { g => g.is_const && g.name == a.name }) { fits = false }
+        }
+        if fits { found.push(j) }
+    }
+    if found.len() != 1 { return .None }
+    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[found[0]]
+    let made: Option<bloodclaat.krate.FnDef> = .None
+    for k in w.fns_in.lookup(block.module) ?? [] {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[k]
+        if f.of_trait == t.path && f.block == block.at.id && f.name == name { made = .Some(f.to_owned()) }
+    }
+    if made.is_none() && t.defaults.contains(name) {
+        for m in t.methods { if m.name == name { made = .Some(w.default_method(block, t, m, "")) } }
+    }
+    let .Some(f) = made else { return .None }
+    f.owner = on.name.clone()
+    f.on = on.clone()
+    let inside = w.fn_name(f)
+    .Some((block.module.clone(), inside.clone(), w.apart_name(t, on, name, inside)))
+}
+
+/// Notes, while their bodies are at hand, the blanket blocks `left_const_block` leaves out.
+pub fn Program.note_left_const(mut p: Program, o: Open) {
+    for j in 0..p.krate.trait_impls.len() {
+        if p.left_const.contains(j) { continue }
+        if p.world(o).left_const_block(j) is .Some(panicking) { p.left_const.insert(j, panicking) }
+    }
+}
+
+/// Whether blanket block `j` is one for `*const` pointers beside one for `*mut` that Blood has as the
+/// same impl, as glib's containers from slices, and each of its methods only calls that one's or
+/// panics. It is then not written. Answers the methods that panic.
+pub fn World.left_const_block(w: World, j: u64) -> Option<Set<str>> {
+    let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+    if block.self_ty.kind != .Param || !(block.trait_args.any { a => a.kind == .Ptr && a.name != "mut" }) { return .None }
+    if !(w.blocks_of(block.of_trait).any { k => k != j && w.written_over(j, k) }) { return .None }
+    let panicking: Set<str> = Set.new()
+    for k in w.fns_in.lookup(block.module) ?? [] {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[k]
+        if f.of_trait != block.of_trait || f.block != block.at.id { continue }
+        let path = w.fn_body.lookup(k) ?? return .None
+        if !w.has_body(path) { return .None }
+        let b = w.thir(path)
+        let calls = 0u64
+        let onward = false
+        let stops = false
+        let others = false
+        for x in 0..b.exprs.len() {
+            let .Call { path: to, targs, .. } = b.exprs[x].kind.clone() else { continue }
+            calls += 1
+            if to.ends_with("::${f.name}") && to.contains(block.of_trait) && (targs.any { a => a.kind == .Ptr && a.name == "mut" }) {
+                onward = true
+            } else {
+                if to.starts_with("core::panicking::") { stops = true }
+                if !(w.only_casts(to)) { others = true }
+            }
+        }
+        if onward && !others { continue }
+        if !(stops && !onward && calls == 1) { return .None }
+        panicking.insert(f.name.clone())
+    }
+    .Some(panicking)
+}
+
+/// The gap of a call of `path` for `targs` where it is a method that panics of a block left out so.
+pub fn World.calls_left_const(w: World, path: str, targs: Vec<bloodclaat.thir.Ty>) -> Option<str> {
+    if targs.len() < 2 || !(targs.any { a => a.kind == .Ptr && a.name != "mut" }) { return .None }
+    let name = short(path)
+    let cut = name.len()
+    while cut > 1 && !name[..cut].ends_with("::") { cut -= 1 }
+    if cut <= 1 { return .None }
+    let i = w.trait_at(name[..cut - 2]) ?? return .None
+    let method: str = name[cut..].clone()
+    for j in w.blocks_of(w.krate.traits[i].path) {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if block.trait_args.len() + 1 != targs.len() || !w.left_const.contains(j) { continue }
+        let these = true
+        for n in 0..block.trait_args.len() { if block.trait_args[n] != targs[n + 1] { these = false } }
+        if !these { continue }
+        if (w.left_const.lookup(j) ?? Set.new()).contains(method) { return .Some("call of `$method`, which panics in the blanket for `*const` pointers that Blood has as one with that for `*mut`") }
+    }
+    .None
+}
+
+/// Notes those constants of this dump, while its bodies are at hand: copies are written later.
+pub fn Program.note_param_consts(mut p: Program, o: Open) {
+    for path in o.dump.order {
+        if !path.contains("{impl#") { continue }
+        if p.world(o).param_const(path) is .Some(n) { p.param_consts.insert(path.clone(), n) }
+    }
+}
+
+/// Notes the constants of this dump whose value only a running program can make. Rust makes a
+/// constant anew at each use, so a function does the same.
+pub fn Program.note_run_consts(mut p: Program, o: Open) {
+    let found: Vec<u64> = []
+    let seen: Map<str, bool> = Map.new()
+    for path in o.dump.order {
+        if p.const_at.lookup(path) is .Some(i) {
+            let k: view bloodclaat.krate.ConstDef = p.krate.consts[i]
+            if !k.is_static && p.world(o).runs_only(path, mut seen) || !k.mutable && p.world(o).unsized_const(path) { found.push(i) }
+        }
+    }
+    for i in found { let _ = p.run_consts.insert(i) }
+    // A later crate has no body of these at hand, and may call them in a constant of its own.
+    let late: Vec<u64> = []
+    for path in o.dump.order {
+        if p.fn_at.lookup(path) is .Some(n) && p.krate.fns[n].is_const && p.world(o).runs_only(path, mut seen) { late.push(n) }
+    }
+    for n in late { p.krate.fns[n].at_run_time = true }
+}
+
+/// Whether the body at `path`, or one it calls, reads or writes memory, or takes the layout of a type
+/// parameter, which is not translated: Blood does neither while it compiles.
+/// Whether the constant or static at `path` is a slice whose array is not written out, as what a call
+/// answers or another static holds: Blood keeps it in no constant, so a function answers it.
+pub fn World.unsized_const(w: World, path: str) -> bool {
+    if !w.has_body(path) { return false }
+    let b = w.thir(path)
+    if b.exprs.len() == 0 { return false }
+    let e = b.exprs.len() - 1
+    b.exprs[e].ty.peel().kind == .Slice && array_behind(b, e).is_none()
+}
+
+/// The place among the parameters of the `impl` of the one the constant at `path` only repeats.
+priv fn World.param_const(w: World, path: str) -> Option<u64> {
+    if !w.has_body(path) { return .None }
+    // Most constants name none, which shows without reading them.
+    if !w.dump.has_const_param(path) { return .None }
+    let b = w.thir(path)
+    let param = ""
+    for x in b.exprs {
+        if x.kind is .ConstParam { name } { param = name.clone() } else if !(x.kind is .Wrap { .. }) { return .None }
+    }
+    if !param.contains("/#") { return .None }
+    (try std.num.parse_u64(param[(param.find("/#") ?? 0) + 2..])).ok()
+}
+
+/// The constants of `core` that have no name in Blood.
+pub fn World.num_const(w: World, mut c: Cx, path: str, ty: bloodclaat.thir.Ty) -> Out {
+    let name = last_name(path)
+    if ty.is_float() {
+        let value = match name {
+            "FRAC_PI_2" => "1.5707963267948966",
+            "FRAC_PI_3" => "1.0471975511965979",
+            "FRAC_PI_4" => "0.7853981633974483",
+            "FRAC_PI_6" => "0.5235987755982988",
+            "FRAC_1_PI" => "0.3183098861837907",
+            "FRAC_1_SQRT_2" => "0.7071067811865476",
+            "SQRT_2" => "1.4142135623730951",
+            "LN_2" => "0.6931471805599453",
+            "LN_10" => "2.302585092994046",
+            "LOG2_E" => "1.4426950408889634",
+            "LOG10_E" => "0.4342944819032518",
+            "LOG2_10" => "3.321928094887362",
+            "LOG10_2" => "0.3010299956639812",
+            "FRAC_2_PI" => "0.6366197723675814",
+            "FRAC_2_SQRT_PI" => "1.1283791670955126",
+            "FRAC_PI_8" => "0.39269908169872414",
+            _ => "",
+        }
+        if value.len() > 0 { return atom("$value${w.ty(mut c, ty)}") }
+    }
+    // What describes a float type, `u32` or `i32` whatever its width.
+    if path.starts_with("core::f32::") || path.starts_with("core::f64::") {
+        let single = path.starts_with("core::f32::")
+        let value = match name {
+            "RADIX" => "2u32",
+            "MANTISSA_DIGITS" => if single { "24u32" } else { "53u32" },
+            "DIGITS" => if single { "6u32" } else { "15u32" },
+            "MIN_EXP" => if single { "-125i32" } else { "-1021i32" },
+            "MAX_EXP" => if single { "128i32" } else { "1024i32" },
+            "MIN_10_EXP" => if single { "-37i32" } else { "-307i32" },
+            "MAX_10_EXP" => if single { "38i32" } else { "308i32" },
+            _ => "",
+        }
+        if value.len() > 0 { return atom(value) }
+    }
+    // `BITS` is a `u32` whatever its owner: core's integer impls are numbered i8 to isize, then u8 to usize.
+    if name == "BITS" && path.starts_with("core::num::{impl#") {
+        let widths = ["8", "16", "32", "64", "128", "64"]
+        let n = std.text.parse_u64(path[17..path.find("}") ?? 17]) ?? 99
+        if n < 12 { return atom("${widths[n % 6]}u32") }
+    }
+    if path.starts_with("core::net::ip_addr::{impl#") && w.ip_const(mut c, name, ty) is .Some(o) { return o }
+    if path == "core::core_arch::x86::xsave::_XCR_XFEATURE_ENABLED_MASK" { return atom("0u32") }
+    if name == "MAX" && ty.is_prim("char") { return atom("0x10ffffu32") }
+    c.problem("constant $path")
+}
+
+/// Adds the constants at `paths` to block `id`, and answers where each went. Without them the
+/// trait's own default would stand for what the block gives.
+pub fn Program.add_consts(mut p: Program, o: Open, paths: Vec<str>, of_trait: str, on: bloodclaat.thir.Ty, module: str, id: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for path in paths {
+        let body = p.world(o).read_body(path)
+        if body.exprs.len() == 0 { continue }
+        let cut = path.rfind("::") ?? continue
+        let name = path[cut + 2..].clone()
+        let loc = body_loc(o.dump, path)
+        let k = p.krate.consts.len()
+        add(mut p.consts_in, module, k)
+        add(mut p.consts_named, name, k)
+        p.krate.consts.push(bloodclaat.krate.ConstDef {
+            module: module.clone(), owner: on.name.clone(), name, docs: "", public: true,
+            ty: body.exprs[body.exprs.len() - 1].ty.clone(),
+            at: bloodclaat.krate.Where { file: loc.file.clone(), line: loc.line, end: loc.end_line, id: o.dump.place(path) },
+            block: id, on: on.clone(),
+        })
+        out.push((path.clone(), k))
+    }
+    out
+}
+
+/// Copies of the constants of `block` for its copy with the id `id`, whose types are in `with`.
+pub fn Program.block_constants(mut p: Program, block: bloodclaat.krate.Impl, id: u64, with: Map<str, bloodclaat.thir.Ty>) {
+    for k in p.consts_in.lookup(block.module) ?? [] {
+        if p.krate.consts[k].owner.len() == 0 || p.krate.consts[k].block != block.at.id { continue }
+        let own = p.krate.consts[k].clone()
+        let next = p.krate.consts.len()
+        own.block = id
+        own.ty = substituted(own.ty.clone(), with)
+        if p.const_body.lookup(k) is .Some(path) { p.const_body.insert(next, path.clone()) }
+        add(mut p.consts_in, own.module.clone(), next)
+        p.krate.consts.push(own)
+    }
+}
+
+/// Whether the constant at `path` can be the one written as `text`, `Baked::SHORT_NAMES`: not where it is
+/// another constant of an `impl`, which no `use` gives another name.
+pub fn World.same_constant(w: World, text: str, path: str) -> bool {
+    let cut = text.rfind("::") ?? return true
+    for i in 0..text.len() {
+        let x = text.byte(i)
+        if !(x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' || x >= '0' && x <= '9' || x == '_' || x == ':') { return true }
+    }
+    let b = w.read_body(path)
+    if b.exprs.len() == 0 { return true }
+    let .Const { path: of, .. } = b.exprs[strip(b, b.exprs.len() - 1)].kind else { return true }
+    let own = of.rfind("::") ?? return true
+    !of[..own].ends_with("}") || of[own..] == text[cut..]
+}
+
+/// `T::NAME` for an associated constant of a trait of this crate.
+pub fn World.trait_const(w: World, mut c: Cx, i: u64, name: str, targs: Vec<bloodclaat.thir.Ty>) -> Out {
+    let t: view bloodclaat.krate.Trait = w.krate.traits[i]
+    if targs.len() == 0 { return c.problem("constant ${t.name}::$name") }
+    if w.has_companion(t) && w.left_open(t, name) { return w.open_const(mut c, i, name, targs) ?? c.problem("associated constant of a type its trait leaves open") }
+    w.ask_blanket(mut c, i, targs[0])
+    let home = w.spell(mut c, t.module, if w.has_companion(t) { "${t.name}Static" } else { t.name.clone() })
+    atom("$home.$name<${w.ty(mut c, targs[0])}>()")
+}
+
+/// Whether the function at `path` answers a copy, as one of its answers is a constant (`return_ty`).
+pub fn World.answers_constant_copy(w: World, path: str) -> bool {
+    let .Some(i) = w.fn_at.lookup(path) else { return false }
+    let .Some(src) = w.fn_body.lookup(i) else { return false }
+    if !w.has_body(src) { return false }
+    let b = w.body(src)
+    let answers: Vec<u64> = []
+    answers_of(b, b.exprs.len() - 1, mut answers)
+    answers.any { a => constant_value(b, a) }
+}
+
+/// The value of the `const` operand whose body is `path`.
+pub fn World.asm_const(w: World, path: str) -> Option<str> {
+    if !w.dump.has(path) { return .None }
+    let body = w.body(path)
+    if body.exprs.len() == 0 { return .None }
+    let at = body.exprs.len() - 1
+    let v: Vec<u64> = []
+    if !w.evaluate(body, at, mut v, 0) || v.len() != 1 { return .None }
+    let n = v[0]
+    if body.exprs[at].ty.is_signed() && n >> 63 == 1 { return .Some("-${0u64.wrapping_sub(n)}") }
+    .Some("$n")
+}
+
+/// The report's lines for the constants of the modules `from..to` that went with their function.
+pub fn Program.consts_left(p: Program, from: u64, to: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for m in from..to {
+        for (module, line) in p.skipped_consts { if module == p.krate.modules[m].path { lines.push(line.clone()) } }
+    }
+    lines
+}
+
+/// Text for the constant `hex` of type `ty`, as the source at `loc` spells it if it can be found.
+pub fn World.constant(w: World, mut c: Cx, hex: str, ty: bloodclaat.thir.Ty, loc: bloodclaat.thir.Loc) -> str {
+    let t = ty.peel()
+    let v = parse_hex(hex)
+    if t.is_prim("bool") { return if v == 0 { "false" } else { "true" } }
+    if t.is_prim("char") { return "$v" }
+    if !t.is_int() || t.bits() > 64 { return c.problem("constant pattern of type ${t.name}").s }
+    let seen = w.snippet(loc)
+    if number(seen) is .Some(n) && n == v { return bare_number(seen) }
+    if t.is_signed() {
+        let half: u64 = 1u64 << (t.bits() - 1)
+        if v >= half {
+            let below = if t.bits() == 64 { std.u64.MAX - v } else { half - (v - half) - 1 }
+            return "-${below + 1}"
+        }
+    }
+    if v > 9 && hex_in_source(w, loc) { "0x${lower_hex(v)}" } else { "$v" }
+}
