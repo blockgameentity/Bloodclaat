@@ -10,6 +10,8 @@ impl Shop {
     fn name(&self) -> Option<&str> { self.stock.first_key_value().map(|(k, _)| k.as_str()) }
     fn low(&self, any: bool) -> Option<&String> { if !any { return None; } self.stock.keys().next() }
     fn last_len(&self) -> Option<usize> { let (_, v) = self.stock.last_key_value()?; Some(v.len()) }
+    fn last_or_leave(&self) -> usize { let (k, v) = match self.stock.last_key_value() { Some(e) => e, None => return 0 }; k.len() + v.len() }
+    fn first_or_panic(&self) -> usize { let (k, v) = match self.stock.first_key_value() { Some(e) => e, None => panic!("empty") }; k.len() + v.len() }
 }
 
 fn tree() -> BTreeMap<String, String> { [("b", "2"), ("a", "1\n"), ("c", "3")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }
@@ -68,6 +70,7 @@ fn answered() -> String {
     if let Some((k, v)) = s.first() { out += &format!("{k} {v:?}"); } out += &format!("{:?} {:?} ", s.low(true), s.low(false));
     out += s.name().unwrap_or("none");
     out += &format!("{:?}", s.last_len());
+    out += &format!("{} {} {}", s.last_or_leave(), s.first_or_panic(), Shop { stock: BTreeMap::new() }.last_or_leave());
     out
 }
 
