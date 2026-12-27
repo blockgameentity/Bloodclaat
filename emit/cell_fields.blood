@@ -20,6 +20,287 @@ pub fn World.cell_field(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
     i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && index < w.krate.types[i].variants[0].fields.len() && kept_cell(w.krate.types[i].variants[0].fields[index].ty)
 }
 
+/// Whether a field of type `t` is an `Option<&mut T>` whose value is in a cell, as `choose_cells` makes it.
+/// It holds the number of the cell, which moves as the `&mut` does and has nothing to end: the value goes back to whoever lent it.
+pub fn kept_option(t: bloodclaat.thir.Ty) -> bool { t.is_std("Option") && is_cell_number(t.args[0]) }
+
+/// The number of a cell of `T`.
+pub fn cell_number(of: bloodclaat.thir.Ty) -> bloodclaat.thir.Ty { bloodclaat.thir.Ty { kind: .Prim, name: "u64", args: [of.clone()], told: CELL.clone() } }
+
+fn is_cell_number(t: bloodclaat.thir.Ty) -> bool { t.kind == .Prim && t.args.len() == 1 && t.told == CELL }
+
+/// What the cell holds that the field `e` names in its `Option`.
+priv fn World.option_cell(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<bloodclaat.thir.Ty> {
+    let .Field { of, index, .. } = b.exprs[e].kind else { return .None }
+    let i = w.local_type(b.exprs[of].ty)
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || index >= w.krate.types[i].variants[0].fields.len() { return .None }
+    let t: view bloodclaat.thir.Ty = w.krate.types[i].variants[0].fields[index].ty
+    if kept_option(t) { .Some(t.args[0].args[0].clone()) } else { .None }
+}
+
+/// The parameter of function `n` that only goes into such an `Option` of the struct it makes, as in `ElWriter::new(doc, tag)`:
+/// it is the handle, which the caller has.
+pub fn World.cell_param(w: World, n: u64) -> Option<u64> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.of_trait.len() > 0 || f.output.kind != .Adt { return .None }
+    let i = w.type_def(f.output.name)
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || !(w.krate.types[i].variants[0].fields.any { x => kept_option(x.ty) }) { return .None }
+    // As it was found when its crate was read.
+    for k in 0..f.params.len() { if is_cell_number(f.params[k]) { return .Some(k) } }
+    let b = w.maker_body(n) ?? return .None
+    let .Adt { path, fields, .. } = b.exprs[made_by(b)].kind.clone() else { return .None }
+    if w.type_def(path) != i { return .None }
+    for x in fields {
+        if !kept_option(w.krate.types[i].variants[0].fields[x.field].ty) { continue }
+        let .Adt { path: some, fields: held, .. } = b.exprs[strip(b, x.value)].kind else { return .None }
+        if some != "std::Option" || held.len() != 1 { return .None }
+        let .Var { id } = b.exprs[under_reborrows(b, held[0].value)].kind else { return .None }
+        let uses: u64 = 0
+        for y in b.exprs { if y.kind is .Var { id: v } && v == id { uses += 1 } }
+        if uses != 1 { return .None }
+        for k in 0..b.params.len() { if b.params[k].pat.kind is .Bind { id: own, .. } && own == id && b.params[k].ty.kind == .RefMut { return .Some(k) } }
+    }
+    .None
+}
+
+/// The field that function `n` names the writer in, where that is all it does: `self.doc.as_mut().unwrap()`.
+pub fn World.names_cell_option(w: World, n: u64) -> Option<u64> {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if !f.has_self || f.of_trait.len() > 0 || f.params.len() != 1 || !w.keeps_option(f.params[0].peel().name) { return .None }
+    let b = w.maker_body(n) ?? return .None
+    let named = under_reborrows(b, answer_of(b))
+    while b.exprs[named].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { named = under_reborrows(b, b.blocks[id].tail) }
+    let field = w.option_opened(b, named) ?? return .None
+    let .Field { of, index, .. } = b.exprs[field].kind else { return .None }
+    let .Bind { id, .. } = b.params[0].pat.kind else { return .None }
+    if b.exprs[place_of(b, of)].kind is .Var { id: own } && own == id { .Some(index) } else { .None }
+}
+
+/// The field that `e` opens, where it is `field.as_mut().unwrap()` of such an `Option`.
+priv fn World.option_opened(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let .Call { path, args, .. } = b.exprs[strip(b, e)].kind else { return .None }
+    if args.len() == 0 || !(short(path) is "core::option::unwrap" | "core::option::expect") { return .None }
+    let .Call { path: lent, args: inner, .. } = b.exprs[strip(b, args[0])].kind else { return .None }
+    if inner.len() != 1 || short(lent) != "core::option::as_mut" { return .None }
+    let field = place_of(b, under_reborrows(b, inner[0]))
+    if w.option_cell(b, field).is_some() { .Some(field) } else { .None }
+}
+
+/// The nodes and locals of a body that are handles, or an `Option` of one, taken from such fields.
+priv struct Turned {
+    nodes: Set<u64>
+    locals: Map<u64, bloodclaat.thir.Ty>
+}
+
+priv fn turn_pat(mut p: bloodclaat.thir.Pat, ty: bloodclaat.thir.Ty, mut t: Turned) {
+    match p.kind.clone() {
+        .Bind { id, sub, .. } => if sub.len() == 0 {
+            t.locals.insert(id, ty.clone())
+            p.ty = ty.clone()
+        },
+        .Variant { path, index, subs, fields } => if path == "std::Option" && ty.is_std("Option") {
+            let inner = subs.clone()
+            for k in 0..inner.len() { turn_pat(mut inner[k], ty.args[0], mut t) }
+            p.kind = .Variant { path, index, subs: inner, fields }
+            p.ty = ty.clone()
+        },
+        _ => {}
+    }
+}
+
+/// Rewrites what `b` does with an `Option<&mut T>` whose value is in a cell: the field and what is taken out of it are
+/// handles, which move as numbers do, and what is written through one is written in the cell.
+pub fn World.open_cell_options(w: World, mut b: bloodclaat.thir.Body) {
+    let t = Turned { nodes: Set.new(), locals: Map.new() }
+    if w.fn_at.lookup(b.path) is .Some(n) && w.cell_param(n) is .Some(k) && b.params[k].pat.kind is .Bind { id, .. } {
+        let held = cell_number(b.params[k].ty.args[0])
+        b.params[k].ty = held.clone()
+        t.locals.insert(id, held)
+    }
+    let makes = false
+    for e in 0..b.exprs.len() {
+        if w.option_cell(b, e).is_some() { makes = true }
+        match b.exprs[e].kind {
+            .Adt { path, .. } => if w.keeps_option(path) { makes = true },
+            .Call { path, .. } => if w.fn_at.lookup(path) is .Some(n) && (w.cell_param(n).is_some() || w.names_cell_option(n).is_some()) { makes = true },
+            _ => {}
+        }
+    }
+    if !makes && t.locals.len() == 0 { return }
+    let count = b.exprs.len()
+    let more = true
+    while more {
+        more = false
+        for e in 0..count {
+            if t.nodes.contains(e) { continue }
+            let ty: Option<bloodclaat.thir.Ty> = match b.exprs[e].kind {
+                .Field { .. } => match w.option_cell(b, e) { .Some(of) => .Some(bloodclaat.thir.Ty { kind: .Adt, name: "std::Option", args: [cell_number(of)] }), .None => .None },
+                .Var { id } => t.locals.lookup(id),
+                .Wrap { of } => if t.nodes.contains(of) { .Some(b.exprs[of].ty.clone()) } else { .None },
+                .Call { path, args, .. } => {
+                    if args.len() == 0 { .None } else {
+                        let at = strip(b, args[0])
+                        if short(path) == "core::option::take" && b.exprs[at].kind is .Borrow { of, .. } && t.nodes.contains(strip(b, of)) {
+                            .Some(b.exprs[strip(b, of)].ty.clone())
+                        } else if short(path) is "core::option::unwrap" | "core::option::expect" && t.nodes.contains(at) && b.exprs[at].ty.is_std("Option") {
+                            .Some(b.exprs[at].ty.args[0].clone())
+                        } else { .None }
+                    }
+                }
+                _ => .None,
+            }
+            let .Some(now) = ty else { continue }
+            if b.exprs[e].kind is .Call { path, args, .. } && short(path) == "core::option::take" {
+                type_through(mut b, args[0], bloodclaat.thir.Ty { kind: .RefMut, args: [now.clone()] })
+            }
+            b.exprs[e].ty = now
+            let _ = t.nodes.insert(e)
+            more = true
+        }
+        for s in 0..b.stmts.len() {
+            let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+            if init == bloodclaat.thir.NONE || !t.nodes.contains(init) && !t.nodes.contains(strip(b, init)) { continue }
+            let known = t.locals.len()
+            let turned = pat.clone()
+            turn_pat(mut turned, b.exprs[strip(b, init)].ty, mut t)
+            if t.locals.len() == known { continue }
+            b.stmts[s].kind = .Let { pat: turned, init, otherwise }
+            more = true
+        }
+        for e in 0..count {
+            match b.exprs[e].kind.clone() {
+                .Is { value, pat } => {
+                    if !t.nodes.contains(strip(b, value)) { continue }
+                    let known = t.locals.len()
+                    let turned = pat.clone()
+                    turn_pat(mut turned, b.exprs[strip(b, value)].ty, mut t)
+                    if t.locals.len() == known { continue }
+                    b.exprs[e].kind = .Is { value, pat: turned }
+                    more = true
+                }
+                .Match { on, arms, .. } => {
+                    if !t.nodes.contains(strip(b, on)) { continue }
+                    let known = t.locals.len()
+                    for a in arms {
+                        let turned = b.arms[a].pat.clone()
+                        turn_pat(mut turned, b.exprs[strip(b, on)].ty, mut t)
+                        b.arms[a].pat = turned
+                    }
+                    if t.locals.len() > known { more = true }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Handed on whole: to a struct that keeps the cell too, or to what makes one.
+    for e in 0..count {
+        match b.exprs[e].kind.clone() {
+            .Adt { path, fields, .. } => {
+                let i = w.type_def(path)
+                if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum { continue }
+                for x in fields {
+                    if x.field >= w.krate.types[i].variants[0].fields.len() { continue }
+                    let to: bloodclaat.thir.Ty = w.krate.types[i].variants[0].fields[x.field].ty.clone()
+                    if kept_cell(to) { let _ = w.hand_cell(mut b, x.value, t, false) }
+                    if !kept_option(to) || t.nodes.contains(strip(b, x.value)) { continue }
+                    let at = strip(b, x.value)
+                    let .Adt { path: some, fields: held, .. } = b.exprs[at].kind.clone() else {
+                        b.exprs[at].kind = .Unknown { name: "an `Option` of a `&mut` made elsewhere, kept in a struct that hands it on" }
+                        continue
+                    }
+                    b.exprs[at].ty = to
+                    if some == "std::Option" && held.len() == 1 && !w.hand_cell(mut b, held[0].value, t, true) {
+                        b.exprs[strip(b, held[0].value)].kind = .Unknown { name: "a `&mut` that is in no cell, kept in an `Option` of a struct that hands it on" }
+                    }
+                }
+            }
+            .Call { path, args, .. } => {
+                let n = w.fn_at.lookup(path) ?? continue
+                let k = w.cell_param(n) ?? continue
+                if k < args.len() && !w.hand_cell(mut b, args[k], t, true) { b.exprs[strip(b, args[k])].kind = .Unknown { name: "a `&mut` that is in no cell, kept in an `Option` of a struct that hands it on" } }
+            }
+            _ => {}
+        }
+    }
+    for e in 0..count {
+        let .Deref { of } = b.exprs[e].kind.clone() else { continue }
+        let held = strip(b, of)
+        if t.nodes.contains(held) && is_cell_number(b.exprs[held].ty) {
+            let number = kept_node(mut b, held, b.exprs[held].kind.clone(), b.exprs[held].ty.clone())
+            lend_numbered(mut b, e, number)
+            continue
+        }
+        let .Deref { of: inner } = b.exprs[held].kind.clone() else { continue }
+        let field = w.option_opened(b, inner) ?? continue
+        let .Call { path, targs, fun, args } = b.exprs[strip(b, inner)].kind.clone() else { continue }
+        let given = args.clone()
+        given[0] = kept_node(mut b, field, b.exprs[field].kind.clone(), b.exprs[field].ty.clone())
+        let opened = kept_node(mut b, e, .Call { path, targs, fun, args: given }, b.exprs[field].ty.args[0].clone())
+        lend_numbered(mut b, e, opened)
+    }
+    // A method that only names the writer is written where it is called.
+    for e in 0..count {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        let n = w.fn_at.lookup(path) ?? continue
+        let index = w.names_cell_option(n) ?? continue
+        let own = strip(b, args[0])
+        let of = if b.exprs[own].kind is .Borrow { of: inner, .. } { inner } else { kept_node(mut b, own, .Deref { of: own }, b.exprs[own].ty.peel().to_owned()) }
+        let ty: bloodclaat.thir.Ty = w.krate.types[w.local_type(b.exprs[of].ty)].variants[0].fields[index].ty.clone()
+        let field = kept_node(mut b, e, .Field { of, variant: 0, index }, ty.clone())
+        let opened = kept_node(mut b, e, .Call { path: "core::option::unwrap", targs: [ty.args[0].clone()], fun: bloodclaat.thir.NONE, args: [field] }, ty.args[0].clone())
+        let value = kept_node(mut b, e, .Deref { of: opened }, ty.args[0].args[0].clone())
+        lend_numbered(mut b, value, opened)
+        b.exprs[e].kind = .Borrow { unique: true, of: value }
+    }
+}
+
+/// As `lend_cell` for the cell that `number` numbers.
+priv fn lend_numbered(mut b: bloodclaat.thir.Body, e: u64, number: u64) {
+    let of: bloodclaat.thir.Ty = b.exprs[number].ty.args[0].clone()
+    let cell = kept_node(mut b, number, .Call { path: "bc::cell_at", targs: [], fun: bloodclaat.thir.NONE, args: [number] }, kept_handle(of))
+    lend_cell(mut b, e, cell)
+    // Typed as a number: one made for the borrow alone has nothing to let go of when that is over.
+    b.exprs[cell].ty = bloodclaat.thir.Ty.prim("u64")
+}
+
+/// Whether the struct at `path` has such an `Option`.
+priv fn World.keeps_option(w: World, path: str) -> bool {
+    let i = w.type_def(path)
+    i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && w.krate.types[i].variants[0].fields.any({ x => kept_option(x.ty) })
+}
+
+/// Makes `e`, a `&mut` given on, the `number` of the cell it is reached through or another handle to it, where a local or a
+/// field has that.
+priv fn World.hand_cell(w: World, mut b: bloodclaat.thir.Body, e: u64, t: Turned, number: bool) -> bool {
+    let at = strip(b, e)
+    let from = at
+    if b.exprs[at].kind is .Borrow { of, .. } && b.exprs[strip(b, of)].kind is .Deref { of: held } { from = strip(b, held) }
+    if t.nodes.contains(from) && is_cell_number(b.exprs[from].ty) {
+        let ty: bloodclaat.thir.Ty = b.exprs[from].ty.clone()
+        let held = kept_node(mut b, from, b.exprs[from].kind.clone(), ty.clone())
+        b.exprs[at].kind = if number { b.exprs[held].kind.clone() } else { .Call { path: "bc::cell_at", targs: [], fun: bloodclaat.thir.NONE, args: [held] } }
+        type_through(mut b, e, if number { ty } else { kept_handle(ty.args[0]) })
+        return true
+    }
+    if !number || !w.cell_field(b, from) || b.exprs[from].ty.kind != .RefMut { return false }
+    let of: bloodclaat.thir.Ty = b.exprs[from].ty.args[0].clone()
+    // Typed as a number, as in `lend_on`.
+    let cell = kept_node(mut b, from, b.exprs[from].kind.clone(), bloodclaat.thir.Ty.prim("u64"))
+    b.exprs[at].kind = .Call { path: "bc::cell_number", targs: [], fun: bloodclaat.thir.NONE, args: [cell] }
+    type_through(mut b, e, cell_number(of))
+    true
+}
+
+/// Gives `e` and what it only wraps the type `ty`.
+priv fn type_through(mut b: bloodclaat.thir.Body, e: u64, ty: bloodclaat.thir.Ty) {
+    let at = e
+    b.exprs[at].ty = ty.clone()
+    while b.exprs[at].kind is .Wrap { of } {
+        at = of
+        b.exprs[at].ty = ty.clone()
+    }
+}
+
 /// The `keep_dyn`s of the structs made within `e`, an argument of a call, and those structs.
 priv fn World.cells_within(w: World, b: bloodclaat.thir.Body, e: u64, mut cells: Vec<u64>, mut made: Vec<u64>) {
     let at = strip(b, e)
