@@ -1291,6 +1291,13 @@ with a call of that impl. This is the same program only where all of these hold,
   the call moves nothing that can be seen;
 - the impl is the one rustc resolved: one that names the type before the blanket, of which coherence leaves at most one.
 
+A blanket for every type that is its trait's only impl and whose one method does nothing but call another trait's method
+with what it is given (aws-smithy-runtime-api's `IntoShared` over `FromUnshared`, as `Into` is over `From`) is not written:
+each call of it, and each time it is handed on as a value, is read as the call it makes, before what is reached and what is
+copied is asked (`Program.read_through_blankets`). A caller of a method set apart needs the copies that method needs
+(`World.apart_reached`). In a copy, `TypeId::of::<A>() == TypeId::of::<B>()` of two known types is decided, and only the way
+it goes is written (`decide_types`).
+
 A trait of constants alone for `&str` or `&[u8]` is an `impl` for `str` or `[u8]` where each other block for what Blood
 has as that type, as the one for `String`, says the same (`World.lent_constants`), and `impl<T: Tagged> Tagged for &T`
 that hands each constant on is the one of `T` (`World.hands_constants_on`).
