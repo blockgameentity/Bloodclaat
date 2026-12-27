@@ -10,13 +10,13 @@ The result type-checks and gives Rust's answers on every opcode, apart from the 
 
 Two real programs run as translated, with nothing edited by hand:
 
-- A command-line archiver, 13,819 of 13,916 items with its external crates. 126 of 132 checks beside the Rust program gave the
+- A command-line archiver, 13,816 of 13,914 items with its external crates. 126 of 132 checks beside the Rust program gave the
   same; the other six are two runs with a file name that is not UTF-8, which stops the program. It takes about as long as the
   original, but up to three times the processor time.
 - A command-line tool with an HTTP server of its own, 1,166 of 1,166 items without its external crates. All 173 calls that were
   compared gave the same. A panic while a request is served ends the whole program, where Rust ends only that connection.
 
-So does a real library with an HTTP client, 2,982 of 3,099 items with its external crates and all 171 of its own. Small programs
+So does a real library with an HTTP client, 2,885 of 2,995 items with its external crates and all 171 of its own. Small programs
 that call it, built once with Rust and once translated, gave the same output, byte for byte, and the same 11 results against a
 test server on the same machine; the requests differed only in the order and case of their headers.
 
