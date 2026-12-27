@@ -1,5 +1,4 @@
-//! A `clone` that takes a `ManuallyDrop` part out of a union, as aes' `autodetect` does: a type with no translation has no clone.
-//@ gap: a clone of a type that has no translation
+//! A `clone` that takes a `ManuallyDrop` part out of a union, as aes' `autodetect` does.
 use std::mem::ManuallyDrop;
 
 #[derive(Clone)]
@@ -27,7 +26,7 @@ impl Clone for Cipher {
         let inner = if self.hard {
             Inner { hard: unsafe { self.inner.hard.clone() } }
         } else {
-            Inner { soft: unsafe { self.inner.soft.clone() } }
+            Inner { soft: ManuallyDrop::new(unsafe { (*self.inner.soft).clone() }) }
         };
         Self { inner, hard: self.hard }
     }
