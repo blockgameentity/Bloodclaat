@@ -417,6 +417,8 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | `x.as_mut().map(f)`, `and_then(f)`, `is_some_and(f)` | what `x` carries is moved out for `f` and put back as it ends; one whose answer borrows from it is a gap |
 | `o.and_then(|r| r.get::<T>())` where the generic `get` reads its `Option<&T>` out of a `dyn Any`; an `Option<&U>` a trait names, kept as `result` while drops run | an `Option` of the value, a copy, as the function that is called or left answers it |
 | `map.and_then(|m| m.get(&k))` of a map of `Box<dyn Any>`; a wrapper that only calls such a getter | `Option<view DynAny>`: the map lends it, though the type is written as a value elsewhere; the wrapper answers what the getter does |
+| `x.and_then(|s| s.first())` where `first<T>` is written once and lends its `T`, a `Copy` type here | `Option<view T>`, as that function answers it, though a `Copy` value is spelled by value elsewhere |
+| `x.map(|o| o as &dyn Ids)` | an `Option` of the enum by value, made of a copy of what `x` lends |
 | `let s = match map.get(k) { Some(Array(s)) => s, .. }` where the other arms leave and the function answers a type that holds a view | `s` stays a view, and the match opens one layer at a time: `.Some(entry) => match entry { .Array(s) => s, .. }` |
 | `if let Some(x) = o.as_mut() && more`, without an `else` | the chain is written as one `if` in another, so the first `let` stores back as a lone one does |
 | `ref mut` into an enum variant, or a variant within one | the arm takes the value out, leaves a variant that holds nothing (or the same one with an empty list, map or string), moves what it held and stores it back through `defer`, so a write costs no copy of what is there; where nothing empty can be left, and where the match is stored back after a call or assigns the matched place, it binds copies; refused where the arm could reach the matched place another way or let the reference out, which what a call through a closure is given does not; the same for `Some(Variant(..))` of a `get_mut`, `last_mut` or `find` of a list or map, the element tested in place |
@@ -1519,7 +1521,7 @@ counting up the handles in it, or what the program's `FromRef` takes of it. `Met
 `Extensions` are a list in the request, the answer and their parts, of one enum the translator writes into the runtime, with a
 variant for each type of the program that is inserted or asked for: `get` answers a copy, `insert` what stood there. A type
 of a mapped crate is a gap, but for `MatchedPath`, which `axum_dispatch` puts there itself where the program asks for it, and so is one with drop work
-or counted handles, which nothing would end. `Extension<T>` with no `T` there answers the 500 of `axum` and its text.
+or counted handles, which nothing would end. A function whose type parameter names what is kept is copied per type, and one that reads it so answers a value. `Extension<T>` with no `T` there answers the 500 of `axum` and its text.
 An extractor of the program is its `from_request_parts`, or for a handler's last argument its `from_request`, called in turn
 with the head; what it changes there is seen after it, and its rejection is answered as `IntoResponse` makes it. The state of
 an `impl<S>` is the route's. An extractor that cannot be called stops the whole function that makes the route; a layer or
