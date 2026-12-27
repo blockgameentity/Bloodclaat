@@ -1091,6 +1091,10 @@ is asked for that the bound hides (`Program.find_hiding_blocks`), as `ZeroFrom` 
 a trait of the program counts as such a bound, and neither a second impl of the trait for the type nor a trait with effects is written so:
 a call would name a copy that nothing writes.
 
+A function that hands on what a call lends, but answers a value itself, takes a copy of it (`World.owned_tail`): a `Default` of a
+reference that calls another function, and the `&T` of a generic one given a type that is a value behind a reference. Only
+where the body is that call alone.
+
 A holder of views of bytes handed back to its owner field by field has its views assigned last (`back_by_field`):
 Blood refuses to overwrite one while the holder that carried it is still read.
 
