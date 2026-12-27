@@ -493,3 +493,56 @@ pub fn World.open_lent_layers(w: World, mut b: bloodclaat.thir.Body) {
     }
     if b.exprs.len() > last + 1 { b.exprs.push(b.exprs[last].clone()) }
 }
+
+/// What the `AtomicWaker` of `atomic-waker` and of `futures-core` is here: a slot with an `Option<Waker>`, as a lock's.
+/// Each call is one `replace` in it, and what comes out is dropped or woken after the slot is let go: both may run code of
+/// the program, which may come back to this slot. A `take` in the `Drop` of the old one then finds the new, where the crate's
+/// answers `None` and wakes the new one itself.
+///
+/// No wake is lost although a `register` that meets a `wake` does not wake at once, as the crate's does. The one who wakes
+/// writes its data before `wake`, the one who waits reads it after `register`, and both go through the slot's one lock: the
+/// second to come either finds the waker or sees the data. A slot without that lock would need the crate's `WAKING` state.
+pub fn lower_atomic_wakers(mut b: bloodclaat.thir.Body) {
+    let last = b.exprs.len() - 1
+    for e in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        let called = short(path)
+        let at = called.rfind("::") ?? continue
+        if !is_atomic_waker(called[..at]) { continue }
+        let waker = bloodclaat.thir.Ty { kind: .Adt, name: "std::Waker" }
+        let held = bloodclaat.thir.Ty { kind: .Adt, name: "std::Option", args: [waker.clone()] }
+        let kept = push_node(mut b, e, .Adt { path: "std::Option", variant: 0, fields: [], base: bloodclaat.thir.NONE }, held.clone())
+        let name = last_name(called)
+        if name == "new" {
+            b.exprs[e].kind = plain_call("std::sync::poison::mutex::new", [kept])
+            continue
+        }
+        if !(name is "register" | "take" | "wake") { continue }
+        if name == "register" {
+            let copy = push_node(mut b, e, .Call { path: "core::clone::Clone::clone", targs: [waker.clone()], fun: bloodclaat.thir.NONE, args: [args[1]] }, waker.clone())
+            b.exprs[kept].kind = .Adt { path: "std::Option", variant: 1, fields: [bloodclaat.thir.FieldInit { field: 0, value: copy }], base: bloodclaat.thir.NONE }
+        }
+        let swap: bloodclaat.thir.Kind = .Call { path: "core::cell::replace", targs: [held.clone()], fun: bloodclaat.thir.NONE, args: [args[0], kept] }
+        if name == "take" {
+            b.exprs[e].kind = swap
+            continue
+        }
+        let old = push_node(mut b, e, swap, held.clone())
+        if name == "register" {
+            b.exprs[e].kind = .Call { path: "core::mem::drop", targs: [held], fun: bloodclaat.thir.NONE, args: [old] }
+            continue
+        }
+        let id = (1u64 << 45) + e
+        let loc = bloodclaat.thir.no_loc()
+        let bound = bloodclaat.thir.Pat { kind: .Bind { name: "waker", id, by_ref: false, mutable: false, sub: [] }, ty: waker.clone(), loc: loc.clone() }
+        let some = bloodclaat.thir.Pat { kind: .Variant { path: "std::Option", index: 1, subs: [bound], fields: [0] }, ty: held, loc }
+        let cond = push_node(mut b, e, .Is { value: old, pat: some }, bloodclaat.thir.Ty.prim("bool"))
+        let found = push_node(mut b, e, .Var { id }, waker)
+        let yes = push_node(mut b, e, plain_call("core::task::wake::wake", [found]), b.exprs[e].ty.clone())
+        b.exprs[e].kind = .If { cond, yes, no: bloodclaat.thir.NONE }
+    }
+    if b.exprs.len() > last + 1 { b.exprs.push(b.exprs[last].clone()) }
+}
+
+/// Whether `module` is where an `AtomicWaker` is declared.
+pub fn is_atomic_waker(module: str) -> bool { module is "atomic_waker" | "futures_core::task::__internal::atomic_waker" }
