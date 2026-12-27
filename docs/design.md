@@ -1636,6 +1636,12 @@ parameter, of a `dyn` or of what may hold such a block is a counted gap (`World.
 its futures one after the other. Reported too: a closure that changes what it captured, unless it runs once, a signature that names a type
 parameter, a call of an `async fn` that is kept, and an `.await` of a kept block that a `timeout`, a `select!` or an `abort` can end.
 
+**A channel read by a `poll`** (`emit/futures.blood`), as `self.inner.poll_recv(cx)` in tokio-stream's `ReceiverStream`, waits where it stands as a
+kept block does and is `Ready` with what `recv` answers, so the same rule holds: a `Pending` has to be handed straight on. In a function
+with such a `poll`, any other `poll` that is not handed on, one with a `Context` made there, and a waker kept there are counted gaps: what waits
+would not hear of them. A method that receives a value of a type parameter is copied per type, since a channel's messages lie in a slab per type.
+`poll_next` on a `&mut S` is that of `S` where the impl for `&mut S` only pins and hands on, as futures-core's.
+
 **A `dyn` trait with an associated type said**, as `Pin<Box<dyn Stream<Item = T> + Send>>`, is an enum of its own for each type said
 (`emit/dyn.blood`), with a variant for each type made into it, the per-type copies of `Unfold`, `Once` and `Chain` among them. Where one of
 these needs effects for a method, the method leaves the trait and is a function that asks each variant. A trait that extends another and

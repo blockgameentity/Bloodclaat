@@ -193,38 +193,107 @@ pub fn World.block_waits(w: World, path: str) -> bool {
     w.has_body(path) && (w.thir(path).exprs.any { x => x.kind is .Call { path: "bc::await", .. } })
 }
 
-/// Whether a value of type `t` may hold a kept async block.
+/// Whether a value of type `t` may hold a kept async block or a receiver.
 pub fn World.may_hold_later(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
-    if t.kind is .Param | .Dyn || later_answer(t) is .Some(_) || (t.args.any { a => w.may_hold_later(a, mut seen) }) { return true }
+    if t.kind is .Param | .Dyn || later_answer(t) is .Some(_) || t.name == "std::Receiver" || (t.args.any { a => w.may_hold_later(a, mut seen) }) { return true }
     let i = w.type_def(t.name)
     if t.kind != .Adt || i == bloodclaat.thir.NONE || !seen.insert(t.name.clone()) { return false }
     for v in w.krate.types[i].variants { for f in v.fields { if f.ty.kind != .Param && w.may_hold_later(f.ty, mut seen) { return true } } }
     false
 }
 
-/// Makes a gap of each `poll` in `b` of what may be a kept block that waits, where a `Pending` would not
-/// be handed straight on.
+/// Whether `path` is a `poll` of a channel's receiver, which waits where it stands and so never answers `Pending`.
+pub fn polls_receiver(path: str) -> bool { short(path) is "tokio::sync::mpsc::bounded::poll_recv" | "tokio::sync::mpsc::unbounded::poll_recv" }
+
+/// Notes that the program polls a receiver, where one of the functions `bodies` that are written does.
+pub fn Program.find_receiver_polls(mut p: Program, o: Open, bodies: Map<u64, str>) {
+    let found = false
+    bodies.for_each { i, path => if !found && !p.skipped_fns.contains(i) && o.dump.calls_like(path, "poll_recv") { found = true } }
+    if found { let _ = p.fn_drops.insert(BLOCK_WAITS.clone()) }
+}
+
+/// Makes a gap of each `poll` in `b` of what may wait where it stands, a kept block or a receiver, where a `Pending`
+/// would not be handed straight on. Beside such a `poll` nothing else may be asked or told to wake the task: what
+/// waits would not hear of it.
 pub fn World.unhanded_polls(w: World, mut b: bloodclaat.thir.Body) {
     if !w.fn_drops.contains(BLOCK_WAITS) { return }
     let above = parents(b)
+    let received = b.exprs.any { x => x.kind is .Call { path, .. } && polls_receiver(path) }
     // What makes the blocks it polls and is no `poll` itself has nothing else to go on to when none of them waits.
     let own: Vec<str> = []
     for x in b.exprs { if x.kind is .Closure { path, .. } { own.push(path.clone()) } }
-    if own.len() > 0 && !(own.any { path => w.block_waits(path) }) && !(b.params.any { p => p.ty.peel().name == "rust::Context" }) { return }
+    if !received && own.len() > 0 && !(own.any { path => w.block_waits(path) }) && !(b.params.any { p => p.ty.peel().name == "rust::Context" }) { return }
+    let asked: Vec<(u64, bool)> = []
     for e in 0..b.exprs.len() {
-        let .Call { args, .. } = b.exprs[e].kind else { continue }
-        if args.len() < 2 || b.exprs[e].ty.name != POLL || !(args[1..].any { a => b.exprs[a].ty.kind == .RefMut && b.exprs[a].ty.peel().name == "rust::Context" }) { continue }
-        if !w.may_hold_later(b.exprs[args[0]].ty, mut Set.new()) || handed_on_poll(b, above, e) { continue }
-        b.exprs[e].kind = .Unknown { name: "a `poll` of what may be an async block, whose `Pending` is not handed straight on" }
+        let .Call { path, args, .. } = b.exprs[e].kind else { continue }
+        if b.exprs[e].ty.name != POLL || !(args.any { a => lent_context(b.exprs[a].ty) }) { continue }
+        asked.push((e, polls_receiver(path) || (args.any { a => !lent_context(b.exprs[a].ty) && w.may_hold_later(b.exprs[a].ty, mut Set.new()) })))
     }
+    if !(asked.any { a => a.1 }) { return }
+    for (e, _) in asked {
+        let .Call { args, .. } = b.exprs[e].kind.clone() else { continue }
+        if handed_on_poll(b, above, e) && (args.all { a => !lent_context(b.exprs[a].ty) || !made_here(b, a) }) { continue }
+        b.exprs[e].kind = .Unknown { name: "a `poll` of what may be an async block or a receiver, or beside one, whose `Pending` is not handed straight on" }
+    }
+    for e in 0..b.exprs.len() {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        if b.exprs[e].ty.name != POLL && (args.any { a => lent_context(b.exprs[a].ty) || b.exprs[a].ty.peel().name == "rust::Context" }) && !short(path).starts_with("core::ops::deref::") {
+            b.exprs[e].kind = .Unknown { name: "a waker kept beside a `poll` of what may be an async block or a receiver" }
+        }
+        if polls_receiver(path) { w.lower_receiver_poll(mut b, e, args) }
+    }
+}
+
+priv fn lent_context(t: bloodclaat.thir.Ty) -> bool { t.kind == .RefMut && t.peel().name == "rust::Context" }
+
+/// Whether the `Context` at `e` is made in `b`, so that whoever made it sees what is answered.
+priv fn made_here(b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = strip(b, e)
+    loop {
+        match b.exprs[at].kind {
+            .Borrow { of, .. } | .Deref { of } => at = strip(b, of),
+            .Var { id } => return b.stmts.any { s => s.kind is .Let { pat, .. } && pat.kind is .Bind { id: own, .. } && own == id },
+            _ => return true,
+        }
+    }
+}
+
+/// `rx.poll_recv(cx)` is `Ready(rx.recv().await)`.
+priv fn World.lower_receiver_poll(w: World, mut b: bloodclaat.thir.Body, e: u64, args: Vec<u64>) {
+    let _ = w
+    let answer = b.exprs[e].ty.args[0].clone()
+    let from = bloodclaat.thir.Ty { kind: .Adt, name: "std::Result", args: [answer.args[0].clone(), bloodclaat.thir.Ty { kind: .Adt, name: "std::RecvError" }] }
+    let got = push_node(mut b, e, plain_call("std::sync::mpsc::recv", [args[0]]), from)
+    let value = push_node(mut b, e, plain_call("core::result::ok", [got]), answer)
+    b.exprs[e].kind = .Adt { path: "rust::Poll", variant: 0, fields: [bloodclaat.thir.FieldInit { field: 0, value }], base: bloodclaat.thir.NONE }
 }
 
 /// Whether `e` is `Poll::Pending`, or leaves with it.
 priv fn is_pending(b: bloodclaat.thir.Body, e: u64) -> bool {
-    match b.exprs[strip(b, e)].kind {
+    let at = strip(b, e)
+    match b.exprs[at].kind {
+        .Coerce { of, .. } => is_pending(b, of),
         .Return { value } => value != bloodclaat.thir.NONE && is_pending(b, value),
-        .Block { id } => b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE && is_pending(b, b.blocks[id].tail),
-        .Adt { variant, .. } => variant == 1 && b.exprs[strip(b, e)].ty.name == POLL,
+        .Block { id } => ends_as(b, id) is .Some(last) && is_pending(b, last),
+        .Adt { variant, .. } => variant == 1 && b.exprs[at].ty.name == POLL,
+        _ => false,
+    }
+}
+
+/// What a block of one expression comes to, which `ready!` ends with a `;`.
+priv fn ends_as(b: bloodclaat.thir.Body, id: u64) -> Option<u64> {
+    let made: view bloodclaat.thir.Block = b.blocks[id]
+    if made.stmts.len() == 0 && made.tail != bloodclaat.thir.NONE { return .Some(made.tail) }
+    if made.stmts.len() != 1 || made.tail != bloodclaat.thir.NONE { return .None }
+    if b.stmts[made.stmts[0]].kind is .Eval { expr } && leaves_by(b, expr) { .Some(expr) } else { .None }
+}
+
+/// Whether `e` leaves its function by a `return`.
+priv fn leaves_by(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[strip(b, e)].kind {
+        .Return { .. } => true,
+        .Coerce { of, .. } => leaves_by(b, of),
+        .Block { id } => ends_as(b, id) is .Some(last) && leaves_by(b, last),
         _ => false,
     }
 }
@@ -244,7 +313,7 @@ priv fn handed_on_poll(b: bloodclaat.thir.Body, above: Map<u64, u64>, e: u64) ->
                 for a in arms {
                     if b.arms[a].pat.kind is .Variant { index: 0, .. } && b.arms[a].pat.ty.name == POLL { continue }
                     if !is_pending(b, b.arms[a].body) { return false }
-                    if !(b.exprs[strip(b, b.arms[a].body)].kind is .Return { .. }) { leaves = false }
+                    if !leaves_by(b, b.arms[a].body) { leaves = false }
                 }
                 // As `ready!`: what comes after has what was ready.
                 if leaves { return true }
@@ -389,7 +458,7 @@ pub fn World.made_at(w: World, g: bloodclaat.thir.Body, e: u64, params: Vec<u64>
             let of = w.type_def(path)
             if of == bloodclaat.thir.NONE || w.krate.types[of].is_enum || base != bloodclaat.thir.NONE { return .None }
             let out: Vec<(u64, u64)> = []
-            for f in fields { out.push((f.field, w.param_at(g, f.value, params, depth)?)) }
+            for f in fields { if !is_marker(g.exprs[f.value].ty) { out.push((f.field, w.param_at(g, f.value, params, depth)?)) } }
             .Some(Made { of, fields: out })
         }
         .Call { path, args, .. } => {
@@ -405,6 +474,9 @@ pub fn World.made_at(w: World, g: bloodclaat.thir.Body, e: u64, params: Vec<u64>
         _ => .None,
     }
 }
+
+/// Whether a `t` holds nothing.
+pub fn is_marker(t: bloodclaat.thir.Ty) -> bool { t.name is "std::PhantomData" | "std::PhantomPinned" }
 
 /// The parameter that `e` is, by number.
 pub fn World.param_at(w: World, g: bloodclaat.thir.Body, e: u64, params: Vec<u64>, depth: u64) -> Option<u64> {
