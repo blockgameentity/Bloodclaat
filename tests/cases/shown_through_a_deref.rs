@@ -45,8 +45,9 @@ struct Slice<T, F> {
 }
 
 #[derive(Clone)]
-struct Held<T, F> {
-    inner: Slice<T, F>,
+enum Held<T, F> {
+    Owned(Slice<T, F>),
+    Kept { times: usize, inner: Slice<T, F> },
 }
 
 impl<T: Clone, F: Layout> Slice<T, F> {
@@ -61,7 +62,10 @@ impl<T: Clone, F: Layout> Slice<T, F> {
 impl<T: Clone, F: Layout> Deref for Held<T, F> {
     type Target = Slice<T, F>;
     fn deref(&self) -> &Slice<T, F> {
-        &self.inner
+        match self {
+            Held::Owned(inner) => inner,
+            Held::Kept { inner, .. } => inner,
+        }
     }
 }
 
@@ -78,7 +82,10 @@ impl<T: fmt::Debug + Clone, F: Layout> fmt::Debug for Held<T, F> {
 }
 
 fn main() {
-    let small: Held<u32, Small> = Held { inner: Slice { parts: vec![1, 2, 3], of: PhantomData } };
-    let large: Held<String, Large> = Held { inner: Slice { parts: vec!["a".to_string()], of: PhantomData } };
+    let small: Held<u32, Small> = Held::Owned(Slice { parts: vec![1, 2, 3], of: PhantomData });
+    let large: Held<String, Large> = Held::Kept { times: 2, inner: Slice { parts: vec!["a".to_string()], of: PhantomData } };
     println!("{:?} {:?}", large.last(), small.count());
+    if let Held::Kept { times, .. } = &large {
+        println!("{times}");
+    }
 }
