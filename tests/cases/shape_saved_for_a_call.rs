@@ -1,4 +1,3 @@
-//@ gap: a value whose copy still lends a list of references, taken out of its place
 // A reader that keeps `Option<&'static Shape>`, whose shapes list others, replaced for a call and put back.
 pub struct Shape {
     name: &'static str,
