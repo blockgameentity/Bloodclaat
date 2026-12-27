@@ -1180,7 +1180,8 @@ A `where` on a type of the program, `Inner<A, A::Item>: Trait`, asks `A` for wha
 of its parameters (`krate.take_over_bounds`), since Blood bounds parameters alone. Where that impl is for `Flat<F, F::Ok>` and this type
 holds a `Flat<A, B>`, `B` is what `A` says `Ok` is: `A: Fut<Ok = B>`. The trait asked for may only stand below the
 one that has the type, as `Done: Steps`, and `Flat<Map<S, F>, U>` says of `F` what it answers (`says_type`). `<Flat<S, U> as Steps>::Item` is
-what that impl binds, in a body too (`World.name_projections`). Where the impl a call relies on was itself refused, the call is a gap that names it (`Impls.lacks`, an asked name
+what that impl binds, in a body too (`World.name_projections`). Where the trait above is of another crate, the one other impl for `Inner`
+says the type (`said_beside`). `where Self: Trait` of an impl for a type of the program asks the same way (`read_of_self`). Where the impl a call relies on was itself refused, the call is a gap that names it (`Impls.lacks`, an asked name
 that begins with `?`); no case shows that yet.
 
 A blanket `impl<M: Bound> Trait for M` of the program with a method of its own is written once for each
