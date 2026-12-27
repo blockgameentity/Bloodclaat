@@ -42,7 +42,8 @@ pub trait SizeUser {
     type Size: Clone + std::fmt::Debug;
 }
 
-pub trait SmallUser: SizeUser {
+pub trait SmallUser: SizeUser<Size = <Self as SmallUser>::Same> {
+    type Same;
     fn small(&self) -> bool;
 }
 
@@ -66,6 +67,7 @@ macro_rules! core {
             type Size = $size;
         }
         impl SmallUser for $core {
+            type Same = $size;
             fn small(&self) -> bool {
                 self.0 < 9
             }

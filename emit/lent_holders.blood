@@ -328,6 +328,13 @@ pub fn World.holder_arg(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: bloodcl
     }
     let .Borrow { unique: true, of } = b.exprs[strip(b, a)].kind else { return .Some(c.problem("a slice behind a `&mut` pointed elsewhere").s.clone()) }
     let part = b.exprs[place_of(b, of)].kind
+    // A view made for the call, as `&mut text.as_bytes()`: where it ends up is read by no one.
+    if b.exprs[place_of(b, of)].kind is .Call { path, .. } && !is_place(b, of) && last_name(path) is "as_bytes" | "as_slice" {
+        let made = w.expr(b, mut c, of, true)
+        let held = c.fresh("held")
+        pre.push("${made.pre}let $held = ${c.rt(w, "HeldSlice")} { slice: ${made.s} }\n")
+        return .Some("mut $held")
+    }
     if !(part is .Var { .. } | .Field { .. }) { return .Some(c.problem("a slice behind a `&mut` pointed elsewhere").s.clone()) }
     // A local is narrowed as it is and keeps its lender; a field has to be made again from its
     // address, which only what a parameter lends allows.
@@ -354,7 +361,8 @@ pub fn World.holder_arg(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: bloodcl
 /// Where `type_blocks` lists the blocks that are copied per type only once a type is asked for that a bound hides.
 pub const HIDING: str = "#hides"
 
-/// Notes which functions of the modules `from..to` take an `rt.HeldSlice`, see `World.holds_slice`.
+/// Notes which functions of the modules `from..to` take an `rt.HeldSlice`, see `World.holds_slice`. A function over
+/// any reader `R`, which it reads from, is noted too: its copy for `&[u8]` takes one.
 pub fn Program.note_slice_holders(mut p: Program, o: Open, from: u64, to: u64) {
     let found: Vec<str> = []
     let w = p.world(o)
@@ -363,7 +371,7 @@ pub fn Program.note_slice_holders(mut p: Program, o: Open, from: u64, to: u64) {
         for i in w.fns_in.lookup(m_path) ?? [] {
             for n in 0..w.krate.fns[i].params.len() {
                 let looked: Set<str> = Set.new()
-                if lends_bytes_view(w.krate.fns[i].params[n]) && w.holds_slice(i, n, mut looked) { found.push("$m_path ${w.krate.fns[i].at.id} $n") }
+                if w.holds_slice(i, n, mut looked) { found.push("$m_path ${w.krate.fns[i].at.id} $n") }
             }
         }
     }
@@ -527,4 +535,85 @@ pub fn World.lent_captures(w: World, c: Cx, body: bloodclaat.thir.Body, text: st
         }
     }
     out
+}
+
+/// `from.read(into)` where `from` is a `&mut &[u8]`: std copies the shorter of the two lengths and points the
+/// slice behind what it copied. Written out it is a narrowing as any other, so a parameter becomes a holder. Only
+/// where both are named by places: each is named more than once. Anything else stays a call that is counted.
+pub fn lower_slice_read(mut b: bloodclaat.thir.Body, e: u64, args: Vec<u64>) {
+    if !lends_bytes_view(b.exprs[args[0]].ty) || !b.exprs[e].ty.is_std("Result") { return }
+    let into = args[1]
+    let slice = bloodclaat.thir.Ty { kind: .Slice, args: [bloodclaat.thir.Ty.prim("u8")] }
+    if b.exprs[into].ty.kind != .RefMut || !steady_place(b, into) { return }
+    let view_ty: bloodclaat.thir.Ty = b.exprs[args[0]].ty.args[0].clone()
+    let from = match b.exprs[strip(b, args[0])].kind { .Borrow { unique: true, of } => of, _ => add_node(mut b, e, .Deref { of: args[0] }, view_ty) }
+    if !steady_place(b, from) { return }
+    let whole = b.exprs[e].ty.clone()
+    let usize_ty = bloodclaat.thir.Ty.prim("usize")
+    let shared = bloodclaat.thir.Ty { kind: .Ref, args: [slice.clone()] }
+    let unique = bloodclaat.thir.Ty { kind: .RefMut, args: [slice.clone()] }
+    // No local of rustc's has so high a number.
+    let id = (1u64 << 52) + 2 * e
+    let there = add_node(mut b, e, plain_call("core::slice::len", [from]), usize_ty)
+    let target = add_node(mut b, e, .Deref { of: into }, slice)
+    let seen = add_node(mut b, e, .Borrow { unique: false, of: target }, shared)
+    let fits = add_node(mut b, e, plain_call("core::slice::len", [seen]), usize_ty)
+    let count = add_node(mut b, e, plain_call("core::cmp::min", [there, fits]), usize_ty)
+    let pat = bloodclaat.thir.Pat { kind: .Bind { name: "count", id, by_ref: false, mutable: false, sub: [] }, ty: usize_ty.clone(), loc: bloodclaat.thir.no_loc() }
+    let n = add_node(mut b, e, .Var { id }, usize_ty)
+    let up_to = add_node(mut b, e, .Adt { path: "std::RangeTo", variant: 0, fields: [bloodclaat.thir.FieldInit { field: 0, value: n }], base: bloodclaat.thir.NONE }, bloodclaat.thir.Ty { kind: .Adt, name: "std::RangeTo", args: [usize_ty.clone()] })
+    let onward = add_node(mut b, e, .Adt { path: "std::RangeFrom", variant: 0, fields: [bloodclaat.thir.FieldInit { field: 0, value: n }], base: bloodclaat.thir.NONE }, bloodclaat.thir.Ty { kind: .Adt, name: "std::RangeFrom", args: [usize_ty.clone()] })
+    let target_part = add_node(mut b, e, plain_call("core::ops::index::IndexMut::index_mut", [into, up_to]), unique)
+    let bytes = add_node(mut b, e, plain_call("core::ops::index::Index::index", [from, up_to]), shared)
+    let nothing = bloodclaat.thir.Ty { kind: .Tuple }
+    let copied = add_node(mut b, e, plain_call("core::slice::copy_from_slice", [target_part, bytes]), nothing)
+    let rest = add_node(mut b, e, plain_call("core::ops::index::Index::index", [from, onward]), shared)
+    let narrowed = add_node(mut b, e, .Assign { lhs: from, rhs: rest }, nothing)
+    let first = b.stmts.len()
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat, init: count, otherwise: bloodclaat.thir.NONE }, loc: bloodclaat.thir.no_loc() })
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: copied }, loc: bloodclaat.thir.no_loc() })
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: narrowed }, loc: bloodclaat.thir.no_loc() })
+    let answer = add_node(mut b, e, .Adt { path: "std::Result", variant: 0, fields: [bloodclaat.thir.FieldInit { field: 0, value: n }], base: bloodclaat.thir.NONE }, whole)
+    into_block(mut b, e, [first, first + 1, first + 2], answer)
+}
+
+/// Whether `ty` is a `&mut R` of a type parameter.
+pub fn lends_to_param(ty: bloodclaat.thir.Ty) -> bool { ty.kind == .RefMut && ty.args[0].kind == .Param }
+
+/// Whether `e` is a local, or a field reached from one, lent or not: read again it is the same.
+pub fn steady_place(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[strip(b, e)].kind {
+        .Var { .. } => true,
+        .Field { of, .. } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => steady_place(b, of),
+        _ => false,
+    }
+}
+
+/// Whether `f`, which answers `Result<&T, E>`, answers a copy where an arm answers whole what it binds, as
+/// `match self { Content::Oid(o) => Ok(o), .. }`: Blood takes `o` for a local, which it lends no further than the
+/// arm. So does one that passes on what such a function answers. Nothing tells the copy from the value unless that
+/// holds a cell or a function.
+pub fn World.answers_copy(w: World, f: bloodclaat.krate.FnDef, mut looked: Set<u64>) -> bool {
+    if !f.output.is_std("Result") || f.of_trait.len() > 0 || f.output.args.len() != 2 || f.output.args[0].kind != .Ref { return false }
+    let t: view bloodclaat.thir.Ty = f.output.args[0].peel()
+    if t.kind != .Adt || w.type_def(t.name) == bloodclaat.thir.NONE || w.shares(t.to_owned(), mut Set.new()) || w.holds_fn(t.to_owned(), mut Set.new()) { return false }
+    let i = w.index_of(f) ?? return false
+    let path = w.fn_body.lookup(i) ?? return false
+    if !w.has_body(path) || !looked.insert(i) { return false }
+    let b = w.body(path)
+    if b.exprs.len() == 0 { return false }
+    let answers: Vec<u64> = []
+    answers_of(b, b.exprs.len() - 1, mut answers)
+    for x in b.exprs { if x.kind is .Return { value } && value != bloodclaat.thir.NONE { answers_of(b, value, mut answers) } }
+    answers.any { x =>
+        match b.exprs[x].kind {
+            .Adt { path: "std::Result", variant: 0, fields, .. } => fields.len() == 1 && b.exprs[place_of(b, fields[0].value)].kind is .Var { id } && (b.arms.any { a =>
+                let names: Set<u64> = Set.new()
+                bound(a.pat, mut names)
+                names.contains(id)
+            }),
+            .Call { path: to, .. } => w.fn_at.lookup(to) is .Some(k) && w.answers_copy(w.krate.fns[k], mut looked),
+            _ => false,
+        }
+    }
 }

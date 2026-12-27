@@ -1,20 +1,65 @@
-//! A constant of a struct with a `Cow` over a slice, borrowed from a list of numbers written in place, as
-//! oid_registry's `Oid`: the list is copied, and says itself what its numbers are.
-use std::borrow::Cow;
+//@ gap-beside: impl Tagged: implementation of Tagged for a reference
+// A constant that a trait has for `&[u8]` beside another for `Vec<T>` and one for any `&T`, asked for by
+// name and within a value updated: T::TAG in asn1-rs' TaggedParser<Implicit, &[u8]>.
+use std::marker::PhantomData;
 
-#[derive(Clone, PartialEq, Debug)]
-pub struct Oid<'a> { asn1: Cow<'a, [u8]>, relative: bool }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tag(pub u32);
 
-impl<'a> Oid<'a> {
-    pub const fn new(asn1: Cow<'a, [u8]>) -> Oid<'a> { Oid { asn1, relative: false } }
-    fn own(&self) -> bool { matches!(self.asn1, Cow::Owned(_)) }
+impl Tag {
+    pub const Octets: Tag = Tag(4);
+    pub const Sequence: Tag = Tag(16);
 }
 
-pub const PKCS9: Oid<'static> = Oid::new(Cow::Borrowed(&[42, 134, 72]));
-pub const LOCAL: Oid<'static> = Oid { asn1: Cow::Borrowed(&[1, 2]), relative: true };
+pub trait Tagged {
+    const TAG: Tag;
+}
+
+impl<T: Tagged> Tagged for &T {
+    const TAG: Tag = T::TAG;
+}
+
+impl Tagged for &[u8] {
+    const TAG: Tag = Tag(4);
+}
+
+impl Tagged for u32 {
+    const TAG: Tag = Tag(2);
+}
+
+impl<T> Tagged for Vec<T> {
+    const TAG: Tag = Tag::Sequence;
+}
+
+pub trait Check {
+    fn check(tag: u32) -> Result<Tag, String>;
+}
+
+pub struct Parser<T>(PhantomData<T>);
+
+impl<T: Tagged> Check for Parser<T> {
+    fn check(tag: u32) -> Result<Tag, String> {
+        let want = Holder { tag: T::TAG, more: tag };
+        if want.tag == Tag(want.more) { Ok(want.tag) } else { Err(format!("{:?}", want.tag)) }
+    }
+}
+
+#[derive(Debug)]
+struct Holder {
+    tag: Tag,
+    more: u32,
+}
+
+fn bytes(of: Holder) -> (Tag, Holder) {
+    (<&[u8] as Tagged>::TAG, Holder { tag: <&[u8]>::TAG, ..of })
+}
 
 pub fn run() -> String {
-    let made = Oid::new(Cow::Owned(vec![42, 134, 72]));
-    let near: Oid = Oid::new(Cow::Borrowed(&[7, 200]));
-    format!("{} {} {} {} {:?} {}", PKCS9.own(), made.own(), PKCS9 == made, LOCAL.relative, near.asn1, LOCAL.asn1.len())
+    format!(
+        "{:?} {:?} {:?} {:?}",
+        bytes(Holder { tag: Tag(1), more: 3 }),
+        <Parser<Vec<u8>> as Check>::check(4),
+        <Parser<u32> as Check>::check(2),
+        <Parser<&u32> as Check>::check(2)
+    )
 }
