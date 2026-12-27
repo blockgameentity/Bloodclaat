@@ -164,6 +164,11 @@ pub fn made_by(b: bloodclaat.thir.Body) -> u64 {
 /// opens it, and whether making it may fail.
 pub fn holder_made(b: bloodclaat.thir.Body, init: u64) -> (u64, bool) {
     let at = strip(b, only(b, strip(b, init)))
+    if b.exprs[at].kind is .Block { id } && b.blocks[id].tail != bloodclaat.thir.NONE && b.blocks[id].stmts.len() > 0 {
+        // One made from a holder that was named for it.
+        let run = b.blocks[id].tail
+        if b.stmts[b.blocks[id].stmts[0]].kind is .Let { pat, .. } && pat.kind is .Bind { id: held, .. } && named_for(b, held) == Option.Some(run) { return (strip(b, run), false) }
+    }
     match b.exprs[at].kind {
         .Match { on, arms, .. } => if is_try(b, on) {
             if b.exprs[strip(b, on)].kind is .Call { args } && args.len() == 1 { return (strip(b, args[0]), true) }
@@ -178,6 +183,7 @@ pub fn holder_made(b: bloodclaat.thir.Body, init: u64) -> (u64, bool) {
 
 /// Lets the function's last expression make the struct it answers with.
 pub fn World.allow_holder(w: World, b: bloodclaat.thir.Body, mut c: Cx, n: u64) {
+    if w.own_makers.contains(n) { let _ = c.holding.insert(holder_key(b, made_by(b))) }
     let held = w.holders.lookup(n) ?? return
     if held.len() == 1 && held[0].0 == bloodclaat.thir.NONE {
         for at in answer_leaves(b) ?? [] { let _ = c.holding.insert(holder_key(b, at)) }
@@ -202,7 +208,7 @@ pub fn World.strays(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> bool {
             let listed = i != bloodclaat.thir.NONE && !w.krate.types[i].is_enum && !w.is_union(i) && !w.shifted(i) && (fields.all { f => f.field < w.krate.types[i].variants[variant].fields.len() })
             i != bloodclaat.thir.NONE && (w.held_enums.contains(i) || w.holds_mut(i) || listed && (fields.any { f => w.krate.types[i].variants[variant].fields[f.field].ty.kind == .Param && (b.exprs[strip(b, f.value)].ty.kind == .RefMut || moved_param(b, f.value)) && !(handle_writer(b.exprs[strip(b, f.value)].ty) && c.answer.contains("Result<")) && !w.copies_lent(b, c, e, f.value) }) || w.keeps_dyn(i) && !(fields.all { f => !kept_dyn(w.krate.types[i].variants[variant].fields[f.field].ty) || b.exprs[strip(b, f.value)].kind is .Call { path: "bc::same_cell", .. } }))
         }
-        .Call { path, targs, .. } => w.reached(path, targs) is .Some(n) && w.holders.contains(n) || w.lent_in_ok(b, e).len() > 0,
+        .Call { path, targs, .. } => w.reached(path, targs) is .Some(n) && (w.holders.contains(n) || w.own_makers.contains(n)) || w.lent_in_ok(b, e).len() > 0,
         _ => false,
     }
     holds && !c.holding.contains(holder_key(b, e))
@@ -226,6 +232,10 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
         }
         .Call { path, targs, args, .. } => {
             let n = w.reached(path, targs) ?? return .None
+            if w.own_makers.lookup(n) is .Some((field, own)) {
+                let i = w.type_def(pat.ty.name)
+                lent.push((field_name(w.krate.types[i].variants[0], field), w.own_field_of(b, args, own) ?? return .None))
+            }
             // A `&mut` given for a type of its own, as a writer to `Serializer::new`, is kept too.
             let params = w.holders.lookup(n) ?? []
             for one in params {
@@ -243,7 +253,7 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
                     }
                 }
             }
-            if params.len() == 0 { return .None }
+            if params.len() == 0 && lent.len() == 0 { return .None }
             let i = w.type_def(pat.ty.name)
             if i == bloodclaat.thir.NONE { return .None }
             if w.held_enums.contains(i) {
@@ -291,7 +301,8 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
         if !is_place(b, of) && !(b.exprs[of].kind is .Deref { .. }) && b.exprs[of].ty.kind != .RefMut { continue }
         if !is_place(b, of) || w.changing_place(b, of) && !in_guard(b, of) { return .Some(c.problem("a `&mut` of an element held in a struct").s) }
         // The owner is handed its value back before it is next used, or as the block ends.
-        let point = used_again(b, c, of, id, init, c.after.clone())
+        let run = named_for(b, id)
+        let point: Option<(str, bloodclaat.thir.Loc)> = if run.is_some() { Option.None } else { used_again(b, c, of, id, init, c.after.clone()) }
         let arm: bloodclaat.thir.Loc = c.after.clone()
         if point is .Some((_, p)) {
             if !done_by(b, id, c.after, p) {
@@ -303,7 +314,11 @@ pub fn World.hold_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodcl
             arm.end_line = p.line
             arm.end_col = p.col
         }
-        if escapes(w, b, c, of, arm) { return .Some(c.problem("a `&mut` held in a struct while its owner is used").s) }
+        if run is .Some(call) {
+            // Only the call the holder was named for is in its block.
+            let root = root_name(b, c, of)
+            if root.len() == 0 || (within_tree(b, call).any { x => b.exprs[x].kind is .Var { id: v } && v != id && c.names.lookup(v) is .Some(n) && first_word(n) == root }) { return .Some(c.problem("a `&mut` held in a struct while its owner is used").s) }
+        } else if escapes(w, b, c, of, arm) { return .Some(c.problem("a `&mut` held in a struct while its owner is used").s) }
         let place = w.expr(b, mut c, of, true)
         // An element of a list is taken out of it and put back where it was: its owner is not used between.
         let element: Option<(str, str)> = if !kept && !moved && !may_fail && field.len() > 0 && b.exprs[list_behind(b, of)].ty.peel().is_std("Vec") { element_named(place.s) } else { Option.None }
