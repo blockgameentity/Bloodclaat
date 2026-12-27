@@ -656,6 +656,8 @@ and stopping early runs no more of them. Nothing proves a closure pure to list a
 - A chain or range made where it is lent (`f(&mut s.chars())`) is held in a local first. A range local that is lent is an object too.
 - Passed by `&mut`, it is the struct as `mut`. A chain kept in a local and lent so is an object from its `let`, whatever it runs, as what the call takes is gone from it. A function taking `impl Iterator` or `I: Iterator` is copied for each such struct, by
   the copier of free functions (`emit/type_copies.blood`).
+- An iterator of the program's own lent to a `&mut impl Iterator` parameter, `next_start(self)`, is stepped where it is: the function is copied
+  for its type (`World.steps_given`).
 - An adapter may name a function of the program instead of writing a closure, as `map(Tag::new)`: it captures nothing.
 - `Box<dyn Iterator<Item = X>>` is one enum for each `X` (`emit/iter.blood`), declared in the root module with a variant for the object
   of each chain boxed as one, and a `next` that hands on to it. No variant holds a view: an object has its own list of what is left of its
