@@ -1427,6 +1427,14 @@ itself, lent or taken apart, are walked as lists made at once. `==` and `!=` of 
 `entry`, indexing, `version` and `Extensions`. A literal given as the body loses its type, which
 `blood check` refuses.
 
+`http` 0.2 is a crate of its own beside `http` 1, whatever a program calls either: its types are known as `http_02::Uri` and so on, by the version in
+the manifest (`mapped_key`, `see_mapped`), so that a `From` for each stays two. They are the same structs of the runtime, but where the versions
+answer differently a helper ending in `_02` does (`http_helper`): 0.2 refuses what is not ASCII in a target, and `#`, `$`, `%`, `&` and `'` in a
+method; it takes `"` in a header's name, and any text without control characters as a value given as text. Its status is `StatusCode02`, which knows
+no reason for 103 and 425. Its `HeaderMap` answers as that of 1 does. Reported: its `Extensions`, `Request`, `Response` and their builders, any `http`
+before 0.2, and a type that a crate names only as `http::` where both versions are equally near to it. Not told: a header's name with a `"` given
+to a map as text.
+
 ### Matching bodies to items
 
 The JSON names an impl block by an id and the dump by its place in the source, `{impl#4}`. `emit/join.blood` pairs whole blocks: a block's
