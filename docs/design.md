@@ -1311,6 +1311,9 @@ own parameters (`World.said_apart`), and found by what it converts from where it
 What a function pointer lends as a `&mut` list is copied where it is only read as a slice, since Blood takes the slice for a second use of the argument; a list with cells there is a gap.
 A function pointer kept as a number calls the closures that are written: one whose function is a stub is left out, its
 number stays (`World.closures_gone`).
+A generic struct's callback that takes `&mut` of a parameter is a number for every type, and so is each beside it that
+names one (`Program.number_callbacks`); an impl for `Impl<M, HashMap<K, V>>` that calls one is copied per type
+(`World.calls_back_over_parts`).
 An impl block whose parameter is bounded by one trait twice, as `N: IsLess<U8> + IsLess<U16>`, is written for each type that
 is asked for alone (`Program.find_type_blocks`). A trait that says nothing and has a blanket is one of `()` as well, which
 stands for each number of `typenum`. A constant of `&[u8]` that the block for `Vec<T>` says otherwise is written where it is
