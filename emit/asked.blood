@@ -1,0 +1,480 @@
+/// What is asked of a function, a type or a value before a call of it is written: which parameters its bounds and
+/// its spelled type leave open, what an answer keeps of what was given or lent, which tables and parts a call hands
+/// on, and which methods of a trait may need effects.
+namespace bloodclaat.emit
+
+/// The lent value `a` as argument `i` of `f`, which keeps it by a type parameter: a copy, or the view itself where the
+/// function around the call answers what is made of it, as `SubImage<&Self>` of `SubImage::new(self, ..)` is.
+pub fn World.given_over(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: bloodclaat.krate.FnDef, i: u64, a: u64) -> str {
+    let ty: view bloodclaat.thir.Ty = b.exprs[a].ty
+    let of = if kept_in_answer(f, i) && ty.kind == .Ref && ty.args[0].kind is .Adt | .Param { w.ty(mut c, ty.args[0]) } else { "" }
+    let given = w.expr(b, mut c, a, true)
+    if of.len() > 0 && is_place(b, place_of(b, a)) && c.answer.contains("<view $of>") {
+        // Blood has no method of a bound on a view of the parameter, and lends none out of the parameter itself.
+        if ty.args[0].kind == .Param { return c.problem("a reference to a type parameter's value kept in what a function answers").s.clone() }
+        c.lent = true
+        "${c.rt(w, "lent_view")}(${given.flat()})"
+    } else { "${given.under(ATOM)}.clone()" }
+}
+
+/// Whether the function around the call answers what `f` keeps the `&mut` argument `a` in, as `SubImage<&mut Self>`.
+pub fn World.answers_kept(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: bloodclaat.krate.FnDef, i: u64, a: u64) -> bool {
+    let ty: view bloodclaat.thir.Ty = b.exprs[a].ty
+    ty.kind == .RefMut && kept_in_answer(f, i) && c.answer.contains("<view ${w.ty(mut c, ty.args[0])}>")
+}
+
+/// Whether `f` answers a type with the type parameter that its argument `i` is given by value as.
+pub fn kept_in_answer(f: bloodclaat.krate.FnDef, i: u64) -> bool {
+    i < f.params.len() && f.params[i].kind == .Param && f.output.kind == .Adt && mentions(f.output, param_base(f.params[i].name))
+}
+
+/// Names the array that a `let` borrows a part of where it is made, `let pad = &mut [0; 4][..n]`: Rust keeps it as long
+/// as `pad`, and Blood writes only through a name.
+pub fn name_cut_arrays(mut b: bloodclaat.thir.Body) {
+    let before = b.exprs.len()
+    for k in 0..b.blocks.len() {
+        let stmts: Vec<u64> = []
+        for s in b.blocks[k].stmts.clone() {
+            if b.stmts[s].kind is .Let { init, .. } && init != bloodclaat.thir.NONE && cut_array(b, init) is .Some(made) {
+                let value = b.exprs[made].clone()
+                let (ty, id) = (value.ty.clone(), (1u64 << 52) + 2 * made)
+                b.exprs.push(value)
+                let init = b.exprs.len() - 1
+                stmts.push(push_let(mut b, init, "cut", id, ty))
+                b.exprs[made].kind = .Var { id }
+            }
+            stmts.push(s)
+        }
+        b.blocks[k].stmts = stmts
+    }
+    // The body's value is its last expression.
+    if b.exprs.len() > before { b.exprs.push(b.exprs[before - 1].clone()) }
+}
+
+/// The array written out in `e`, `&mut [0; 4][..n]`.
+priv fn cut_array(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let at = strip(b, e)
+    loop {
+        at = match b.exprs[at].kind {
+            .Borrow { unique: true, of } => strip(b, of),
+            .Deref { of } => strip(b, of),
+            .Call { path, args, .. } if short(path) == "core::ops::index::IndexMut::index_mut" && args.len() == 2 => {
+                let on = strip(b, args[0])
+                while b.exprs[on].kind is .Borrow { of, .. } | .Coerce { of, .. } | .Deref { of } { on = strip(b, of) }
+                return if b.exprs[on].kind is .Repeat { .. } | .Array { .. } { .Some(on) } else { .None }
+            },
+            _ => return .None,
+        }
+    }
+}
+
+/// `*piece`, read where `piece` is an array that `as_chunks_mut` cuts out of a slice, `xs[m * 2..m * 2 + 2]` here: Blood
+/// makes no array of a slice, so its items are written out.
+pub fn World.read_piece(w: World, b: bloodclaat.thir.Body, e: u64, move o: Out) -> Out {
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if ty.kind != .Array || !(b.exprs[strip(b, e)].kind is .Deref { .. }) || !o.s.ends_with("]") || o.s.starts_with("[") || !w.copies(ty.args[0]) { return o }
+    let cut = o.s.rfind("[") ?? 0
+    let n = std.text.parse_u64(ty.name) ?? 0
+    if !o.s[cut..].contains("..") || n == 0 || n > 64 { return o }
+    let items: Vec<str> = []
+    for i in 0..n { items.push("${o.s}[$i]") }
+    Out { pre: o.pre.clone(), s: "[${std.text.join(items, ", ")}]", p: ATOM }
+}
+
+/// Whether `path` is one of the traits of `std::io` that a type of the program may write for itself.
+pub fn is_io_trait(path: str) -> bool { path is "std::Read" | "std::BufRead" | "std::Write" | "std::Seek" }
+
+/// Whether `body`, of a trait's method that borrows its `self`, only reads a value of a type parameter out of it: the
+/// clone of one is still borrowed to Blood, which the trait says the answer is not.
+pub fn reads_a_parameter(f: bloodclaat.krate.FnDef, body: str) -> bool {
+    let text = body.trim()
+    f.output.kind == .Param && f.has_self && f.params.len() > 0 && f.params[0].kind == .Ref && text.starts_with("this.") && !text.contains("\n") && (text.ends_with(".clone()") || !text.contains("("))
+}
+
+/// Whether `body` of a trait's method puts a copy of its borrowed `self`, a type with parameters, into a struct it
+/// answers, as `Pixels { image: self }`: Blood takes the `clone` of such a value for borrowed still.
+pub fn holds_own_copy(f: bloodclaat.krate.FnDef, ret: str, body: str) -> bool {
+    f.has_self && f.params.len() > 0 && f.params[0].kind == .Ref && is_generic(f.on) && f.output.kind == .Adt && !ret.contains("view ") && !ret.contains("[") && body.contains(": this.clone()") && !body.contains("\"")
+}
+
+/// The names that the type `spelled` is written with.
+pub fn words_of_type(spelled: str) -> Set<str> {
+    let names: Set<str> = Set.new()
+    let bytes = std.bytes.of_str(spelled)
+    let from = 0u64
+    for i in 0..bytes.len() + 1 {
+        if i < bytes.len() && (bytes[i] == 95 || bytes[i] >= 48 && bytes[i] <= 57 || bytes[i] >= 65 && bytes[i] <= 90 || bytes[i] >= 97 && bytes[i] <= 122) { continue }
+        if i > from { let _ = names.insert(spelled[from..i].clone()) }
+        from = i + 1
+    }
+    names
+}
+
+/// Whether the arguments of `of`, written `spelled`, name a parameter.
+pub fn spelled_open(of: bloodclaat.thir.Ty, spelled: str) -> bool {
+    let open: Set<str> = Set.new()
+    for a in of.args { params_within(a, mut open) }
+    let names = words_of_type(spelled)
+    for g in open.items_view() { if names.contains(g) { return true } }
+    false
+}
+
+priv fn params_within(t: bloodclaat.thir.Ty, mut out: Set<str>) {
+    if t.kind == .Param { let _ = out.insert(param_name(t.name)) }
+    for a in t.args { params_within(a, mut out) }
+}
+
+/// Whether `of` is a parameter of the item being written whose bounds do not say trait `i`, which Rust has for it
+/// by a blanket over what they do say. Such a blanket is written per type, so none answers a call for the parameter.
+pub fn World.left_unbound(w: World, c: Cx, i: u64, of: bloodclaat.thir.Ty) -> bool {
+    if of.kind != .Param { return false }
+    if !(w.blocks_of(w.krate.traits[i].path).any { j => w.over_bound(w.krate.trait_impls[j].clone()) }) { return false }
+    let known = false
+    for g in c.declared {
+        if g.name != param_base(of.name) { continue }
+        known = true
+        if (g.bounds.any { b => w.says_trait(b.name, i, 0) }) { return false }
+    }
+    known
+}
+
+priv fn World.says_trait(w: World, name: str, i: u64, depth: u64) -> bool {
+    let n = w.trait_at(name) ?? return false
+    n == i || depth < 16 && (w.krate.traits[n].supers.any { s => w.says_trait(s.name, i, depth + 1) })
+}
+
+/// Whether two heads may be of one type. Two of a name in two modules are not, as futures' `Flatten` around
+/// its inner `flatten::Flatten`; one written without its module may be either.
+priv fn one_impl_head(a: str, b: str) -> bool {
+    if a == "*" || b == "*" || a == b { return true }
+    if a.contains(".") && b.contains(".") { return false }
+    head_ending(a) == head_ending(b)
+}
+
+/// A call of `n`, a method written by hand of a trait of std, which answers a `made`.
+pub fn World.call_written(w: World, b: bloodclaat.thir.Body, mut c: Cx, n: u64, args: Vec<u64>, made: bloodclaat.thir.Ty) -> str {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    let parts: Vec<str> = []  // a number given for a type parameter, as in `value[0]` with `Index<I>`, has to say its type.
+    for i in 0..args.len() {
+        // What an index takes as a type parameter it keeps, so lent text is given as its own.
+        let kept = f.of_trait == "std::Index" && i == 1 && f.params[i].kind == .Param && b.exprs[args[i]].ty.kind == .Ref && !(b.exprs[strip(b, args[i])].kind is .Text { .. })
+        // Nor does a list of a type parameter say what `vec![a, b]` is a list of.
+        let open = i < f.params.len() && (f.params[i].peel().kind == .Param || f.params[i].is_std("Vec") && f.params[i].args.len() > 0 && f.params[i].args[0].kind == .Param)
+        parts.push(if kept { w.owned(b, mut c, args[i]).flat() } else { w.arg_as(b, mut c, args[i], !open) })
+    }
+    c.called(f.module, w.fn_name(f))
+    if f.of_trait == "std::ExactSizeIterator" && args.len() == 1 && w.walks_own_field(n, w.block_args(n, b.exprs[args[0]].ty)) { return c.problem("a method written for a struct over a list's iterator, on one over an iterator of the program").s }
+    // A conversion whose parameters only its answer names says them: nothing beside the call may.
+    let known: Map<str, bloodclaat.thir.Ty> = Map.new()
+    let told = ""
+    if f.of_trait == "std::TryFrom" && made.is_std("Result") && w.matches(f.on, made.args[0], f.generics.map({ g => g.name.clone() }), mut known) && f.generics.all({ g => known.contains(g.name) }) {
+        let targs: Vec<bloodclaat.thir.Ty> = []
+        for g in f.generics { if known.lookup(g.name) is .Some(t) { targs.push(t.clone()) } }
+        told = w.turbofish(mut c, f, targs, false)
+    }
+    "${w.spell(mut c, f.module, w.fn_name(f))}$told(${std.text.join(parts, ", ")})"
+}
+
+/// Whether `e`, all a constant says, reads alike wherever it is written: a number, a text, another constant or a value of these.
+priv fn plain_value(b: bloodclaat.thir.Body, e: u64) -> bool {
+    match b.exprs[strip(b, e)].kind.clone() {
+        .Int { .. } | .Bool { .. } | .Text { .. } => true,
+        .Const { targs, .. } => targs.all { t => closed(t) },
+        .Adt { fields, base, .. } => base == bloodclaat.thir.NONE && fields.all { f => plain_value(b, f.value) },
+        .Call { path, args, .. } => args.len() > 0 && last_name(path).byte(0) <= 'Z' && args.all { a => plain_value(b, a) },
+        .Block { id } => b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE && plain_value(b, b.blocks[id].tail),
+        _ => false,
+    }
+}
+
+/// The lines of `back_by_field` for the fields of `t`, those of the structs in it among them.
+pub fn World.parts_back(w: World, mut c: Cx, t: bloodclaat.thir.Ty, to: str, from: str, mut made: str, mut moved: str, mut views: str) -> bool {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum { return false }
+    for k in 0..w.krate.types[i].variants[0].fields.len() {
+        let name = field_name(w.krate.types[i].variants[0], k)
+        let ty: bloodclaat.thir.Ty = w.field_as(i, k, t)
+        if bytes_view(ty) {
+            let view = w.apart(mut c, "$from.$name", mut made)
+            views.push("$to.$name = $view\n")
+        } else if ty.kind == .Ref && ty.args[0].kind == .Str {
+            // Text is held as a `str` of the copy's own: taken out of it, as nothing reads the copy again.
+            let text = c.fresh("text")
+            made.push("let $text = std.mem.take(mut $from.$name)\n")
+            views.push("$to.$name = move $text\n")
+        } else if w.holds_slice_view(ty, mut Set.new()) {
+            if !w.parts_back(mut c, ty, "$to.$name", "$from.$name", mut made, mut moved, mut views) { return false }
+        } else {
+            let part = c.fresh("part")
+            made.push("let $part = move $from.$name\n")
+            moved.push("$to.$name = move $part\n")
+        }
+    }
+    true
+}
+
+/// Whether `body` names its one parameter once.
+pub fn keeps_only(body: bloodclaat.thir.Body) -> bool {
+    if body.params.len() != 1 { return false }
+    let .Bind { id, .. } = body.params[0].pat.kind else { return false }
+    let named: u64 = 0
+    for x in body.exprs { if x.kind is .Var { id: read } && read == id { named += 1 } }
+    named == 1
+}
+
+/// The lines that take the texts and lists of `from`, a value with a view in it, out of it before a maker copies
+/// it into the holder at `to`, and those that put them there: a reader holds the whole text it reads, and a copy
+/// for each nested list would make reading quadratic. `back_by_field` hands them back.
+pub fn World.parts_out(w: World, mut c: Cx, t: bloodclaat.thir.Ty, from: str, to: str, mut out: str, mut put: str) {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum { return }
+    for k in 0..w.krate.types[i].variants[0].fields.len() {
+        let name = field_name(w.krate.types[i].variants[0], k)
+        let ty: bloodclaat.thir.Ty = w.field_as(i, k, t)
+        if ty.kind == .Ref && ty.args[0].kind == .Str || ty.is_std("Vec") || ty.is_std("String") {
+            let part = c.fresh("kept")
+            out.push("let $part = std.mem.take(mut $from.$name)\n")
+            put.push("$to.$name = move $part\n")
+        } else if w.holds_slice_view(ty, mut Set.new()) { w.parts_out(mut c, ty, "$from.$name", "$to.$name", mut out, mut put) }
+    }
+}
+
+/// Blood lets no closure give away what it captured. Where Rust moves a capture on from inside one,
+/// its owner never looks at it again, so a copy of it goes on instead.
+pub fn World.lent_captures(w: World, c: Cx, body: bloodclaat.thir.Body, text: str) -> str {
+    let caps: Vec<u64> = []
+    let muts: Vec<bool> = []
+    w.captures(c, body, mut caps, mut muts)
+    let out = text.clone()
+    for id in caps {
+        let .Some(name) = c.names.lookup(id) else { continue }
+        let gives = "move $name"
+        let from = 0u64
+        while (try out.find_from(gives, from)).ok() is .Some(at) {
+            let end = at + gives.len()
+            from = end
+            if end < out.len() && !(out.byte(end) is ')' | ',' | '\n' | ' ' | '}') { continue }
+            // The parameter of a closure inside is not a value handed on.
+            if in_binder(out, end) { continue }
+            out = "${out[..at]}$name.clone()${out[end..]}"
+        }
+    }
+    out
+}
+
+/// The facts of every body of one crate.
+pub fn facts(d: bloodclaat.thir.Dump) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    let holds = closure_holders(d)
+    for path in d.order {
+        let (calls, raw) = d.calls(path)
+        let stored = if holds.contains(path) { closures_stored(d, path) } else { [] }
+        let fact = Fact { path: path.clone(), loud: (raw || (calls.any { c => is_effect(c) })) && !reads_its_own(d, path, calls), calls: calls.clone(), stored, made: if calls.contains(DEFAULT) { d.names(path).1 } else { [] } }
+        out.push(fact)
+    }
+    out
+}
+
+/// The `Trait::method` of the program that may need effects: some implementation of it, or its
+/// default body, reaches one directly, through a call, or through such a method.
+pub fn World.loud_methods(w: World, move all: Vec<Fact>, fn_body: Map<u64, str>) -> Set<str> {
+    let at: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    let calls: Vec<Vec<str>> = []
+    let loud: Vec<bool> = []
+    for f in all { note(mut at, mut names, mut calls, mut loud, f.path, f.loud, f.calls) }
+    // What a closure does its function does.
+    for f in all {
+        let cut = f.path.rfind("::{closure") ?? continue
+        note(mut at, mut names, mut calls, mut loud, f.path[..cut].clone(), false, [f.path.clone()])
+    }
+    // A trait's method does what any of its implementations does.
+    let methods: Vec<str> = []
+    fn_body.for_each { n, path =>
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        if w.trait_at(f.of_trait).is_some() {
+            let method = "${f.of_trait}::${f.name}"
+            methods.push(method.clone())
+            note(mut at, mut names, mut calls, mut loud, method, w.cellful(f), [path.clone()])
+        }
+    }
+    // `Default` is std's: a type's own is what a call of it runs, as `Adler32::new()`'s.
+    fn_body.for_each { n, path =>
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        if f.of_trait == "std::Default" && f.on.kind == .Adt { note(mut at, mut names, mut calls, mut loud, "$DEFAULT ${last_name(f.on.name)}", false, [path.clone()]) }
+    }
+    for f in all { for t in f.made { if at.contains("$DEFAULT $t") { note(mut at, mut names, mut calls, mut loud, f.path, false, ["$DEFAULT $t"]) } } }
+    // One that only the trait writes, its default body, is a method too.
+    for t in w.krate.traits { for name in t.defaults.items_view() { methods.push("${t.path}::$name") } }
+    let callers: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(names.len(), [])
+    for i in 0..names.len() {
+        for c in calls[i] {
+            // A call of a trait's method by whatever path reaches it.
+            let key: str = match w.trait_item(c) {
+                .Some((t, name)) => "${w.krate.traits[t].path}::$name",
+                .None => c.clone(),
+            }
+            if at.lookup(key) is .Some(j) { callers[j].push(i) }
+        }
+    }
+    let work: Vec<u64> = []
+    for i in 0..names.len() { if loud[i] { work.push(i) } }
+    while work.len() > 0 {
+        let i = work.pop() ?? break
+        for n in 0..callers[i].len() {
+            let j = callers[i][n]
+            if !loud[j] {
+                loud[j] = true
+                work.push(j)
+            }
+        }
+    }
+    let out: Set<str> = Set.new()
+    for m in methods { if at.lookup(m) is .Some(i) && loud[i] { let _ = out.insert(m.clone()) } }
+    // And each body by its path, for what is asked of another crate than the one being written.
+    for i in 0..names.len() { if loud[i] { let _ = out.insert(names[i].clone()) } }
+    out
+}
+
+/// Adds what is known of the body or method `name`.
+priv fn note(mut at: Map<str, u64>, mut names: Vec<str>, mut calls: Vec<Vec<str>>, mut loud: Vec<bool>, name: str, is_loud: bool, more: Vec<str>) {
+    let i = at.lookup(name) ?? {
+        at.insert(name.clone(), names.len())
+        names.push(name.clone())
+        calls.push([])
+        loud.push(false)
+        names.len() - 1
+    }
+    if is_loud { loud[i] = true }
+    for c in more { calls[i].push(c.clone()) }
+}
+
+/// Whether an `as_ref` of the `Option` at `e` is what the body answers, where that is an `Option` of
+/// a view.
+pub fn World.answers_view_option(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64) -> bool {
+    let answers: Vec<u64> = []
+    answers_of(b, b.exprs.len() - 1, mut answers)
+    for x in b.exprs { if x.kind is .Return { value } && value != bloodclaat.thir.NONE { answers_of(b, value, mut answers) } }
+    for at in answers {
+        let .Call { path, args, .. } = b.exprs[at].kind else { continue }
+        if short(path).ends_with("::as_ref") && args.len() == 1 && args[0] == e {
+            let quiet = Cx.new(c.module, c.item)
+            return w.ty(mut quiet, b.exprs[at].ty).starts_with("Option<view ")
+        }
+    }
+    false
+}
+
+/// Whether the `map` at `e`, which its function answers as an `Option` of values, is given in `with` a closure
+/// that calls a function of the program which lends one, as roxmltree's `next` that finds each `Namespace` by number.
+pub fn World.answers_part_lent(w: World, b: bloodclaat.thir.Body, c: Cx, e: u64, with: u64) -> bool {
+    if !c.answer.starts_with(" -> Option<") || c.answer.contains("view ") || !all_answers(b).contains(place_of(b, e)) || !(b.exprs[place_of(b, with)].kind is .Closure { .. }) { return false }
+    let body = w.read_body(closure_at(b, with))
+    if body.exprs.len() == 0 { return false }
+    let x: view bloodclaat.thir.Expr = body.exprs[strip(body, body.exprs.len() - 1)]
+    let quiet = Cx.new(c.module, c.item)
+    let lends = x.kind is .Call { path, .. } && w.fn_at.contains(path)
+    lends && x.ty.kind == .Ref && !w.copies(x.ty.peel()) && w.ty(mut quiet, x.ty).starts_with("view ")
+}
+
+/// The element of the list a `Some` or an `Ok` of type `t` lends.
+priv fn table_items(t: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
+    if !(t.is_std("Option") || t.is_std("Result")) || t.args.len() == 0 { return .None }
+    let inner: view bloodclaat.thir.Ty = t.args[0]
+    if inner.kind == .Ref && inner.args[0].kind == .Slice { return .Some(inner.args[0].args[0].clone()) }
+    table_items(inner.to_owned())
+}
+
+/// What `e` and every `return` answer with: 0 where a list cannot be marked, 2 where one is out of a
+/// constant, 1 otherwise. `given` says that the parameters of `b`, a closure, are parts of a constant.
+pub fn World.table_answers(w: World, b: bloodclaat.thir.Body, e: u64, given: bool, depth: u64, mut marks: Vec<str>) -> u64 {
+    if depth > 6 || b.exprs.len() == 0 { return 0 }
+    let answers: Vec<u64> = []
+    answers_of(b, e, mut answers)
+    if e + 1 == b.exprs.len() { for x in b.exprs { if x.kind is .Return { value } && value != bloodclaat.thir.NONE { answers_of(b, value, mut answers) } } }
+    let best = 1u64
+    for a in answers {
+        let t: view bloodclaat.thir.Ty = b.exprs[a].ty
+        let one = if t.peel().kind is .Slice | .Array {
+            marks.push("list ${b.path} $a")
+            if table_part(b, a, given, 0) { 2u64 } else { 1u64 }
+        } else {
+            match b.exprs[a].kind.clone() {
+                .Adt { path, variant, fields, .. } => if fields.len() == 0 || path == "std::Result" && variant == 1 { 1u64 } else if fields.len() == 1 { w.table_answers(b, fields[0].value, given, depth + 1, mut marks) } else { 0u64 },
+                .Call { path, args, .. } => {
+                    let inner = if args.len() == 2 && short(path) is "core::option::map" | "core::option::and_then" { closure_at(b, args[1]) } else { "" }
+                    if inner.len() > 0 {
+                        let body = w.body(inner)
+                        w.table_answers(body, body.exprs.len() - 1, table_part(b, args[0], given, 0), depth + 1, mut marks)
+                    } else if w.fn_at.contains(path) && w.has_body(path) && table_items(t.to_owned()) is .Some(_) {
+                        // One that answers a copy already hands it on; one that lends could not be copied here.
+                        let body = w.body(path)
+                        let apart: Vec<str> = []
+                        if body.exprs.len() > 0 && w.table_answers(body, body.exprs.len() - 1, false, depth + 1, mut apart) == 2 { 2u64 } else { 0u64 }
+                    } else { 0u64 }
+                }
+                _ => 0u64,
+            }
+        }
+        if one == 0 { return 0 }
+        if one > best { best = one }
+    }
+    best
+}
+
+/// Whether `e` is a constant or static list or a part of one, by index, by name or as a walk of it
+/// comes by it.
+priv fn table_part(b: bloodclaat.thir.Body, e: u64, given: bool, depth: u64) -> bool {
+    if depth > 24 || e == bloodclaat.thir.NONE { return false }
+    match b.exprs[e].kind.clone() {
+        .Wrap { of } | .Borrow { of, .. } | .Deref { of } | .Coerce { of, .. } | .Index { of, .. } | .Field { of, .. } => table_part(b, of, given, depth + 1),
+        .Const { .. } | .Static { .. } => b.exprs[e].ty.peel().kind != .Str,
+        .Call { path, args, .. } => args.len() > 0 && (short(path).starts_with("core::iter::") || short(path).starts_with("core::slice::")) && last_name(short(path)) is "into_iter" | "iter" | "next" | "find" | "get" | "first" | "last" | "rev" | "copied" && table_part(b, args[0], given, depth + 1),
+        .Var { id } => {
+            for p in b.params { if binds(p.pat, id) { return given } }
+            for s in b.stmts { if s.kind is .Let { pat, init, .. } && binds(pat, id) { return table_part(b, init, given, depth + 1) } }
+            for x in b.exprs {
+                match x.kind {
+                    .Match { on, arms, .. } => for a in arms { if binds(b.arms[a].pat, id) { return table_part(b, on, given, depth + 1) } },
+                    .Is { value, pat } => if binds(pat, id) { return table_part(b, value, given, depth + 1) },
+                    _ => {}
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Whether blanket `block` over a bound has a copy asked for where `of` is used (`ask_bound_blocks`).
+pub fn World.bound_covers(w: World, block: bloodclaat.krate.Impl, of: bloodclaat.thir.Ty, held: bool) -> bool {
+    if !w.bounds_met(block, of, 0) { return false }
+    let fixed = w.fixed_by_self(block.clone()) ?? return false
+    of.args.len() == 0 || (fixed.len() > 0 || held) && fixed.all { f => closed(w.associated_in(f.1, f.2.clone(), of.clone())) }
+}
+
+/// The function a method of such a copy is, for a type with arguments, where it leaves its `impl`. A call
+/// may name it before the copy is there, so nothing that is made later has a say in it.
+pub fn World.bound_copy_name(w: World, of_trait: str, on: bloodclaat.thir.Ty, name: str) -> str { "${w.tag_of(on.clone())}_${last_name(of_trait)}_$name" }
+
+/// `method_home` for a method that a blanket over a bound gives type `on`, whose copy may still be to come.
+pub fn World.home_of_bound_copy(w: World, t: bloodclaat.krate.Trait, name: str, on: bloodclaat.thir.Ty) -> Option<(str, str, str)> {
+    if on.args.len() == 0 || !closed(on) { return .None }
+    let found: Vec<(str, str, str)> = []
+    for j in w.type_blocks.lookup(BOUND) ?? [] {
+        let block: view bloodclaat.krate.Impl = w.krate.trait_impls[j]
+        if block.of_trait != t.path || !w.bound_covers(block, on, true) { continue }
+        if !(w.fns_in.lookup(block.module) ?? []).any({ k => w.krate.fns[k].of_trait == t.path && w.krate.fns[k].block == block.at.id && w.krate.fns[k].name == name && !w.needs.contains(k) }) { continue }
+        let own = w.bound_copy_name(t.path, on, name)
+        found.push((block.module.clone(), own.clone(), own))
+    }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+/// Whether method `i` is written for a list's cursor where its struct holds an iterator `targs` says is the program's own.
+pub fn World.walks_own_field(w: World, i: u64, targs: Vec<bloodclaat.thir.Ty>) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if !f.has_self || targs.len() < f.outer || w.is_copied(i) { return false }
+    for k in 0..f.outer { if targs[k].kind == .Adt && w.type_def(targs[k].name) != bloodclaat.thir.NONE && listed_type(f.generics[k]) is .Some(to) && to.name == "std::IntoIter" { return true } }
+    false
+}
