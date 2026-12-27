@@ -252,6 +252,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | a `const` made by a call of a `const fn` that reads or writes memory in Blood (`transmute`, `to_le_bytes`), of this crate or another (`Program.note_run_consts`) | a function without parameters: Blood does neither while it compiles |
 | a `const` or `static` of a slice type whose array is not written out, as `"Alnum".as_bytes()` or another static holding it | a function that answers an owned list, sliced where it is read, since Blood keeps no borrowed slice in a constant |
 | a `&'static` list in a field of a struct | a `Vec` of its own |
+| a `&[u8]` in an enum without a lifetime that another enum has in a variant, as xmlparser's `StreamError` in its `Error` (`Program.hold_cloned_bytes`) | a `Vec` of its own: the bytes are there for good and few. One with a lifetime keeps its view, as it may lend any part of what is read |
 | an item that `find` or `Option::filter` of borrowed items keeps, of a type whose `&T` is written as the value; `find(..).cloned()` | a copy of the item, made once it is found |
 | a loop over a `&Vec` or `&[T; N]` that a function or a map lends | over its slice, named first: Blood neither walks nor measures the lent list itself |
 | a `&'static [T]` of copied items that a function takes out of a constant table, plain or in `Some`, `Ok` or both | a `Vec` of its own (`World.owns_table`). Known cost: every call copies the list it answers, never the table around it |
