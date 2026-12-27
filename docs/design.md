@@ -1243,6 +1243,10 @@ method for either is a gap. A blanket
 `impl for &T` that hands every method on is dropped. Generic implementers and other non-struct, non-enum ones are left out of the
 enum, and seeing one as `dyn` is reported.
 
+A method that in every implementation answers a `&dyn Trait` of a value written there, which Rust keeps as a constant,
+answers the `DynTrait` itself (`own_dyn_answers`). A variant for a type whose name begins with `_` begins with `Of_`:
+Blood reads `Enum._Name(x)` as no constructor (`as_variant`).
+
 A `&mut self` method called through a `dyn` enum whose answer truly borrows from `self`, as where a
 caller writes through it, is a named gap: not a copy, and a trait with a single implementer gets no
 form of its own until a program needs one.
