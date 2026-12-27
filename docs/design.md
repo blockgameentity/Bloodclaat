@@ -1652,6 +1652,9 @@ would not hear of them. A method that receives a value of a type parameter is co
 these needs effects for a method, the method leaves the trait and is a function that asks each variant. A trait that extends another and
 names its type, `impl<T: Stream> StreamExt for T {}`, has it as a parameter, and its methods are copied for the type they are called on;
 `I::Item` and `I::IntoIter` of an iterator of std are written out in a copy.
+A method of such an extension that only hands its arguments on to the type's own trait, as `poll_unpin` does with
+`Pin::new(self).poll(cx)`, is that trait's method where it is called on a type parameter (`World.extensions_handing_on`,
+`emit/pins.blood`); any other one called there, in a function that is not copied per type, is a named gap.
 
 **A boxed `dyn Future<Output = T>` kept in a field** (`emit/futures.blood`), as in `NowOrLater<T, BoxFuture<T>>`, is such an enum of the
 program's `Future`, one per `T`: a variant for each future with a `poll` of its own that is made into it, and one for async blocks. That
