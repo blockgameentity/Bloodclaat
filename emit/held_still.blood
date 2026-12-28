@@ -1,6 +1,6 @@
 /// Values whose address is taken, kept where they lie for as long as Rust keeps them: a local pinned to the end of its
 /// scope, and a list that leaves its local after its address is taken, put onto another list or into a box, answered
-/// with, or walked by a `for`. `address.blood` says which addresses may be taken at all. At the end: which types an `Arc` is counted of.
+/// with, or walked by a `for`. `address.blood` says which addresses may be taken at all. At the end: which types an `Arc` is counted of, and the matches opened one layer at a time so that what they lend stays lent.
 namespace bloodclaat.emit
 
 /// The `defer` that keeps local `id` to where Rust drops it, when its elements' address is taken.
@@ -466,4 +466,81 @@ pub fn Program.note_counted(mut p: Program) {
 priv fn counted_types(t: bloodclaat.thir.Ty, mut found: Set<str>) {
     if is_counted(t) && t.args[0].kind is .Dyn | .Adt && t.args[0].args.len() == 0 { let _ = found.insert(t.args[0].name.clone()) }
     for a in t.args { counted_types(a, mut found) }
+}
+
+priv fn lends_answer(t: bloodclaat.thir.Ty) -> bool { t.kind == .Ref || (t.kind == .Tuple || t.is_std("Option")) && (t.args.any { a => lends_answer(a) }) }
+
+/// Adds the matches whose arms are what `e` answers with to `out`.
+priv fn answering_matches(b: bloodclaat.thir.Body, e: u64, mut out: Vec<u64>) {
+    let at = place_of(b, e)
+    match b.exprs[at].kind {
+        .Block { id } => if b.blocks[id].tail != bloodclaat.thir.NONE { answering_matches(b, b.blocks[id].tail, mut out) },
+        .Match { arms, .. } => {
+            out.push(at)
+            for n in arms { answering_matches(b, b.arms[n].body, mut out) }
+        },
+        .If { yes, no, .. } => if no != bloodclaat.thir.NONE {
+            answering_matches(b, yes, mut out)
+            answering_matches(b, no, mut out)
+        },
+        _ => {}
+    }
+}
+
+/// Opens `match map.get(k) { Some(Array(s)) => s, .. }` one layer at a time where a list lent by a parameter stays a
+/// view, or where that is what the function answers: Blood lends nothing from two layers down.
+pub fn World.open_lent_layers(w: World, mut b: bloodclaat.thir.Body) {
+    if b.exprs.len() == 0 || !w.holds_view(b.exprs[b.exprs.len() - 1].ty, mut Set.new()) { return }
+    let last = b.exprs.len() - 1
+    let found: Vec<u64> = []
+    for s in b.stmts {
+        let .Let { init, .. } = s.kind else { continue }
+        if init != bloodclaat.thir.NONE && b.exprs[init].ty.kind == .Ref && b.exprs[init].ty.args[0].is_std("Vec") && lent_by_arms(b, init).len() == 1 { found.push(only(b, init)) }
+    }
+    if lends_answer(b.exprs[last].ty) {
+        let all: Vec<u64> = []
+        answering_matches(b, last, mut all)
+        for at in all { if b.exprs[at].kind is .Match { on, .. } && b.exprs[strip(b, on)].kind is .Call { .. } && !found.contains(at) { found.push(at) } }
+    }
+    for at in found { open_layer(mut b, at) }
+    if b.exprs.len() > last + 1 { b.exprs.push(b.exprs[last].clone()) }
+}
+
+/// Makes the match `at`, of an `Option<&T>` with a pattern into the `T` and a last arm for all else, two.
+priv fn open_layer(mut b: bloodclaat.thir.Body, at: u64) {
+    let .Match { on, arms, .. } = b.exprs[at].kind.clone() else { return }
+    let whole: bloodclaat.thir.Ty = b.exprs[on].ty.clone()
+    if !whole.is_std("Option") || whole.args[0].kind != .Ref || arms.len() < 2 || arms.len() > 3 || (arms.any { a => b.arms[a].guard != bloodclaat.thir.NONE }) { return }
+    let .Variant { index: 1, subs, fields, .. } = b.arms[arms[0]].pat.kind.clone() else { return }
+    if subs.len() != 1 || !asks_variant(subs[0]) { return }
+    let rest = b.arms[arms[arms.len() - 1]].clone()
+    let plain = match rest.pat.kind {
+        .Wild => true,
+        .Bind { id, .. } => !(b.exprs.any { x => x.kind is .Var { id: used } && used == id }),
+        _ => false,
+    }
+    if !plain || arms.len() == 3 && !(b.arms[arms[1]].pat.kind is .Variant { index: 0, .. }) { return }
+    let loc = b.arms[arms[0]].loc.clone()
+    rest.pat.kind = .Wild
+    let inner_rest = rest.clone()
+    inner_rest.pat.ty = subs[0].ty.clone()
+    let id = (1u64 << 44) + at
+    let entry = push_node(mut b, at, .Var { id }, whole.args[0].clone())
+    b.arms.push(bloodclaat.thir.Arm { pat: subs[0].clone(), guard: bloodclaat.thir.NONE, body: b.arms[arms[0]].body, loc: loc.clone() })
+    b.arms.push(inner_rest)
+    let inner = push_node(mut b, at, .Match { on: entry, arms: [b.arms.len() - 2, b.arms.len() - 1], for_loop: false }, b.exprs[at].ty.clone())
+    let bound = bloodclaat.thir.Pat { kind: .Bind { name: "entry", id, by_ref: false, mutable: false, sub: [] }, ty: whole.args[0].clone(), loc: loc.clone() }
+    b.arms.push(bloodclaat.thir.Arm { pat: bloodclaat.thir.Pat { kind: .Variant { path: "std::Option", index: 1, subs: [bound], fields }, ty: whole, loc: loc.clone() }, guard: bloodclaat.thir.NONE, body: inner, loc })
+    let first = b.arms.len() - 1
+    b.arms.push(rest)
+    b.exprs[at].kind = .Match { on, arms: [first, if arms.len() == 3 { arms[1] } else { b.arms.len() - 1 }], for_loop: false }
+}
+
+/// Whether `p` asks which variant the value behind it is.
+priv fn asks_variant(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Deref { sub } => sub.any { s => asks_variant(s) },
+        .Variant { .. } => true,
+        _ => false,
+    }
 }
