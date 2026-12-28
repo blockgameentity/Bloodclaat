@@ -1,6 +1,7 @@
 // Comments where a statement by itself does not ask for them: first in a branch, in a chain of calls, over an arm with a guard,
 // between items and on the fields of a variant.
 //@ file-has: main.blood // First in the branch that is taken.
+//@ file-has: main.blood // And goes on here.
 //@ file-has: main.blood // First in a branch in a loop.
 //@ file-has: main.blood // In a chain of calls.
 //@ file-has: main.blood // Over an arm with a guard.
@@ -73,7 +74,8 @@ fn code(name: &str, known: &BTreeMap<String, u32>) -> u32 {
             first
         } else {
             // First in the branch that is taken.
-            println!("asked for {name}");
+            // And goes on here.
+            eprintln!("asked for {name}");
             known.get("me").copied().unwrap_or(first)
         }
     };
