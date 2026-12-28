@@ -1,5 +1,4 @@
-//! A list of what writes its own `Clone` and counts in it: a copy of the whole list would not count.
-//@ gap: a clone of what holds a type with a `Clone` of its own
+//! A list of what writes its own `Clone` and counts in it: each part is cloned by a call of that, in the order of the list.
 struct Seal {
     copies: u32,
 }

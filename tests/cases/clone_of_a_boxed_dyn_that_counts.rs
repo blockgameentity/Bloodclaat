@@ -1,5 +1,4 @@
-//! A boxed `dyn` cloned by a method of its trait, where one type behind it has a `Clone` that counts: a copy of what holds it would not count.
-//@ gap: a clone of what holds a type with a `Clone` of its own
+//! A boxed `dyn` cloned by a method of its trait, where one type behind it has a `Clone` that counts: the derived `Clone` of what holds it calls that one.
 trait Step {
     fn step(&mut self) -> u32;
     fn clone_any(&self) -> Box<dyn Step>;

@@ -31,7 +31,7 @@ pub fn World.call_cells(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, op
     }
     if op == "deep_clone" {
         let of = if clones_apart(b.exprs[e].ty) { b.exprs[e].ty.clone() } else { b.exprs[place_of(b, args[0])].ty.peel().to_owned() }
-        if is_slot(of) || w.owns_cells(of, mut Set.new()) || w.keeps_cell(of, mut Set.new()) {
+        if is_slot(of) || w.own_clone_within(of, mut Set.new()) || w.owns_cells(of, mut Set.new()) || w.keeps_cell(of, mut Set.new()) {
             let held = w.expr(b, mut c, args[0], false)
             let copy = w.recopied(mut c, of, held.s.clone())
             return Out { pre: held.pre.clone(), s: copy, p: ATOM }
@@ -445,7 +445,13 @@ pub fn World.recopied(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str) ->
         return "{\nlet $held = $read\nlet $again = $copy\n${w.cell_op(mut c, inner, "put")}($again)\n}"
     }
     if t.is_std("Cell") { return "std.cell.Cell.new($value.get())" }
-    if !w.owns_cells(t, mut Set.new()) && !w.keeps_cell(t, mut Set.new()) {
+    if w.own_clone(t) is .Some(n) {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        c.called(f.module, w.fn_name(f))
+        return "${w.spell(mut c, f.module, w.fn_name(f))}($value)"
+    }
+    let own = w.own_clone_within(t, mut Set.new())
+    if !own && !w.owns_cells(t, mut Set.new()) && !w.keeps_cell(t, mut Set.new()) {
         if !w.holds_handle(t, mut Set.new()) { return "$value.clone()" }
         let made = c.fresh("made")
         return "{\nlet $made = $value.clone()\n${w.retains(mut c, t, made)}$made\n}"
@@ -461,7 +467,7 @@ pub fn World.recopied(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str) ->
         return "match $value {\n.Some($held) => .Some($copy),\n.None => .None,\n}"
     }
     let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
-    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || !w.cloned_by_field(i) { return c.problem("cloning a ${t.name} that owns a cell").s.clone() }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum && !own || !w.cloned_by_field(i) { return c.problem("cloning a ${t.name} that owns a cell").s.clone() }
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     let name = "${d.name}.recopy"
     c.called(d.module, name)
@@ -471,9 +477,9 @@ pub fn World.recopied(w: World, mut c: Cx, t: bloodclaat.thir.Ty, value: str) ->
 /// The function that clones a value of type `i`, which owns a `RefCell`, when its `Clone` is derived.
 priv fn World.recopy_glue(w: World, i: u64, mut out: Output, mut uses: Set<str>) -> str {
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
-    if d.is_enum { return "" }
     let name = "${d.name}.recopy"
     let c = Cx.new(d.module, name)
+    if d.is_enum { return w.recopy_enum(i, move c, mut out, mut uses) }
     // A struct that keeps a `Cell` has no `clone` in Blood: each field is copied into another.
     let whole = w.keeps_cell(bloodclaat.thir.Ty { kind: .Adt, name: d.path.clone() }, mut Set.new())
     let parts: Vec<str> = []
@@ -483,15 +489,39 @@ priv fn World.recopy_glue(w: World, i: u64, mut out: Output, mut uses: Set<str>)
         let field = field_name(v, n)
         if whole {
             parts.push("$field: ${w.recopied(mut c, v.fields[n].ty, "this.$field")}")
-        } else if !w.holds_handle(v.fields[n].ty, mut Set.new()) {
-            continue
-        } else if w.owns_cells(v.fields[n].ty, mut Set.new()) {
+        } else if w.owns_cells(v.fields[n].ty, mut Set.new()) || w.own_clone_within(v.fields[n].ty, mut Set.new()) {
             body.push("made.$field = ${w.recopied(mut c, v.fields[n].ty, "this.$field")}\n")
-        } else {
+        } else if w.holds_handle(v.fields[n].ty, mut Set.new()) {
             body.push(w.retains(mut c, v.fields[n].ty, "made.$field"))
         }
     }
     body.push(if whole { "${d.name} { ${std.text.join(parts, ", ")} }\n" } else { "made\n" })
+    w.recopy_written(i, move c, body, mut out, mut uses)
+}
+
+/// The same of an enum with a part that writes its own `Clone`: each variant is made again of clones of its parts.
+priv fn World.recopy_enum(w: World, i: u64, move c: Cx, mut out: Output, mut uses: Set<str>) -> str {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if !w.own_clone_within(bloodclaat.thir.Ty { kind: .Adt, name: d.path.clone() }, mut Set.new()) { return "" }
+    let arms = ""
+    for v in d.variants {
+        let copies = arm_of(v, "x")
+        let made = ".${v.name}"
+        let parts: Vec<str> = []
+        for n in 0..v.fields.len() {
+            let copy = w.recopied(mut c, v.fields[n].ty, "x$n")
+            parts.push(if v.shape == .Named { "${field_name(v, n)}: $copy" } else { copy })
+        }
+        if v.shape == .Tuple { made.push("(${std.text.join(parts, ", ")})") } else if v.shape == .Named { made.push(" { ${std.text.join(parts, ", ")} }") }
+        arms.push("$copies => $made,\n")
+    }
+    w.recopy_written(i, move c, "match this {\n$arms}\n", mut out, mut uses)
+}
+
+priv fn World.recopy_written(w: World, i: u64, move c: Cx, text: str, mut out: Output, mut uses: Set<str>) -> str {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let name = "${d.name}.recopy"
+    let body = text.clone()
     for u in c.uses.items_view() { uses.insert(u.clone()) }
     for p in c.problems { out.problems.push(p.clone()) }
     if c.problems.len() > 0 { body = "// Not translated: ${c.problems[0].what}\n${c.rt(w, "panic")}<${d.name}>(\"cloning a ${d.name} is not translated\")\n" }
@@ -504,7 +534,10 @@ pub fn World.retain_glue(w: World, i: u64, mut out: Output, mut uses: Set<str>) 
     let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
     let of = bloodclaat.thir.Ty { kind: .Adt, name: d.path.clone() }
     let whole = w.keeps_cell(of, mut Set.new())
-    if !w.cloned_by_field(i) || !whole && !w.holds_handle(of, mut Set.new()) { return "" }
+    if !w.cloned_by_field(i) { return "" }
+    let own = if w.own_clone_within(of, mut Set.new()) && w.clones_by_parts(of, mut Set.new()) { w.recopy_glue(i, mut out, mut uses) } else { "" }
+    if own != "" && (whole || w.owns_cells(of, mut Set.new())) { return own }
+    if !whole && !w.holds_handle(of, mut Set.new()) { return own }
     if whole || w.owns_cells(of, mut Set.new()) { return w.recopy_glue(i, mut out, mut uses) }
     let name = "${d.name}.retain"
     let c = Cx.new(d.module, name)
@@ -513,7 +546,7 @@ pub fn World.retain_glue(w: World, i: u64, mut out: Output, mut uses: Set<str>) 
     for p in c.problems { out.problems.push(p.clone()) }
     if c.problems.len() > 0 { body = "// Not translated: ${c.problems[0].what}\n${c.rt(w, "panic")}(\"cloning a ${d.name} is not translated\")\n" }
     out.effects.insert("${d.module}::$name", c.effect.clone())
-    "\npub fn $name(this: ${d.name})${slot("${d.module}::$name")} {\n$body}\n"
+    "$own\npub fn $name(this: ${d.name})${slot("${d.module}::$name")} {\n$body}\n"
 }
 
 /// The lines of a derived `Clone` of type `i` with the arguments `args`, on the copy at `place`.
