@@ -525,7 +525,9 @@ A `&mut` local that is only ever read through is a shared borrow by another name
 
 A function whose body only looks an element up in a list or map of its `&mut` first argument and hands
 on its parameters, as `fn get_mut(&mut self, k) -> Option<&mut V> { self.map.get_mut(k) }`, is not
-called either: the caller makes that lookup on the field, and opens the element as any other.
+called either: the caller makes that lookup on the field, and opens the element as any other. So it is with
+`fn request_mut(&mut self) -> Option<&mut Request> { self.request.as_mut() }`. What is put into such a place is worked out
+before the `Option` is opened, and an `expect` that finds nothing says its own text.
 
 A function that answers a `&mut` into a map's entry on every path (`entry(k).or_insert(..)`, or what
 another such function answers) is only translated as what `*f(..) = v` calls: it takes `v` first and
