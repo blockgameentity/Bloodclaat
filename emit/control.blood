@@ -510,3 +510,67 @@ pub fn World.told_only(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, of:
     let failed = c.fresh("e")
     Out { pre: "${o.pre}let $told: ${w.ty(mut c, b.exprs[e].ty)} = match ${o.s} {\n.Ok(.Some(_)) => .Ok(.Some(())),\n.Ok(.None) => .Ok(.None),\n.Err($failed) => .Err($failed.clone()),\n}\n", s: told, p: ATOM }
 }
+
+/// `result.map_err(|e| told(e, response))`, whose closure takes a value that has to end: the `match` std runs, with the
+/// closure's body in its arm, so that what is not used up ends after it. One that returns early stays a call.
+pub fn World.open_taking_closures(w: World, mut b: bloodclaat.thir.Body) {
+    if b.is_const || b.exprs.len() == 0 { return }
+    let count = b.exprs.len()
+    for e in 0..count {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        let name = short(path)
+        if args.len() != 2 || !(name.starts_with("core::option::") || name.starts_with("core::result::")) || !(last_name(name) is "map" | "map_err" | "and_then" | "or_else" | "unwrap_or_else" | "ok_or_else") { continue }
+        let .Closure { path: at, upvars } = b.exprs[strip(b, args[1])].kind.clone() else { continue }
+        let taken: Vec<(u64, u64)> = []
+        for u in upvars { if !(b.exprs[strip(b, u)].kind is .Borrow { .. }) && w.needs_drop(b.exprs[u].ty) { taken.push((u, if b.exprs[strip(b, u)].kind is .Var { id } { id } else { bloodclaat.thir.NONE })) } }
+        if taken.len() == 0 || taken.any({ t => t.1 == bloodclaat.thir.NONE }) { continue }
+        let g = w.named_body(at)
+        if g.exprs.len() == 0 || returns(g) || g.exprs.any({ x => x.kind is .Asm { .. } }) { continue }
+        w.open_given(mut b, e, last_name(name), args[0], g, taken)
+    }
+    if b.exprs.len() > count {
+        let whole = b.exprs[count - 1].clone()
+        b.exprs.push(whole)
+    }
+}
+
+/// The `match` for call `e` of method `name` on `on`, given the closure of body `g` that takes the locals `taken`.
+priv fn World.open_given(w: World, mut b: bloodclaat.thir.Body, e: u64, name: str, on: u64, g: bloodclaat.thir.Body, taken: Vec<(u64, u64)>) {
+    let from = b.exprs[on].ty.clone()
+    let option = from.is_std("Option")
+    let (path, good) = if option { ("std::Option", 1u64) } else { ("std::Result", 0u64) }
+    let to = b.exprs[e].ty.clone()
+    let into = if to.is_std("Option") { "std::Option" } else { "std::Result" }
+    let stmts: Vec<u64> = []
+    let first = lease_id(b, e) + (1u64 << 46)
+    let source = on
+    if !only_place(b, on) {
+        stmts.push(named_let(mut b, on, "given", first))
+        source = push_node(mut b, e, .Var { id: first }, from.clone())
+    }
+    let named: Map<u64, u64> = Map.new()
+    for (u, id) in taken {
+        stmts.push(named_let(mut b, u, "taken", first + 1 + named.len()))
+        named.insert(id, first + 1 + named.len())
+    }
+    let body = bloodclaat.thir.put_body(mut b, g, named)
+    // Where the closure runs, and what is made of what it answers and of the other side.
+    let runs = if name is "map" | "and_then" { good } else { 1 - good }
+    let arms: Vec<u64> = []
+    for side in 0u64..2 {
+        let nothing = option && side == 0
+        let held = if nothing { bloodclaat.thir.Ty { kind: .Tuple } } else { from.args[if option { 0u64 } else { side }].clone() }
+        let own = first + 100 + side
+        let bound: Vec<bloodclaat.thir.Pat> = if side == runs { closure_params(g).map { p => p.pat.clone() } } else { [bloodclaat.thir.Pat { kind: .Bind { name: "v", id: own, by_ref: false, mutable: false, sub: [] }, ty: held.clone(), loc: bloodclaat.thir.no_loc() }] }
+        let pat = bloodclaat.thir.Pat { kind: .Variant { path: path.clone(), index: side, subs: if nothing { [] } else { bound }, fields: if nothing { [] } else { [0u64] } }, ty: from.clone(), loc: b.exprs[e].loc.clone() }
+        let value = if side == runs { body } else if nothing { bloodclaat.thir.NONE } else { push_node(mut b, e, .Var { id: own }, held) }
+        let bare = name == "unwrap_or_else" || side == runs && name is "and_then" | "or_else"
+        // `ok_or_else` turns an `Option` into a `Result`, whose sides stand the other way.
+        let index = if name == "ok_or_else" { 1 - side } else { side }
+        let fields: Vec<bloodclaat.thir.FieldInit> = if value == bloodclaat.thir.NONE { [] } else { [bloodclaat.thir.FieldInit { field: 0, value }] }
+        if !bare { value = push_node(mut b, e, .Adt { path: into.clone(), variant: index, fields, base: bloodclaat.thir.NONE }, to.clone()) }
+        b.arms.push(bloodclaat.thir.Arm { pat, guard: bloodclaat.thir.NONE, body: value, loc: b.exprs[e].loc.clone() })
+        arms.push(b.arms.len() - 1)
+    }
+    into_block(mut b, e, move stmts, push_node(mut b, e, .Match { on: source, arms, for_loop: false }, to))
+}
