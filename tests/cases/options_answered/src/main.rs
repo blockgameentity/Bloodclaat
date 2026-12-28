@@ -4,6 +4,7 @@
 //@ file-has: main.blood .unwrap_or("none")
 //@ file-has: main.blood .unwrap_or(false)
 //@ file-has: main.blood .unwrap_or("nobody")
+//@ file-has: main.blood .unwrap_or(code)
 //@ file-has: main.blood is .Ok(n) &&
 //@ file-has: main.blood is .Some(n) &&
 use std::cell::Cell;
@@ -50,6 +51,18 @@ fn named_else(n: u32) -> (String, u32) {
     (named(n).unwrap_or_else(|| "nobody".into()), number(if n > 1 { "7" } else { "seven" }).unwrap_or_else(|_| 1))
 }
 
+// A number held here that asking does not touch, and one that it does: the other value is read after it.
+fn held(s: &str, mut code: u32) -> (u32, u32) {
+    let first = number(s).unwrap_or(code);
+    let mut step = |s: &str| {
+        code += 10;
+        number(s)
+    };
+    let _ = step(s);
+    let then = step(s).unwrap_or(code);
+    (first, then)
+}
+
 fn lent<'a>(all: &'a BTreeMap<String, String>, name: &str) -> &'a str {
     all.get(name).map(|s| s.as_str()).unwrap_or("nobody")
 }
@@ -68,6 +81,7 @@ fn main() {
         println!("{s:?} {:?} {:?}", plain(&all, s), asked(&all, s));
     }
     println!("{:?} {:?}", named_else(1), named_else(5));
+    println!("{:?} {:?}", held("5", 3), held("x", 3));
     let count = Cell::new(0);
     for n in [None, Some(2), Some(3)] {
         println!("{} {} {}", counted(&count, n), stepped(&count, n), count.get());
