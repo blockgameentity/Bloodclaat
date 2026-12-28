@@ -815,7 +815,7 @@ gap. Cells are never freed. An `Arc` or `Rc` of an atomic alone is such a cell t
 reaching through it other than to call on it, counting or unwrapping it are gaps. A struct that the
 initializer of a `static` or `const` can lay out, or that a `const fn` makes and that holds a reference (what a
 callsite inside a function starts from), or that a `static` or `const` written inside a function of its own crate names (read off the text, as rustdoc lists none), keeps `std.sync.Atomic`, as does one with a `repr`; atomics in a `Vec` or an array, and `Cell`s, are as before. But a struct one of whose atomic fields the crate that declares it takes from a `static` to give away (`wait(&STATS.waits)`) has cells for its atomic fields, which the `Sites` layer makes as it starts, so that the layer needs `rt.Mem`; not where a constant or a `const fn` makes the struct too. A `const` of an atomic is a function, a new atomic at each use. A struct whose only shared state is such
-fields needs no slot behind an `Arc`: each holder has its own copy. Four threads doing ten million `fetch_add` each
+fields needs no slot behind an `Arc`: each holder has its own copy. What a `static` holds behind an `Arc` is made as the program runs, so it has such cells too. Whether a type of the program shares state is read off its fields, never off its name. Blood copies a borrowed enum to match on it, so a `&self` method of a `dyn` one of whose values keeps an atomic or a `Cell` in place, as an array of atomics, is a gap. Four threads doing ten million `fetch_add` each
 on one `Arc` took 0.45 to 0.61 s, against 0.41 to 0.55 s in Rust.
 
 A `&AtomicX` that a function takes or answers, or that a field holds, is an `rt.Atom` too, so that one
