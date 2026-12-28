@@ -1,0 +1,418 @@
+/// Drops, continued: what every way out of a block ends, `return`, `break`, `?` and its last value, and which closes wait for it in a `defer`.
+namespace bloodclaat.emit
+
+priv fn statement(mut b: bloodclaat.thir.Body, expr: u64) -> u64 {
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr }, loc: bloodclaat.thir.no_loc() })
+    b.stmts.len() - 1
+}
+
+/// `let name = init`, answering the statement and the pattern's local.
+pub fn binding(mut b: bloodclaat.thir.Body, mut p: Pass, base: str, ty: bloodclaat.thir.Ty, init: u64) -> (u64, u64) {
+    let id = p.fresh()
+    let name = p.unused(base)
+    let pat = bloodclaat.thir.Pat { kind: .Bind { name: name.clone(), id, by_ref: false, mutable: true, sub: [] }, ty: ty.clone(), loc: bloodclaat.thir.no_loc() }
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Let { pat, init, otherwise: bloodclaat.thir.NONE }, loc: bloodclaat.thir.no_loc() })
+    (b.stmts.len() - 1, id)
+}
+
+/// Makes node `e` the block of `stmts` and `tail`.
+pub fn into_block(mut b: bloodclaat.thir.Body, e: u64, move stmts: Vec<u64>, tail: u64) {
+    b.blocks.push(bloodclaat.thir.Block { stmts, tail, scope: bloodclaat.thir.NONE, labelled: false, loc: bloodclaat.thir.no_loc() })
+    b.exprs[e].kind = .Block { id: b.blocks.len() - 1 }
+}
+
+/// Makes `e` run `drops` after itself, still answering what it answered.
+pub fn World.after(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, drops: Vec<u64>) {
+    let _ = w
+    if drops.len() == 0 { return }
+    let ty = b.exprs[e].ty.clone()
+    let old = b.exprs[e].clone()
+    b.exprs.push(move old)
+    let inner = b.exprs.len() - 1
+    let stmts: Vec<u64> = []
+    let tail = bloodclaat.thir.NONE
+    if ty.is_unit() || ty.kind == .Never {
+        stmts.push(statement(mut b, inner))
+    } else {
+        let (let_at, id) = binding(mut b, mut p, "result", ty, inner)
+        stmts.push(let_at)
+        tail = push(mut b, .Var { id }, ty, e)
+    }
+    for d in drops { stmts.push(d) }
+    into_block(mut b, e, move stmts, tail)
+}
+
+/// A statement dropping local `n`, recorded so that it can be given a flag.
+priv fn drop_of(mut b: bloodclaat.thir.Body, mut p: Pass, n: u64, at: u64) -> u64 {
+    let id = p.locals[n].id
+    let ty = p.locals[n].ty.clone()
+    if p.locals[n].back != bloodclaat.thir.NONE {
+        let store = b.exprs[p.locals[n].back].clone()
+        b.exprs.push(move store)
+        return statement(mut b, b.exprs.len() - 1)
+    }
+    let of = push(mut b, .Var { id }, ty, at)
+    let e = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), at)
+    p.locals[n].drops.push(e)
+    statement(mut b, e)
+}
+
+/// The drops owed by the scopes from `depth` in, innermost first and each in reverse.
+pub fn World.leave(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, depth: u64) -> Vec<u64> {
+    let _ = w
+    let out: Vec<u64> = []
+    if p.flow.dead { return out }
+    let at = b.exprs.len() - 1
+    let s = p.scopes.len()
+    while s > depth {
+        s -= 1
+        let i = p.scopes[s].locals.len()
+        while i > 0 {
+            i -= 1
+            let n = p.scopes[s].locals[i]
+            // A store is owed however the value was used.
+            let state = if p.locals[n].back != bloodclaat.thir.NONE { 0 } else { p.flow.state(p.locals[n].id) }
+            if state == 1 { continue }
+            if state == 2 { p.locals[n].flagged = true }
+            out.push(drop_of(mut b, mut p, n, at))
+        }
+    }
+    out
+}
+
+pub fn World.walk_jump(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, label: u64, value: u64) {
+    w.walk(mut b, mut p, value, true)
+    let depth = p.scopes.len()
+    while depth > 0 && p.scopes[depth - 1].loop_of != label { depth -= 1 }
+    if depth == 0 { return p.give_up(e, "leaving a labelled block around a value with drop work") }
+    let drops = w.leave(mut b, mut p, depth - 1)
+    if b.exprs[e].kind is .Break { .. } {
+        let here = p.flow.fork()
+        p.scopes[depth - 1].exits.push(here)
+    }
+    w.before_exit(mut b, mut p, e, value, drops)
+    p.flow.dead = true
+}
+
+pub fn World.walk_return(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, value: u64) {
+    w.walk(mut b, mut p, value, true)
+    let drops = w.leave(mut b, mut p, 0)
+    w.before_exit(mut b, mut p, e, value, drops)
+    p.flow.dead = true
+}
+
+/// Makes the jump `e` compute its value, then run `drops`, then leave.
+priv fn World.before_exit(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, value: u64, drops: Vec<u64>) {
+    let _ = w
+    if drops.len() == 0 { return }
+    let stmts: Vec<u64> = []
+    let jump = b.exprs[e].clone()
+    if value != bloodclaat.thir.NONE && !stands_last(b, value) {
+        let ty = b.exprs[value].ty.clone()
+        let (let_at, id) = binding(mut b, mut p, "result", ty, value)
+        stmts.push(let_at)
+        let read = push(mut b, .Var { id }, ty, e)
+        jump.kind = match jump.kind {
+            .Break { label, .. } => .Break { label, value: read },
+            _ => .Return { value: read },
+        }
+    }
+    b.exprs.push(move jump)
+    let left = b.exprs.len() - 1
+    for d in drops { stmts.push(d) }
+    stmts.push(statement(mut b, left))
+    into_block(mut b, e, move stmts, bloodclaat.thir.NONE)
+}
+
+pub fn World.walk_block(w: World, mut b: bloodclaat.thir.Body, mut p: Pass, e: u64, id: u64) {
+    let closed = !w.old || p.closed.contains(e)
+    w.name_temporaries(mut b, mut p, id, closed)
+    let blk = b.blocks[id].clone()
+    p.scopes.push(Scope { locals: [], loop_of: bloodclaat.thir.NONE, exits: [] })
+    let stmts: Vec<u64> = []
+    for s in blk.stmts {
+        stmts.push(s)
+        let stmt = b.stmts[s].clone()
+        match stmt.kind {
+            .Eval { expr } => {
+                let place = lasting(b, expr)
+                let ty = b.exprs[expr].ty.clone()
+                if b.exprs[strip(b, expr)].kind is .Var { .. } && w.needs_drop(ty) { p.give_up(expr, "a value with drop work as a statement") }
+                w.walk(mut b, mut p, expr, !place)
+                if !place && w.needs_drop(ty) && !p.flow.dead {
+                    let (let_at, held) = binding(mut b, mut p, "unused", ty, expr)
+                    let of = push(mut b, .Var { id: held }, ty, expr)
+                    let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), expr)
+                    stmts[stmts.len() - 1] = let_at
+                    stmts.push(statement(mut b, gone))
+                }
+            }
+            .Let { pat, init, otherwise } => {
+                let place = init != bloodclaat.thir.NONE && lasting(b, init)
+                if init == bloodclaat.thir.NONE {
+                    // Until written it holds nothing, as after a move: no write and no path's end drops it.
+                    if w.needs_drop(pat.ty) && !(pat.kind is .Bind { .. }) { p.give_up(e, "a value with drop work bound after its `let`") }
+                } else if place && pat.kind is .Wild && w.needs_drop(b.exprs[init].ty) {
+                    // `let _ = x` leaves `x` where it is.
+                    stmts.truncate(stmts.len() - 1)
+                    continue
+                } else if !place && pat.kind is .Wild && w.needs_drop(b.exprs[init].ty) {
+                    let ty = b.exprs[init].ty.clone()
+                    w.walk(mut b, mut p, init, true)
+                    let (let_at, held) = binding(mut b, mut p, "unused", ty, init)
+                    let of = push(mut b, .Var { id: held }, ty, init)
+                    let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), init)
+                    stmts[stmts.len() - 1] = let_at
+                    stmts.push(statement(mut b, gone))
+                    continue
+                } else if !place && w.let_rest(mut b, mut p, id, s, pat, init, otherwise, mut stmts) {
+                    continue
+                } else {
+                    let takes = w.takes_drop(pat)
+                    if takes && w.leaves(pat) && !(pat.kind is .Bind { .. }) { p.give_up(init, "a pattern moving part of a value with drop work") }
+                    if !takes && !place && w.leaves(pat) { p.give_up(init, "a temporary with drop work") }
+                    w.walk(mut b, mut p, init, takes || !place)
+                }
+                if otherwise != bloodclaat.thir.NONE {
+                    let before = p.flow.fork()
+                    let at = push(mut b, .Block { id: otherwise }, unit(), init)
+                    p.close(b, at)
+                    w.walk(mut b, mut p, at, true)
+                    p.flow = before
+                }
+                let own = pat.clone()
+                w.declare_pat(mut b, mut p, mut own, id, s, false)
+                if init == bloodclaat.thir.NONE && w.needs_drop(pat.ty) && own.kind is .Bind { id: held, .. } { p.flow.gone.insert(held, 1) }
+                b.stmts[s].kind = .Let { pat: own, init, otherwise }
+            }
+        }
+    }
+    let tail = blk.tail
+    w.walk(mut b, mut p, tail, true)
+    let drops = w.leave(mut b, mut p, p.scopes.len() - 1)
+    let _ = p.scopes.pop() ?? Scope { locals: [], loop_of: 0, exits: [] }
+    if drops.len() > 0 && tail != bloodclaat.thir.NONE {
+        let ty = b.exprs[tail].ty.clone()
+        if ty.is_unit() || ty.kind == .Never {
+            stmts.push(statement(mut b, tail))
+            tail = bloodclaat.thir.NONE
+        } else if !stands_last(b, tail) {
+            let (let_at, held) = binding(mut b, mut p, "result", ty, tail)
+            stmts.push(let_at)
+            tail = push(mut b, .Var { id: held }, ty, e)
+        }
+    }
+    for d in drops { stmts.push(d) }
+    b.blocks[id].stmts = stmts
+    b.blocks[id].tail = tail
+}
+
+/// What a parameter's pattern `pat` over a value with drop work owns: each part it binds, and one
+/// bound here for each part it leaves. `named` gets the latter, which Rust ends after the former.
+/// None where a part is only lent.
+pub fn World.parts_owned(w: World, mut p: Pass, pat: bloodclaat.thir.Pat, mut bound: Vec<(u64, str, bloodclaat.thir.Ty)>, mut named: Vec<(u64, str, bloodclaat.thir.Ty)>) -> Option<bloodclaat.thir.Pat> {
+    if !w.needs_drop(pat.ty) { return .Some(pat.clone()) }
+    let out = pat.clone()
+    match pat.kind.clone() {
+        .Bind { name, id, by_ref, sub, .. } => {
+            if by_ref || sub.len() > 0 { return .None }
+            bound.push((id, name.clone(), pat.ty.clone()))
+        }
+        .Wild => {
+            let id = p.fresh()
+            let name = p.unused("_gone")
+            named.push((id, name.clone(), pat.ty.clone()))
+            out.kind = .Bind { name, id, by_ref: false, mutable: false, sub: [] }
+        }
+        .Leaf { subs, fields } => {
+            let parts: Vec<bloodclaat.thir.Pat> = []
+            for s in subs { parts.push(w.parts_owned(mut p, s, mut bound, mut named) ?? return .None) }
+            out.kind = .Leaf { subs: parts, fields: fields.clone() }
+        }
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// Whether `e`, the last value of a block, is the same after what the block closes: made of constants, of numbers, truths and texts of the
+/// function's own, of questions to those and of an error with a fixed message, it does nothing, cannot stop and reads nothing that a `drop` could reach.
+pub fn stands_last(b: bloodclaat.thir.Body, e: u64) -> bool {
+    if e >= b.exprs.len() { return false }
+    match b.exprs[e].kind.clone() {
+        .Int { .. } | .Bool { .. } | .Float { .. } | .Char { .. } | .Text { .. } | .Scalar { .. } | .Const { .. } | .Zst { .. } => true,
+        .Var { .. } => own_value(b.exprs[e].ty),
+        .Wrap { of } | .Coerce { of, .. } | .Deref { of } => stands_last(b, of),
+        .Borrow { unique, of } => !unique && stands_last(b, of),
+        .Tuple { items } => items.all { i => stands_last(b, i) },
+        .Adt { fields, base, .. } => base == bloodclaat.thir.NONE && (fields.all { f => stands_last(b, f.value) }),
+        .Unary { not, arg } => not && stands_last(b, arg),
+        .Logic { lhs, rhs, .. } => stands_last(b, lhs) && stands_last(b, rhs),
+        .Binary { op, lhs, rhs } => op is "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge" && stands_last(b, lhs) && stands_last(b, rhs),
+        .If { cond, yes, no } => stands_last(b, cond) && stands_last(b, yes) && stands_last(b, no),
+        .Block { id } => !b.blocks[id].labelled && (b.blocks[id].stmts.len() == 0 && stands_last(b, b.blocks[id].tail) || names_and_answers(b, id)),
+        .Call { path, args, .. } => {
+            let how = short(path)
+            let asks = last_name(how) is "starts_with" | "ends_with" | "is_empty" | "len" | "deref" | "as_str" && args.len() > 0 && (b.exprs[args[0]].ty.peel().kind == .Str || b.exprs[args[0]].ty.peel().is_std("String"))
+            let copies = last_name(how) is "to_owned" | "to_string" | "into" | "from" && args.len() == 1 && b.exprs[place_of(b, args[0])].kind is .Text { .. } && b.exprs[e].ty.is_std("String")
+            let makes = how is "core::option::Option::Some" | "core::result::Result::Ok" | "core::result::Result::Err"
+            // An error of a fixed message, as `bail!("no such host")` makes.
+            let tells = path is "anyhow::__private::format_err" | "anyhow::__private::must_use" | "anyhow::Error::msg" || how is "core::fmt::from_str" | "core::fmt::from_str_nonconst" | "core::fmt::new_const"
+            (asks || copies || makes || tells) && (args.all { a => stands_last(b, a) })
+        }
+        _ => false,
+    }
+}
+
+/// Whether block `id` only names a value that stands last and answers it, as `{ let error = format_err!(..); error }`.
+fn names_and_answers(b: bloodclaat.thir.Body, id: u64) -> bool {
+    let blk: view bloodclaat.thir.Block = b.blocks[id]
+    if blk.stmts.len() != 1 || blk.tail == bloodclaat.thir.NONE { return false }
+    let .Let { pat, init, otherwise } = b.stmts[blk.stmts[0]].kind else { return false }
+    let .Bind { id: made, .. } = pat.kind else { return false }
+    let .Var { id: told } = b.exprs[strip(b, blk.tail)].kind else { return false }
+    made == told && init != bloodclaat.thir.NONE && otherwise == bloodclaat.thir.NONE && stands_last(b, init)
+}
+
+fn own_value(t: bloodclaat.thir.Ty) -> bool { t.kind == .Prim || t.is_unit() || t.is_std("String") }
+
+// Closes that wait. What a function only opens, uses and closes is closed by a `defer` behind its `let`: Blood runs it at every way out,
+// after what is answered is worked out and in reverse order, as Rust ends its locals, and a panic skips it as it skips a close written at each exit.
+
+/// Whether local `n` ends at every way out of its block and nowhere before: never given away, written anew, taken by a pattern or lent out
+/// of. `at` is the block of its `let`.
+fn World.ends_with_its_block(w: World, b: bloodclaat.thir.Body, p: Pass, n: u64) -> bool {
+    let l: view Local = p.locals[n]
+    if l.drops.len() == 0 || l.block == bloodclaat.thir.NONE || l.stmt == bloodclaat.thir.NONE || l.in_arm || l.flagged || l.guarded { return false }
+    if l.moves.len() + l.revivals.len() + l.takings.len() > 0 || l.back != bloodclaat.thir.NONE || w.any_view(l.ty) { return false }
+    // What the system closes, or a type of the program: a guard gives back what it was lent, which its own rules place.
+    if l.ty.kind != .Adt { return false }
+    let own = w.type_def(l.ty.name)
+    if own == bloodclaat.thir.NONE && !system_closes(l.ty.name) || own != bloodclaat.thir.NONE && w.holds_mut(own) { return false }
+    let .Let { pat, init, otherwise } = b.stmts[l.stmt].kind else { return false }
+    let .Bind { id, by_ref, sub, .. } = pat.kind else { return false }
+    if id != l.id || by_ref || sub.len() > 0 || init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE || !b.blocks[l.block].stmts.contains(l.stmt) { return false }
+    // Another value may stand in its place by the end.
+    for x in b.exprs {
+        if x.kind is .Assign { lhs, .. } && is_of_local(b, lhs, id) { return false }
+        let .Call { path, args, .. } = x.kind else { continue }
+        if short(path).starts_with("core::mem::") && (args.any { a => is_of_local(b, a, id) }) { return false }
+    }
+    true
+}
+
+fn is_of_local(b: bloodclaat.thir.Body, e: u64, id: u64) -> bool { b.exprs[place_of(b, e)].kind is .Var { id: own } && own == id }
+
+/// Whether block `outer` has block `inner` in it, or is that.
+fn holds_block(b: bloodclaat.thir.Body, outer: u64, inner: u64) -> bool {
+    if outer == inner { return true }
+    for e in 0..b.exprs.len() {
+        if b.exprs[e].kind is .Block { id } && id == outer { return within_tree(b, e).any({ x => b.exprs[x].kind is .Block { id: own } && own == inner }) }
+    }
+    true
+}
+
+/// Puts the closes of such locals behind their `let`s, where one is written more than once or the answer had to be named ahead of it.
+pub fn World.defer_ends(w: World, mut b: bloodclaat.thir.Body, mut p: Pass) {
+    // The body of a closure goes into its caller's, and that of a task may be left where it waits.
+    if p.gap is .Some(_) || p.returns_ref || p.answered != bloodclaat.thir.NONE || b.path.contains("{closure") { return }
+    let count = p.locals.len()
+    let kept: Vec<bool> = []
+    let gains = false
+    for n in 0..count {
+        let ends = w.ends_with_its_block(b, p, n)
+        kept.push(ends)
+        gains = gains || ends && (p.locals[n].drops.len() > 1 || closes_after_answer(b, p.locals[n].drops[0]))
+    }
+    if !gains { return }
+    // The last of them that gains nothing closes by hand, ahead of what waits.
+    let n = count
+    let later = false
+    while n > 0 {
+        n -= 1
+        if !kept[n] { continue }
+        if !later && p.locals[n].drops.len() == 1 && !closes_after_answer(b, p.locals[n].drops[0]) { kept[n] = false } else { later = true }
+    }
+    // One declared before it that is closed by hand would be closed first.
+    for n in 0..count {
+        if !kept[n] { continue }
+        for m in 0..n {
+            if kept[m] || p.locals[m].drops.len() == 0 && p.locals[m].back == bloodclaat.thir.NONE { continue }
+            let beside = p.locals[m].block != bloodclaat.thir.NONE && !p.locals[m].in_arm && !holds_block(b, p.locals[m].block, p.locals[n].block)
+            if !beside { kept[n] = false; break }
+        }
+    }
+    let gone: Set<u64> = Set.new()
+    for n in 0..count { if kept[n] { for d in p.locals[n].drops { let _ = gone.insert(d) } } }
+    if gone.len() == 0 { return }
+    for k in 0..b.blocks.len() {
+        let had = b.blocks[k].stmts.clone()
+        let left: Vec<u64> = [s for s in had if !(b.stmts[s].kind is .Eval { expr } && gone.contains(expr))]
+        if left.len() == had.len() { continue }
+        b.blocks[k].stmts = left
+        answer_at_once(mut b, k)
+    }
+    for n in 0..count {
+        if !kept[n] { continue }
+        let (id, ty, block, stmt) = (p.locals[n].id, p.locals[n].ty.clone(), p.locals[n].block, p.locals[n].stmt)
+        let of = push(mut b, .Var { id }, ty, b.exprs.len() - 1)
+        let gone = push(mut b, .Dispose { of, flag: bloodclaat.thir.NONE }, unit(), of)
+        let waits = push(mut b, .Call { path: "bc::at_the_end", targs: [], fun: bloodclaat.thir.NONE, args: [gone] }, unit(), of)
+        let late = statement(mut b, waits)
+        let stmts: Vec<u64> = []
+        for s in b.blocks[block].stmts { stmts.push(s); if s == stmt { stmts.push(late) } }
+        b.blocks[block].stmts = stmts
+    }
+}
+
+/// Whether the close `d` stands behind a `let` that names what its block answers.
+fn closes_after_answer(b: bloodclaat.thir.Body, d: u64) -> bool {
+    b.blocks.any { k => (k.stmts.any { s => b.stmts[s].kind is .Eval { expr } && expr == d }) && (k.stmts.any { s => named_answer(b, s) is .Some(_) }) }
+}
+
+/// The number and the value of the local that statement `s` names an answer by, ahead of what is closed.
+fn named_answer(b: bloodclaat.thir.Body, s: u64) -> Option<(u64, u64)> {
+    let .Let { pat, init, .. } = b.stmts[s].kind else { return .None }
+    let .Bind { name, id, .. } = pat.kind else { return .None }
+    if id < (1u64 << 40) || !name.starts_with("result") { return .None }
+    .Some((id, init))
+}
+
+/// Where nothing is closed any more between the `let` that names the answer of block `k` and its use, the answer itself stands there.
+fn answer_at_once(mut b: bloodclaat.thir.Body, k: u64) {
+    let stmts = b.blocks[k].stmts.clone()
+    let tail = b.blocks[k].tail
+    if tail != bloodclaat.thir.NONE {
+        if stmts.len() == 0 { return }
+        let .Some((id, value)) = named_answer(b, stmts[stmts.len() - 1]) else { return }
+        if !(b.exprs[tail].kind is .Var { id: own } && own == id) { return }
+        b.blocks[k].tail = value
+        stmts.truncate(stmts.len() - 1)
+        b.blocks[k].stmts = stmts
+        return
+    }
+    if stmts.len() < 2 { return }
+    let .Some((id, value)) = named_answer(b, stmts[stmts.len() - 2]) else { return }
+    let .Eval { expr: jump } = b.stmts[stmts[stmts.len() - 1]].kind else { return }
+    match b.exprs[jump].kind.clone() {
+        .Return { value: read } => {
+            if !(b.exprs[read].kind is .Var { id: own } && own == id) { return }
+            b.exprs[jump].kind = .Return { value }
+        },
+        .Break { label, value: read } => {
+            if read == bloodclaat.thir.NONE || !(b.exprs[read].kind is .Var { id: own } && own == id) { return }
+            b.exprs[jump].kind = .Break { label, value }
+        },
+        _ => return,
+    }
+    let last = stmts[stmts.len() - 1]
+    stmts.truncate(stmts.len() - 2)
+    stmts.push(last)
+    b.blocks[k].stmts = stmts
+}
+
+/// The close `e` as what waits for the end of its block.
+pub fn World.at_the_end(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Out {
+    let ends = w.expr(b, mut c, e, true)
+    let line = "${ends.pre}${ends.s}".trim()
+    bind(if line.contains("\n") || !line.ends_with(")") { "defer {\n$line\n}" } else { "defer $line" }, 0)
+}

@@ -1,10 +1,11 @@
 // The last value of a block with something to close: where it is made of constants and numbers and texts of its own it stands last,
 // after what is closed. Where it calls, counts, stops or reads what a `drop` changes it is worked out first, as in Rust.
-// Of those in `plain` only `least` is: it reads the size of what is closed.
+// One that must be worked out first stands last all the same where the close waits in a `defer`.
 //@ file-lacks: plain.blood let result:
 //@ file-has: plain.blood return .Err("nothing")
-//@ file-has: plain.blood let result = if n > door.size { n } else { LEAST }
-//@ file-has: first.blood let result
+//@ file-has: plain.blood defer drop_before_last_value.Door.dispose(move door)
+//@ file-lacks: first.blood let result
+//@ file-has: first.blood defer Down.dispose(move _twice)
 use std::cell::Cell;
 
 pub struct Door<'a> {

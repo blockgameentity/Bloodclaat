@@ -81,6 +81,10 @@ fn home(given: Option<&str>) -> Option<PathBuf> {
     given.map(PathBuf::from)
 }
 
+fn state_dir() -> PathBuf {
+    std::env::var_os("NAMES_JOINED_IS_NOT_SET").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/var/lib"))
+}
+
 fn listed(all: &BTreeMap<String, Node>) -> Vec<String> {
     let mut found: Vec<String> = all.iter().filter(|(_, n)| n.mac.is_some()).map(|(k, _)| k.to_uppercase()).collect();
     let named = all.values().filter_map(|n| n.mac.as_deref()).map(|m| m.len()).sum::<usize>();
@@ -157,6 +161,7 @@ fn main() {
     shown(twice(Some(1), None));
     shown(twice(None, None));
     println!("{:?} {:?}", home(Some("/a/b")), home(None));
+    println!("{}", state_dir().display());
     println!("{:?}", listed(&all));
     println!("{:?}", walked());
     println!("{}", read("abc"));
