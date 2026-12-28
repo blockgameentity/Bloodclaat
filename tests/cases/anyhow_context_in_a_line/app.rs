@@ -64,7 +64,15 @@ fn both(a: &str, b: &str) -> Result<(i64, i64)> {
     Ok((number(a).context("left")?, number(b).context("right")?))
 }
 
+// The error leaves in the arm, with no `Result` made first.
+fn second(line: &str) -> Result<(u16, usize)> {
+    Ok((line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).with_context(|| format!("bad line {line:?}"))?, line.len()))
+}
+
 fn main() {
+    for line in ["a 200 ok", "a", "a b"] {
+        println!("{:?}", second(line).map_err(|e| e.to_string()));
+    }
     let count = Cell::new(0);
     let path = Path::new("/a/b");
     for text in ["12", "7", "x", ""] {
