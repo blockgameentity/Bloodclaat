@@ -31,7 +31,7 @@ impl<'cmd, 'w> Template<'cmd, 'w> {
         for part in &cmd.parts {
             let n = part.name.len();
             let _ = writeln!(self.out, "{}{} ({n})", self.style.mark.repeat(depth), part.name);
-            self.write_parts(part, depth + 1);
+            self.deepest = self.deepest.max(depth + part.parts.len());
         }
         self.deepest = self.deepest.max(depth);
     }
