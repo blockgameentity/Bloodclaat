@@ -1,7 +1,4 @@
 // A boxed `dyn` of a trait with associated types and its impl of that same trait, as http-body's `BoxBody<D, E>`.
-//@ gap: blanket implementation of Body
-//@ gap: associated type P_Target_Data
-//@ gap: associated type P_Target_Error
 use std::fmt;
 use std::pin::Pin;
 
