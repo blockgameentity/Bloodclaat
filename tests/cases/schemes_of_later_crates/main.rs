@@ -1,5 +1,5 @@
 use api::{code_of, Info, Scheme, Shared, Sign, Told};
-use plain::{Failure, NoScheme};
+use plain::{Failure, FakeScheme, NoScheme};
 
 #[derive(Debug)]
 struct Keyed {
@@ -44,6 +44,7 @@ fn main() {
         let signer = s.signer();
         println!("{} {} {:?}", s.id(), signer.sign("a"), signer);
     }
+    println!("{}", Shared::new(FakeScheme).id());
     let service = Failure::Service(Info { code: Some("denied".to_string()) });
     let holder = Holder { info: Info { code: Some("held".to_string()) } };
     println!("{} {} {}", code_of(&service), code_of(&Failure::Timeout), code_of(&holder));
