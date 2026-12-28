@@ -107,6 +107,22 @@ fn walked() -> Vec<Vec<u8>> {
     kept
 }
 
+/// Lists that are only read, whose items have their type by the name of the list.
+fn read(name: &str) -> usize {
+    let own = name.to_owned();
+    let mut sum = 0;
+    for n in [9usize, 7] {
+        sum += n;
+    }
+    for s in [own.clone(), "b".to_owned()] {
+        sum += s.len();
+    }
+    for s in ["c", "dd"] {
+        sum += s.len();
+    }
+    sum
+}
+
 fn lists(n: u8) -> Vec<Vec<u8>> {
     (0..n).map(|i| vec![i; 2]).collect()
 }
@@ -143,5 +159,6 @@ fn main() {
     println!("{:?} {:?}", home(Some("/a/b")), home(None));
     println!("{:?}", listed(&all));
     println!("{:?}", walked());
+    println!("{}", read("abc"));
     SAID.with(|s| println!("{:?}", s.borrow()));
 }
