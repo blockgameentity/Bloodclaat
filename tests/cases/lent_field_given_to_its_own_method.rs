@@ -34,7 +34,6 @@ impl<'cmd, 'w> Template<'cmd, 'w> {
             self.write_parts(part, depth + 1);
         }
         self.deepest = self.deepest.max(depth);
-        self.inner = Some(cmd);
     }
 
     fn write_inner(&mut self, inner: Option<&'cmd Command>) {
@@ -60,7 +59,7 @@ fn command(name: &str, parts: Vec<Command>) -> Command {
 fn main() {
     let cmd = command("tool", vec![command("remove", vec![command("all", vec![])]), command("add", vec![])]);
     let mut out = String::new();
-    let mut t = Template { out: &mut out, cmd: &cmd, inner: None, style: Style { mark: "- " }, deepest: 0 };
+    let mut t = Template { out: &mut out, cmd: &cmd, inner: Some(&cmd), style: Style { mark: "- " }, deepest: 0 };
     t.write_all();
     println!("{} {}", t.inner.is_none(), t.style.mark.len());
     print!("{out}");
