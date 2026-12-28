@@ -1,5 +1,6 @@
 //@ file-has: main.blood for 
 //@ file-lacks: main.blood  in 0..
+//@ file-lacks: main.blood loop {
 //@ file-has: main.blood .get_text(
 // What a search over a list answers is lent by `for` itself, and `next`, `nth` and `last` of a list are one call: each
 // closure still runs in order and stops where Rust stops, and the list is made once.
@@ -21,6 +22,7 @@ impl Fleet {
     fn text(&self, log: &str) -> String { self.note(log); "GET /path HTTP/1.1".to_string() }
     fn place(&self, n: usize) -> usize { self.note("place"); n }
 }
+fn address(host: &str) -> Option<std::net::SocketAddr> { std::net::ToSocketAddrs::to_socket_addrs(&(host, 80)).ok()?.next() }
 fn picked<'a>(list: &[&'a Node], rank: usize) -> Option<&'a Node> { list.iter().find(|n| n.rank == rank).copied() }
 fn target(head: &str) -> Option<&str> { head.split_whitespace().nth(1) }
 fn code(line: &str) -> u16 { line.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0) }
@@ -41,6 +43,7 @@ fn main() {
     let host = "box.lan.example";
     println!("{} {:?} {:?}", host.split('.').next().unwrap_or(host), host.split('.').last(), "".split('.').next());
     println!("{:?}", host.split('.').find(|p| p.len() == 3 && *p != "box"));
+    println!("{:?} {:?}", address("127.0.0.1"), address("::1"));
     let none = Fleet { nodes: vec![], aliases: vec![], log: RefCell::new(vec![]) };
     println!("{:?} {:?} {:?} {:?}", none.first(), none.end(), none.highest(), none.alias(""));
     let bytes = [3u8, 9, 4];
