@@ -1,0 +1,579 @@
+/// The memory of an array of numbers that Rust code fills by hand: a `MaybeUninit<Array<u8, N>>` written and read through
+/// its own address, as `block-buffer` keeps the bytes of a hash, and a list of numbers seen as blocks. Such a field is the
+/// list itself, 0 where nothing was written yet, where Rust says any value may be; each access through a pointer that is
+/// made from it and used in the same body is one of that list, which stops where Rust would run past the end.
+namespace bloodclaat.emit
+
+/// Where a pointer leads: `list` is the reference it was made from, `offs` what was added to it, `to` the type it is a pointer to.
+struct Spot {
+    list: u64
+    offs: Vec<u64>
+    to: bloodclaat.thir.Ty
+    /// Whether it is the address of a `MaybeUninit`'s value.
+    raw: bool
+}
+
+/// The numbers a list `t` of such an array holds.
+priv fn numbers_of(t: bloodclaat.thir.Ty) -> Option<bloodclaat.thir.Ty> {
+    let on: view bloodclaat.thir.Ty = t.peel()
+    if !(on.is_std("Vec") || on.kind is .Slice | .Array) || on.args.len() == 0 { return .None }
+    .Some(on.args[0].clone())
+}
+
+/// `e` as a pointer into a list. `named` holds what each pointer local is, and `seen` gets those that `e` names.
+priv fn spot_of(b: bloodclaat.thir.Body, e: u64, named: Map<u64, u64>, mut seen: Set<u64>) -> Option<Spot> {
+    let at = only(b, e)
+    match b.exprs[at].kind {
+        .Coerce { of, .. } | .Cast { of } => return pointed_as(b, of, b.exprs[at].ty, named, mut seen),
+        .Var { id } => {
+            let init = named.lookup(id) ?? return .None
+            seen.insert(at)
+            return spot_of(b, init, named, mut seen)
+        }
+        .Call { path, args, .. } => {
+            let how: str = short(path)
+            if how is "core::mem::maybe_uninit::as_ptr" | "core::mem::maybe_uninit::as_mut_ptr" && holds_numbers(b.exprs[args[0]].ty.peel()) {
+                return .Some(Spot { list: args[0], offs: [], to: b.exprs[args[0]].ty.peel().to_owned(), raw: true })
+            }
+            if takes_address(how[..how.rfind("::") ?? 0].clone(), last_name(how)) && args.len() == 1 {
+                return .Some(Spot { list: args[0], offs: [], to: numbers_of(b.exprs[args[0]].ty)?, raw: false })
+            }
+            if !(how.starts_with("core::ptr::mut_ptr::") || how.starts_with("core::ptr::const_ptr::")) { return .None }
+            match last_name(how) {
+                "cast" | "cast_mut" | "cast_const" => return pointed_as(b, args[0], b.exprs[at].ty, named, mut seen),
+                "add" => {
+                    let from = spot_of(b, args[0], named, mut seen)?
+                    if numbers_of(b.exprs[from.list].ty)? != from.to { return .None }
+                    from.offs.push(args[1])
+                    return .Some(from)
+                }
+                _ => return .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn pointed_as(b: bloodclaat.thir.Body, of: u64, as: bloodclaat.thir.Ty, named: Map<u64, u64>, mut seen: Set<u64>) -> Option<Spot> {
+    if as.kind != .Ptr || as.args.len() != 1 { return .None }
+    let from = spot_of(b, of, named, mut seen)?
+    from.to = as.args[0].clone()
+    .Some(from)
+}
+
+/// Whether `t` is a list of numbers of a length that a type says, what `fold_consts` makes of a `MaybeUninit` of one.
+priv fn holds_numbers(t: bloodclaat.thir.Ty) -> bool { t.is_std("Vec") && bloodclaat.thir.is_sized_array(t.told) && t.args[0].kind == .Prim }
+
+/// Whether `e` says the same wherever it stands in the body: a number, a constant, a local that nothing assigns, or a sum of them.
+priv fn same_everywhere(b: bloodclaat.thir.Body, e: u64, changed: Set<u64>) -> bool {
+    match b.exprs[only(b, e)].kind {
+        .Int { .. } | .Const { .. } | .Scalar { .. } => true,
+        .Var { id } => !changed.contains(id),
+        .Binary { lhs, rhs, .. } => same_everywhere(b, lhs, changed) && same_everywhere(b, rhs, changed),
+        .Cast { of } => same_everywhere(b, of, changed),
+        _ => false,
+    }
+}
+
+/// The locals that something in `b` writes or lends to be written.
+priv fn written_locals(b: bloodclaat.thir.Body) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for x in b.exprs {
+        let place = match x.kind { .Assign { lhs, .. } | .OpAssign { lhs, .. } => lhs, .Borrow { unique: true, of } | .RawBorrow { of } => of, _ => continue }
+        if b.exprs[strip(b, place)].kind is .Var { id } { out.insert(id) }
+    }
+    out
+}
+
+/// What is made of such pointers in the body, each call with where its pointers lead.
+enum Access {
+    Copy { from: Spot, to: Spot, count: u64 }
+    Read { at: Spot }
+    Write { at: Spot, value: u64 }
+    Fill { at: Spot, value: u64, count: u64 }
+    Part { at: Spot, count: u64 }
+    /// Numbers seen as blocks of a length, or blocks as arrays.
+    Blocks { at: Spot, count: u64 }
+}
+
+priv fn access_of(b: bloodclaat.thir.Body, e: u64, named: Map<u64, u64>, mut seen: Set<u64>) -> Option<Access> {
+    let .Call { path, args, .. } = b.exprs[e].kind else { return .None }
+    let how: str = short(path)
+    if !(how.starts_with("core::ptr::") || how.starts_with("core::slice::raw::")) || args.len() == 0 { return .None }
+    let at = spot_of(b, args[0], named, mut seen)?
+    let of = numbers_of(b.exprs[at.list].ty)?
+    if how == "core::slice::raw::from_raw_parts" && at.to != of {
+        let known = at.offs.len() == 0 && !at.raw && (seen_as_blocks(of, at.to) || blocks_as_arrays(of, at.to) || seen_as_pieces(of, at.to))
+        return if known { .Some(.Blocks { at, count: args[1] }) } else { .None }
+    }
+    if at.to != of || of.kind != .Prim || !(at.offs.all { o => steady_place(b, o) || same_everywhere(b, o, Set.new()) }) { return .None }
+    match last_name(how) {
+        "copy_nonoverlapping" if how == "core::ptr::copy_nonoverlapping" => {
+            let to = spot_of(b, args[1], named, mut seen)?
+            if to.to != of || !(at.raw || to.raw) || !(to.offs.all { o => steady_place(b, o) || same_everywhere(b, o, Set.new()) }) { return .None }
+            .Some(.Copy { from: at, to, count: args[2] })
+        }
+        "read" if at.raw => .Some(.Read { at }),
+        "write" if at.raw => .Some(.Write { at, value: args[1] }),
+        "write_bytes" if at.raw && of.is_prim("u8") => .Some(.Fill { at, value: args[1], count: args[2] }),
+        "from_raw_parts" => .Some(.Part { at, count: args[1] }),
+        _ => .None,
+    }
+}
+
+/// Whether a list of `of` seen as `to`s is cut into blocks: `*const GenericArray<u8, N>` of a `&[u8]`.
+priv fn seen_as_blocks(of: bloodclaat.thir.Ty, to: bloodclaat.thir.Ty) -> bool { of.kind == .Prim && holds_numbers(to) && to.args[0] == of }
+
+/// Whether a list of `of` seen as `to`s is cut into arrays: `*const [u8; 8]` of a `&[u8]`.
+priv fn seen_as_pieces(of: bloodclaat.thir.Ty, to: bloodclaat.thir.Ty) -> bool { of.kind == .Prim && to.kind == .Array && to.args[0] == of && array_length(to.name) != bloodclaat.thir.NONE }
+
+/// Whether a list of such blocks is seen as one of arrays: `*const [u8; 64]` of a `&[GenericArray<u8, U64>]`.
+priv fn blocks_as_arrays(of: bloodclaat.thir.Ty, to: bloodclaat.thir.Ty) -> bool {
+    holds_numbers(of) && !bloodclaat.thir.is_unsized_array(of.told) && to.kind == .Array && to.args[0] == of.args[0] && of.told[6..] == "${to.name} "
+}
+
+/// Rewrites the calls on a `MaybeUninit` of numbers, which is the list itself, and what goes through its address.
+pub fn World.lower_array_memory(w: World, mut b: bloodclaat.thir.Body) {
+    let whole = b.exprs.len()
+    let any = false
+    for e in 0..whole {
+        // `block.0` of `hybrid_array`: the array that its `Array` is around.
+        if b.exprs[e].kind is .Field { of, index: 0, .. } && b.exprs[e].ty.kind == .Array && blocks_as_arrays(b.exprs[of].ty, b.exprs[e].ty) { b.exprs[e].kind = plain_call("bc::array", [of]); continue }
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        let how: str = short(path)
+        if how is "core::slice::split_at_unchecked" | "core::slice::split_at_mut_unchecked" && args.len() == 2 { b.exprs[e].kind = plain_call(how[..how.len() - 10].clone(), args); continue }
+        if how == "core::ptr::read" && args.len() == 1 { w.read_over(mut b, e, args[0]) }
+        if how is "core::ptr::read" | "core::slice::raw::from_raw_parts" | "hybrid_array::slice_as_chunks" | "hybrid_array::cast_slice_to_core" { any = true }
+        if !how.starts_with("core::mem::maybe_uninit::") || !holds_numbers(if args.len() == 0 { b.exprs[e].ty.clone() } else { b.exprs[args[0]].ty.peel().to_owned() }) && !(last_name(how) == "new" && holds_numbers(b.exprs[e].ty)) { continue }
+        any = true
+        match last_name(how) {
+            "uninit" | "zeroed" if args.len() == 0 => b.exprs[e].kind = .Call { path: "core::default::Default::default", targs: [b.exprs[e].ty.clone()], fun: bloodclaat.thir.NONE, args: [] },
+            "new" | "assume_init" | "assume_init_ref" | "assume_init_mut" => b.exprs[e].kind = .Wrap { of: args[0] },
+            "write" => {
+                let to = push_node(mut b, e, .Deref { of: args[0] }, b.exprs[args[0]].ty.peel().to_owned())
+                let set = push_node(mut b, e, .Assign { lhs: to, rhs: args[1] }, bloodclaat.thir.Ty { kind: .Tuple })
+                into_block(mut b, e, [run(mut b, set)], args[0])
+            }
+            _ => {}
+        }
+    }
+    if any { lower_spots(mut b, whole); lower_blocks(mut b, whole); open_lending_blocks(mut b) }
+    value_last(mut b, whole)
+    let last = b.exprs.len() - 1
+    own_blocks_in(mut b.exprs[last].ty)
+    own_pieces_in(mut b.exprs[last].ty, b.params.map({ p => p.ty.clone() }))
+}
+
+priv fn run(mut b: bloodclaat.thir.Body, e: u64) -> u64 {
+    b.stmts.push(bloodclaat.thir.Stmt { kind: .Eval { expr: e }, loc: b.exprs[e].loc.clone() })
+    b.stmts.len() - 1
+}
+
+/// `ptr::read(self)`, a copy of all of a value whose parts have nothing to do at their end: that value over again, whatever
+/// its own `clone` does, which is often what asks for this.
+priv fn World.read_over(w: World, mut b: bloodclaat.thir.Body, e: u64, from: u64) {
+    let ty = b.exprs[e].ty.clone()
+    if ty.kind != .Adt || w.type_def(ty.name) == bloodclaat.thir.NONE || names_any_param(ty) || w.copy_droppy(ty, mut Set.new()) || w.owns_memory(ty.name) || w.holds_interior(ty, mut Set.new()) { return }
+    let at = raw_of(b, from)
+    let lent = match b.exprs[at].kind { .RawBorrow { of } | .Borrow { of, .. } => of, _ => return }
+    if !steady_place(b, lent) || b.exprs[lent].ty != ty { return }
+    if b.exprs[strip(b, lent)].kind is .Deref { of } && b.exprs[of].ty.kind == .Ptr { return }
+    b.exprs[e].kind = plain_call("bc::copied", [lent])
+}
+
+/// Every use of the pointers a body makes of such a list, or none: one that is used in a way that is not known stays a gap.
+priv fn lower_spots(mut b: bloodclaat.thir.Body, whole: u64) {
+    // A plain pointer to an item is one that other rules know: it stays where one of its uses is none of these.
+    let left: Set<u64> = Set.new()
+    while lower_spots_but(mut b, whole, mut left) {}
+}
+
+/// Answers whether to go over it again without one more of the pointers, which is then in `left`.
+priv fn lower_spots_but(mut b: bloodclaat.thir.Body, whole: u64, mut left: Set<u64>) -> bool {
+    let changed = written_locals(b)
+    let named: Map<u64, u64> = Map.new()
+    let lets: Vec<u64> = []
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[s].kind else { continue }
+        let .Bind { id, by_ref: false, sub, .. } = pat.kind else { continue }
+        if pat.ty.kind != .Ptr || init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE || sub.len() > 0 || changed.contains(id) { continue }
+        let unused: Set<u64> = Set.new()
+        let spot = spot_of(b, init, named, mut unused) ?? continue
+        if !steady_place(b, spot.list) || !(spot.offs.all { o => same_everywhere(b, o, changed) }) { continue }
+        if left.contains(id) { continue }
+        named.insert(id, init)
+        lets.push(s)
+    }
+    let seen: Set<u64> = Set.new()
+    let found: Vec<(u64, Access)> = []
+    for e in 0..whole { if access_of(b, e, named, mut seen) is .Some(one) { found.push((e, one)) } }
+    for s in lets { if b.stmts[s].kind is .Let { init, .. } { let _ = spot_of(b, init, named, mut seen) } }
+    for e in 0..whole { if b.exprs[e].kind is .Var { id } && named.contains(id) && !seen.contains(e) { left.insert(id); return true } }
+    for (e, one) in found { put_access(mut b, e, one) }
+    for s in lets { b.stmts[s].kind = .Eval { expr: b.exprs.len() }; b.exprs.push(b.exprs[0].clone()); let last = b.exprs.len() - 1; b.exprs[last].kind = .Tuple { items: [] }; b.exprs[last].ty = bloodclaat.thir.Ty { kind: .Tuple } }
+    false
+}
+
+priv fn put_access(mut b: bloodclaat.thir.Body, e: u64, one: Access) {
+    let unit = bloodclaat.thir.Ty { kind: .Tuple }
+    match one {
+        .Read { at } => {
+            let of = b.exprs[e].ty.clone()
+            let list = list_at(mut b, at.list)
+            let index = offset(mut b, e, at.offs)
+            b.exprs[e].kind = .Index { of: list, at: index }
+            b.exprs[e].ty = of
+        }
+        .Write { at, value } => {
+            let of = b.exprs[value].ty.clone()
+            let list = list_at(mut b, at.list)
+            let index = offset(mut b, e, at.offs)
+            let place = push_node(mut b, e, .Index { of: list, at: index }, of)
+            b.exprs[e].kind = .Assign { lhs: place, rhs: value }
+        }
+        .Fill { at, value, count } => {
+            let to = range(mut b, e, at, count, true)
+            b.exprs[e].kind = plain_call("core::slice::fill", [to, value])
+        }
+        .Part { at, count } => {
+            let from = range(mut b, e, at, count, false)
+            b.exprs[e].kind = .Wrap { of: from }
+        }
+        .Copy { from, to, count } => {
+            let id = (1u64 << 45) + e
+            let held = named_let(mut b, count, "count", id)
+            let size = push_node(mut b, e, .Var { id }, bloodclaat.thir.Ty.prim("usize"))
+            let into = range(mut b, e, to, size, true)
+            let bytes = range(mut b, e, from, size, false)
+            let copied = push_node(mut b, e, plain_call("core::slice::copy_from_slice", [into, bytes]), unit.clone())
+            let done = push_node(mut b, e, .Tuple { items: [] }, unit)
+            into_block(mut b, e, [held, run(mut b, copied)], done)
+        }
+        .Blocks { at, count } => {
+            let to = b.exprs[e].ty.clone()
+            let pieces = at.to.kind == .Array && !holds_numbers(numbers_of(b.exprs[at.list].ty) ?? at.to)
+            let up_to = if pieces { push_node(mut b, e, .Binary { op: "Mul", lhs: count, rhs: push_node(mut b, e, .Int { digits: at.to.name.clone(), neg: false }, bloodclaat.thir.Ty.prim("usize")) }, bloodclaat.thir.Ty.prim("usize")) } else if at.to.kind == .Array { count } else { push_node(mut b, e, .Binary { op: "Mul", lhs: count, rhs: length_node(mut b, e, at.to) }, bloodclaat.thir.Ty.prim("usize")) }
+            let part = range(mut b, e, at, up_to, false)
+            b.exprs[e].kind = plain_call(if pieces { "bc::pieces" } else if at.to.kind == .Array { "bc::arrays" } else { "bc::blocks" }, [part])
+            b.exprs[e].ty = to
+        }
+    }
+}
+
+/// The length of such an array, which a type that is still a parameter's leaves open: `bc::blocks` reports it then.
+priv fn length_node(mut b: bloodclaat.thir.Body, like: u64, t: bloodclaat.thir.Ty) -> u64 {
+    let digits: str = if bloodclaat.thir.is_unsized_array(t.told) { "0" } else { t.told[6..t.told.len() - 1].clone() }
+    push_node(mut b, like, .Int { digits, neg: false }, bloodclaat.thir.Ty.prim("usize"))
+}
+
+/// The list that the reference `e` leads to, as a place.
+priv fn list_at(mut b: bloodclaat.thir.Body, e: u64) -> u64 { push_node(mut b, e, .Deref { of: e }, b.exprs[e].ty.args[0].clone()) }
+
+priv fn offset(mut b: bloodclaat.thir.Body, like: u64, offs: Vec<u64>) -> u64 {
+    let size = bloodclaat.thir.Ty.prim("usize")
+    if offs.len() == 0 { return push_node(mut b, like, .Int { digits: "0", neg: false }, size) }
+    let sum = offs[0]
+    for n in 1..offs.len() { sum = push_node(mut b, like, .Binary { op: "Add", lhs: sum, rhs: offs[n] }, size.clone()) }
+    sum
+}
+
+/// `&list[at..at + count]`, or `&mut`.
+priv fn range(mut b: bloodclaat.thir.Body, like: u64, at: Spot, count: u64, unique: bool) -> u64 {
+    let size = bloodclaat.thir.Ty.prim("usize")
+    let name = if at.offs.len() == 0 { "std::RangeTo" } else { "std::Range" }
+    let by = bloodclaat.thir.Ty { kind: .Adt, name: name.clone(), args: [size.clone()] }
+    let fields: Vec<bloodclaat.thir.FieldInit> = []
+    if at.offs.len() == 0 { fields.push(bloodclaat.thir.FieldInit { field: 0, value: count }) } else {
+        let from = offset(mut b, like, at.offs)
+        fields.push(bloodclaat.thir.FieldInit { field: 0, value: from })
+        fields.push(bloodclaat.thir.FieldInit { field: 1, value: push_node(mut b, like, .Binary { op: "Add", lhs: from, rhs: count }, size) })
+    }
+    let bounds = push_node(mut b, like, .Adt { path: name.clone(), variant: 0, fields, base: bloodclaat.thir.NONE }, by)
+    let slice = bloodclaat.thir.Ty { kind: .Slice, args: [numbers_of(b.exprs[at.list].ty) ?? bloodclaat.thir.Ty.prim("u8")] }
+    let path = if unique { "core::ops::index::IndexMut::index_mut" } else { "core::ops::index::Index::index" }
+    push_node(mut b, like, plain_call(path, [at.list, bounds]), bloodclaat.thir.Ty { kind: if unique { .RefMut } else { .Ref }, args: [slice] })
+}
+
+/// `Array::slice_as_chunks(bytes)` and `Array::cast_slice_to_core(blocks)` of `hybrid_array`: the same two.
+priv fn lower_blocks(mut b: bloodclaat.thir.Body, whole: u64) {
+    for e in 0..whole {
+        let .Call { path, args, .. } = b.exprs[e].kind.clone() else { continue }
+        match short(path) {
+            "hybrid_array::slice_as_chunks" if b.exprs[e].ty.kind == .Tuple && b.exprs[e].ty.args.len() == 2 && steady_place(b, args[0]) => {
+                let (blocks, rest) = (b.exprs[e].ty.args[0].clone(), b.exprs[e].ty.args[1].clone())
+                let size = bloodclaat.thir.Ty.prim("usize")
+                let block: view bloodclaat.thir.Ty = blocks.peel().args[0]
+                let n = length_node(mut b, e, block)
+                let count = push_node(mut b, e, plain_call("core::slice::len", [args[0]]), size.clone())
+                let whole_blocks = push_node(mut b, e, .Binary { op: "Div", lhs: count, rhs: n }, size.clone())
+                let from = push_node(mut b, e, .Binary { op: "Mul", lhs: whole_blocks, rhs: n }, size.clone())
+                let by = bloodclaat.thir.Ty { kind: .Adt, name: "std::RangeFrom", args: [size] }
+                let bounds = push_node(mut b, e, .Adt { path: "std::RangeFrom", variant: 0, fields: [bloodclaat.thir.FieldInit { field: 0, value: from }], base: bloodclaat.thir.NONE }, by)
+                let made = push_node(mut b, e, plain_call("bc::blocks", [args[0]]), blocks)
+                let over = push_node(mut b, e, plain_call("core::ops::index::Index::index", [args[0], bounds]), rest)
+                b.exprs[e].kind = .Tuple { items: [made, over] }
+            }
+            "hybrid_array::cast_slice_to_core" => b.exprs[e].kind = plain_call("bc::arrays", args),
+            _ => {}
+        }
+    }
+}
+
+/// The calls the rewrites above leave: a value over again, and numbers as blocks, which are copies, as nothing writes them.
+pub fn World.call_lists(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, name: str, args: Vec<u64>) -> Option<Out> {
+    if !(name is "copied" | "blocks" | "arrays" | "array" | "pieces") { return .None }
+    let from = w.expr(b, mut c, args[0], false)
+    if name == "copied" { return .Some(Out { pre: from.pre.clone(), s: "${c.rt(w, "own")}(${from.flat()})", p: ATOM }) }
+    let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if name == "array" {
+        let (block, array, i, n) = (c.fresh("block"), c.fresh("array"), c.fresh("i"), ty.name.clone())
+        return .Some(Out { pre: "${from.pre}let $block = ${from.bare(ATOM)}\nlet $array: ${w.ty(mut c, ty)} = [$block[0]; $n]\nfor $i in 1..${n}u64 { $array[$i] = $block[$i] }\n", s: array, p: ATOM })
+    }
+    let list = if ty.kind == .Tuple { ty.args[0].peel() } else { ty.peel() }
+    if list.args.len() == 0 { return .Some(c.problem("a list seen as blocks of ${list.name}")) }
+    let of: view bloodclaat.thir.Ty = list.args[0]
+    if name == "pieces" {
+        let n = array_length(of.name)
+        if n == bloodclaat.thir.NONE || n == 0 || n > 64 { return .Some(c.problem("a list seen as arrays of ${of.name}")) }
+        let (whole, out, at) = (c.fresh("whole"), c.fresh("pieces"), c.fresh("at"))
+        let parts = ["$whole[$at * $n + $i]" for i in 0..n]
+        return .Some(Out { pre: "${from.pre}let $whole = ${from.bare(ATOM)}\nlet $out: Vec<${w.ty(mut c, of)}> = []\nfor $at in 0..$whole.len() / $n {\n$out.push([${std.text.join(parts, ", ")}])\n}\n", s: out, p: ATOM })
+    }
+    if name == "arrays" {
+        let n = if of.kind == .Array { array_length(of.name) } else { bloodclaat.thir.NONE }
+        if n == bloodclaat.thir.NONE || n == 0 || !w.copies(of.args[0]) { return .Some(c.problem("blocks seen as arrays of a length not known here")) }
+        let (out, block, array, i) = (c.fresh("arrays"), c.fresh("block"), c.fresh("array"), c.fresh("i"))
+        let made = w.ty(mut c, of)
+        return .Some(Out { pre: "${from.pre}let $out: Vec<$made> = []\nfor $block in ${from.flat()} {\nlet $array: $made = [$block[0]; $n]\nfor $i in 1..${n}u64 { $array[$i] = $block[$i] }\n$out.push($array)\n}\n", s: out, p: ATOM })
+    }
+    if !holds_numbers(of) || bloodclaat.thir.is_unsized_array(of.told) { return .Some(c.problem("a list seen as blocks of a length not known here")) }
+    let n: str = of.told[6..of.told.len() - 1].clone()
+    .Some(Out { pre: from.pre.clone(), s: "${c.rt(w, "blocks_of")}(${from.flat()}, ${n}u64)", p: ATOM })
+}
+
+/// A pair that answers the blocks of a `&[u8]` beside what is left over, `(&[Array<u8, N>], &[u8])`, has the blocks as its own:
+/// they are copies, and only the rest is lent.
+pub fn Program.own_blocks(mut p: Program) {
+    for i in 0..p.krate.fns.len() { own_blocks_in(mut p.krate.fns[i].output); own_pieces_in(mut p.krate.fns[i].output, p.krate.fns[i].params.clone()) }
+    for i in 0..p.krate.traits.len() { for m in 0..p.krate.traits[i].methods.len() { own_blocks_in(mut p.krate.traits[i].methods[m].output) } }
+}
+
+priv fn own_blocks_in(mut t: bloodclaat.thir.Ty) {
+    if t.kind != .Tuple || t.args.len() != 2 || t.args[1].kind != .Ref || t.args[1].args[0].kind != .Slice { return }
+    let first: bloodclaat.thir.Ty = t.args[0].clone()
+    if first.kind != .Ref || first.args[0].kind != .Slice || !(holds_numbers(first.args[0].args[0]) || first.args[0].args[0].kind == .Array) || first.args[0].args[0].args[0] != t.args[1].args[0].args[0] { return }
+    t.args[0] = bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [first.args[0].args[0].clone()] }
+}
+
+/// The same of an answer that is arrays alone, `&[[T; N]]` of the one `&[T]` a function is lent: the items lie there as no array.
+priv fn own_pieces_in(mut t: bloodclaat.thir.Ty, params: Vec<bloodclaat.thir.Ty>) {
+    if t.kind != .Ref || t.args[0].kind != .Slice || t.args[0].args[0].kind != .Array { return }
+    let lenders = params.filter { p => p.kind is .Ref | .RefMut }
+    if lenders.len() != 1 || lenders[0].kind != .Ref || lenders[0].args[0].kind != .Slice || lenders[0].args[0].args[0] != t.args[0].args[0].args[0] { return }
+    t = bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [t.args[0].args[0].clone()] }
+}
+
+/// The parameters of `f` that say how long an array in `t` is, however deeply: a body that cuts a list so is copied for each.
+pub fn lengths_in(t: bloodclaat.thir.Ty, f: bloodclaat.krate.FnDef, mut into: Vec<str>) {
+    if bloodclaat.thir.is_unsized_array(t.told) && t.args.len() == 2 { params_in(t.args[1], f, mut into) }
+    if bloodclaat.thir.length_named(t.told) is .Some(of) { params_in(bloodclaat.thir.Ty { kind: .Param, name: of }, f, mut into) }
+    for a in t.args { lengths_in(a, f, mut into) }
+}
+
+test "a pointer into an array of numbers is a place in it" {
+    let size = bloodclaat.thir.Ty.prim("usize")
+    let list = bloodclaat.thir.Ty { kind: .Adt, name: "std::Vec", args: [bloodclaat.thir.Ty.prim("u8")], told: "Array 64 " }
+    assert holds_numbers(list)
+    assert !holds_numbers(size)
+    assert blocks_as_arrays(list, bloodclaat.thir.Ty { kind: .Array, name: "64", args: [bloodclaat.thir.Ty.prim("u8")] })
+    assert !blocks_as_arrays(list, bloodclaat.thir.Ty { kind: .Array, name: "32", args: [bloodclaat.thir.Ty.prim("u8")] })
+}
+
+/// `CpuidResult { eax, ebx, ecx, edx }`, as cpufeatures makes one of zeros where the processor has no such leaf.
+pub fn World.made_cpuid(w: World, b: bloodclaat.thir.Body, mut c: Cx, fields: Vec<bloodclaat.thir.FieldInit>) -> Out {
+    let pre = ""
+    let parts: Vec<str> = []
+    for x in fields {
+        let v = w.value(b, mut c, x.value, true)
+        pre.push(v.pre)
+        parts.push("${["eax", "ebx", "ecx", "edx"][x.field]}: ${v.flat()}")
+    }
+    Out { pre, s: "${c.rt(w, "Cpuid")} { ${std.text.join(parts, ", ")} }", p: ATOM }
+}
+
+/// What `e` is, with the `&mut *` around it that Rust puts where a `&mut` is handed on.
+priv fn lent_anew(b: bloodclaat.thir.Body, e: u64) -> u64 {
+    let at = only(b, e)
+    if b.exprs[at].kind is .Borrow { of, unique: true } && b.exprs[only(b, of)].kind is .Deref { of: held } && b.exprs[held].ty.kind == .RefMut { lent_anew(b, held) } else { at }
+}
+
+/// `let buf = unsafe { let p = ..; write(p); held.buffer.assume_init_mut() }`: what such a block does stands before the `let`,
+/// so that the local is another name of the place. Not where the block has a local whose end does something, or one of a name
+/// that the body has for another.
+priv fn open_lending_blocks(mut b: bloodclaat.thir.Body) {
+    let named: Map<str, u64> = Map.new()
+    for s in b.stmts { if s.kind is .Let { pat, .. } && pat.kind is .Bind { name, .. } { named.insert(name.clone(), (named.lookup(name) ?? 0) + 1) } }
+    for n in 0..b.blocks.len() {
+        let k = 0u64
+        while k < b.blocks[n].stmts.len() {
+            let at = b.blocks[n].stmts[k]
+            k += 1
+            let .Let { pat, init, otherwise } = b.stmts[at].kind.clone() else { continue }
+            if init == bloodclaat.thir.NONE || otherwise != bloodclaat.thir.NONE || !(pat.kind is .Bind { .. }) || pat.ty.kind != .RefMut { continue }
+            let .Block { id: inner } = b.exprs[lent_anew(b, init)].kind else { continue }
+            let (does, tail) = (b.blocks[inner].stmts.clone(), b.blocks[inner].tail)
+            if inner == n || b.blocks[inner].labelled || does.len() == 0 || tail == bloodclaat.thir.NONE { continue }
+            if !(does.all { s => match b.stmts[s].kind {
+                .Let { pat: held, otherwise: other, .. } => other == bloodclaat.thir.NONE && held.kind is .Bind { name, .. } && named.lookup(name) == Option.Some(1u64) && held.ty.kind is .Prim | .Ptr | .Ref | .RefMut,
+                .Eval { .. } => true,
+            } }) { continue }
+            let list: Vec<u64> = []
+            for i in 0..k - 1 { list.push(b.blocks[n].stmts[i]) }
+            for s in does { list.push(s) }
+            for i in k - 1..b.blocks[n].stmts.len() { list.push(b.blocks[n].stmts[i]) }
+            b.blocks[n].stmts = list
+            b.blocks[inner].stmts = []
+            // Nothing reads the opened block any more: what answers a reference there is no place that lends one.
+            let kept = within_tree(b, tail)
+            for e in within_tree(b, init) { if !kept.contains(e) && b.exprs[e].kind is .Block { .. } { b.exprs[e].ty = bloodclaat.thir.Ty { kind: .Tuple } } }
+            b.stmts[at].kind = .Let { pat, init: tail, otherwise }
+            k = k - 1 + does.len()
+        }
+    }
+}
+
+/// The `Default` written by hand for the type at `path`, where only the copies of it are.
+priv fn World.copied_default(w: World, path: str) -> Option<u64> {
+    for n in w.trait_fns.lookup(path) ?? [] {
+        let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+        if f.of_trait == "std::Default" && f.on.kind == .Adt && (w.needs.contains(n) || w.default_per_type(n)) { return .Some(n) }
+    }
+    .None
+}
+
+/// Whether function `n` is a `Default` written by hand that asks the number behind a parameter, as that of block-buffer's
+/// `BlockBuffer<BS, K>` asks how long its buffer is: Blood's `Default` has no way to say it, so it is a function per type.
+pub fn World.default_per_type(w: World, n: u64) -> bool {
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[n]
+    if f.of_trait != "std::Default" || f.on.kind != .Adt || w.per_type.contains(f.on.name) { return false }
+    let at = w.fn_body.lookup(n) ?? return false
+    if !w.has_body(at) { return false }
+    let asked: Vec<str> = []
+    for x in w.read_body(at).exprs { asked_length(x.clone(), f, mut asked) }
+    asked.len() > 0
+}
+
+/// What the fields of the struct at `i`, one with a derived `Default`, are where it is `t`.
+priv fn World.fields_as(w: World, i: u64, t: bloodclaat.thir.Ty) -> Vec<bloodclaat.thir.Ty> {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    for k in 0..std.num.min(d.generics.len(), t.args.len()) { with.insert(d.generics[k].name.clone(), t.args[k].clone()) }
+    let out: Vec<bloodclaat.thir.Ty> = []
+    for f in d.variants[0].fields {
+        let ty = f.ty.clone()
+        w.project(d.generics, mut ty, with, 0)
+        out.push(substituted(move ty, with))
+    }
+    out
+}
+
+/// Whether the derived `Default` of the struct at `i` calls one that is only written per type.
+pub fn World.defaults_by_copy(w: World, i: u64, depth: u64) -> bool {
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.is_enum || d.generics.len() == 0 || depth > 6 || !d.derives.contains("std::Default") { return false }
+    d.variants[0].fields.any { f =>
+        let j = if f.ty.kind == .Adt { w.type_def(f.ty.name) } else { bloodclaat.thir.NONE }
+        j != bloodclaat.thir.NONE && (w.copied_default(w.krate.types[j].path).is_some() || w.defaults_by_copy(j, depth + 1))
+    }
+}
+
+/// The default of a `t` that has none in Blood: a call of the copy of the one written by hand, or a derived one field
+/// by field. None for any other type.
+pub fn World.default_copy(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> Option<Out> {
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || t.args.len() == 0 { return .None }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if w.copied_default(d.path) is .Some(n) {
+        return match w.asked_copy(mut c, n, w.block_args(n, t)) {
+            .Ok((copy, kept)) => {
+                let name = w.fn_name(copy)
+                c.called(copy.module, name)
+                .Some(atom("${w.spell(mut c, copy.module, name)}${w.turbofish(mut c, copy, kept, false)}()"))
+            }
+            .Err(why) => .Some(c.problem(why)),
+        }
+    }
+    if !w.defaults_by_copy(i, 0) { return .None }
+    let parts: Vec<str> = []
+    let held = w.fields_as(i, t)
+    for k in 0..held.len() { if !w.omitted(i, k) { parts.push("${field_name(d.variants[0], k)}: ${w.default_of(mut c, held[k]).flat()}") } }
+    .Some(atom("${w.spell(mut c, d.module, w.type_name(i, t.name))} { ${std.text.join(parts, ", ")} }"))
+}
+
+/// What a call of `Default::default` for a `t` asks of the parameters of `f`, its caller.
+pub fn World.default_needs(w: World, callee: str, t: bloodclaat.thir.Ty, f: bloodclaat.krate.FnDef, mut direct: Vec<str>, mut calls: Vec<(u64, Vec<bloodclaat.thir.Ty>)>) {
+    if short(callee) != "core::default::Default::default" || t.kind != .Adt || closed(t) { return }
+    let i = w.type_def(t.name)
+    if i == bloodclaat.thir.NONE { return }
+    if w.copied_default(w.krate.types[i].path) is .Some(n) { calls.push((n, w.block_args(n, t))) } else if w.defaults_by_copy(i, 0) { params_in(t, f, mut direct) }
+}
+
+/// Whether `f` is a `Default` that is written as the trait's: a copy for one type goes by a name of its own and is a function of that type.
+pub fn default_impl(f: bloodclaat.krate.FnDef) -> bool { f.of_trait == "std::Default" && f.on.kind != .Ref && f.name == "default" }
+
+/// Marks in `on` everything that reaches something marked, by who calls what.
+pub fn spread_to(callers: Vec<Vec<u64>>, mut on: Vec<bool>) {
+    let work: Vec<u64> = []
+    for i in 0..on.len() { if on[i] { work.push(i) } }
+    while work.len() > 0 {
+        let i = work.pop() ?? break
+        for j in callers[i] {
+            if on[j] { continue }
+            on[j] = true
+            work.push(j)
+        }
+    }
+}
+
+/// Whether `f` is an `==` written by hand that may need effects, as digest's `CtOutput`, which compares by assembly: a call
+/// names it, so that it can be a function of the type where it does need some. Not of a type that a derive or a map asks
+/// for its `std.Eq`.
+pub fn World.eq_apart(w: World, f: bloodclaat.krate.FnDef) -> bool {
+    if f.of_trait != "std::PartialEq" || f.name != "eq" || f.owner.len() == 0 { return false }
+    let n = (w.trait_fns.lookup(f.owner) ?? []).find({ n => w.krate.fns[n].block == f.block && w.krate.fns[n].name == "eq" && w.loud.contains("=eq $n") }) ?? return false
+    let i = w.type_def(f.owner)
+    i != bloodclaat.thir.NONE && w.krate.fns[n].on.kind == .Adt && !w.has_method(i, "std::Hash", "hash") && !w.krate.types[i].derives.contains("std::Hash")
+        && !(w.krate.types.any { d => d.derives.contains("std::PartialEq") && d.variants.any({ v => v.fields.any { f => names_type(f.ty, w.krate.types[i].path) } }) })
+}
+
+/// `impl std.Default for T` as the function `T.default` alone.
+pub fn own_default(was: str) -> str {
+    let parts = std.text.split(was, "impl std.Default for ")
+    if parts.len() != 2 { return was.clone() }
+    let at = parts[1].find(" {\n") ?? return was.clone()
+    // A function is named by the type alone, whatever arguments the `impl` wrote out.
+    let name = parts[1][..std.num.min(at, parts[1].find("<") ?? at)].clone()
+    let body = parts[1][at + 3..].clone()
+    if !body.ends_with("}\n") { return was.clone() }
+    "${parts[0]}${bloodclaat.layout.swap(body[..body.len() - 2], "fn default(", "pub fn $name.default(")}"
+}
+
+/// `impl std.Eq for T` as the function `T.eq` alone.
+pub fn own_eq(was: str) -> str {
+    let at = was.find(" std.Eq for ") ?? return was.clone()
+    let from = was[..at].rfind("impl") ?? return was.clone()
+    let open = was.find_from(" {\n", at) ?? return was.clone()
+    let own = was[at + 12..open].clone()
+    let body = was[open + 3..].clone()
+    if !body.ends_with("}\n") { return was.clone() }
+    let name = own[..own.find("<") ?? own.len()].clone()
+    "${was[..from]}${bloodclaat.layout.swap(body[..body.len() - 2], "fn eq(", "pub fn $name.eq${was[from + 4..at]}(")}"
+}
+
+test "an equality that needs effects is a function of its type" {
+    assert own_eq("impl<T: Size> std.Eq for Out<T> {\nfn eq(this: Out<T>, other: Out<T>) -> bool {\ntrue\n}\n}\n") == "pub fn Out.eq<T: Size>(this: Out<T>, other: Out<T>) -> bool {\ntrue\n}\n"
+    let on: Vec<bool> = [false, true, false]
+    let callers: Vec<Vec<u64>> = [[], [0u64], []]
+    spread_to(callers, mut on)
+    assert on[0] && on[1] && !on[2]
+}
