@@ -605,7 +605,7 @@ the one made of the other's field names the same cell (`pass_cells_on`). A `slic
 walked are in the cell, and the list goes back after the call the struct is made for (`keep_walks`). It can be walked on by a `for`
 that names each item; any other use is a gap. A function over such a struct is copied per type and its trait methods need effects.
 An event that carries one beside a borrow is lent to the visitor, not moved (`lent_event`).
-A field `&mut R` of a generic struct given a `dyn` for `R` is such a field too (`TagReader<dyn EntryDecoder>`): the argument is written as the
+A field `&mut R` of a generic struct given a `dyn` for `R` is such a field too where another type holds the struct (`TagReader<dyn EntryDecoder>`): the argument is written as the
 handle and the functions over it are copied for the `dyn` (`keeps_given_dyn`, `over_kept_dyn`); making one is a gap.
 Refused: a reader that is a plain `&[u8]`, and a pattern that takes the struct's `&mut` fields out. So receivers
 can be nested in one another. A function that only puts its `&mut dyn` parameter into the field of the struct
