@@ -1,15 +1,15 @@
 // A trait of the program for text answers a part of it in an Option, and the part goes on in what a method answers.
 trait TextExt {
-    fn cut(&self, prefix: &str) -> Option<&Self>;
-    fn halves(&self, mark: &str) -> Option<(&Self, &Self)>;
+    fn cut(&self, prefix: &str) -> Option<&str>;
+    fn halves(&self, mark: &str) -> Option<(&str, &str)>;
 }
 
 impl TextExt for str {
-    fn cut(&self, prefix: &str) -> Option<&Self> {
+    fn cut(&self, prefix: &str) -> Option<&str> {
         self.strip_prefix(prefix)
     }
 
-    fn halves(&self, mark: &str) -> Option<(&Self, &Self)> {
+    fn halves(&self, mark: &str) -> Option<(&str, &str)> {
         self.split_once(mark)
     }
 }
