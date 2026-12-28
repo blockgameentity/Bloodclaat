@@ -481,6 +481,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | `x.and_then(|s| s.first())` where `first<T>` is written once and lends its `T`, a `Copy` type here | `Option<view T>`, as that function answers it, though a `Copy` value is spelled by value elsewhere |
 | `x.map(|o| o as &dyn Ids)` | an `Option` of the enum by value, made of a copy of what `x` lends |
 | `let s = match map.get(k) { Some(Array(s)) => s, .. }` where the other arms leave and the function answers a type that holds a view; or such a match as what the function answers, as `Slab::get` | `s` stays a view, and the match opens one layer at a time: `.Some(entry) => match entry { .Array(s) => s, .. }` |
+| `cx.peer.cloned()` of an `Option<&T>` held in a field | `rt.owned_option(cx.peer)`: a `clone` of an `Option` of a view holds the view still (`World.holds_lent_option`) |
 | `fn key_ref(&self) -> &K` of a type parameter, also of a `Copy` struct | the receiver says `view`, `this: view Bucket<K, V>`: a copy of it, or what an arm binds, would end the loan with the call. A number built into such a receiver says its type, `Held { value: 7u8 }`: a `view` gives it none |
 | `last(mut self)` of an iterator that answers a reference | takes `mut this`, as the loan lies in the iterator; a call on one made on the spot names it first |
 | `fn field_map(&self) -> FieldMap<Self>`, `Context::new(s: &S)`, where the struct keeps the reference in a view field or an `Option` of one | the parameter says `view`, and a trait's method says `from { this }` |
