@@ -90,7 +90,7 @@ struct Run<'a> {
 }
 
 impl<'a> FromFront<'a, u32> for Head {
-    fn front(rt: &'a [u8]) -> Result<(&'a [u8], Self), E> {
+    fn front(rt: &'a [u8]) -> Result<(&'a [u8], Self), u32> {
         READ.fetch_add(1, Ordering::Relaxed);
         let (n, rest) = rt.split_first().ok_or(1u32)?;
         Ok((rest, Head { n: *n }))
@@ -98,7 +98,7 @@ impl<'a> FromFront<'a, u32> for Head {
 }
 
 impl<'a> FromFront<'a, u32> for Run<'a> {
-    fn front(rt: &'a [u8]) -> Result<(&'a [u8], Self), E> {
+    fn front(rt: &'a [u8]) -> Result<(&'a [u8], Self), u32> {
         let (rest, head) = Head::front(rt)?;
         let n = head.n as usize;
         if rest.len() < n { Err(2) } else { Ok((&rest[n..], Run { of: &rest[..n] })) }
