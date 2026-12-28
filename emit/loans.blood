@@ -1,0 +1,406 @@
+/// Loans that Rust ends sooner, or lets last longer, than Blood does: a closure that writes to a local beside a lent answer,
+/// a match opened one layer at a time, a static or bytes lent for good, and a call of which only is asked how it went.
+namespace bloodclaat.emit
+
+/// `rest`, the arguments `parts` of a method that changes `receiver`, with each that is a field of it named first, as in
+/// `cache.update(cache.next)`: Rust reads it before the call, and Blood takes a number there only.
+pub fn own_parts_named(b: bloodclaat.thir.Body, mut c: Cx, receiver: str, args: Vec<u64>, parts: Vec<str>, rest: str, mut pre: str) -> str {
+    let own = "$receiver."
+    if args.len() != parts.len() + 1 || !(parts.any { p => p.starts_with(own) && names_only(p) }) { return rest.clone() }
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let ty: view bloodclaat.thir.Ty = b.exprs[args[i + 1]].ty
+        if !parts[i].starts_with(own) || !names_only(parts[i]) || ty.kind is .Prim | .RefMut { out.push(parts[i].clone()); continue }
+        let held = c.fresh("held")
+        pre.push("let $held = ${parts[i]}.clone()\n")
+        out.push(held)
+    }
+    std.text.join(out, ", ")
+}
+
+/// How `beside` names the function `f`.
+priv fn beside_key(f: bloodclaat.krate.FnDef) -> str { "${f.module} ${f.owner} ${f.name}" }
+
+/// The closure parameter of `f` where it is the only one, `f` is no trait's and what it answers is lent.
+priv fn lone_closure(f: bloodclaat.krate.FnDef) -> Option<u64> {
+    if f.of_trait.len() > 0 || !holds_ref(f.output) || (f.params.count { p => p.kind == .Callable }) != 1 { return .None }
+    for k in 1..f.params.len() { if f.params[k].kind == .Callable { return .Some(k) } }
+    .None
+}
+
+/// Finds the functions that call a closure and answer what another parameter lends, where every call of the program gives a
+/// closure that writes to one local of the same type: `item.consume_value(|v| parsed.set_hour(v))`. Blood counts what a closure
+/// captures as lent for as long as the answer is, so the local could not be written again. Such a function takes the local
+/// itself, `mut held`, and hands it to the closure. So it does with a local that the closure of some call only reads.
+pub fn Program.find_beside(mut p: Program, opens: Vec<Open>, named: Map<str, u64>) needs { std.tasks.Tasks } {
+    let asked: Set<u64> = Set.new()
+    let keys: Map<str, u64> = Map.new()
+    for i in 0..p.krate.fns.len() {
+        let key = beside_key(p.krate.fns[i])
+        keys.insert(key.clone(), (keys.lookup(key) ?? 0) + 1)
+        if lone_closure(p.krate.fns[i]).is_some() { let _ = asked.insert(i) }
+    }
+    if asked.len() == 0 { return }
+    let found: Map<u64, bloodclaat.thir.Ty> = Map.new()
+    let refused: Set<u64> = Set.new()
+    let reads: Set<u64> = Set.new()
+    for o in opens {
+        let given = std.tasks.par_map_dynamic(o.dump.order.clone(), 32) { path => p.world(o).given_beside(path, named, asked) }
+        for one in given {
+            for (i, ty, more) in one {
+                if more { let _ = reads.insert(i) }
+                let before = found.lookup(i)
+                if ty is .Some(t) && closed(t) && (before is .None || before is .Some(u) && u == t) { found.insert(i, t.clone()) } else { let _ = refused.insert(i) }
+            }
+        }
+    }
+    found.for_each { i, ty => if !refused.contains(i) && (keys.lookup(beside_key(p.krate.fns[i])) ?? 0) == 1 {
+        p.beside.insert(beside_key(p.krate.fns[i]), ty.clone())
+        if reads.contains(i) { p.beside.insert("reads ${beside_key(p.krate.fns[i])}", ty.clone()) }
+    } }
+}
+
+/// The type of the one local that the closure of each call in the body at `path` writes to, for the functions `asked`; none
+/// where that is not what a call gives, or where such a function does more with its closure than call it.
+priv fn World.given_beside(w: World, path: str, named: Map<str, u64>, asked: Set<u64>) -> Vec<(u64, Option<bloodclaat.thir.Ty>, bool)> {
+    let (calls, _) = w.dump.calls(path)
+    let (told, _) = w.dump.names(path)
+    if !(calls.any { n => named.lookup(n) is .Some(i) && asked.contains(i) }) && !(told.any { n => named.lookup(n) is .Some(i) && asked.contains(i) }) { return [] }
+    let b = w.named_body(path)
+    let out: Vec<(u64, Option<bloodclaat.thir.Ty>, bool)> = []
+    let called = functions_called(b)
+    for e in 0..b.exprs.len() {
+        if b.exprs[e].kind is .Zst { path: of, .. } && !called.contains(e) && named.lookup(of) is .Some(i) && asked.contains(i) { out.push((i, .None, false)) }
+        let .Call { path: of, args, .. } = b.exprs[e].kind else { continue }
+        let i = named.lookup(of) ?? continue
+        if !asked.contains(i) { continue }
+        let k = lone_closure(w.krate.fns[i]) ?? continue
+        let local: Option<u64> = if k < args.len() { captured_mut(b, args[k]) } else { Option.None }
+        let more: Option<Vec<u64>> = if k < args.len() { w.captured_read(b, args[k]) } else { Option.None }
+        out.push((i, if local is .Some(at) && more is .Some(_) && w.calls_alone(of, k) { Option.Some(b.exprs[at].ty.peel().to_owned()) } else { Option.None }, (more ?? []).len() > 0))
+    }
+    out
+}
+
+/// Whether the function at `path` only calls its parameter `k`.
+priv fn World.calls_alone(w: World, path: str, k: u64) -> bool {
+    let b = w.named_body(path)
+    if k >= b.params.len() { return false }
+    let .Bind { id, .. } = b.params[k].pat.kind else { return false }
+    let uses = b.exprs.count { x => x.kind is .Var { id: other } && other == id }
+    let calls = b.exprs.count { x => x.kind is .Call { path: of, args, .. } && short(of).starts_with("core::ops::function::") && args.len() == 2 && b.exprs[strip(b, args[0])].kind is .Var { id: other } && other == id }
+    uses > 0 && uses == calls
+}
+
+/// The local that the closure written at `e` borrows to write, where that is the only one.
+priv fn captured_mut(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let .Closure { upvars, .. } = b.exprs[place_of(b, e)].kind else { return .None }
+    let out: Option<u64> = .None
+    for u in upvars {
+        let .Borrow { unique: true, .. } = b.exprs[strip(b, u)].kind else { continue }
+        let at = strip(b, u)
+        while b.exprs[at].kind is .Deref { of } | .Borrow { of, .. } { at = strip(b, of) }
+        if out.is_some() || !(b.exprs[at].kind is .Var { .. }) { return .None }
+        out = .Some(at)
+    }
+    out
+}
+
+/// The local that the closure written at `e` only reads, if any. None at all where it takes a value, or reads several.
+priv fn World.captured_read(w: World, b: bloodclaat.thir.Body, e: u64) -> Option<Vec<u64>> {
+    let .Closure { upvars, .. } = b.exprs[place_of(b, e)].kind else { return .None }
+    let out: Vec<u64> = []
+    for u in upvars {
+        let at = strip(b, u)
+        if b.exprs[at].kind is .Borrow { unique: true, .. } { continue }
+        if !(b.exprs[at].kind is .Borrow { .. }) && !w.copies(b.exprs[at].ty) { return .None }
+        while b.exprs[at].kind is .Deref { of } | .Borrow { of, .. } { at = strip(b, of) }
+        if out.len() > 0 || !(b.exprs[at].kind is .Var { .. }) { return .None }
+        out.push(at)
+    }
+    .Some(out)
+}
+
+/// The type of the closure parameter `id` of `f`, which `find_beside` may give a parameter before it.
+pub fn World.closure_ty(w: World, mut c: Cx, f: bloodclaat.krate.FnDef, id: u64, sig: bloodclaat.thir.Ty, mut params: Vec<str>) -> str {
+    let spelled = w.fn_ty(mut c, sig)
+    let ty = w.beside.lookup(beside_key(f)) ?? return spelled
+    let held = c.fresh("held")
+    let of = w.ty(mut c, ty)
+    params.push("mut $held: $of")
+    let reads = w.beside.contains("reads ${beside_key(f)}")
+    if reads {
+        let read = c.fresh("read")
+        params.push("$read: Read")
+        held = "$held, $read"
+    }
+    c.beside.insert(id, held.clone())
+    "(mut $of${if reads { ", Read" } else { "" }}${if spelled.starts_with("()") { "" } else { ", " }}${spelled[1..]}"
+}
+
+/// `head`, which answers `ret`, of a function that takes the local its closure writes to: the answer is `lender`'s, and what the
+/// closure reads gets a parameter for its type.
+pub fn World.head_beside(w: World, f: bloodclaat.krate.FnDef, head: str, ret: str, lender: str, in_trait: bool) -> str {
+    let reads = !in_trait && w.beside.contains("reads ${beside_key(f)}")
+    let out = if reads && head.find("(") is .Some(at) {
+        if head[..at].ends_with(">") { "${head[..at - 1]}, Read>${head[at..]}" } else { "${head[..at]}<Read>${head[at..]}" }
+    } else { head.clone() }
+    if out.contains(" from {") { out } else { out.replace(ret, "$ret from { $lender }") }
+}
+
+/// `list`, what the closure parameter `id` is called with, and before it what `find_beside` gave it.
+pub fn Cx.with_beside(c: Cx, id: u64, list: str) -> str {
+    if c.beside.lookup(id) is .Some(held) { "mut $held${if list.len() > 0 { ", " } else { "" }}$list" } else { list.clone() }
+}
+
+/// The closure `a` for parameter `i` of `f`, after the local it writes to where `f` takes that itself.
+pub fn World.callable_beside(w: World, b: bloodclaat.thir.Body, mut c: Cx, f: bloodclaat.krate.FnDef, i: u64, a: u64, first: bool, mut pre: str, mut parts: Vec<str>) -> str {
+    let given = w.callable(b, mut c, a, f.params[i], first, mut pre)
+    if w.beside.lookup(beside_key(f)) is .None { return given }
+    let name = if captured_mut(b, a) is .Some(at) { w.expr(b, mut c, at, true).s.clone() } else { "" }
+    if !is_name(name) || !given.starts_with("{ ") { return c.problem("a closure that writes to what is no local, given to a function that answers what it is lent").s.clone() }
+    parts.push("mut $name")
+    let read = "_"
+    if w.beside.contains("reads ${beside_key(f)}") {
+        let more = w.captured_read(b, a) ?? []
+        if more.len() > 0 { read = w.expr(b, mut c, more[0], true).s.clone() }
+        if more.len() > 0 && !is_name(read) { return c.problem("a closure that reads what is no local, given to a function that answers what it is lent").s.clone() }
+        parts.push(if more.len() > 0 { read.clone() } else { "()" })
+        name = "$name, $read"
+    }
+    "{ mut $name${if given.starts_with("{ =>") { " " } else { ", " }}${given[2..]}"
+}
+
+priv fn lends_answer(t: bloodclaat.thir.Ty) -> bool { t.kind == .Ref || (t.kind == .Tuple || t.is_std("Option")) && (t.args.any { a => lends_answer(a) }) }
+
+/// Adds the matches whose arms are what `e` answers with to `out`.
+priv fn answering_matches(b: bloodclaat.thir.Body, e: u64, mut out: Vec<u64>) {
+    let at = place_of(b, e)
+    match b.exprs[at].kind {
+        .Block { id } => if b.blocks[id].tail != bloodclaat.thir.NONE { answering_matches(b, b.blocks[id].tail, mut out) },
+        .Match { arms, .. } => {
+            out.push(at)
+            for n in arms { answering_matches(b, b.arms[n].body, mut out) }
+        },
+        .If { yes, no, .. } => if no != bloodclaat.thir.NONE {
+            answering_matches(b, yes, mut out)
+            answering_matches(b, no, mut out)
+        },
+        _ => {}
+    }
+}
+
+/// Opens `match map.get(k) { Some(Array(s)) => s, .. }` one layer at a time where a list lent by a parameter stays a
+/// view, or where that is what the function answers: Blood lends nothing from two layers down.
+pub fn World.open_lent_layers(w: World, mut b: bloodclaat.thir.Body) {
+    if b.exprs.len() == 0 || !w.holds_view(b.exprs[b.exprs.len() - 1].ty, mut Set.new()) { return }
+    let last = b.exprs.len() - 1
+    let found: Vec<u64> = []
+    for s in b.stmts {
+        let .Let { init, .. } = s.kind else { continue }
+        if init != bloodclaat.thir.NONE && b.exprs[init].ty.kind == .Ref && b.exprs[init].ty.args[0].is_std("Vec") && lent_by_arms(b, init).len() == 1 { found.push(only(b, init)) }
+    }
+    if lends_answer(b.exprs[last].ty) {
+        let all: Vec<u64> = []
+        answering_matches(b, last, mut all)
+        for at in all { if b.exprs[at].kind is .Match { on, .. } && b.exprs[strip(b, on)].kind is .Call { .. } && !found.contains(at) { found.push(at) } }
+    }
+    for at in found { open_layer(mut b, at) }
+    if b.exprs.len() > last + 1 { b.exprs.push(b.exprs[last].clone()) }
+}
+
+/// Makes the match `at`, of an `Option<&T>` with a pattern into the `T` and a last arm for all else, two.
+priv fn open_layer(mut b: bloodclaat.thir.Body, at: u64) {
+    let .Match { on, arms, .. } = b.exprs[at].kind.clone() else { return }
+    let whole: bloodclaat.thir.Ty = b.exprs[on].ty.clone()
+    if !whole.is_std("Option") || whole.args[0].kind != .Ref || arms.len() < 2 || arms.len() > 3 || (arms.any { a => b.arms[a].guard != bloodclaat.thir.NONE }) { return }
+    let .Variant { index: 1, subs, fields, .. } = b.arms[arms[0]].pat.kind.clone() else { return }
+    if subs.len() != 1 || !asks_variant(subs[0]) { return }
+    let rest = b.arms[arms[arms.len() - 1]].clone()
+    let plain = match rest.pat.kind {
+        .Wild => true,
+        .Bind { id, .. } => !(b.exprs.any { x => x.kind is .Var { id: used } && used == id }),
+        _ => false,
+    }
+    if !plain || arms.len() == 3 && !(b.arms[arms[1]].pat.kind is .Variant { index: 0, .. }) { return }
+    let loc = b.arms[arms[0]].loc.clone()
+    rest.pat.kind = .Wild
+    let inner_rest = rest.clone()
+    inner_rest.pat.ty = subs[0].ty.clone()
+    let id = (1u64 << 44) + at
+    let entry = push_node(mut b, at, .Var { id }, whole.args[0].clone())
+    b.arms.push(bloodclaat.thir.Arm { pat: subs[0].clone(), guard: bloodclaat.thir.NONE, body: b.arms[arms[0]].body, loc: loc.clone() })
+    b.arms.push(inner_rest)
+    let inner = push_node(mut b, at, .Match { on: entry, arms: [b.arms.len() - 2, b.arms.len() - 1], for_loop: false }, b.exprs[at].ty.clone())
+    let bound = bloodclaat.thir.Pat { kind: .Bind { name: "entry", id, by_ref: false, mutable: false, sub: [] }, ty: whole.args[0].clone(), loc: loc.clone() }
+    b.arms.push(bloodclaat.thir.Arm { pat: bloodclaat.thir.Pat { kind: .Variant { path: "std::Option", index: 1, subs: [bound], fields }, ty: whole, loc: loc.clone() }, guard: bloodclaat.thir.NONE, body: inner, loc })
+    let first = b.arms.len() - 1
+    b.arms.push(rest)
+    b.exprs[at].kind = .Match { on, arms: [first, if arms.len() == 3 { arms[1] } else { b.arms.len() - 1 }], for_loop: false }
+}
+
+/// Whether `p` asks which variant the value behind it is.
+priv fn asks_variant(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Deref { sub } => sub.any { s => asks_variant(s) },
+        .Variant { .. } => true,
+        _ => false,
+    }
+}
+
+/// The structs that somewhere lend a static which only a function makes in Blood, as icu's `CodePointMapDataBorrowed::new` lends the
+/// data compiled in: what the function answers has no owner to lend from, so the field holds the value, and what a caller lends
+/// is cloned into it. Not where a copy would be another object: with a cell, an atomic or a lock, or told apart by its address.
+pub fn Program.hold_made_statics(mut p: Program, opens: Vec<Open>) needs { std.tasks.Tasks } {
+    let made: Set<str> = Set.new()
+    let lent: Vec<(str, str)> = []
+    for o in opens {
+        let paths = o.dump.order.clone()
+        let found = std.tasks.par_map_dynamic(paths.clone(), 32) { path => p.world(o).statics_lent(path) }
+        for here in found { for one in here { lent.push((one.0.clone(), one.1.clone())) } }
+    }
+    if lent.len() == 0 { return }
+    for o in opens {
+        for path in o.dump.order {
+            if lent.any({ one => last_name(one.1) == last_name(path) }) && p.world(o).made_by_a_call(path, 0) { let _ = made.insert(path.clone()) }
+        }
+    }
+    for (name, of) in lent {
+        let w = p.world(opens[0])
+        // Of a trait's constant, what any impl says counts.
+        let by_trait = w.trait_item(of).is_some()
+        if made.contains(of) || by_trait && (made.items_view().any { m => m.contains("{impl#") && last_name(m) == last_name(of) }) { let _ = p.by_value.insert(name.clone()) }
+    }
+}
+
+/// The structs the body at `path` puts a constant or static of a struct in by reference, each with that one's path.
+priv fn World.statics_lent(w: World, path: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !w.dump.has(path) { return out }
+    let b = w.named_body(path)
+    for x in b.exprs {
+        let .Adt { path: name, fields, .. } = x.kind else { continue }
+        let i = w.type_def(name)
+        if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || w.by_value.contains(name) { continue }
+        let all: view Vec<bloodclaat.krate.Field> = w.krate.types[i].variants[0].fields
+        for f in fields {
+            if f.field >= all.len() || all[f.field].ty.kind != .Ref || all[f.field].ty.args[0].kind != .Adt { continue }
+            let of = match b.exprs[place_of(b, f.value)].kind { .Const { path: at, .. } | .Static { path: at } => at.clone(), _ => "" }
+            if of.len() == 0 || w.type_def(all[f.field].ty.args[0].name) == bloodclaat.thir.NONE || w.compared.contains(all[f.field].ty.args[0].name) || w.shares(all[f.field].ty.args[0].clone(), mut Set.new()) { continue }
+            out.push((w.krate.types[i].path.clone(), of))
+        }
+    }
+    out
+}
+
+/// Whether the constant or static at `path` is worked out by calling a function, there or in another it names.
+priv fn World.made_by_a_call(w: World, path: str, depth: u64) -> bool {
+    if depth > 6 || !w.has_body(path) { return false }
+    for x in w.thir(path).exprs {
+        match x.kind {
+            .Call { .. } => return true,
+            .Const { path: of, .. } | .Static { path: of } => if of != path && w.made_by_a_call(of, depth + 1) { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether what is made at `e` is lent by what `b` answers, through calls and the values they are put in: `Ends::from_parts(&[], 3)`.
+priv fn World.answered_lent(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let root = b.exprs.len() - 1
+    if b.exprs[root].ty.peel().kind is .Slice | .Array | .Str || !(w.fn_at.contains(b.path) || w.run_const(b.path)) || !w.lends(b.exprs[root].ty, mut Set.new()) { return false }
+    let up = expr_parents(b)
+    let at = e
+    let held = false
+    while up.lookup(at) is .Some(p) {
+        match b.exprs[p].kind {
+            .Wrap { .. } | .Borrow { unique: false, .. } | .Deref { .. } | .Coerce { .. } | .Block { .. } => {}
+            .Adt { .. } | .Tuple { .. } | .Call { .. } => {
+                if !w.lends(b.exprs[p].ty, mut Set.new()) { return false }
+                held = true
+            }
+            .If { yes, no, .. } => if at != yes && at != no { return false },
+            _ => return false,
+        }
+        at = p
+    }
+    held && at == root
+}
+
+/// The bytes at `e` where Blood would lend them no longer than the function runs: it keeps `b"ab"` for good, as text, but builds
+/// one with a byte that is no text anew. They lie in C, as Rust has them in the program, and nothing is copied.
+pub fn World.lasting_bytes(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, bytes: Vec<u8>) -> Option<str> {
+    if !(bytes.any { x => x >= 128 }) || !w.answered_lent(b, e) { return .None }
+    let text = ""
+    for x in bytes { text.push(if x >= 32 && x < 127 && x != 34 && x != 92 && x != 63 { std.text.from_utf8_lossy([x]) } else { "\\${x / 64}${x / 8 % 8}${x % 8}" }) }
+    let flat = ""
+    for at in b.path.split("::") { flat.push(if flat.len() == 0 { "" } else { "_" }); for i in 0..at.len() { let x = at.byte(i); flat.push(if x == 95 || x >= 48 && x <= 57 || x >= 65 && x <= 90 || x >= 97 && x <= 122 { at[i..i + 1].clone() } else { "" }) } }
+    let name = w.shim_name("bytes_${flat}_$e")
+    let call = w.shim(mut c, name, [], "u64", "uint64_t $name(void) { static const unsigned char bytes[${bytes.len()}] = \"$text\"; return (uint64_t)bytes; }\n")
+    c.need("std.Unsafe"); c.need("${w.krate.name}.rt.Mem")
+    .Some("${c.rt(w, "view")}<u8>(${c.rt(w, "Ptr")} { addr: $call() }, ${bytes.len()})")
+}
+
+/// The same for the empty list at `e`.
+pub fn World.lasting_none(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64) -> Option<str> {
+    if b.exprs[e].ty.args.len() == 0 || !w.answered_lent(b, e) { return .None }
+    c.need("std.Unsafe"); c.need("${w.krate.name}.rt.Mem")
+    .Some("${c.rt(w, "no_items")}<${w.ty(mut c, b.exprs[e].ty.args[0])}>()")
+}
+
+/// `match self.inner.read_next_frame() { Ok(Some(_)) => self.inner.take_current_frame(), .. }`, a call by `&mut` whose answer lends
+/// what no arm names. Rust's loan ends with the last use of it, Blood's with the match: so only how the call went is
+/// kept (`told_only`), with the error, and the place is free in the arms.
+pub fn World.lower_told_only(w: World, mut b: bloodclaat.thir.Body) {
+    if b.exprs.len() == 0 { return }
+    let root = b.exprs.len() - 1
+    for e in 0..=root {
+        let .Match { on, arms, for_loop: false } = b.exprs[e].kind.clone() else { continue }
+        let at = strip(b, on)
+        let .Call { args, .. } = b.exprs[at].kind.clone() else { continue }
+        let ty = b.exprs[at].ty.clone()
+        if args.len() == 0 || b.exprs[args[0]].ty.kind != .RefMut || !ty.is_std("Result") || ty.args.len() != 2 || !ty.args[0].is_std("Option") || ty.args[0].args[0].kind != .Ref { continue }
+        if holds_ref(ty.args[1]) || w.needs_drop(ty.args[1]) || w.shares(ty.args[1].clone(), mut Set.new()) || !(arms.all { a => !binds_lent(b.arms[a].pat) }) { continue }
+        let from = root_of_range(b, args[0]) ?? continue
+        let again = false
+        for a in arms {
+            let under: Vec<u64> = [b.arms[a].body]
+            while under.len() > 0 {
+                let x = under.pop() ?? break
+                if b.exprs[x].kind is .Var { id } && id == from { again = true }
+                bloodclaat.emit.children(b, x, mut under)
+                under.retain { y => y != bloodclaat.thir.NONE }
+            }
+        }
+        if !again { continue }
+        let call = add_node(mut b, at, b.exprs[at].kind.clone(), ty.clone())
+        ty.args[0].args[0] = bloodclaat.thir.Ty { kind: .Tuple }
+        b.exprs[at].kind = .Call { path: "=bits::told", targs: [], fun: bloodclaat.thir.NONE, args: [call] }
+        let x = on
+        loop {
+            b.exprs[x].ty = ty.clone()
+            let .Wrap { of } = b.exprs[x].kind else { break }
+            x = of
+        }
+    }
+    if b.exprs.len() - 1 != root { let _ = add_node(mut b, root, .Wrap { of: root }, b.exprs[root].ty.clone()) }
+}
+
+/// Whether `p` binds a reference, or a value one may be part of.
+priv fn binds_lent(p: bloodclaat.thir.Pat) -> bool {
+    match p.kind {
+        .Wild => false,
+        .Bind { .. } => holds_ref(p.ty),
+        .Variant { subs, .. } => subs.any { s => binds_lent(s) },
+        _ => true,
+    }
+}
+
+/// How the call `of` went, without what it lends.
+pub fn World.told_only(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, of: u64) -> Out {
+    let o = w.expr(b, mut c, of, true)
+    let told = c.fresh("told")
+    let failed = c.fresh("e")
+    Out { pre: "${o.pre}let $told: ${w.ty(mut c, b.exprs[e].ty)} = match ${o.s} {\n.Ok(.Some(_)) => .Ok(.Some(())),\n.Ok(.None) => .Ok(.None),\n.Err($failed) => .Err($failed.clone()),\n}\n", s: told, p: ATOM }
+}
