@@ -1,5 +1,5 @@
 /// `.await` of a future that the program wrote a `poll` for: it is asked until it answers `Ready`,
-/// and between two answers the task sleeps until the waker it was given is called.
+/// and between two answers the task sleeps until the waker it was given is called. At the end, a value taken apart by its fields where several of them have something to end.
 namespace bloodclaat.emit
 
 // What is kept for later. A closure or an async block held in a type of the program's, as by
@@ -572,4 +572,110 @@ pub fn run_own_future(mut b: bloodclaat.thir.Body, answer: bloodclaat.thir.Ty) {
     let on = push_node(mut b, at, .Call { path: "core::future::into_future::IntoFuture::into_future", targs: [], fun: bloodclaat.thir.NONE, args: [made] }, bloodclaat.thir.Ty { kind: .Other })
     b.exprs[at].kind = .Call { path: "bc::await", targs: [], fun: on, args: [on] }
     b.exprs.push(b.exprs[whole].clone())
+}
+
+/// Binds each field of a struct on its own, where one with drop work is moved out of it and its name, a `let`'s, a
+/// parameter's or one a pattern binds, is only ever used for its fields: what stays is then ended as locals are.
+pub fn World.split_moved(w: World, mut b: bloodclaat.thir.Body) {
+    // No part takes the name of another local, which would hide it.
+    let taken: Set<str> = Set.new()
+    for s in b.stmts { if s.kind is .Let { pat, .. } { note_names(pat, mut taken) } }
+    for a in b.arms { note_names(a.pat, mut taken) }
+    for q in b.params { note_names(q.pat, mut taken) }
+    for s in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[s].kind.clone() else { continue }
+        if init == bloodclaat.thir.NONE { continue }
+        w.split_bound(mut b, mut pat, mut taken)
+        b.stmts[s].kind = .Let { pat, init, otherwise }
+    }
+    for a in 0..b.arms.len() {
+        let pat = b.arms[a].pat.clone()
+        w.split_bound(mut b, mut pat, mut taken)
+        b.arms[a].pat = pat
+    }
+    // `insert_drops` ends what a parameter's pattern binds where the parameter would end.
+    for q in 0..b.params.len() {
+        let pat = b.params[q].pat.clone()
+        if !(pat.kind is .Bind { .. }) { continue }
+        w.split_bound(mut b, mut pat, mut taken)
+        b.params[q].pat = pat
+    }
+}
+
+/// `split_moved` of each name that `pat` binds.
+priv fn World.split_bound(w: World, mut b: bloodclaat.thir.Body, mut pat: bloodclaat.thir.Pat, mut taken: Set<str>) {
+    match pat.kind.clone() {
+        .Bind { name, id, by_ref: false, sub, .. } if sub.len() == 0 => if w.split_name(mut b, id, name, pat, mut taken) is .Some(leaf) { pat.kind = leaf },
+        .Variant { path, index, subs, fields } => {
+            let parts = subs.clone()
+            for i in 0..parts.len() { w.split_bound(mut b, mut parts[i], mut taken) }
+            pat.kind = .Variant { path, index, subs: parts, fields }
+        }
+        .Leaf { subs, fields } => {
+            let parts = subs.clone()
+            for i in 0..parts.len() { w.split_bound(mut b, mut parts[i], mut taken) }
+            pat.kind = .Leaf { subs: parts, fields }
+        }
+        _ => {}
+    }
+}
+
+/// The pattern that binds the fields of local `id` in place of `pat`, and each use of a field made one of its name.
+priv fn World.split_name(w: World, mut b: bloodclaat.thir.Body, id: u64, whole: str, pat: bloodclaat.thir.Pat, mut taken: Set<str>) -> Option<bloodclaat.thir.PatKind> {
+    let i = if pat.ty.kind == .Adt && !pat.ty.shared { w.type_def(pat.ty.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || w.has_drop(i) || w.owns_memory(w.krate.types[i].path) { return .None }
+    let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
+    if d.generics.len() != pat.ty.args.len() { return .None }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    for k in 0..d.generics.len() { with.insert(d.generics[k].name.clone(), pat.ty.args[k].clone()) }
+    let types: Vec<bloodclaat.thir.Ty> = []
+    for f in d.variants[0].fields { types.push(substituted(f.ty.clone(), with)) }
+    // One field with drop work is moved as it stands.
+    if (types.filter { t => w.needs_drop(t) }).len() < 2 { return .None }
+    let uses = 0u64
+    let fields: Vec<(u64, u64)> = []
+    let lent: Set<u64> = Set.new()
+    let used_fields: Set<u64> = Set.new()
+    for e in 0..b.exprs.len() {
+        match b.exprs[e].kind.clone() {
+            .Var { id: used } => if used == id { uses += 1 },
+            .Field { of, variant: _, index } => {
+                // Another field or element reached through one is that field's business.
+                let _ = lent.insert(strip(b, of))
+                if b.exprs[strip(b, of)].kind is .Var { id: used } && used == id {
+                    fields.push((e, index))
+                    let _ = used_fields.insert(index)
+                }
+            }
+            .Index { of, .. } | .Borrow { of, .. } => { let _ = lent.insert(strip(b, of)) }
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => {
+                let on = strip(b, lhs)
+                while b.exprs[on].kind is .Field { of, .. } { on = strip(b, of) }
+                if b.exprs[on].kind is .Var { id: used } && used == id { return .None }
+            }
+            // What a closure takes of it stands under this name in the closure's own body.
+            .Closure { upvars, .. } => for u in upvars { for x in within_tree(b, u) { if b.exprs[x].kind is .Var { id: used } && used == id { return .None } } },
+            _ => {}
+        }
+    }
+    let moves = fields.any { f => !lent.contains(f.0) && w.needs_drop(b.exprs[f.0].ty) }
+    if !moves || uses != fields.len() { return .None }
+    // A number no local of a body has.
+    let first = (1u64 << 42) + ((b.exprs.len() + fields[0].0) << 16)
+    let subs: Vec<bloodclaat.thir.Pat> = []
+    let places: Vec<u64> = []
+    // The last is bound first, so that they end in the order of the fields.
+    let k = types.len()
+    while k > 0 {
+        k -= 1
+        let name = d.variants[0].fields[k].name.clone()
+        let kept = used_fields.contains(k) || w.needs_drop(types[k])
+        if name.byte(0) <= '9' || kept && taken.contains(name) { name = "${if whole == "self" { "own" } else { whole }}_$name" }
+        while kept && !taken.insert(name.clone()) { name = "${name}_part" }
+        let kind: bloodclaat.thir.PatKind = if kept { .Bind { name, id: first + k, by_ref: false, mutable: false, sub: [] } } else { .Wild }
+        subs.push(bloodclaat.thir.Pat { kind, ty: types[k].clone(), loc: pat.loc.clone() })
+        places.push(k)
+    }
+    for (e, index) in fields { b.exprs[e].kind = .Var { id: first + index } }
+    .Some(.Leaf { subs, fields: places })
 }
