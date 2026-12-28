@@ -108,10 +108,36 @@ package_version() {
   echo "$v"
 }
 
-# native_libs UNIT: the C libraries its build links, which build scripts name with `-l`. A static
-# one is built by such a script too, and is not there for Blood to link.
+# native_libs UNIT: the C libraries its build links, which build scripts name with `-l`. A static one,
+# which such a script builds, is `static=NAME`.
 native_libs() {
-  awk 'p == "-l" && !/^static/ { sub(/^dylib=/, ""); sub(/:.*/, ""); printf "%s ", $0 } { p = $0 }' "$DUMPS/$1.args"
+  awk 'p == "-l" { kind = /^static[:=]/ ? "static=" : ""; sub(/^[a-z]+(:[-+,a-z]*)?=/, ""); sub(/:.*/, ""); printf "%s%s ", kind, $0 } { p = $0 }' "$DUMPS/$1.args"
+}
+
+# native_file UNIT NAME: the static library of that name in the folders its build searches, or nothing.
+native_file() {
+  local root dir; root=$(head -1 "$DUMPS/$1.args")
+  while read -r dir; do
+    dir=${dir#native=}; dir=${dir#all=}; [[ $dir == /* ]] || dir=$root/$dir
+    [ ! -f "$dir/lib$2.a" ] || { echo "$dir/lib$2.a"; return; }
+  done < <(awk 'p == "-L" && !/^(dependency|crate|framework)=/ { print } { p = $0 }' "$DUMPS/$1.args")
+}
+
+# keep_native LIST PACKAGE: copies the static libraries that PACKAGE/package.blood names to PACKAGE/native.
+# They are C and assembly of the crates' own, built by their scripts, and are linked as they are.
+keep_native() {
+  local unit lib file at bad=0
+  grep -q 'lib_dirs: \["native"\]' "$2/package.blood" 2>/dev/null || return 0
+  mkdir -p "$2/native"
+  local -A from=()
+  while IFS=$'\t' read -r unit lib; do
+    grep -q "libs: \[.*\"$lib\"" "$2/package.blood" || continue
+    file=$(native_file "$unit" "$lib"); at=$2/native/lib$lib.a
+    if [ -z "$file" ]; then echo "$unit: its static library $lib is not where its build says" >&2; bad=1; continue; fi
+    if [ -n "${from[$lib]:-}" ] && ! cmp -s "$file" "$at"; then echo "$unit and ${from[$lib]} each have a static library $lib: the package holds one" >&2; bad=1; continue; fi
+    from[$lib]=$unit; cmp -s "$file" "$at" || cp "$file" "$at"
+  done < <(awk -F'\t' '{ n = split($10, l, " "); for (i = 1; i <= n; i++) if (sub(/^static=/, "", l[i])) print $1 "\t" l[i] }' "$1")
+  return $bad
 }
 
 # provenance: what the translator writes into bloodclaat.json about itself and the dumps.
@@ -157,5 +183,6 @@ translate() {
     awk -F'\t' -v OFS='\t' -v u="$last" -v empty="$work/dumps/$last.thir" '$1 == u { $3 = empty } 1' "$work/list" > "$work/list.new" && mv "$work/list.new" "$work/list"
   done
   rm -rf "$work/dumps"
+  case $rc in 0|3) keep_native "$work/list" "$work/out" || rc=3;; esac
   return $rc
 }
