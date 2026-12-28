@@ -45,6 +45,7 @@ fn main() {
     println!("{}", show(vec![[1u8, 2]]));
     println!("{}", show(([1u32, 2], "a")));
     println!("{}", show([[Point { x: 1 }], [Point { x: -2 }]]));
+    println!("{} {}", show((5u8,)), show(((), [(1u8,)])));
     println!("{}", show_made::<Four>(7));
     println!("{}", show_twice((1u8, "b", 2.5f64)));
     let h = Held::<Four> { bytes: Four::made(2), at: 1 };
