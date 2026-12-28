@@ -289,9 +289,11 @@ pub fn World.call_channel(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, 
     if path.starts_with("tokio::sync::broadcast::") { return .Some(w.call_broadcast(b, mut c, e, last_name(path), args)) }
     if path.starts_with("tokio::sync::watch::") { return .Some(w.call_watched(b, mut c, e, last_name(path), args)) }
     let beam = path.starts_with("crossbeam_channel::")
-    if !beam && !path.starts_with("std::sync::mpsc::") { return .None }
+    let flume = path.starts_with("flume_channel::")
+    if !beam && !flume && !path.starts_with("std::sync::mpsc::") { return .None }
     let errors = if beam { "Beam" } else { "" }
     let ty: view bloodclaat.thir.Ty = b.exprs[e].ty
+    let path = path.strip_suffix("_async") ?? path  // of flume, whose task is a thread here
     match last_name(path) {
         "channel" | "unbounded" => .Some(atom("${c.rt(w, "channel_unbounded")}()")),
         "sync_channel" | "bounded" => .Some(atom("${c.rt(w, "channel_bounded")}(${w.value(b, mut c, args[0], true).flat()})")),
@@ -306,6 +308,8 @@ pub fn World.call_channel(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, 
             // `tokio`'s oneshot answers the value back as it is.
             let body = if last_name(path) == "oneshot_send" {
                 "let $outcome: ${w.ty(mut c, ty)} = if ${c.rt(w, "channel_send")}(${end.s}, $slot) { .Ok(()) } else { .Err($back) }"
+            } else if flume && last_name(path) == "send" {
+                "let $outcome: ${w.ty(mut c, ty)} = if ${c.rt(w, "channel_send")}(${end.s}, $slot) { .Ok(()) } else { .Err(${w.ty(mut c, ty.args[1])} { f0: $back }) }"
             } else if last_name(path) == "send" {
                 "let $outcome: ${w.ty(mut c, ty)} = if ${c.rt(w, "channel_send")}(${end.s}, $slot) { .Ok(()) } else { .Err(${c.rt(w, "${if ty.args[1].name == "std::AsyncSendError" { "Async" } else { errors }}SendError")}<${w.ty(mut c, value)}> { value: $back }) }"
             } else {
@@ -334,8 +338,14 @@ pub fn World.call_channel(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, 
             let (slot, why, answer) = (c.fresh("slot"), c.fresh("why"), c.fresh("received"))
             let got = w.message(mut c, value, slot)
             let receive = c.rt(w, "channel_${last_name(path)}")
-            let arms = if wait.len() == 0 && last_name(path) == "recv" { ".Some($slot) => .Ok($got),\n.None => .Err(${c.rt(w, "${if ty.args[1].name == "std::AsyncRecvError" { "Async" } else { errors }}RecvError")} {}),\n" } else { ".Ok($slot) => .Ok($got),\n.Err($why) => .Err(${if beam { "${c.rt(w, "beam_${last_name(path)}")}($why)" } else { why.clone() }}),\n" }
+            let failed = if last_name(path) == "try_recv" { ".Empty" } else { ".Timeout" }
+            let arms = if flume && last_name(path) == "recv" { ".Some($slot) => .Ok($got),\n.None => .Err(.Disconnected),\n" } else if flume { ".Ok($slot) => .Ok($got),\n.Err($failed) => .Err($failed),\n.Err(.Disconnected) => .Err(.Disconnected),\n" } else if wait.len() == 0 && last_name(path) == "recv" { ".Some($slot) => .Ok($got),\n.None => .Err(${c.rt(w, "${if ty.args[1].name == "std::AsyncRecvError" { "Async" } else { errors }}RecvError")} {}),\n" } else { ".Ok($slot) => .Ok($got),\n.Err($why) => .Err(${if beam { "${c.rt(w, "beam_${last_name(path)}")}($why)" } else { why.clone() }}),\n" }
             .Some(Out { pre: end.pre.clone(), s: "{\nlet $answer: ${w.ty(mut c, ty)} = match $receive(${end.s}$wait) {\n$arms}\n$answer\n}", p: ATOM })
+        }
+        "is_disconnected" | "capacity" | "sender_count" | "receiver_count" | "same_channel" if flume => {
+            let ends: Vec<str> = []
+            for a in args { ends.push("${w.value(b, mut c, a, false).flat()}.n") }
+            .Some(atom("${c.rt(w, "channel_${last_name(path)}")}(${std.text.join(ends, ", ")})"))
         }
         "len" | "is_empty" | "is_full" => {
             if args.len() != 1 || !is_end(b.exprs[args[0]].ty.peel().name) { return .Some(c.problem("call to $path")) }
@@ -350,13 +360,6 @@ pub fn World.call_channel(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, 
 /// The message of type `t` taken out of the slot `at`, which is then free.
 pub fn World.message(w: World, mut c: Cx, t: bloodclaat.thir.Ty, at: str) -> str {
     "(${w.cell_op(mut c, t, "release")}(${c.rt(w, "Handle")} { at: $at }) ?? ${c.rt(w, "panic")}<${w.ty(mut c, t)}>(\"a message received twice\"))"
-}
-
-/// Lines that end the receiver at `place` of messages of type `t` that have drop work.
-pub fn World.dispose_receiver(w: World, mut c: Cx, t: bloodclaat.thir.Ty, place: str) -> str {
-    let (slot, left) = (c.fresh("slot"), c.fresh("left"))
-    let message = w.message(mut c, t, slot)
-    "loop {\nmatch ${c.rt(w, "channel_try_recv")}($place) {\n.Ok($slot) => {\nlet $left = $message\n${w.dispose(mut c, t, left)}},\n.Err(_) => break,\n}\n}\n${c.rt(w, "receiver_close")}(move $place)\n"
 }
 
 /// `tokio::sync::broadcast`. A message is put in a slot of its own for every receiver there is.

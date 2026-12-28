@@ -1854,6 +1854,11 @@ on a channel of no capacity it succeeds only while a receiver is blocked waiting
 `crossbeam_channel` is a mapped crate over the same channels, with error types of its own since its errors say other things than
 `std`'s. Its `select!`, `after`, `tick`, `never` and timed sends are gaps.
 
+`flume` is one more, but for its errors, which stay the crate's own types. A task is a thread here, so `recv_async` and `send_async` are the
+calls without `_async`. Each message goes to one of the receivers, and what is left ends with the last end of all, not with the last
+receiver. Gaps: its streams and sinks, `drain`, timed sends, `WeakSender`, `Selector`, an `_async` future that is kept and polled by hand,
+and one that a `timeout`, a `select!` or an `abort` can end.
+
 ## Processes
 
 `std::process::Command` is a runtime struct that `posix_spawn` starts (`runtime/system.c`), looking a bare name up on the `PATH` the
