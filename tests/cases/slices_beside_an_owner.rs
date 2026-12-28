@@ -134,7 +134,23 @@ fn wrap(i: &[u8], tag: u8, length: Length) -> ParseResult<'_, usize> {
     Ok((rem, n))
 }
 
+fn named<'a>(i: &'a [u8], hdr: &Header) -> ParseResult<'a, &'a [u8]> {
+    match hdr.tag {
+        2 => Ok((i, b"default")),
+        3 => Ok((i, b"")),
+        _ => Ok((&i[1..], &i[..1])),
+    }
+}
+
+fn parse_named(input: &[u8]) -> ParseResult<'_, Any<'_>> {
+    let (i, header) = Header::from_ber(input)?;
+    let (i, data) = named(i, &header)?;
+    Ok((i, Any { header, data }))
+}
+
 fn main() {
+    // An answer that is a constant's lies nowhere in the input.
+    println!("{:?} {:?} {:?}", parse_named(&[2, 1, 7]), parse_named(&[3, 1, 7]), parse_named(&[4, 1, 7, 8]));
     let bytes = [48u8, 128, 2, 1, 7, 0, 0, 9];
     println!("{:?}", parse_ber_any(&bytes));
     println!("{:?} {:?}", parse_der_any(&bytes[2..]), parse_der_any(&bytes[1..]));

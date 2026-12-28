@@ -329,6 +329,13 @@ uint64_t bc_address(const uint8_t *xs, size_t len) {
     return (uint64_t)(uintptr_t)xs;
 }
 
+/* Whether the `n` bytes at `at` lie in the program itself, as a constant's do: those stay. A shared library's are not known. */
+extern const char __executable_start[], _end[];
+bool bc_lasting(uint64_t at, uint64_t n) {
+    uint64_t from = (uint64_t)(uintptr_t)__executable_start, to = (uint64_t)(uintptr_t)_end;
+    return at >= from && at <= to && n <= to - at;
+}
+
 /* Where the compiler must have its memory accesses in order. */
 void bc_volatile_point(void) { __asm__ __volatile__("" ::: "memory"); }
 
