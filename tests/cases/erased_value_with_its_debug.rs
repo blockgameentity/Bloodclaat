@@ -2,7 +2,7 @@
 // type, as aws-smithy-types' TypeErasedBox, in which every setting of a client lies.
 use std::any::Any;
 use std::fmt::{self, Debug};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 type Shown = Arc<dyn Fn(&Box<dyn Any + Send + Sync>, &mut fmt::Formatter<'_>) -> fmt::Result + Send + Sync>;
 type Cloned = Arc<dyn Fn(&Box<dyn Any + Send + Sync>) -> Erased + Send + Sync>;
@@ -33,6 +33,8 @@ impl Erased {
 enum Value<T> { Set(T), ExplicitlyUnset(&'static str) }
 #[derive(Debug, Clone)]
 struct Timeout { connect: Option<u32> }
+#[derive(Debug)]
+struct Partition { name: String, used: Arc<Mutex<u32>> }
 
 fn main() {
     let whole = Erased::new_with_clone(Value::Set(Timeout { connect: Some(3) }));
@@ -42,5 +44,10 @@ fn main() {
     if let Some(Value::Set(t)) = again.downcast_ref::<Value<Timeout>>() { println!("{:?}", t.connect); }
     let unset = Erased::new(Value::<Timeout>::ExplicitlyUnset("timeout"));
     println!("{unset:?} {}", unset.try_clone().is_none());
+    let used = Arc::new(Mutex::new(1));
+    let part = Erased::new(Partition { name: "p".to_string(), used: used.clone() });
+    *used.lock().unwrap() += 1;
+    println!("{part:?}");
+    if let Some(p) = part.downcast_ref::<Partition>() { println!("{} {}", p.name, p.used.lock().unwrap()); }
     println!("{:?} {:?}", Erased::new("text".to_string()), Erased::new(()));
 }

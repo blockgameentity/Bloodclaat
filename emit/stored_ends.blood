@@ -1,0 +1,412 @@
+/// What a value kept behind a type of its own ends: a stored closure, and what lies in a `dyn Any`. Whether any
+/// does is known before the bodies are written, since every holder of one has to end it then.
+namespace bloodclaat.emit
+
+/// `found` with each closure that is only made as what it is kept as, and without those that are not kept.
+/// `waits` is set where a kept async block waits for something.
+pub fn World.kept_stored(w: World, found: Vec<Stored>, mut waits: bool) -> Vec<Stored> {
+    let out: Vec<Stored> = []
+    let by_owner: Map<str, Map<str, bool>> = Map.new()
+    for s in found {
+        if s.callee != ONLY_MADE {
+            out.push(s.clone())
+            continue
+        }
+        let made = s.sig[0].clone()
+        w.names.fix(w.at.to_owned(), mut made)
+        let at: str = made.name.clone()
+        let is = false
+        while (try at.rfind("::{closure")).ok() is .Some(cut) {
+            at = at[..cut].clone()
+            if !w.has_body(at) { break }
+            if !by_owner.contains(at) { by_owner.insert(at.clone(), w.closures_held_in(w.named_body(at))) }
+            if by_owner.lookup(at) is .Some(held) && held.contains(made.name) { is = true }
+        }
+        if !is { continue }
+        let .Some(ty) = w.kept_type(made.name, made.told == "once", 0) else { continue }
+        if later_answer(ty) is .Some(_) && w.block_waits(made.name) { waits = true }
+        if s.captures.len() == 0 { continue }
+        let sig: bloodclaat.thir.Ty = if later_answer(ty) is .Some(_) { ty.args[0].clone() } else { ty }
+        out.push(Stored { sig: [sig], callee: "", arg: 0, captures: s.captures.clone(), targs: [] })
+    }
+    out
+}
+
+// A stored closure ends what it holds with drop work. That is asked of a signature, not of a closure:
+// every holder of a `dyn Fn` has to end it once one closure of the signature holds such a value.
+
+/// A closure that may be stored: the signature it is stored as, or the call and argument that take it.
+pub struct Stored {
+    /// The `dyn` type itself, as dumped.
+    pub sig: Vec<bloodclaat.thir.Ty>
+    pub callee: str
+    pub arg: u64
+    pub captures: Vec<bloodclaat.thir.Ty>
+    pub targs: Vec<bloodclaat.thir.Ty>
+}
+
+/// The bodies that write a closure, which alone can store one.
+pub fn closure_holders(d: bloodclaat.thir.Dump) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for path in d.order { if (try path.rfind("::{closure")).ok() is .Some(cut) { let _ = out.insert(path[..cut].clone()) } }
+    out
+}
+
+/// What the body at `path` may store.
+pub fn closures_stored(d: bloodclaat.thir.Dump, path: str) -> Vec<Stored> {
+    let b = bloodclaat.thir.Body.read(d, path)
+    closures_given_once(mut b)
+    let out: Vec<Stored> = []
+    for at in 0..b.exprs.len() {
+        let x: view bloodclaat.thir.Expr = b.exprs[at]
+        match x.kind.clone() {
+            // The dump spells a `dyn` type out until it is read with its names.
+            .Coerce { of, .. } if x.ty.peel().kind == .Dyn && x.ty.peel().name.contains("ops::Fn") => {
+                let captures = captured_whole(b, of)
+                if captures.len() > 0 { out.push(Stored { sig: [x.ty.clone()], callee: "", arg: 0, captures, targs: [] }) }
+            }
+            // Whether it is kept in a type of the program's is asked with that known.
+            .Closure { .. } if x.ty.kind == .Closure => {
+                let captures = captured_whole(b, at)
+                out.push(Stored { sig: [x.ty.clone()], callee: ONLY_MADE, arg: 0, captures, targs: [] })
+            }
+            .Call { path: callee, targs, args, .. } => for i in 0..args.len() {
+                let captures = captured_whole(b, args[i])
+                if captures.len() > 0 { out.push(Stored { sig: [], callee: callee.clone(), arg: i, captures, targs: targs.clone() }) }
+            },
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The types the closure `e` captures by value, those that are numbers aside.
+priv fn captured_whole(b: bloodclaat.thir.Body, e: u64) -> Vec<bloodclaat.thir.Ty> {
+    let out: Vec<bloodclaat.thir.Ty> = []
+    let at = strip(b, e)
+    // `Box::new(move || ..)`.
+    if at < b.exprs.len() && b.exprs[at].kind is .Call { path, args, .. } && path.starts_with("alloc::boxed::") && path.ends_with("::new") && args.len() == 1 { return captured_whole(b, args[0]) }
+    if at >= b.exprs.len() { return out }
+    let .Closure { upvars, .. } = b.exprs[at].kind.clone() else { return out }
+    for u in upvars {
+        let of = strip(b, u)
+        if !(b.exprs[of].kind is .Borrow { .. }) && b.exprs[of].ty.kind != .Prim && b.exprs[of].ty.kind != .Ref { out.push(b.exprs[of].ty.clone()) }
+    }
+    out
+}
+
+/// The signatures of `found`, from the crate `o` holds, that a closure over a value with drop work is
+/// stored as, added to `fn_drops`. One over slots alone is no reason: it keeps its handles.
+pub fn Program.note_stored(mut p: Program, o: Open, all: Vec<Stored>, named: Map<str, u64>) {
+    let waits = false
+    let found = p.world(o).kept_stored(all, mut waits)
+    if waits { let _ = p.fn_drops.insert(BLOCK_WAITS.clone()) }
+    let more = true
+    while more {
+        let sigs: Vec<str> = []
+        let w = p.world(o)
+        for s in found {
+            let sig: Vec<bloodclaat.thir.Ty> = []
+            if s.callee.len() == 0 {
+                let own = s.sig[0].clone()
+                w.names.fix(w.at.to_owned(), mut own)
+                if !is_boxed_fn(own) { continue }
+                for t in own.peel().args { sig.push(t.clone()) }
+            } else {
+                let .Some(n) = named.lookup(s.callee) else { continue }
+                let taken: bloodclaat.thir.Ty = w.stored_as(n, s.arg, s.targs.clone()) ?? (w.once_taken(n, s.arg) ?? continue)
+                for t in taken.peel().args { sig.push(t.clone()) }
+            }
+            let name = fn_name_of(sig)
+            if name.len() == 0 || w.fn_drops.contains(name) { continue }
+            let owns = s.captures.any { t => {
+                let own = t.clone()
+                w.names.fix(w.at.to_owned(), mut own)
+                w.needs_drop(own.peel()) && !w.only_slots(own.peel(), mut Set.new())
+            } }
+            if owns { sigs.push(name) }
+        }
+        more = false
+        for name in sigs { if p.fn_drops.insert(name.clone()) { more = true } }
+    }
+}
+
+
+/// `note_stored` of every crate. A callback that turns out to end what it holds makes an `Arc` of it a handle where
+/// a declaration names it too, and what holds that has drop work in turn: so until no more are found.
+pub fn Program.settle_stored(mut p: Program, opens: Vec<Open>, stored_by: Vec<Vec<Stored>>, named: Map<str, u64>, name: str) {
+    let kept = p.kept_any(opens, named)
+    loop {
+        let before = p.fn_drops.len()
+        for n in 0..opens.len() { p.note_stored(opens[n], stored_by[n], named) }
+        if !p.fn_drops.contains(ANY_ENDS) && p.ends_any(opens, kept) { let _ = p.fn_drops.insert(ANY_ENDS.clone()) }
+        if p.fn_drops.len() == before { return }
+        p.count_declared(name)
+    }
+}
+
+/// Among `fn_drops`: some value put into a `Box<dyn Any>` has to be ended.
+pub const ANY_ENDS: str = "dyn Any ends"
+
+/// A type that a value put into a `Box<dyn Any>` has, as the crate at `at` of the opened names it.
+struct Kept {
+    at: u64
+    ty: bloodclaat.thir.Ty
+}
+
+/// The types of what the program puts into a `Box<dyn Any>`, as a function that puts away a `T` of its own is
+/// called, until one is found whose value has to be ended. What lies in an `Arc<dyn Any>` is no question: one
+/// that ends stays a gap there.
+priv fn Program.kept_any(mut p: Program, opens: Vec<Open>, named: Map<str, u64>) -> Vec<Kept> {
+    let out: Vec<Kept> = []
+    // The functions that put a value of a parameter's type away, with those parameters.
+    let takers: Map<str, Vec<str>> = Map.new()
+    let work: Vec<str> = []
+    for n in 0..opens.len() {
+        for path in opens[n].dump.order {
+            if !opens[n].dump.has_dyn(path) { continue }
+            let owner = owner_of(path)
+            let of = named.lookup(owner)
+            if of is .Some(f) && p.skipped_fns.contains(f) { continue }
+            let w = p.world(opens[n])
+            let b = w.named_body(path)
+            for x in b.exprs {
+                let .Coerce { of: from, how } = x.kind.clone() else { continue }
+                let given: view bloodclaat.thir.Ty = b.exprs[from].ty
+                if how != "Unsize" || !is_any(x.ty) || x.ty.shared || given.kind is .Ref | .RefMut && !given.told.starts_with("box ") || is_any(given.peel()) { continue }
+                let params: Vec<str> = []
+                if of is .Some(f) { params_in(given, w.krate.fns[f], mut params) }
+                out.push(Kept { at: n, ty: given.to_owned() })
+                if note_taker(mut takers, owner, params) { work.push(owner.clone()) }
+            }
+        }
+    }
+    let next = 0u64
+    while next < work.len() {
+        if p.ends_any(opens, out) { return out }
+        let taker: str = work[next].clone()
+        next += 1
+        let .Some(f) = named.lookup(taker) else { continue }
+        let mine: Vec<str> = if takers.lookup(taker) is .Some(names) { names.clone() } else { [] }
+        let method = last_name(taker)
+        for n in 0..opens.len() {
+            for path in opens[n].dump.order {
+                if !opens[n].dump.calls_like(path, method) { continue }
+                let owner = owner_of(path)
+                let of = named.lookup(owner)
+                if of is .Some(g) && p.skipped_fns.contains(g) { continue }
+                let w = p.world(opens[n])
+                let b = w.named_body(path)
+                for x in b.exprs {
+                    let (callee, targs) = match x.kind.clone() {
+                        .Call { path: called, targs, .. } => (called, targs),
+                        .Zst { path: called, targs } => (called, targs),
+                        _ => continue,
+                    }
+                    // Which impl a call of a trait's method reaches is not asked: any of its types may be put away.
+                    let direct = named.lookup(callee) == .Some(f)
+                    let through = !direct && w.trait_item(callee) is .Some((_, name)) && name == method
+                    if !direct && !through { continue }
+                    let params: Vec<str> = []
+                    for k in 0..targs.len() {
+                        if !through && (k >= w.krate.fns[f].generics.len() || !mine.contains(w.krate.fns[f].generics[k].name)) { continue }
+                        let given = targs[k].clone()
+                        w.names.fix(w.at.to_owned(), mut given)
+                        out.push(Kept { at: n, ty: given })
+                        if of is .Some(g) { params_in(targs[k], w.krate.fns[g], mut params) }
+                    }
+                    if note_taker(mut takers, owner, params) { work.push(owner.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Adds `params` to what `owner` puts away, saying whether any was new.
+priv fn note_taker(mut takers: Map<str, Vec<str>>, owner: str, params: Vec<str>) -> bool {
+    let all: Vec<str> = if takers.lookup(owner) is .Some(names) { names.clone() } else { [] }
+    let before = all.len()
+    for name in params { if !all.contains(name) { all.push(name.clone()) } }
+    if all.len() == before { return false }
+    takers.insert(owner.clone(), all)
+    true
+}
+
+/// Whether a value of one of `kept` has to be ended.
+priv fn Program.ends_any(p: Program, opens: Vec<Open>, kept: Vec<Kept>) -> bool {
+    kept.any { k =>
+        let w = p.world(opens[k.at])
+        let t = k.ty.clone()
+        let _ = w.count_ty(mut t)
+        w.needs_drop(t)
+    }
+}
+
+/// What ends the value in a `dyn Any`, a function of the root module, or nothing where none has to be.
+pub fn World.any_glue(w: World, mut out: Output) -> str {
+    if !out.uses.contains("dyn-any") || !w.fn_drops.contains(ANY_ENDS) { return "" }
+    let c = w.root_cx("DynAny.dispose")
+    let found: Vec<str> = []
+    for u in out.uses.items_view() { if u.starts_with(ANY_END) { found.push(u[ANY_END.len()..].clone()) } }
+    found.sort()
+    let arms = ""
+    let last = ""
+    for one in found {
+        let part = std.text.split_views(one, "\u{1}")
+        if part[0] == last { continue }
+        last = part[0].to_owned()
+        arms.push(".${part[0]}(v) => {\n${part[1]}},\n")
+        for called in std.text.split_views(part[2].to_owned(), "\u{3}") { if called.len() > 0 { let _ = c.effect.calls.insert(called.to_owned()) } }
+        for service in std.text.split_views(part[3].to_owned(), "\u{3}") { if service.len() > 0 { let _ = c.effect.needs.insert(service.to_owned()) } }
+    }
+    let key = "${w.krate.name}::DynAny.dispose"
+    out.effects.insert(key.clone(), c.effect.clone())
+    "\npub fn DynAny.dispose(move this: DynAny)${slot(key)} {\nmatch move this {\n${arms}_ => {},\n}\n}\n"
+}
+
+/// Before each variant of `dyn Any` whose value has to be ended: its lines, and what they call and need.
+const ANY_END: str = "dyn-any-end "
+
+// `dyn Any`: one enum, which the root module declares, with a variant for each type the program
+// turns into it or asks it about. A variant goes by the type's identity, as `TypeId` does, so two
+// Rust types Blood writes as one, such as `usize` and `u64`, stay two.
+
+/// The enum, as the module of `c` writes it.
+pub fn World.any_type(w: World, mut c: Cx) -> str {
+    c.uses.insert("dyn-any")
+    w.spell(mut c, w.krate.name, "DynAny")
+}
+
+/// The variant that holds a `t`, which the enum gets for being asked. None where no value of `t`
+/// can be kept in it.
+priv fn World.any_variant(w: World, mut c: Cx, t: bloodclaat.thir.Ty, lent: bool) -> Option<str> {
+    // A value kept by copy has to be one nothing changes. One that is `lent` is ended by its owner, any other by the enum.
+    let ends = !lent && w.needs_drop(t)
+    if w.shares(t, mut Set.new()) || ends && !w.fn_drops.contains(ANY_ENDS) { return .None }
+    let text = ""
+    if !identity(t, mut text) { return .None }
+    let at = Cx.new(w.krate.name, "DynAny")
+    let spelled = w.ty(mut at, t)
+    if at.problems.len() > 0 { return .None }
+    for u in at.uses.items_view() { c.uses.insert(u.clone()) }
+    let variant = "Of_"
+    for n in 0..spelled.len() {
+        let byte = spelled.byte(n)
+        variant.push(if byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9' { std.text.from_scalar(byte.to_u32()) } else { "_" })
+    }
+    variant.push("_${fnv(text)}")
+    if ends {
+        let own = w.root_cx("DynAny.dispose")
+        let lines = w.dispose(mut own, t, "v")
+        if own.problems.len() > 0 { return .None }
+        for u in own.uses.items_view() { c.uses.insert(u.clone()) }
+        c.uses.insert("$ANY_END$variant\u{1}$lines\u{1}${std.text.join(own.effect.calls.items(), "\u{3}")}\u{1}${std.text.join(own.effect.needs.items(), "\u{3}")}")
+    }
+    c.uses.insert("dyn-any+ $variant|$spelled")
+    .Some(variant)
+}
+
+/// The value at `e`, a pointer to a sized value or a `dyn` itself, seen as `dyn Any`.
+pub fn World.any_unsize(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: bool) -> Out {
+    let from: view bloodclaat.thir.Ty = b.exprs[e].ty
+    if is_any(from.peel()) { return w.expr(b, mut c, e, typed) }
+    if from.peel().kind == .Dyn { return c.problem("another `dyn` seen as `dyn Any`") }
+    // The enum holds the value, so what changes through it has to be its only copy.
+    if from.kind == .RefMut { return c.problem("a `&mut` of a value as `&mut dyn Any`") }
+    // What the pointer leads to: a `Box` is the value itself here, with a count of how many.
+    // A `Box` of a reference is a `box` around it, which is looked at first: its `&` stays.
+    let owns = from.told.starts_with("box ") || from.told.starts_with("arc ") || from.told.starts_with("rc ")
+    let of = if from.kind == .Ref && from.args.len() == 1 && !owns {
+        from.args[0].clone()
+    } else {
+        let t = from.to_owned()
+        // The pointer that is unsized is the outermost of what was around it.
+        if owns {
+            let cut = if t.told.starts_with("box vec ") { 7 } else { t.told.find(" ") ?? 0 } // Which list a box holds goes with it.
+            t.told = t.told[cut + 1..].clone()
+            t.shared = t.told.starts_with("arc ") || t.told.starts_with("rc ")
+        }
+        t
+    }
+    // Each holder of an `Arc` has a copy of the enum, of which none would be the last.
+    if owns && !from.told.starts_with("box ") && w.needs_drop(of) { return c.problem("${of.name}, which ends something, as Arc<dyn Any>") }
+    let variant = w.any_variant(mut c, of, from.kind == .Ref && !owns) ?? return c.problem("${of.name} as dyn Any")
+    let spelled = w.any_type(mut c)
+    let held = w.value(b, mut c, e, typed)
+    Out { pre: held.pre.clone(), s: "$spelled.$variant(${held.s})", p: ATOM }
+}
+
+/// `is`, `type_id` and the downcasts of `core::any`, asked of a `dyn Any` or of a sized value.
+pub fn World.call_any(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, targs: Vec<bloodclaat.thir.Ty>, args: Vec<u64>) -> Option<Out> {
+    if !(name is "is" | "type_id" | "downcast_ref" | "downcast_mut" | "downcast") || args.len() != 1 { return .None }
+    let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+    if name == "type_id" && on.kind != .Dyn { return .Some(w.type_id(mut c, on.to_owned())) }
+    if !is_any(on) { return .Some(c.problem("$name of this `dyn`")) }
+    if name == "downcast_mut" { return .Some(c.problem("downcast_mut")) }
+    if name == "type_id" {
+        let _ = w.any_type(mut c)
+        c.uses.insert("dyn-any-id")
+        let held = w.expr(b, mut c, args[0], false)
+        return .Some(Out { pre: held.pre.clone(), s: "${held.under(ATOM)}.type_id()", p: ATOM })
+    }
+    // `Box::downcast` names its allocator first.
+    if targs.len() == 0 { return .Some(c.problem("$name without its type")) }
+    let t: view bloodclaat.thir.Ty = targs[targs.len() - 1]
+    let variant = w.any_variant(mut c, t.to_owned(), name != "downcast") ?? return .Some(c.problem("$name::<${t.name}>"))
+    let held = w.value(b, mut c, args[0], false)
+    let answer = match name {
+        "is" => ".$variant(_) => true,\n_ => false,\n",
+        "downcast_ref" => ".$variant(v) => .Some(${if w.copies(t) { "v" } else { "v.clone()" }}),\n_ => .None,\n",
+        // A `Box` hands itself back when it holds something else.
+        _ => ".$variant(v) => .Ok(v),\nother => .Err(other),\n",
+    }
+    let moved = if name == "downcast" { "move " } else { "" }
+    let subject = "match $moved${held.under(ATOM)} {\n$answer}"
+    if name == "is" { return .Some(Out { pre: held.pre.clone(), s: subject, p: ATOM }) }
+    // Blood reads `.Some` and `.Ok` only where the type is written.
+    let of = w.ty(mut c, without_refs(t))
+    let ty = if name == "downcast" { "Result<$of, ${w.any_type(mut c)}>" } else { "Option<$of>" }
+    let found = c.fresh("found")
+    .Some(Out { pre: "${held.pre}let $found: $ty = $subject\n", s: found, p: ATOM })
+}
+
+/// The enum, for the root module.
+pub fn World.any_decls(w: World, mut out: Output) -> str {
+    if !out.uses.contains("dyn-any") { return "" }
+    let marked = "dyn-any+ "
+    let made: Vec<str> = []
+    for u in out.uses.items_view() { if u.starts_with(marked) { made.push(u[marked.len()..].clone()) } }
+    std.slice.sort_by(mut made) { a, b => a.cmp(b) }
+    let variants = ""
+    let ids = ""
+    let last = ""
+    for u in made {
+        let cut = u.find("|") ?? continue
+        let variant: str = u[..cut].clone()
+        // Crates write one type in one way.
+        if variant == last { continue }
+        last = variant.clone()
+        variants.push("$variant(${u[cut + 1..]}),\n")
+        // The number at the end of the name is the type's identity.
+        let tail = variant.rfind("_") ?? continue
+        ids.push(".$variant(_) => ${variant[tail + 1..]}u64,\n")
+    }
+    // Blood has no empty enum; nothing makes this variant.
+    if variants.len() == 0 {
+        variants = "Uninhabited\n"
+        ids = ".Uninhabited => 0u64,\n"
+    }
+    // Of one variant alone, the arm for any other would be one that Blood refuses as unreachable.
+    let one = !made.is_empty() && (made.all { u => u[..u.find("|") ?? 0] == made[0][..made[0].find("|") ?? 0] })
+    if one {
+        variants.push("Unmade,\n")
+        ids.push(".Unmade => 0u64,\n")
+    }
+    let text = "\n/// Every `dyn Any`.\npub enum DynAny {\n$variants}\n"
+    if out.uses.contains("dyn-any-id") { text.push("\nfn DynAny.type_id(this: DynAny) -> u64 {\nmatch this {\n$ids}\n}\n") }
+    text.push(w.any_glue(mut out))
+    let rt = "${w.krate.name}.rt"
+    text.push("\nimpl $rt.Debug for DynAny {\nfn fmt_debug(this: DynAny, mut f: $rt.Formatter) -> Result<(), $rt.FmtError> {\nf.pad(\"Any { .. }\")\n}\n}\n")
+    text
+}
