@@ -1,6 +1,9 @@
 // The last value of a block with something to close: where it is made of constants and numbers and texts of its own it stands last,
 // after what is closed. Where it calls, counts, stops or reads what a `drop` changes it is worked out first, as in Rust.
-//@ file-lacks: plain.blood let result
+// Of those in `plain` only `least` is: it reads the size of what is closed.
+//@ file-lacks: plain.blood let result:
+//@ file-has: plain.blood return .Err("nothing")
+//@ file-has: plain.blood let result = if n > door.size { n } else { LEAST }
 //@ file-has: first.blood let result
 use std::cell::Cell;
 
