@@ -409,7 +409,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | `part[i] = v`, `part` being `&mut list[lo..hi]` or a chunk of it | `list[lo + i] = v`, after the check Rust makes against the part |
 | `o.as_mut().unwrap()`, `match o { Some(ref mut x) => x, None => return }` | `let .Some(x) = o else ..` and `defer { o = .Some(x) }` |
 | `let x = match o.as_mut() { None => return .., Some(x) => x }`, or of a `Result` whose error is not named | the `let Some(x) = o else ..` that it is |
-| `let x = o.as_mut().ok_or(e)?` where `e` is the very error answered, also as `Ready` of a `poll` | `let .Some(x) = o else { return .Err(e) }` (`let_else_refused`) |
+| `let x = o.as_mut().ok_or(e)?` where `e` is the very error answered, also as `Ready` of a `poll` | `let .Some(x) = o else { return .Err(e) }` (`let_else_refused`). So too `let x = o.ok_or(e)?` of an `Option<&T>`, also where `?` converts `e` |
 | `ref mut` of a counted handle that is only followed, as the `Arc` in `let inner = self.inner.as_mut()..` | the handle, a number: nothing is stored back, so the rest of `self` may be changed meanwhile (`World.binds_handle`) |
 | such a local, where the block names the owner again after the local's last use and declares nothing in between | the lines up to that use are a block of their own, so the copy is stored back first |
 | such a local of a value behind a lock guard | stored back before each release of the guard, `drop(guard)` included; a guard dropped on only some paths is a gap |
