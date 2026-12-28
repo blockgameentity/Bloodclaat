@@ -8,7 +8,9 @@ pub fn World.by_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, types: Vec
     let held: Vec<u64> = []
     for n in 0..args.len() {
         held.push(bloodclaat.thir.NONE)
-        if n >= types.len() || types[n].kind != .Ptr { continue }
+        if n >= types.len() { continue }
+        if w.array_given(b, mut c, types, args, n, mut sig, mut cells) is .Some(place) { held[n] = place; continue }
+        if types[n].kind != .Ptr { continue }
         if c.hints.lookup("lent") == .Some("some $n") && w.optional_pointer(b, args[n]) is .Some(option) {
             let i = w.type_def(b.exprs[option].ty.peel().args[0].peel().name)
             let d: view bloodclaat.krate.TypeDef = w.krate.types[i]
@@ -76,28 +78,9 @@ pub fn World.by_address(w: World, b: bloodclaat.thir.Body, mut c: Cx, types: Vec
     held
 }
 
-/// Blood hands C a copy of a number or pointer, so one that is written through goes in a list of one,
-/// which C is given the address of, and is read back once C has returned.
-pub fn World.written_back(w: World, b: bloodclaat.thir.Body, mut c: Cx, answers: bool, cells: Vec<(u64, str)>, move out: Out) -> Out {
-    if cells.len() == 0 { return out }
-    let pre = ""
-    let post = ""
-    for cell in cells {
-        if cell.1 == "const" { continue }
-        let number = w.expr(b, mut c, cell.0, false).flat()
-        let of = w.in_cell(mut c, b.exprs[cell.0].ty) ?? "UNSUPPORTED"
-        pre.push("let ${cell.1}: Vec<$of> = [$number]\n")
-        post.push("$number = ${cell.1}[0]\n")
-    }
-    pre.push(out.pre)
-    if !answers { return Out { pre: "$pre${out.s}\n$post", s: "()", p: ATOM } }
-    let answer = c.fresh("answer")
-    Out { pre: "${pre}let $answer = ${out.s}\n$post", s: answer, p: ATOM }
-}
-
 /// Whether the call with arguments `args` visibly gives C more than the one value of type `ty`
 /// that argument `n` points to: by the pointer's type, or by a `usize` that is a known number.
-priv fn World.reaches_past(w: World, b: bloodclaat.thir.Body, types: Vec<bloodclaat.thir.Ty>, args: Vec<u64>, n: u64, ty: bloodclaat.thir.Ty) -> bool {
+fn World.reaches_past(w: World, b: bloodclaat.thir.Body, types: Vec<bloodclaat.thir.Ty>, args: Vec<u64>, n: u64, ty: bloodclaat.thir.Ty) -> bool {
     let .Some((size, _)) = w.layout(ty) else { return false }
     // Every pointer type the address passes through on its way to C.
     let at = strip(b, args[n])
@@ -144,7 +127,7 @@ priv fn World.copied_to_c(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
 }
 
 /// What a list of one holds for a value of `t` that C writes: a number, or a thin raw pointer.
-priv fn World.in_cell(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> Option<str> {
+fn World.in_cell(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> Option<str> {
     if t.kind == .Ptr && !w.unsized(t.args[0]) {
         let _ = c.rt(w, "Ptr")
         return .Some("${w.krate.name}.rt.Ptr")
@@ -178,11 +161,7 @@ pub fn World.address(w: World, b: bloodclaat.thir.Body, mut c: Cx, of: u64) -> O
     if pointer_behind(b, of) is .Some(p) { return w.expr(b, mut c, p, false) }
     let at = strip(b, of)
     if b.exprs[at].kind is .Deref { of: pointer } && b.exprs[strip(b, pointer)].kind is .Static { path } && path.contains("::{extern#") {
-        let name = last_name(path)
-        let shim = w.shim_name("addr_static_$name")
-        let code = "extern char ${shim}_to __asm__(\"$name\");\nuint64_t $shim(void) { return (uint64_t)&${shim}_to; }\n"
-        let call = w.shim(mut c, shim, [], "u64", code)
-        return atom("${c.rt(w, "Ptr")} { addr: $call() }")
+        return w.static_of_c(mut c, path)
     }
     if w.atomic_or_data_address(b, mut c, of) is .Some(out) { return out }
     // `&raw` of a place behind a pointer, such as a local that lives in memory.
@@ -596,4 +575,26 @@ fn World.type_layout(w: World, i: u64, t: bloodclaat.thir.Ty) -> Option<(u64, u6
 pub fn Pass.fresh(mut p: Pass) -> u64 {
     p.next += 1
     p.next
+}
+
+/// What C sees an array of `t` as, a list of numbers or pointers, and whether each is a `Wrapping` around one.
+fn World.numbers_to_c(w: World, mut c: Cx, t: bloodclaat.thir.Ty) -> Option<(str, bool)> {
+    if t.kind != .Array || t.args.len() != 1 { return .None }
+    let wrapped = t.args[0].is_std("Wrapping") && t.args[0].args.len() == 1
+    .Some((w.in_cell(mut c, if wrapped { t.args[0].args[0] } else { t.args[0] })?, wrapped))
+}
+
+/// `e`, or what a block around it that does nothing else answers, as `unsafe { &avx2_available }`.
+fn out_of_block(b: bloodclaat.thir.Body, e: u64) -> u64 { if b.exprs[strip(b, e)].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail != bloodclaat.thir.NONE { out_of_block(b, b.blocks[id].tail) } else { e } }
+
+/// Whether `e` is a static that an `extern` block declares, which rustc has as a pointer to it.
+fn is_of_c(b: bloodclaat.thir.Body, e: u64) -> bool { b.exprs[strip(b, e)].kind is .Static { path } && path.contains("::{extern#") && b.exprs[e].ty.kind == .Ptr }
+
+/// The address of a static that an `extern` block declares, by its name in C where a body declares it.
+fn World.static_of_c(w: World, mut c: Cx, path: str) -> Out {
+    let home = path[..path.find("::{extern#") ?? path.len()].clone()
+    let name: str = if w.foreign(path) is .Some(i) { w.linker_name(i) } else if w.krate.modules.any({ m => m.path == home }) { last_name(path) } else { return c.problem("a static of C whose name a macro gives") }
+    let shim = w.shim_name("addr_static_$name")
+    let call = w.shim(mut c, shim, [], "u64", "extern char ${shim}_to __asm__(\"$name\");\nuint64_t $shim(void) { return (uint64_t)&${shim}_to; }\n")
+    atom("${c.rt(w, "Ptr")} { addr: $call() }")
 }
