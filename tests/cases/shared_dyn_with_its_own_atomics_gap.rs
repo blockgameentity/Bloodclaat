@@ -7,13 +7,17 @@ trait Hook {
     fn after(&self) -> u32;
 }
 
+struct Kept<T> {
+    value: T,
+}
+
 struct Reward {
-    counts: [AtomicU32; 2],
+    counts: Kept<[AtomicU32; 2]>,
 }
 
 impl Hook for Reward {
     fn after(&self) -> u32 {
-        self.counts[0].fetch_add(1, Ordering::Relaxed) + self.counts[1].fetch_add(2, Ordering::Relaxed)
+        self.counts.value[0].fetch_add(1, Ordering::Relaxed) + self.counts.value[1].fetch_add(2, Ordering::Relaxed)
     }
 }
 
@@ -33,9 +37,9 @@ impl Hook for Quiet {
 
 fn main() {
     let hooks: Vec<Arc<dyn Hook>> = vec![
-        Arc::new(Reward { counts: [AtomicU32::new(1), AtomicU32::new(3)] }),
+        Arc::new(Reward { counts: Kept { value: [AtomicU32::new(1), AtomicU32::new(3)] } }),
         Arc::new(Quiet("quiet".to_string())),
-        Arc::new(Reward { counts: [AtomicU32::new(1), AtomicU32::new(5)] }),
+        Arc::new(Reward { counts: Kept { value: [AtomicU32::new(1), AtomicU32::new(5)] } }),
     ];
     let again = hooks.clone();
     for h in hooks.iter().chain(again.iter()) {
