@@ -27,7 +27,7 @@ impl<'cmd, 'w> Template<'cmd, 'w> {
         let _ = writeln!(self.out, "deepest {}", self.deepest);
     }
 
-    fn write_parts(&mut self, cmd: &'cmd Command, depth: usize) {
+    fn write_parts(&mut self, cmd: &Command, depth: usize) {
         for part in &cmd.parts {
             let n = part.name.len();
             let _ = writeln!(self.out, "{}{} ({n})", self.style.mark.repeat(depth), part.name);
