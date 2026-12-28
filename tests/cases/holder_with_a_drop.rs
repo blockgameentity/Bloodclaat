@@ -1,5 +1,5 @@
 //! A writer that holds a `&mut` of its maker, made by a function that may fail, with a `Drop` that
-//! writes to what it holds and an end that takes it by value, as nix-archive's `PayloadWriter`.
+//! writes to what it holds and an end that takes it by value, as an archive library's `PayloadWriter`.
 use std::io::{self, Read, Write};
 
 /// Hands out two bytes at a time.

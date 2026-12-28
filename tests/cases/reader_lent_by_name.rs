@@ -1,4 +1,4 @@
-//! A cursor over a reader of the program's choosing, standard input's lock or a buffered file, as nix-archive's
+//! A cursor over a reader of the program's choosing, standard input's lock or a buffered file, as an archive library's
 //! `ReaderCursor`: it drains what a closure left into a sink, reads on past an interruption, and asks for the end.
 use std::fs::File;
 use std::io::{self, BufReader, Read};

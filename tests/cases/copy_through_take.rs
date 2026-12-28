@@ -1,4 +1,4 @@
-// A part of a lent reader copied through `take`, as nix-archive's `copy_to`: the count left is read
+// A part of a lent reader copied through `take`, as an archive library's `copy_to`: the count left is read
 // back with `limit`, and the reader goes on where the copy stopped.
 use std::io::{self, Read, Write};
 

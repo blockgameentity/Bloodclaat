@@ -1,5 +1,5 @@
 //! A struct that holds two `&mut`, put in an event that a visitor is given by value and that takes
-//! it apart, as nix-archive's `FileContents` in `Event::Regular`: what the visitor left unread and
+//! it apart, as an archive library's `FileContents` in `Event::Regular`: what the visitor left unread and
 //! the reader's place are seen by the maker.
 struct Source {
     data: Vec<u8>,

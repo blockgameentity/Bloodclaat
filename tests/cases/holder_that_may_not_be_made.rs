@@ -1,5 +1,5 @@
 //! A struct over `&mut self` from a function that may refuse to make it, and is consumed to finish, as
-//! nix-archive's `PayloadWriter`: what was written before the refusal stays with the owner.
+//! an archive library's `PayloadWriter`: what was written before the refusal stays with the owner.
 struct Core {
     out: Vec<u8>,
     open: u32,

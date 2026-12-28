@@ -44,7 +44,7 @@ fn rollback(cfg: &Config, name: &str) -> Result<usize, String> {
     if target.sleeps {
         println!("waking {name}");
     }
-    forward(&target.ssh, "hub", &["deploy".into(), "--rollback".into()], true)
+    forward(&target.ssh, "tool", &["deploy".into(), "--rollback".into()], true)
 }
 
 fn deep(cfg: &Config, name: &str) -> Option<String> {
