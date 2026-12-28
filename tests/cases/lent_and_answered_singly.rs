@@ -40,6 +40,9 @@ impl<T: AsRef<[u32]>> States<T> {
         let len = self.slices.as_ref()[i * 2 + 1] as usize;
         &self.ids()[start..start + len]
     }
+    fn from(&self, i: usize) -> &[u32] {
+        &self.ids()[whole(&self.slices.as_ref()[1..])[i] as usize - 1..self.ids().len()]
+    }
 }
 
 trait Take {
@@ -114,9 +117,10 @@ pub fn run() -> String {
     );
     let (mut a, mut b, mut short) = ([0u8; 4], [0u8; 2], [0u8; 2]);
     format!(
-        "{first} {:?} {:?} {numbers:?} {} {:?} {:?} {:?}",
+        "{first} {:?} {:?} {numbers:?} {:?} {} {:?} {:?} {:?}",
         states.of(0),
         states.of(1),
+        states.from(0),
         rest.left(),
         Code::Plain.decode("abc", &mut a),
         Code::Turned.decode("xy", &mut b),
