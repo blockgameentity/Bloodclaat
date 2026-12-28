@@ -1,4 +1,3 @@
-//@ gap: associated type D_Core_Block
 //! A buffer whose size is the associated type of an associated type, said by the impl for another generic struct, as
 //! hmac's `Buffer<HmacCore<D>>`: `<HmacCore<D> as BlockSizeUser>::BlockSize` is `<<D as EagerHash>::Core as BlockSizeUser>::BlockSize`.
 use std::marker::PhantomData;
