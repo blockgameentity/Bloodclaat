@@ -460,3 +460,149 @@ test "the ends of a part of a list are read off its place" {
     assert part_ends("a[b[0]..from + to]") == .Some(("a", "b[0]", "from + to"))
     assert part_ends("a[b]").is_none() && part_ends("a[..b]").is_none() && part_ends("a").is_none()
 }
+
+/// The functions that await what a closure they are given answers, as `get_or_load(f)` with `f().await` in it: those that do
+/// nothing else with it, and are given a closure written at each call.
+priv fn Program.given_futures(p: Program, opens: view Vec<Open>, found: view Vec<Claims>) -> Vec<GivenFuture> {
+    let out: Vec<GivenFuture> = []
+    for n in 0..found.len() {
+        for i in found[n].fn_body.keys_view() {
+            let f: view bloodclaat.krate.FnDef = p.krate.fns[i]
+            if f.foreign || f.of_trait.len() > 0 { continue }
+            for k in 0..f.generics.len() {
+                let answer = bloodclaat.thir.Ty { kind: .Never }
+                for bound in f.generics[k].bounds {
+                    if !(bound.name is "std::Future" | "rust::Future") { continue }
+                    for a in bound.args { if a.kind == .Other && a.name == "Output" && a.args.len() == 1 { answer = a.args[0].clone() } }
+                }
+                if answer.kind == .Never { continue }
+                let of = f.generics[k].name.clone()
+                let by = f.generics.filter { g => g.closure && bloodclaat.krate.closure_bound(g.bounds) is .Some(sig) && ends_in(sig.args, of) }
+                let places: Vec<u64> = []
+                for a in 0..f.params.len() { if f.params[a].kind == .Callable && ends_in(f.params[a].args, of) { places.push(a) } }
+                if by.len() != 1 || places.len() != 1 { continue }
+                out.push(GivenFuture { i, home: n, path: found[n].fn_body.lookup(i) ?? continue, by: by[0].name.clone(), of, k, place: places[0], answer })
+            }
+        }
+    }
+    // One that is not run as here leaves out those that hand their closure on to it.
+    loop {
+        let to: Set<str> = Set.new()
+        for g in out { let _ = to.insert(g.path.clone()) }
+        let left: Set<str> = Set.new()
+        for g in out {
+            for path in opens[g.home].dump.order {
+                if within_given(path, g.path) && !runs_given(bloodclaat.thir.Body.read(opens[g.home].dump, path), g, to) { let _ = left.insert(g.path.clone()) }
+            }
+        }
+        for n in 0..opens.len() {
+            for path in opens[n].dump.order {
+                let named = opens[n].dump.names(path).0.filter { x => to.contains(x) }
+                if named.len() == 0 { continue }
+                let b = bloodclaat.thir.Body.read(opens[n].dump, path)
+                let called: Set<u64> = Set.new()
+                for x in b.exprs {
+                    let .Call { path: callee, targs, fun, args } = x.kind else { continue }
+                    if !to.contains(callee) { continue }
+                    let _ = called.insert(strip(b, fun))
+                    for g in out {
+                        if g.path != callee { continue }
+                        let own = targs.len() == p.krate.fns[g.i].generics.len() && args.len() > g.place && (runs_alone(opens[n].dump, closure_within(b, args[g.place])) || (out.any { h => within_given(path, h.path) && b.exprs[args[g.place]].ty.kind == .Param && param_base(b.exprs[args[g.place]].ty.name) == h.by }))
+                        if !own { let _ = left.insert(callee.clone()) }
+                    }
+                }
+                // Named as a value, it is given closures that nobody sees here.
+                for e in 0..b.exprs.len() { if b.exprs[e].kind is .Zst { path: value, .. } && to.contains(value) && !called.contains(e) { let _ = left.insert(value.clone()) } }
+            }
+        }
+        if left.len() == 0 { return out }
+        out = out.filter { g => !left.contains(g.path) }
+    }
+}
+
+priv fn ends_in(sig: Vec<bloodclaat.thir.Ty>, of: str) -> bool { sig.len() > 0 && sig[sig.len() - 1].kind == .Param && sig[sig.len() - 1].name == of }
+
+/// Whether `path` is the body `whole` or one written in it.
+priv fn within_given(path: str, whole: str) -> bool { path == whole || path.starts_with("$whole::{") }
+
+/// Whether the closure at `path` answers one future, at its end.
+priv fn runs_alone(d: bloodclaat.thir.Dump, path: str) -> bool {
+    if path.len() == 0 || !d.has(path) { return false }
+    let b = bloodclaat.thir.Body.read(d, path)
+    b.exprs.len() > 0 && b.exprs[b.exprs.len() - 1].ty.kind != .Never && !(b.exprs.any { x => x.kind is .Return { .. } || x.kind is .Call { path: "bc::await", .. } })
+}
+
+/// Has each closure given to such a function run its future, and the function take what that answers. Also puts what fills a
+/// `tokio::sync::OnceCell` where it is awaited.
+pub fn Program.run_given_futures(mut p: Program, mut opens: Vec<Open>, found: Vec<Claims>) {
+    for n in 0..opens.len() {
+        for path in opens[n].dump.order.clone() {
+            if !opens[n].dump.calls_like(path, "::once_cell::") { continue }
+            let b = bloodclaat.thir.Body.read(opens[n].dump, path)
+            if fill_in_place(mut b) { opens[n].dump.rewrite(b) }
+        }
+    }
+    let given = p.given_futures(opens, found)
+    if given.len() == 0 { return }
+    for n in 0..opens.len() {
+        let runs: Map<str, bloodclaat.thir.Ty> = Map.new()
+        let paths = opens[n].dump.order.clone()
+        for path in paths {
+            let inside = given.filter { g => g.home == n && within_given(path, g.path) }
+            let named = opens[n].dump.names(path).0
+            if inside.len() == 0 && !(given.any { g => named.contains(g.path) }) { continue }
+            let b = bloodclaat.thir.Body.read(opens[n].dump, path)
+            let size = b.exprs.len()
+            for e in 0..size {
+                let .Call { path: callee, targs, fun, args } = b.exprs[e].kind.clone() else { continue }
+                if fills_once(callee) && args.len() == 2 && (inside.any { g => b.exprs[args[1]].ty.kind == .Param && param_base(b.exprs[args[1]].ty.name) == g.by }) {
+                    b.exprs[e].kind = .Call { path: "tokio::sync::once_cell::given::${last_name(callee)}", targs, fun, args }
+                    continue
+                }
+                for g in given {
+                    if g.path == callee {
+                        let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+                        for k in 0..targs.len() { with.insert(p.krate.fns[g.i].generics[k].name.clone(), targs[k].clone()) }
+                        targs[g.k] = substituted(g.answer.clone(), with)
+                        let closure = closure_within(b, args[g.place])
+                        if closure.len() > 0 { runs.insert(closure, targs[g.k].clone()) }
+                        b.exprs[e].kind = .Call { path: callee.clone(), targs: targs.clone(), fun, args: args.clone() }
+                    }
+                }
+                if callee != "bc::await" { continue }
+                let way: Vec<u64> = []
+                let made = awaited_at(b, args[0], mut way)
+                if !(b.exprs[made].kind is .Call { path: to, .. } && is_call_of(to)) || !(inside.any { g => b.exprs[made].ty.kind == .Param && param_base(b.exprs[made].ty.name) == g.of }) { continue }
+                let ty = b.exprs[e].ty.clone()
+                let call = push_node(mut b, made, b.exprs[made].kind.clone(), ty)
+                b.exprs[made].kind = .Call { path: "bc::run_given", targs: [], fun: bloodclaat.thir.NONE, args: [call] }
+            }
+            if b.exprs.len() > size { b.exprs.push(b.exprs[size - 1].clone()) }
+            for g in inside {
+                let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+                with.insert(g.of.clone(), g.answer.clone())
+                retype(mut b, with, [])
+            }
+            opens[n].dump.rewrite(b)
+        }
+        for path in runs.keys_view() {
+            let b = bloodclaat.thir.Body.read(opens[n].dump, path)
+            run_own_future(mut b, runs.lookup(path) ?? continue)
+            opens[n].dump.rewrite(b)
+        }
+    }
+    for g in given {
+        let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+        with.insert(g.of.clone(), g.answer.clone())
+        for k in 0..p.krate.fns[g.i].generics.len() {
+            for n in 0..p.krate.fns[g.i].generics[k].bounds.len() { p.krate.fns[g.i].generics[k].bounds[n] = substituted(p.krate.fns[g.i].generics[k].bounds[n].clone(), with) }
+        }
+        for n in 0..p.krate.fns[g.i].params.len() { p.krate.fns[g.i].params[n] = substituted(p.krate.fns[g.i].params[n].clone(), with) }
+        p.krate.fns[g.i].generics[g.k].bounds = []
+        p.krate.fns[g.i].generics[g.k].closure = true
+        if p.needs.lookup(g.i) is .Some(list) {
+            let rest = list.filter { x => x != g.of }
+            if rest.len() == 0 { let _ = p.needs.remove(g.i) } else { p.needs.insert(g.i, rest) }
+        }
+    }
+}
