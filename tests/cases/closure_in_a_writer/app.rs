@@ -1,4 +1,4 @@
-use rooms::{Counted, Room};
+use rooms::{marked, Counted, Room};
 use std::io::Write;
 
 pub fn run() {
@@ -11,6 +11,9 @@ pub fn run() {
     let four = counted.say(format_args!("x")).map_err(|e| e.to_string());
     let five = counted.say(format_args!("much too long")).map_err(|e| e.to_string());
     println!("{four:?} {five:?} {} {} {:?}", counted.calls, counted.raw.left, String::from_utf8_lossy(&counted.raw.kept));
+    let mut last = Room { kept: vec![], left: 20 };
+    let six = marked(&mut last, "> ", format_args!("text {}", 7)).map_err(|e| e.to_string());
+    println!("{six:?} {:?} {}", String::from_utf8_lossy(&last.kept), last.left);
 }
 
 fn main() {

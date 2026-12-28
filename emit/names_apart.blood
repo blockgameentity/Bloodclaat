@@ -1,0 +1,401 @@
+/// The names of locals: which of them need one that no other has, and how a body put into another keeps its own apart.
+namespace bloodclaat.emit
+
+// Rust tells two locals of one name apart by where each is written. A closure that is written into a chain's loop, or where its
+// function calls it, brings its own locals there, and what a later closure or the loop's body then names may be an outer one: in
+// `let x = 100; v.iter().map(|x| x + 1).map(|y| y + x)` the last `x` is 100. Such a local gets a name that no other has.
+
+/// Notes in `apart` the locals of `b` and of its closures that stand where another of the same name is meant. `names` has those of
+/// the bodies around `b`.
+pub fn World.names_apart(w: World, b: bloodclaat.thir.Body, around: Map<u64, str>, mut apart: Set<u64>) {
+    if b.exprs.len() == 0 { return }
+    let names = around.clone()
+    for (id, name) in locals_named(b).entries() { names.insert(id, name.clone()) }
+    hiding(b, names, mut apart)
+    let closures: Vec<u64> = [x for x in 0..b.exprs.len() if b.exprs[x].kind is .Closure { .. }]
+    if closures.len() == 0 { return }
+    let parent: Map<u64, u64> = Map.new()
+    for x in 0..b.exprs.len() {
+        let under: Vec<u64> = []
+        children(b, x, mut under)
+        for y in under { parent.insert(y, x) }
+    }
+    // What follows each `let` that keeps a closure, which is then written where that uses it.
+    let kept: Vec<(Vec<u64>, Vec<u64>, Map<u64, str>)> = []
+    for k in b.blocks {
+        for n in 0..k.stmts.len() {
+            let .Let { init, .. } = b.stmts[k.stmts[n]].kind else { continue }
+            if init != bloodclaat.thir.NONE && holds_closure(b.exprs[init].ty) {
+                let (after, later) = rest_of(b, k, n)
+                kept.push((within_tree(b, init), after, later))
+            }
+        }
+    }
+    for x in closures {
+        let .Closure { path, upvars } = b.exprs[x].kind.clone() else { continue }
+        if !w.has_body(path) { continue }
+        let h = w.body(path)
+        let used: Set<str> = Set.new()
+        for id in beside_closure(b, parent, x).items() { if names.lookup(id) is .Some(name) { used.insert(name.clone()) } }
+        for (init, rest, bound) in kept {
+            if !init.contains(x) { continue }
+            let later = bound.clone()
+            for e in rest {
+                for id in locals_under(b, e, x).items() { if names.lookup(id) is .Some(name) { used.insert(name.clone()) } }
+                bound_under(b, e, mut later)
+            }
+            // What it captures is named where it is used, past any local that hides it.
+            for u in upvars {
+                for id in locals_under(b, u, bloodclaat.thir.NONE).items() {
+                    let name = names.lookup(id) ?? continue
+                    for (other, called) in later.entries() { if other != id && called == name { apart.insert(other) } }
+                }
+            }
+        }
+        w.note_apart(h, used, mut apart)
+        w.names_apart(h, names, mut apart)
+    }
+}
+
+/// The locals named where closure `x` of `b` is written: in the calls it is handed through, and in the body of a `for` over them.
+/// One given to a method of `Option` or `Result` is an arm of its own, which what it is called on does not reach.
+priv fn beside_closure(b: bloodclaat.thir.Body, parent: Map<u64, u64>, x: u64) -> Set<u64> {
+    let top = x
+    let used: Set<u64> = Set.new()
+    while parent.lookup(top) is .Some(up) {
+        match b.exprs[up].kind {
+            .Call { path, args, .. } => {
+                let arm = path.starts_with("core::option::") || path.starts_with("core::result::")
+                for n in 0..args.len() {
+                    if args[n] != top && !(arm && n == 0) { for id in locals_under(b, args[n], x).items() { used.insert(id) } }
+                }
+            }
+            .Match { on, for_loop: true, .. } => {
+                if on == top { for id in locals_under(b, up, x).items() { used.insert(id) } }
+                return used
+            }
+            .Assign { lhs, .. } | .OpAssign { lhs, .. } => {
+                for id in locals_under(b, lhs, x).items() { used.insert(id) }
+                return used
+            }
+            .Wrap { .. } | .Borrow { .. } | .Coerce { .. } | .Deref { .. } | .Field { .. } | .Cast { .. } | .Tuple { .. } | .Adt { .. } | .Array { .. } => {}
+            .Block { id } => if b.blocks[id].stmts.len() > 0 { return used },
+            _ => return used,
+        }
+        top = up
+    }
+    used
+}
+
+/// Notes the locals of closure body `h`, and of those within it, that have one of the names `used`.
+priv fn World.note_apart(w: World, h: bloodclaat.thir.Body, used: Set<str>, mut apart: Set<u64>) {
+    if used.len() == 0 { return }
+    for (id, name) in locals_named(h).entries() { if used.contains(name) { apart.insert(id) } }
+    for x in h.exprs { if x.kind is .Closure { path, .. } && w.has_body(path) { w.note_apart(w.body(path), used, mut apart) } }
+}
+
+/// Whether a value of type `t` has a closure in it, as an iterator that maps does.
+priv fn holds_closure(t: bloodclaat.thir.Ty) -> bool { t.kind == .Closure || t.args.any { a => holds_closure(a) } }
+
+/// The locals that `b` binds, with their names.
+pub fn locals_named(b: bloodclaat.thir.Body) -> Map<u64, str> {
+    let named: Map<u64, str> = Map.new()
+    for p in b.params { named_in(p.pat, mut named) }
+    for x in b.exprs { if x.kind is .Is { pat, .. } { named_in(pat, mut named) } }
+    for a in b.arms { named_in(a.pat, mut named) }
+    for s in b.stmts { if s.kind is .Let { pat, .. } { named_in(pat, mut named) } }
+    named
+}
+
+/// The locals that the expressions under `e` name, with what closures there capture. Those of the closure `but` are left out.
+pub fn locals_under(b: bloodclaat.thir.Body, e: u64, but: u64) -> Set<u64> {
+    let used: Set<u64> = Set.new()
+    let left: Vec<u64> = [e]
+    let at = 0u64
+    while at < left.len() {
+        for x in within_tree(b, left[at]) {
+            match b.exprs[x].kind {
+                .Var { id } => { used.insert(id) },
+                .Closure { upvars, .. } => if x != but { for u in upvars { left.push(u) } },
+                .Block { id } => for e in else_blocks(b, id) { left.push(e) },
+                _ => {}
+            }
+        }
+        at += 1
+    }
+    used
+}
+
+pub fn named_in(p: bloodclaat.thir.Pat, mut into: Map<u64, str>) {
+    match p.kind {
+        .Bind { name, id, sub, .. } => {
+            into.insert(id, name.clone())
+            for q in sub { named_in(q, mut into) }
+        }
+        .Variant { subs, .. } | .Leaf { subs, .. } => for q in subs { named_in(q, mut into) },
+        .Or { pats } => for q in pats { named_in(q, mut into) },
+        .Deref { sub } => for q in sub { named_in(q, mut into) },
+        .Slice { prefix, rest, suffix } => {
+            for q in prefix { named_in(q, mut into) }
+            for q in rest { named_in(q, mut into) }
+            for q in suffix { named_in(q, mut into) }
+        }
+        _ => {}
+    }
+}
+
+/// Notes in `apart` the locals of `b` that hide another whose name is still meant where they stand. No name written by hand can
+/// do that; what a macro binds can, for Rust keeps its locals apart from those of the caller: `let x = 1; $e + x` for `$e = x`.
+/// `names` has the locals of `b` and of the bodies around it.
+pub fn hiding(b: bloodclaat.thir.Body, names: Map<u64, str>, mut apart: Set<u64>) {
+    let first: Map<str, u64> = Map.new()
+    let twice: Set<str> = Set.new()
+    for (id, name) in names.entries() {
+        if first.lookup(name) is .Some(other) && other != id { twice.insert(name.clone()) } else { first.insert(name.clone(), id) }
+    }
+    if twice.len() == 0 { return }
+    let root = b.exprs.len() - 1
+    for p in b.params { hides_meant(b, p.pat, [root], names, twice, Map.new(), mut apart) }
+    for a in b.arms { hides_meant(b, a.pat, [a.guard, a.body], names, twice, Map.new(), mut apart) }
+    for x in b.exprs {
+        let .If { cond, yes, .. } = x.kind else { continue }
+        for y in within_tree(b, cond) { if b.exprs[y].kind is .Is { pat, .. } { hides_meant(b, pat, [yes], names, twice, Map.new(), mut apart) } }
+    }
+    for x in b.exprs {
+        let .Logic { and: true, lhs, rhs } = x.kind else { continue }
+        for y in within_tree(b, lhs) { if b.exprs[y].kind is .Is { pat, .. } { hides_meant(b, pat, [rhs], names, twice, Map.new(), mut apart) } }
+    }
+    for k in b.blocks {
+        for n in 0..k.stmts.len() {
+            let .Let { pat, .. } = b.stmts[k.stmts[n]].kind else { continue }
+            let (after, later) = rest_of(b, k, n)
+            hides_meant(b, pat, after, names, twice, later, mut apart)
+        }
+    }
+}
+
+/// Notes the locals of `pat` that have the name of another one, bound outside `scope`, which `scope` names.
+/// `within` are those of the statements of `scope`.
+priv fn hides_meant(b: bloodclaat.thir.Body, pat: bloodclaat.thir.Pat, scope: [u64], names: Map<u64, str>, twice: Set<str>, within: Map<u64, str>, mut apart: Set<u64>) {
+    let bound: Map<u64, str> = Map.new()
+    named_in(pat, mut bound)
+    if !(bound.values().any { name => twice.contains(name) }) { return }
+    let meant: Set<u64> = Set.new()
+    let inside = within.clone()
+    for e in scope {
+        if e == bloodclaat.thir.NONE { continue }
+        for id in locals_under(b, e, bloodclaat.thir.NONE).items() { meant.insert(id) }
+        bound_under(b, e, mut inside)
+    }
+    for (id, name) in bound.entries() {
+        if (meant.items().any { other => other != id && (names.lookup(other) ?? "") == name && !bound.contains(other) && !inside.contains(other) }) { apart.insert(id) }
+    }
+}
+
+/// What runs after statement `n` of block `k`: the statements that follow, and the value; and the locals these statements bind.
+pub fn rest_of(b: bloodclaat.thir.Body, k: bloodclaat.thir.Block, n: u64) -> (Vec<u64>, Map<u64, str>) {
+    let (after, later): (Vec<u64>, Map<u64, str>) = ([], Map.new())
+    for s in k.stmts[n + 1..] {
+        match b.stmts[s].kind {
+            .Eval { expr } => after.push(expr),
+            .Let { pat, init, otherwise } => {
+                named_in(pat, mut later)
+                if init != bloodclaat.thir.NONE { after.push(init) }
+                if otherwise != bloodclaat.thir.NONE { after.push(otherwise) }
+            }
+        }
+    }
+    if k.tail != bloodclaat.thir.NONE { after.push(k.tail) }
+    (after, later)
+}
+
+/// The locals that the expressions under `e` bind.
+pub fn bound_under(b: bloodclaat.thir.Body, e: u64, mut into: Map<u64, str>) {
+    for x in within_tree(b, e) {
+        match b.exprs[x].kind {
+            .Is { pat, .. } => named_in(pat, mut into),
+            .Match { arms, .. } => for a in arms { named_in(b.arms[a].pat, mut into) },
+            .Block { id } => {
+                for s in b.blocks[id].stmts { if b.stmts[s].kind is .Let { pat, .. } { named_in(pat, mut into) } }
+                for other in else_blocks(b, id) { bound_under(b, other, mut into) }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The `else` blocks of the `let`s in block `k`, which `children` leaves out.
+pub fn else_blocks(b: bloodclaat.thir.Body, k: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for s in b.blocks[k].stmts { if b.stmts[s].kind is .Let { otherwise, .. } && otherwise != bloodclaat.thir.NONE { found.push(otherwise) } }
+    found
+}
+
+/// Numbers the locals of `m` anew, from `from`.
+priv fn number_here(m: bloodclaat.thir.Body, from: u64, mut ids: Map<u64, u64>) {
+    let bound_ids: Set<u64> = Set.new()
+    for p in m.params { bound(p.pat, mut bound_ids) }
+    for x in m.exprs { if x.kind is .Is { pat, .. } { bound(pat, mut bound_ids) } }
+    for a in m.arms { bound(a.pat, mut bound_ids) }
+    for s in m.stmts { if s.kind is .Let { pat, .. } { bound(pat, mut bound_ids) } }
+    let n = from
+    for id in bound_ids.items_view() {
+        ids.insert(id, n)
+        n += 1
+    }
+}
+
+/// Puts all of `g` behind what `b` has, its locals numbered as `ids` says, and answers where its value is now.
+priv fn put_behind(mut b: bloodclaat.thir.Body, g: bloodclaat.thir.Body, loc: Option<bloodclaat.thir.Loc>, ids: Map<u64, u64>, taken: Set<str>) -> u64 {
+    let (e, s, a, k) = (b.exprs.len(), b.stmts.len(), b.arms.len(), b.blocks.len())
+    for x in g.exprs {
+        let own = x.clone()
+        own.kind = moved_kind(x.kind, e, a, k, ids, taken)
+        if loc is .Some(at) { own.loc = at.clone() }
+        b.exprs.push(move own)
+    }
+    for x in g.stmts {
+        let own = x.clone()
+        own.kind = match x.kind.clone() {
+            .Eval { expr } => .Eval { expr: past(expr, e) },
+            .Let { pat, init, otherwise } => .Let { pat: pat_here(pat, ids, taken), init: past(init, e), otherwise: past(otherwise, e) },
+        }
+        if loc is .Some(at) { own.loc = at.clone() }
+        b.stmts.push(move own)
+    }
+    for x in g.arms {
+        let own = x.clone()
+        own.pat = pat_here(x.pat, ids, taken)
+        own.guard = past(x.guard, e)
+        own.body = past(x.body, e)
+        if loc is .Some(at) { own.loc = at.clone() }
+        b.arms.push(move own)
+    }
+    for x in g.blocks {
+        let own = x.clone()
+        own.stmts = all_on(x.stmts, s)
+        own.tail = past(x.tail, e)
+        if loc is .Some(at) { own.loc = at.clone() }
+        b.blocks.push(move own)
+    }
+    e + g.exprs.len() - 1
+}
+
+/// `name`, or another where `taken` has it: one that no local of the body has either (`names_of`).
+priv fn name_beside(name: str, taken: Set<str>) -> str {
+    if !taken.contains(name) { return name.clone() }
+    let n = 2u64
+    while taken.contains("${name}_$n") || taken.contains("own ${name}_$n") { n += 1 }
+    "${name}_$n"
+}
+
+/// Notes the names of the locals of `g` in `taken`, as its own.
+priv fn names_of(g: bloodclaat.thir.Body, mut taken: Set<str>) { for name in locals_named(g).values() { taken.insert("own $name") } }
+
+/// The names of the locals that the expressions `of` use, and those that closures among them capture.
+priv fn names_used(b: bloodclaat.thir.Body, of: Vec<u64>) -> Set<str> {
+    let named = locals_named(b)
+    let used: Set<str> = Set.new()
+    for e in of { for id in locals_under(b, e, bloodclaat.thir.NONE).items() { if named.lookup(id) is .Some(name) { used.insert(name.clone()) } } }
+    used
+}
+
+priv fn past(n: u64, by: u64) -> u64 { if n == bloodclaat.thir.NONE { n } else { n + by } }
+
+priv fn all_on(list: Vec<u64>, by: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in list { out.push(past(n, by)) }
+    out
+}
+
+priv fn moved_kind(kind: bloodclaat.thir.Kind, e: u64, a: u64, k: u64, ids: Map<u64, u64>, taken: Set<str>) -> bloodclaat.thir.Kind {
+    match kind.clone() {
+        .Wrap { of } => .Wrap { of: past(of, e) },
+        .Var { id } => .Var { id: ids.lookup(id) ?? id },
+        .Call { path, targs, fun, args } => .Call { path, targs, fun: past(fun, e), args: all_on(args, e) },
+        .Adt { path, variant, fields, base } => {
+            let own: Vec<bloodclaat.thir.FieldInit> = []
+            for x in fields { own.push(bloodclaat.thir.FieldInit { field: x.field, value: past(x.value, e) }) }
+            .Adt { path, variant, fields: own, base: past(base, e) }
+        }
+        .Field { of, variant, index } => .Field { of: past(of, e), variant, index },
+        .Binary { op, lhs, rhs } => .Binary { op, lhs: past(lhs, e), rhs: past(rhs, e) },
+        .Logic { and, lhs, rhs } => .Logic { and, lhs: past(lhs, e), rhs: past(rhs, e) },
+        .OpAssign { op, lhs, rhs } => .OpAssign { op, lhs: past(lhs, e), rhs: past(rhs, e) },
+        .Assign { lhs, rhs } => .Assign { lhs: past(lhs, e), rhs: past(rhs, e) },
+        .Unary { not, arg } => .Unary { not, arg: past(arg, e) },
+        .Cast { of } => .Cast { of: past(of, e) },
+        .If { cond, yes, no } => .If { cond: past(cond, e), yes: past(yes, e), no: past(no, e) },
+        .Is { value, pat } => .Is { value: past(value, e), pat: pat_here(pat, ids, taken) },
+        .Match { on: of, arms, for_loop } => .Match { on: past(of, e), arms: all_on(arms, a), for_loop },
+        .Block { id } => .Block { id: id + k },
+        .Loop { body } => .Loop { body: past(body, e) },
+        .Break { label, value } => .Break { label, value: past(value, e) },
+        .Return { value } => .Return { value: past(value, e) },
+        .Borrow { unique, of } => .Borrow { unique, of: past(of, e) },
+        .RawBorrow { of } => .RawBorrow { of: past(of, e) },
+        .Deref { of } => .Deref { of: past(of, e) },
+        .Coerce { of, how } => .Coerce { of: past(of, e), how },
+        .Index { of, at } => .Index { of: past(of, e), at: past(at, e) },
+        .Array { items } => .Array { items: all_on(items, e) },
+        .Repeat { value, count } => .Repeat { value: past(value, e), count },
+        .Tuple { items } => .Tuple { items: all_on(items, e) },
+        .Closure { path, upvars } => .Closure { path, upvars: all_on(upvars, e) },
+        other => other,
+    }
+}
+
+priv fn pat_here(p: bloodclaat.thir.Pat, ids: Map<u64, u64>, taken: Set<str>) -> bloodclaat.thir.Pat {
+    let out = p.clone()
+    out.kind = match p.kind.clone() {
+        .Bind { name, id, by_ref, mutable, sub } => .Bind { name: name_beside(name, taken), id: ids.lookup(id) ?? id, by_ref, mutable, sub: pats_here(sub, ids, taken) },
+        .Variant { path, index, subs, fields } => .Variant { path, index, subs: pats_here(subs, ids, taken), fields },
+        .Leaf { subs, fields } => .Leaf { subs: pats_here(subs, ids, taken), fields },
+        .Or { pats } => .Or { pats: pats_here(pats, ids, taken) },
+        .Deref { sub } => .Deref { sub: pats_here(sub, ids, taken) },
+        .Slice { prefix, rest, suffix } => .Slice { prefix: pats_here(prefix, ids, taken), rest: pats_here(rest, ids, taken), suffix: pats_here(suffix, ids, taken) },
+        other => other,
+    }
+    out
+}
+
+priv fn pats_here(pats: Vec<bloodclaat.thir.Pat>, ids: Map<u64, u64>, taken: Set<str>) -> Vec<bloodclaat.thir.Pat> {
+    let out: Vec<bloodclaat.thir.Pat> = []
+    for p in pats { out.push(pat_here(p, ids, taken)) }
+    out
+}
+
+/// A name no other local has, nor a module that a path starts with: `digest_2` is the second version of `digest`.
+pub fn Cx.fresh(mut c: Cx, base: str) -> str {
+    c.counter += 1
+    while c.roots.contains("${base}_${c.counter}") || c.roots.contains("late ${base}_${c.counter}") || c.has_local("${base}_${c.counter}") { c.counter += 1 }
+    "${base}_${c.counter}"
+}
+
+/// Gives local `id` a name of its own and answers it.
+pub fn Cx.declare(mut c: Cx, id: u64, name: str, ty: bloodclaat.thir.Ty) -> str {
+    // A guard declared again is a statement written again: what the first writing left is in no text.
+    let _ = c.backs.remove(id)
+    let own = if id >= (1u64 << 40) && (name is "held" | "given" || bloodclaat.layout.numbered(name).is_some()) { c.fresh(bloodclaat.layout.numbered(name) ?? name) } else { ident(name) } // `fresh` may have given out what a pass numbered.
+    // A `Debug` builder writes to the formatter by its name, which a local must not take from it.
+    if c.roots.contains(own) || c.own_named.contains(id) && name.len() > 0 || c.hints.lookup("builder") is .Some(to) && to == own { own = c.fresh(name) }
+    // Blood reads a capitalised name in a pattern as a path, not as a new local.
+    // What stands in for a payload taken out is declared by its value, as `Option<T>.None`: no name.
+    if own.len() > 0 && own.byte(0) >= 'A' && own.byte(0) <= 'Z' && !own.contains(".") { own = "v_$own" }
+    if own == name && own.len() > 0 && own.byte(own.len() - 1) <= '9' { c.uses.insert("own $own") } // No made-up name (`World.own_names`).
+    c.names.insert(id, own.clone())
+    c.rust_names.insert(id, name.clone())
+    c.tys.insert(id, ty.clone())
+    own
+}
+
+/// Makes local `id` another spelling of `place`.
+pub fn Cx.alias(mut c: Cx, id: u64, name: str, place: str, ty: bloodclaat.thir.Ty) {
+    c.names.insert(id, place.clone())
+    c.rust_names.insert(id, name.clone())
+    c.tys.insert(id, ty.clone())
+    c.keep(place)
+}
+
+/// Whether a local goes by `name`.
+pub fn Cx.has_local(c: Cx, name: str) -> bool { c.names.values_view().any() { n => n == name } }

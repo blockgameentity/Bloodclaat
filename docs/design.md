@@ -599,6 +599,11 @@ and a copy where all of that is only read.
 an `if` or `match` chooses the tuple, the rest of the block is written in each branch, and what a branch binds
 is renamed so that it hides nothing the rest names.
 
+Rust tells two locals of one name apart by where each is written; what a closure or macro brings to another place would not be. So a
+local gets a name of its own (`x_2`) where another of its name is still meant beside it: the parameter or a local of a closure that is
+written into a loop or where it is called (`let x = 100; v.iter().map(|x| x + 1).map(|y| y + x)`), and what a macro binds
+(`let x = 1; $e + x`). `World.names_apart` marks them; where nothing collides, no name changes.
+
 A `&mut` local that is only ever read through is a shared borrow by another name, and is translated as one. Pointing a `&mut` local again at the place it already names does nothing.
 
 A function whose body only looks an element up in a list or map of its `&mut` first argument and hands

@@ -86,3 +86,13 @@ impl Counted {
         if error.is_empty() { Ok(()) } else { done }
     }
 }
+
+fn put_after(raw: &mut Room, s: &str, buf: &[u8]) -> std::io::Result<()> {
+    raw.write_all(s.as_bytes())?;
+    raw.write_all(buf)
+}
+
+/// The closure captures an `s`, which is also what the writer calls the text it is given.
+pub fn marked(raw: &mut Room, s: &str, args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+    Adapter::new(|buf: &[u8]| put_after(raw, s, buf)).write_fmt(args)
+}
