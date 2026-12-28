@@ -484,6 +484,7 @@ of these that names it. A copy would be a silently wrong answer, so anything els
 | the constant of a trait for `&[u8]` beside another for `Vec<T>`, as asn1-rs' `Tagged::TAG` | what the impl for `&[u8]` writes, put where it is asked for; a gap where that is no plain value |
 | a struct over a store that is a lent list, `LiteMap<K, V, &'static [(K, V)]>` | its order, its default and its empty value are gaps: Blood lends no empty list out of nothing, but for bytes, which an empty text lends |
 | `let part = part.as_deref_mut()` of an `Option<&mut T>` that a function is given | the parameter itself, lent on where it is: `rename_lent_options`. An `Option` of a struct that keeps a `&mut [u8]` is handed on, but changing it inside the arm is a gap: Blood changes nothing within a pattern and puts no writable slice back |
+| `fn convert<F>(e: Err<F>) -> Err<E> where E: From<F>` with `e.map(Into::into)` in it | a copy for the types of each call (`asks_from`): between two parameters only they say which `From` it is |
 | a dependency's `impl From<X> for Y` where nothing the program reaches names `X` | left out as unreached (`converted_from`) |
 | `self.difference(other).cloned().collect()` in a generic function, over an iterator of the program | the function gets the bounds that iterator's `next` asks for (`walks_own`), and the list gets copies of the items, not views |
 | a constant of a struct with `&[T]` fields, as rustls' FFDHE groups | the struct has the lists as its own (`own_taken_lists`): a constant is no view of a literal |
