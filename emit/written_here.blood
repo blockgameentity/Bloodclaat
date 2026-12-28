@@ -1,0 +1,460 @@
+/// Closures given beside a holder of a view that is lent for writing: the function that calls one is written where it is
+/// called. And what the type parameters of a function are that are only closures.
+namespace bloodclaat.emit
+
+// `self.read_atomically(|p| p.read_char())`, as a parser that lends its text has: Blood refuses a holder of a view that is
+// given `mut` to a closure it does not see, for the closure might keep something of its own in it. That goes for a local
+// holder however many calls are between. So the body of the function is written where it is called, with the closure's body
+// where it calls the closure, once. Rust's own `&mut` parameters are names of the places they are lent.
+
+/// Where the locals of such a body are numbered from.
+const HERE: u64 = 25u64 << 44
+
+/// Writes out each such call in `b`.
+pub fn World.write_lenders_here(w: World, mut b: bloodclaat.thir.Body, depth: u64) {
+    if b.exprs.len() == 0 || depth > 4 { return }
+    let root = b.exprs.len() - 1
+    let changed = false
+    let e = 0u64
+    // What a closure held is among the later ones.
+    while e < b.exprs.len() {
+        if b.exprs[e].kind is .Call { .. } && w.written_here(mut b, e, depth) { changed = true }
+        e += 1
+    }
+    // The body's value is its last expression.
+    if changed { b.exprs.push(b.exprs[root].clone()) }
+}
+
+/// Writes out call `e`, where it is one.
+priv fn World.written_here(w: World, mut b: bloodclaat.thir.Body, e: u64, depth: u64) -> bool {
+    let .Call { path, targs, args, fun } = b.exprs[e].kind.clone() else { return false }
+    if args.len() < 2 || !(args.any { a => b.exprs[strip(b, a)].kind is .Closure { .. } }) { return false }
+    let i = w.fn_at.lookup(path) ?? return false
+    let f: view bloodclaat.krate.FnDef = w.krate.fns[i]
+    if f.foreign || f.asynchronous || f.tracks || f.of_trait.len() > 0 || f.params.len() != args.len() || f.generics.len() != targs.len() { return false }
+    if !w.refused_closure(b, f, args) { return false }
+    let body = w.fn_body.lookup(i) ?? return false
+    if !w.has_body(body) { return false }
+    let m = w.named_body(body)
+    if m.exprs.len() == 0 || m.params.len() != args.len() { return false }
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    for k in 0..targs.len() { with.insert(f.generics[k].name.clone(), targs[k].clone()) }
+    retype(mut m, with, [])
+    w.write_lenders_here(mut m, depth + 1)
+    if !(within_tree(m, m.exprs.len() - 1).all { x => same_anywhere(m.exprs[x].kind) }) { return false }
+    // The closures, each with the one call of it and its body.
+    let given: Vec<(u64, bloodclaat.thir.Body)> = []
+    for k in 0..args.len() {
+        let .Bind { id, by_ref: false, sub, .. } = m.params[k].pat.kind else { return false }
+        if sub.len() > 0 { return false }
+        let .Closure { path: closure, .. } = b.exprs[strip(b, args[k])].kind else { continue }
+        let calls = closure_calls(m, id)
+        if calls.len() != 1 || !w.has_body(closure) { return false }
+        let h = w.named_body(closure)
+        if h.exprs.len() == 0 || returns(h) || !takes_names(h) { return false }
+        let .Call { args: handed, .. } = m.exprs[calls[0]].kind else { return false }
+        let .Tuple { items } = m.exprs[strip(m, handed[1])].kind else { return false }
+        if items.len() != closure_params(h).len() { return false }
+        given.push((calls[0], h))
+    }
+
+    let by = b.exprs.len()
+    let like = b.exprs[e].loc.clone()
+    let ids: Map<u64, u64> = Map.new()
+    number_here(m, HERE + (by << 10), mut ids)
+    // What stands at the call keeps its name, so a local of the function that has it too gets another.
+    let taken = names_used(b, args)
+    let root = put_behind(mut b, m, .Some(like), ids, taken)
+    let first: Vec<u64> = []
+    for k in 0..args.len() {
+        let .Bind { id, .. } = m.params[k].pat.kind else { continue }
+        if b.exprs[strip(b, args[k])].kind is .Closure { .. } { continue }
+        let own = ids.lookup(id) ?? continue
+        if b.exprs[args[k]].ty.kind is .Ref | .RefMut && only_place(b, args[k]) { stand_for(mut b, by, own, args[k]) } else {
+            first.push(let_local(mut b, e, pat_here(m.params[k].pat, ids, taken), own, b.exprs[args[k]].ty, args[k]))
+        }
+    }
+    for (at, h) in given {
+        let call = at + by
+        let .Call { args: handed, fun: caller, .. } = b.exprs[call].kind.clone() else { continue }
+        let .Tuple { items } = b.exprs[strip(b, handed[1])].kind.clone() else { continue }
+        let from = b.exprs.len()
+        let taken = names_used(b, items)
+        let value = put_behind(mut b, h, .None, Map.new(), taken)
+        let before: Vec<u64> = []
+        let params = closure_params(h)
+        for k in 0..params.len() {
+            let .Bind { id, .. } = params[k].pat.kind else { continue }
+            let item = items[k]
+            if b.exprs[item].ty.kind is .Ref | .RefMut && only_place(b, item) || b.exprs[strip(b, item)].kind is .Var { .. } { stand_for(mut b, from, id, item) } else {
+                before.push(let_local(mut b, call, pat_here(params[k].pat, Map.new(), taken), id, b.exprs[item].ty, item))
+            }
+        }
+        for x in [caller, handed[0], strip(b, handed[0]), handed[1], strip(b, handed[1])] { blank(mut b, x) }
+        into_block(mut b, call, before, value)
+    }
+    blank(mut b, fun)
+    // What it captured is used where its body is now, and nothing borrows it for a call.
+    for a in args {
+        if !(b.exprs[strip(b, a)].kind is .Closure { .. }) { continue }
+        for x in within_tree(b, a) { blank(mut b, x) }
+    }
+    let whole = strip(b, root)
+    if b.exprs[whole].kind is .Block { id } {
+        for s in b.blocks[id].stmts.clone() { first.push(s) }
+        b.blocks[id].stmts = first
+        b.exprs[e].kind = .Wrap { of: root }
+    } else { into_block(mut b, e, first, root) }
+    true
+}
+
+/// Whether Blood refuses a closure among `args` for a holder of a view that is lent for writing beside it: the closure takes
+/// that holder, or writes a captured local of a type that it is given.
+priv fn World.refused_closure(w: World, b: bloodclaat.thir.Body, f: bloodclaat.krate.FnDef, args: Vec<u64>) -> bool {
+    let holders: Vec<str> = []
+    for a in args {
+        let t: view bloodclaat.thir.Ty = b.exprs[a].ty
+        if t.kind == .RefMut && t.args[0].kind == .Adt && w.type_def(t.args[0].name) != bloodclaat.thir.NONE && w.holds_view(t.args[0], mut Set.new()) { holders.push(t.args[0].name.clone()) }
+    }
+    if holders.len() == 0 { return false }
+    for k in 0..args.len() {
+        let .Closure { upvars, .. } = b.exprs[strip(b, args[k])].kind else { continue }
+        if f.params[k].kind != .Callable { continue }
+        let takes = taken(f.params[k])
+        if (takes.any { t => t.kind == .RefMut && holders.contains(t.args[0].name) }) { return true }
+        for u in upvars {
+            let .Borrow { unique: true, of } = b.exprs[strip(b, u)].kind else { continue }
+            let ty: bloodclaat.thir.Ty = b.exprs[of].ty.clone()
+            if (takes.any { t => same_written(t, ty) || (ty.args.any { a => same_written(a, t) }) }) { return true }
+        }
+    }
+    false
+}
+
+/// Whether an expression of a function means the same where the function is called.
+priv fn same_anywhere(k: bloodclaat.thir.Kind) -> bool {
+    match k {
+        .Return { .. } | .Closure { .. } | .Asm { .. } | .Unknown { .. } | .Dispose { .. } | .Moved { .. } | .Replace { .. } | .Index { .. } => false,
+        // One that may panic says where it stands.
+        .Call { path, .. } => !(last_name(short(path)) is "unwrap" | "expect" | "unwrap_err" | "expect_err") && !path.contains("::panicking::"),
+        _ => true,
+    }
+}
+
+/// Whether closure body `h` takes only names, none of which it writes or a closure within it captures.
+priv fn takes_names(h: bloodclaat.thir.Body) -> bool {
+    let ids: Set<u64> = Set.new()
+    for p in closure_params(h) {
+        match p.pat.kind {
+            .Wild => {},
+            .Bind { id, by_ref: false, mutable: false, sub, .. } if sub.len() == 0 => { ids.insert(id) },
+            _ => return false,
+        }
+    }
+    for x in h.exprs {
+        if x.kind is .Asm { .. } | .Unknown { .. } { return false }
+        let .Closure { upvars, .. } = x.kind else { continue }
+        for u in upvars { if within_tree(h, u).any({ y => h.exprs[y].kind is .Var { id } && ids.contains(id) }) { return false } }
+    }
+    true
+}
+
+/// Numbers the locals of `m` anew, from `from`.
+priv fn number_here(m: bloodclaat.thir.Body, from: u64, mut ids: Map<u64, u64>) {
+    let bound_ids: Set<u64> = Set.new()
+    for p in m.params { bound(p.pat, mut bound_ids) }
+    for x in m.exprs { if x.kind is .Is { pat, .. } { bound(pat, mut bound_ids) } }
+    for a in m.arms { bound(a.pat, mut bound_ids) }
+    for s in m.stmts { if s.kind is .Let { pat, .. } { bound(pat, mut bound_ids) } }
+    let n = from
+    for id in bound_ids.items_view() {
+        ids.insert(id, n)
+        n += 1
+    }
+}
+
+/// Makes each use of local `id` from expression `from` on what `place` is, a place or a borrow of one.
+priv fn stand_for(mut b: bloodclaat.thir.Body, from: u64, id: u64, place: u64) {
+    let end = b.exprs.len()
+    for x in from..end {
+        if !(b.exprs[x].kind is .Var { id: used } && used == id) { continue }
+        let again = named_again(mut b, x, place)
+        b.exprs[x].kind = b.exprs[again].kind.clone()
+        b.exprs[x].ty = b.exprs[again].ty.clone()
+    }
+    for x in from..end {
+        let .Deref { of } = b.exprs[x].kind else { continue }
+        if b.exprs[strip(b, of)].kind is .Borrow { of: inner, .. } { b.exprs[x].kind = .Wrap { of: inner } }
+    }
+}
+
+priv fn blank(mut b: bloodclaat.thir.Body, e: u64) {
+    if e == bloodclaat.thir.NONE { return }
+    b.exprs[e].kind = .Tuple { items: [] }
+    b.exprs[e].ty = bloodclaat.thir.Ty { kind: .Tuple }
+}
+
+/// Puts all of `g` behind what `b` has, its locals numbered as `ids` says, and answers where its value is now.
+priv fn put_behind(mut b: bloodclaat.thir.Body, g: bloodclaat.thir.Body, loc: Option<bloodclaat.thir.Loc>, ids: Map<u64, u64>, taken: Set<str>) -> u64 {
+    let (e, s, a, k) = (b.exprs.len(), b.stmts.len(), b.arms.len(), b.blocks.len())
+    for x in g.exprs {
+        let own = x.clone()
+        own.kind = moved_kind(x.kind, e, a, k, ids, taken)
+        if loc is .Some(at) { own.loc = at.clone() }
+        b.exprs.push(move own)
+    }
+    for x in g.stmts {
+        let own = x.clone()
+        own.kind = match x.kind.clone() {
+            .Eval { expr } => .Eval { expr: past(expr, e) },
+            .Let { pat, init, otherwise } => .Let { pat: pat_here(pat, ids, taken), init: past(init, e), otherwise: past(otherwise, e) },
+        }
+        if loc is .Some(at) { own.loc = at.clone() }
+        b.stmts.push(move own)
+    }
+    for x in g.arms {
+        let own = x.clone()
+        own.pat = pat_here(x.pat, ids, taken)
+        own.guard = past(x.guard, e)
+        own.body = past(x.body, e)
+        if loc is .Some(at) { own.loc = at.clone() }
+        b.arms.push(move own)
+    }
+    for x in g.blocks {
+        let own = x.clone()
+        own.stmts = all_on(x.stmts, s)
+        own.tail = past(x.tail, e)
+        if loc is .Some(at) { own.loc = at.clone() }
+        b.blocks.push(move own)
+    }
+    e + g.exprs.len() - 1
+}
+
+/// `name`, or another where `taken` has it.
+priv fn name_beside(name: str, taken: Set<str>) -> str {
+    if !taken.contains(name) { return name.clone() }
+    let n = 2u64
+    while taken.contains("${name}_${n}") { n += 1 }
+    "${name}_${n}"
+}
+
+/// The names of the locals that the expressions `of` use.
+priv fn names_used(b: bloodclaat.thir.Body, of: Vec<u64>) -> Set<str> {
+    let named: Map<u64, str> = Map.new()
+    for p in b.params { named_in(p.pat, mut named) }
+    for x in b.exprs { if x.kind is .Is { pat, .. } { named_in(pat, mut named) } }
+    for a in b.arms { named_in(a.pat, mut named) }
+    for s in b.stmts { if s.kind is .Let { pat, .. } { named_in(pat, mut named) } }
+    let used: Set<str> = Set.new()
+    for e in of {
+        for x in within_tree(b, e) {
+            if b.exprs[x].kind is .Var { id } && named.lookup(id) is .Some(name) { used.insert(name.clone()) }
+        }
+    }
+    used
+}
+
+priv fn named_in(p: bloodclaat.thir.Pat, mut into: Map<u64, str>) {
+    match p.kind {
+        .Bind { name, id, sub, .. } => {
+            into.insert(id, name.clone())
+            for q in sub { named_in(q, mut into) }
+        }
+        .Variant { subs, .. } | .Leaf { subs, .. } => for q in subs { named_in(q, mut into) },
+        .Or { pats } => for q in pats { named_in(q, mut into) },
+        .Deref { sub } => for q in sub { named_in(q, mut into) },
+        .Slice { prefix, rest, suffix } => {
+            for q in prefix { named_in(q, mut into) }
+            for q in rest { named_in(q, mut into) }
+            for q in suffix { named_in(q, mut into) }
+        }
+        _ => {}
+    }
+}
+
+priv fn past(n: u64, by: u64) -> u64 { if n == bloodclaat.thir.NONE { n } else { n + by } }
+
+priv fn all_on(list: Vec<u64>, by: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in list { out.push(past(n, by)) }
+    out
+}
+
+priv fn moved_kind(kind: bloodclaat.thir.Kind, e: u64, a: u64, k: u64, ids: Map<u64, u64>, taken: Set<str>) -> bloodclaat.thir.Kind {
+    match kind.clone() {
+        .Wrap { of } => .Wrap { of: past(of, e) },
+        .Var { id } => .Var { id: ids.lookup(id) ?? id },
+        .Call { path, targs, fun, args } => .Call { path, targs, fun: past(fun, e), args: all_on(args, e) },
+        .Adt { path, variant, fields, base } => {
+            let own: Vec<bloodclaat.thir.FieldInit> = []
+            for x in fields { own.push(bloodclaat.thir.FieldInit { field: x.field, value: past(x.value, e) }) }
+            .Adt { path, variant, fields: own, base: past(base, e) }
+        }
+        .Field { of, variant, index } => .Field { of: past(of, e), variant, index },
+        .Binary { op, lhs, rhs } => .Binary { op, lhs: past(lhs, e), rhs: past(rhs, e) },
+        .Logic { and, lhs, rhs } => .Logic { and, lhs: past(lhs, e), rhs: past(rhs, e) },
+        .OpAssign { op, lhs, rhs } => .OpAssign { op, lhs: past(lhs, e), rhs: past(rhs, e) },
+        .Assign { lhs, rhs } => .Assign { lhs: past(lhs, e), rhs: past(rhs, e) },
+        .Unary { not, arg } => .Unary { not, arg: past(arg, e) },
+        .Cast { of } => .Cast { of: past(of, e) },
+        .If { cond, yes, no } => .If { cond: past(cond, e), yes: past(yes, e), no: past(no, e) },
+        .Is { value, pat } => .Is { value: past(value, e), pat: pat_here(pat, ids, taken) },
+        .Match { on: of, arms, for_loop } => .Match { on: past(of, e), arms: all_on(arms, a), for_loop },
+        .Block { id } => .Block { id: id + k },
+        .Loop { body } => .Loop { body: past(body, e) },
+        .Break { label, value } => .Break { label, value: past(value, e) },
+        .Return { value } => .Return { value: past(value, e) },
+        .Borrow { unique, of } => .Borrow { unique, of: past(of, e) },
+        .RawBorrow { of } => .RawBorrow { of: past(of, e) },
+        .Deref { of } => .Deref { of: past(of, e) },
+        .Coerce { of, how } => .Coerce { of: past(of, e), how },
+        .Index { of, at } => .Index { of: past(of, e), at: past(at, e) },
+        .Array { items } => .Array { items: all_on(items, e) },
+        .Repeat { value, count } => .Repeat { value: past(value, e), count },
+        .Tuple { items } => .Tuple { items: all_on(items, e) },
+        .Closure { path, upvars } => .Closure { path, upvars: all_on(upvars, e) },
+        other => other,
+    }
+}
+
+priv fn pat_here(p: bloodclaat.thir.Pat, ids: Map<u64, u64>, taken: Set<str>) -> bloodclaat.thir.Pat {
+    let out = p.clone()
+    out.kind = match p.kind.clone() {
+        .Bind { name, id, by_ref, mutable, sub } => .Bind { name: name_beside(name, taken), id: ids.lookup(id) ?? id, by_ref, mutable, sub: pats_here(sub, ids, taken) },
+        .Variant { path, index, subs, fields } => .Variant { path, index, subs: pats_here(subs, ids, taken), fields },
+        .Leaf { subs, fields } => .Leaf { subs: pats_here(subs, ids, taken), fields },
+        .Or { pats } => .Or { pats: pats_here(pats, ids, taken) },
+        .Deref { sub } => .Deref { sub: pats_here(sub, ids, taken) },
+        .Slice { prefix, rest, suffix } => .Slice { prefix: pats_here(prefix, ids, taken), rest: pats_here(rest, ids, taken), suffix: pats_here(suffix, ids, taken) },
+        other => other,
+    }
+    out
+}
+
+priv fn pats_here(pats: Vec<bloodclaat.thir.Pat>, ids: Map<u64, u64>, taken: Set<str>) -> Vec<bloodclaat.thir.Pat> {
+    let out: Vec<bloodclaat.thir.Pat> = []
+    for p in pats { out.push(pat_here(p, ids, taken)) }
+    out
+}
+
+/// The calls of local `id`, a closure; none where it is used otherwise.
+priv fn closure_calls(b: bloodclaat.thir.Body, id: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let called: Set<u64> = Set.new()
+    let all = within_tree(b, b.exprs.len() - 1)
+    for x in all {
+        let .Call { path, args, .. } = b.exprs[x].kind else { continue }
+        if !(short(path) is "core::ops::function::Fn::call" | "core::ops::function::FnMut::call_mut" | "core::ops::function::FnOnce::call_once") || args.len() != 2 || !(b.exprs[strip(b, args[1])].kind is .Tuple { .. }) { continue }
+        let at = place_of(b, args[0])
+        if b.exprs[at].kind is .Var { id: used } && used == id && called.insert(at) { found.push(x) }
+    }
+    let none: Vec<u64> = []
+    for x in all { if b.exprs[x].kind is .Var { id: used } && used == id && !called.contains(x) { return none } }
+    found
+}
+
+/// Whether function `i` may be written where it is called, so that its body is kept.
+pub fn World.may_be_written_here(w: World, i: u64) -> bool {
+    let params: view Vec<bloodclaat.thir.Ty> = w.krate.fns[i].params
+    params.len() > 1 && params[params.len() - 1].kind == .Callable && (params.any { t => t.kind == .RefMut && w.holds_view(t.args[0], mut Set.new()) })
+}
+
+/// The type parameters of the function with body `b`, where each is only a closure that the body calls,
+/// with the bound such a call says it has. A function declared in a function has them nowhere else.
+pub fn called_generics(b: bloodclaat.thir.Body) -> Option<Vec<bloodclaat.krate.Generic>> {
+    let found: Map<u64, bloodclaat.krate.Generic> = Map.new()
+    let count = 0u64
+    for x in b.exprs {
+        if x.ty.peel().kind == .Param { count = std.num.max(count, param_place(x.ty.peel().name) + 1) }
+        let .Call { path, args, .. } = x.kind else { continue }
+        if !(short(path) is "core::ops::function::Fn::call" | "core::ops::function::FnMut::call_mut" | "core::ops::function::FnOnce::call_once") || args.len() != 2 { continue }
+        let on: view bloodclaat.thir.Ty = b.exprs[args[0]].ty.peel()
+        if on.kind != .Param { continue }
+        let bound = bloodclaat.thir.Ty { kind: .Adt, name: if path.contains("FnOnce") { "std::FnOnce" } else if path.contains("FnMut") { "std::FnMut" } else { "std::Fn" }, args: b.exprs[args[1]].ty.args.clone() }
+        bound.args.push(x.ty.clone())
+        found.insert(param_place(on.name), bloodclaat.krate.Generic { name: param_base(on.name), bounds: [bound], synthetic: false, is_const: false, closure: true })
+    }
+    let out: Vec<bloodclaat.krate.Generic> = []
+    for n in 0..count { out.push(found.lookup(n) ?? return .None) }
+    if out.len() == 0 { return .None }
+    .Some(out)
+}
+
+/// 1 for the parameter `T/#1`.
+priv fn param_place(name: str) -> u64 { std.text.parse_u64(name[(name.rfind("#") ?? return 0) + 1..]) ?? 0 }
+
+/// The type parameters of function `f`, which C calls, each with the `dyn Fn` type its body is read for.
+/// C has one address for it, so it is one function for all closures of a signature. Nothing where a
+/// parameter is anything but a closure.
+pub fn erased_generics(f: bloodclaat.krate.FnDef) -> Map<str, bloodclaat.thir.Ty> {
+    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
+    if f.abi.len() == 0 || f.foreign || f.owner.len() > 0 { return with }
+    for g in f.generics {
+        let .Some(sig) = bloodclaat.krate.closure_bound(g.bounds) else { return Map.new() }
+        if !g.closure || (sig.args.any { a => names_a_parameter(a) }) { return Map.new() }
+        with.insert(g.name.clone(), bloodclaat.thir.Ty { kind: .Dyn, name: if (g.bounds.any { b => b.name == "std::FnOnce" }) { "dyn std::ops::FnOnce<" } else { "dyn std::ops::Fn<" }, args: sig.args.clone() })
+    }
+    with
+}
+
+/// The parameters of a block that a macro wrote in the body of `function` for the struct `i`, declared
+/// there too: those of the struct, which goes by the function's own names for them, with the bounds the
+/// function has on them. It makes the struct and gives it as what the block's trait asks for, so what
+/// the block asks of them holds by those. None where one is not the function's, or the block's bodies
+/// name them otherwise.
+pub fn Program.params_around(p: Program, i: u64, function: str, bodies: Vec<bloodclaat.thir.Body>) -> Option<Vec<bloodclaat.krate.Generic>> {
+    let out: Vec<bloodclaat.krate.Generic> = []
+    let own: view bloodclaat.krate.TypeDef = p.krate.types[i]
+    if own.generics.len() == 0 { return .Some(out) }
+    let f = p.fn_at.lookup(function) ?? return .None
+    for g in own.generics {
+        let known = false
+        for around in p.krate.fns[f].generics {
+            if around.name != g.name || known { continue }
+            known = true
+            out.push(around.clone())
+        }
+        if !known { return .None }
+    }
+    for b in bodies {
+        if b.params.len() == 0 { continue }
+        let on: view bloodclaat.thir.Ty = b.params[0].ty.peel()
+        if on.name != own.path { continue }
+        if on.args.len() != out.len() { return .None }
+        for n in 0..out.len() { if on.args[n].kind != .Param || param_base(on.args[n].name) != out[n].name { return .None } }
+    }
+    .Some(out)
+}
+
+/// The type the arms that answer give, written on a first arm that only panics: Blood takes a
+/// `match`'s type from its first arm.
+pub fn World.answered_by(w: World, b: bloodclaat.thir.Body, mut c: Cx, arms: Vec<u64>) -> str {
+    for n in arms {
+        let t: view bloodclaat.thir.Ty = b.exprs[b.arms[n].body].ty
+        if !t.is_unit() && t.kind != .Never { return "<${w.ty(mut c, t)}>" }
+    }
+    ""
+}
+
+/// Whether the source at `guard` may assign, borrow mutably, call something that needs a service or
+/// a bound, or make a number narrower.
+priv fn has_effects(b: bloodclaat.thir.Body, guard: u64) -> bool {
+    for i in within_tree(b, guard) {
+        let x: view bloodclaat.thir.Expr = b.exprs[i]
+        let effect = match x.kind {
+            .Assign { .. } | .OpAssign { .. } => true,
+            .Borrow { unique, .. } => unique,
+            .Cast { of } => narrows(b.exprs[of].ty, x.ty),
+            // A `bool` is made a number by a helper that answers `u64`.
+            .Call { path, args, .. } if path.ends_with("::From::from") && args.len() == 1 && b.exprs[args[0]].ty.name == "bool" => x.ty.name != "u64",
+            // `contains` is the runtime's, over any element that can be compared. A closure that is given may do anything.
+            .Call { path, .. } if path.ends_with("::contains") && path.contains("slice::") || path.starts_with("core::ops::function::") => true,
+            .Call { path, .. } => !path.starts_with("core::") && !path.starts_with("std::") && !path.starts_with("alloc::")
+                || path.contains("::atomic::") || path.contains("::fs::") || path.contains("::env::") || path.contains("::io::")
+                || path.contains("::time::") || path.contains("::process::") || path.contains("::path::Path::"),
+            _ => false,
+        }
+        if effect { return true }
+    }
+    false
+}
