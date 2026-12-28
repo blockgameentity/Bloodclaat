@@ -1,4 +1,4 @@
-//@ gap: boxed_Chunk: function used as a value
+//@ gap: boxed_Chunk: function_kept_behind_a_dyn_gap::MapErr as dyn
 //@ gap: impl Body: closure type parameter
 // A wrapper that keeps a function given by its path, twice around a body, boxed as a `dyn` of its trait.
 trait Body {
