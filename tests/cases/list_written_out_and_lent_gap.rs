@@ -1,4 +1,5 @@
 //@ gap: Zone.UTC: a list written out that a struct lends beyond the function
+//@ gap: oid: a list written out that a struct lends beyond the function
 //@ gap: component: a list written out that a struct lends beyond the function
 // A constant that lends lists in a struct, as chrono's `TimeZoneRef::UTC`, and an enum answered so, as time's `parse_component`.
 #[derive(Debug, Clone, Copy)]
@@ -42,7 +43,20 @@ fn component(c: u8) -> Result<Lent<'static>, u8> {
         _ => return Err(c),
     })
 }
+const TAG: u8 = 6;
+#[derive(Debug)]
+struct Input<'a> {
+    value: &'a [u8],
+    at: usize,
+}
+fn oid(at: usize) -> Input<'static> {
+    Input {
+        value: &[43, TAG],
+        at,
+    }
+}
 fn main() {
+    println!("{:?}", oid(1));
     let types = vec![Local { offset: 3 }];
     println!(
         "{}",

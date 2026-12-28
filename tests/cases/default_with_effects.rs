@@ -1,6 +1,5 @@
-//@ gap: effects in a trait method, which Blood keeps pure
-// A `Default` that writes a line, of a struct that lends bytes: Blood has the method pure, so it only stops. That it lends
-// nothing is not said in an `impl`, which is held to what its trait says.
+// A `Default` that writes a line, of a struct that lends bytes, by the name of its type: a function of its own, as a trait's
+// method is pure in Blood.
 pub struct Part<'a> {
     pub bytes: &'a [u8],
     pub at: usize,

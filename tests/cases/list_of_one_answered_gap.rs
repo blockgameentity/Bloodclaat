@@ -4,8 +4,9 @@ enum Digits {
     One(u64),
     Many(Vec<u64>),
 }
-impl Digits {
-    fn list(&self) -> &[u64] {
+impl std::ops::Deref for Digits {
+    type Target = [u64];
+    fn deref(&self) -> &[u64] {
         match self {
             Digits::One(x) => std::slice::from_ref(x),
             Digits::Many(xs) => xs,
@@ -15,7 +16,7 @@ impl Digits {
 fn main() {
     println!(
         "{:?} {:?}",
-        Digits::One(3).list(),
-        Digits::Many(vec![1, 2]).list()
+        &Digits::One(3)[..],
+        &Digits::Many(vec![1, 2])[..]
     );
 }
