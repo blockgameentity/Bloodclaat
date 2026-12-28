@@ -1,0 +1,303 @@
+/// A body's blocks, statements and arms, each under the comments that its author wrote there, and the lines of the source.
+namespace bloodclaat.emit
+
+/// The lines of block `id`, its tail value last.
+pub fn World.block(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, typed: bool) -> str {
+    let blk: view bloodclaat.thir.Block = b.blocks[id]
+    let before = c.backs.clone()
+    let out = w.statements(b, mut c, id, typed)
+    if blk.tail != bloodclaat.thir.NONE {
+        if c.restores.remove(last_key(b, blk.tail)) is .Some(lines) { out.push(lines) }
+        let last = w.tail(b, mut c, blk.tail, typed)
+        // A tail that comes to nothing, as a `drop` of what has no drop work, leaves the statement before it last.
+        if last.trim().len() == 0 && b.exprs[blk.tail].ty.is_unit() && blk.stmts.len() > 0 && b.stmts[blk.stmts[blk.stmts.len() - 1]].kind is .Eval { expr } && !b.exprs[strip(b, expr)].ty.is_unit() && b.exprs[strip(b, expr)].ty.kind != .Never { out.push("let _ = ()\n") }
+        parted(mut out, last)
+        out.push(last)
+    }
+    out.push(w.back_in_block(b, mut c, blk, before))
+    out
+}
+
+/// Ends the line before `next` with `;` where a `{` that opens `next` would be read as part of it:
+/// after `x is .V` on a line of its own, Blood takes the block for the fields of `V`.
+fn parted(mut out: str, next: str) {
+    let opens = false
+    for line in next.lines() {
+        if line.trim().starts_with("//") || line.trim().len() == 0 { continue }
+        opens = line.trim().starts_with("{")
+        break
+    }
+    if !opens { return }
+    let last = ""
+    for line in out.lines() { if line.trim().len() > 0 { last = line.trim() } }
+    if last.contains(" is ") && !last.starts_with("//") && !last.ends_with("{") && !last.ends_with("}") && !last.ends_with(";") { out = "${out.trim_end()};\n" }
+}
+
+pub fn World.statements(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, typed: bool) -> str {
+    // What a `let` around this block holds is not for the lets inside it.
+    let around = std.mem.replace(mut c.store_before, .None)
+    let stood: bloodclaat.thir.Loc = c.after.clone()
+    let blk: view bloodclaat.thir.Block = b.blocks[id]
+    let out = ""
+    // The statement a block closed early ends after: see `held_until`.
+    let close: Option<u64> = .None
+    let opened: Map<u64, Vec<(u64, str)>> = Map.new()
+    let inside: Vec<bloodclaat.thir.Loc> = []
+    for i in 0..blk.stmts.len() {
+        let s: view bloodclaat.thir.Stmt = b.stmts[blk.stmts[i]]
+        let after = s.loc.clone()
+        after.line = s.loc.end_line
+        after.col = s.loc.end_col
+        after.end_line = blk.loc.end_line
+        after.end_col = blk.loc.end_col
+        if close.is_none() && held_until(b, blk, i) is .Some(j) {
+            close = .Some(j)
+            opened = c.backs.clone()
+            inside = []
+            parted(mut out, "{")
+            out.push("{\n")
+        }
+        if close is .Some(j) {
+            let last = statement_loc(b, blk.stmts[j])
+            inside.push(statement_loc(b, blk.stmts[i]))
+            after.end_line = last.end_line
+            after.end_col = last.end_col
+        }
+        let early: Option<(u64, str)> = if close.is_none() { stored_before(b, blk, i) } else { .None }
+        if early is .Some((j, next)) {
+            let last = statement_loc(b, blk.stmts[j])
+            after.end_line = last.end_line
+            after.end_col = last.end_col
+            c.store_before = .Some(next.clone())
+        }
+        c.after = after
+        // A last statement that never returns stands where the value would.
+        let ends = i + 1 == blk.stmts.len() && blk.tail == bloodclaat.thir.NONE && s.kind is .Eval { expr } && b.exprs[strip(b, expr)].ty.kind == .Never
+        if c.restores.remove(statement_key(b, blk.stmts[i])) is .Some(lines) { out.push(lines) }
+        if c.raw_vars.len() > 0 && s.kind is .Let { pat, init, .. } {
+            let ids: Vec<u64> = []
+            slice_names(pat, mut ids)
+            if ids.len() > 0 && c.raw_vars.contains(ids[0]) && !(pat.kind is .Variant { .. }) {
+                out.push("${w.comments(mut c, s.loc)}${w.raw_let(b, mut c, pat, init)}")
+                continue
+            }
+        }
+        if s.kind is .Let { pat, init, .. } && pat.kind is .Bind { id, .. } && c.pinned.contains(id) {
+            out.push("${w.comments(mut c, s.loc)}${w.pinned_let(b, mut c, pat, init)}")
+            continue
+        }
+        // What was taken out from behind a guard goes back before `drop` releases it.
+        if dropped_local(b, blk.stmts[i]) is .Some(guard) && c.backs.contains(guard) { out.push(stored_back(c, guard)) }
+        let text = if ends && s.kind is .Eval { expr } { w.tail(b, mut c, expr, typed) } else { w.stmt(b, mut c, s) }
+        parted(mut out, text)
+        out.push(text)
+        if c.restores.len() > 0 && c.restores.remove(after_key(b, blk.stmts[i])) is .Some(lines) { out.push(lines) }
+        c.store_before = .None
+        if close is .Some(j) && j == i {
+            out.push("${back_early(b, mut c, inside, opened)}}\n")
+            close = .None
+        }
+        if s.kind is .Let { pat, .. } {
+            let ids: Vec<u64> = []
+            bound_by_value(pat, mut ids)
+            for id in ids { out.push(w.keeping(mut c, id)) }
+        }
+    }
+    // Blood takes the last line for the block's value, even where Rust threw it away with `;`.
+    if blk.tail == bloodclaat.thir.NONE && blk.stmts.len() > 0 {
+        let s: view bloodclaat.thir.Stmt = b.stmts[blk.stmts[blk.stmts.len() - 1]]
+        if s.kind is .Eval { expr } {
+            let t: view bloodclaat.thir.Ty = b.exprs[strip(b, expr)].ty
+            if !t.is_unit() && t.kind != .Never { out.push("let _ = ()\n") }
+        }
+    }
+    c.store_before = around
+    c.after = stood
+    out
+}
+
+/// `e` as the last thing in a block. A nested block dissolves into the one around it.
+pub fn World.tail(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: bool) -> str {
+    let at = strip(b, e)
+    if b.exprs[at].kind is .Block { id } && !b.blocks[id].labelled { return w.block(b, mut c, id, typed) }
+    let note = w.comments(mut c, b.exprs[at].loc)
+    let o = w.answer_text(b, mut c, e, typed)
+    if b.exprs[e].ty.is_unit() && o.s == "()" { return "$note${o.pre}" }
+    "$note${o.pre}${o.s}\n"
+}
+
+/// `e` as the body of a branch, in braces.
+pub fn World.braces(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: bool) -> str {
+    let s = w.tail(b, mut c, e, typed)
+    let line = s.trim()
+    if line.len() == 0 { return "{}" }
+    if !line.contains("\n") && line.len() < 60 && !line.starts_with("//") && !line.starts_with("let ") { return "{ $line }" }
+    "{\n$s}"
+}
+
+pub fn World.stmt(w: World, b: bloodclaat.thir.Body, mut c: Cx, s: bloodclaat.thir.Stmt) -> str {
+    match s.kind {
+        .Eval { expr } => {
+            let at = strip(b, expr)
+            let loc = b.exprs[at].loc.clone()
+            c.loc = loc.clone()
+            let note = w.comments(mut c, loc)
+            if b.exprs[at].kind is .Block { id } && b.blocks[id].stmts.len() == 0 && b.blocks[id].tail == bloodclaat.thir.NONE { return note }
+            if hands_out(b, at) && b.exprs[at].ty.kind == .RefMut { return "$note${w.only_fill(b, mut c, at)}" }
+            c.discards = at
+            let o = w.expr(b, mut c, expr, false)
+            if o.s == "()" && b.exprs[at].ty.is_unit() { return "$note${o.pre}" }
+            "$note${o.pre}${o.s}\n"
+        }
+        // The `AssertKind` an assertion names is read straight from here by `assert_failed`.
+        .Let { pat, .. } if pat.ty.kind == .Adt && pat.ty.name.ends_with("::AssertKind") => "",
+        .Let { pat, init, otherwise } => {
+            if s.loc.line > 0 && !s.loc.file.starts_with("/rustc/") { c.loc = s.loc.clone() }
+            c.pending = w.comments(mut c, s.loc)
+            let text = w.bind_let(b, mut c, pat, init, otherwise)
+            "${std.mem.take(mut c.pending)}$text"
+        }
+    }
+}
+
+pub fn World.arm_body(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: bool) -> str {
+    let at = strip(b, e)
+    let inner = only(b, e)
+    let plain = match b.exprs[inner].kind {
+        .Assign { .. } | .OpAssign { .. } => false,
+        .Block { .. } => false,
+        _ => true,
+    }
+    let note = w.comments(mut c, b.exprs[inner].loc)
+    if plain && note.len() == 0 || b.exprs[at].kind is .Tuple { .. } {
+        let v = w.answer_text(b, mut c, inner, typed)
+        // An arm takes an expression, which a `let` is not.
+        if v.pre.len() == 0 && !v.s.starts_with("let ") { return if v.s == "()" { "{}" } else { v.s.clone() } }
+        return "{\n${v.pre}${v.s}\n}"
+    }
+    let s = w.braces(b, mut c, e, typed)
+    if note.len() > 0 { "{\n$note${s[1..]}" } else { s }
+}
+
+/// `let` of a local that holds such a slice, or of the two halves of one.
+pub fn World.raw_let(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, init: u64) -> str {
+    match pat.kind {
+        .Bind { name, id, .. } => {
+            let v = w.raw_slice_value(b, mut c, init)
+            let own = c.declare(id, name, pat.ty.clone())
+            "${v.pre}let $own: ${c.rt(w, "Slice")} = ${v.s}\n"
+        }
+        .Leaf { subs, .. } => {
+            let .Call { args, .. } = b.exprs[strip(b, init)].kind.clone() else { return "" }
+            let of = w.raw_slice_value(b, mut c, args[0])
+            let at = w.expr(b, mut c, args[1], true)
+            let (_, size) = w.slice_element(b.exprs[args[0]].ty) ?? return ""
+            let names: Vec<str> = []
+            for s in subs { if s.kind is .Bind { name, id, .. } { names.push(c.declare(id, name, s.ty.clone())) } }
+            let cut = c.fresh("cut")
+            let pair = c.fresh("half")
+            "${of.pre}${at.pre}let $cut = ${at.s}\nlet $pair = ${c.rt(w, "raw_part")}(${of.s}, 0, $cut, $size)\nlet ${names[0]}: ${c.rt(w, "Slice")} = $pair\nlet ${names[1]}: ${c.rt(w, "Slice")} = ${c.rt(w, "raw_part")}(${of.s}, $cut, ${of.s}.len, $size)\n"
+        }
+        _ => c.problem("a pattern of a slice made from an address").s,
+    }
+}
+
+/// `o.get_or_insert_with(f);`, whose `&mut` goes unused.
+pub fn World.only_fill(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64) -> str {
+    if tree_call(b, at) is .Some(t) {
+        let .Some(taken) = w.take_from_tree(b, mut c, t) else { return c.problem("a `&mut` into a `BTreeMap` that is no place").s }
+        let found = c.fresh("found")
+        return "${taken.pre}let $found = ${taken.value}\n${taken.map}.insert(${taken.key}, $found)\n"
+    }
+    let .Some((pre, _)) = w.filled(b, mut c, at) else { return c.problem("a `&mut` into an `Option` that is no place").s }
+    pre
+}
+
+/// The lines that go before `guard` is released.
+pub fn stored_back(c: Cx, guard: u64) -> str {
+    let out = ""
+    for (_, store) in c.backs.lookup(guard) ?? [] { out.push("$store\n") }
+    out
+}
+
+/// What goes back at the end of the statements at `loc`, which `held_until` made a block of: what was
+/// taken out from behind a guard since `before`, whose locals end there.
+pub fn back_early(b: bloodclaat.thir.Body, mut c: Cx, loc: Vec<bloodclaat.thir.Loc>, before: Map<u64, Vec<(u64, str)>>) -> str {
+    let lines = ""
+    for guard in c.backs.keys() {
+        let older: Vec<(u64, str)> = before.lookup(guard) ?? []
+        let kept: Vec<(u64, str)> = []
+        for (at, store) in c.backs.lookup(guard) ?? [] {
+            if (older.any { o => o.0 == at }) { kept.push((at, store.clone())) } else { lines.push("$store\n") }
+        }
+        c.backs.insert(guard, kept)
+    }
+    if lines.len() == 0 { return "" }
+    for x in b.exprs {
+        if x.kind is .Break { .. } | .Continue { .. } && (loc.any { l => within(x.loc, l) }) { return c.problem("a jump out of a block that holds what is behind a guard of another").s }
+    }
+    lines
+}
+
+/// The same where locals are declared in those statements, which a block would hide: the last of
+/// them, and the key of what follows, before which the copy is stored back. Nothing in them may leave
+/// early, past the store.
+pub fn stored_before(b: bloodclaat.thir.Body, blk: bloodclaat.thir.Block, i: u64) -> Option<(u64, str)> {
+    let j = last_held(b, blk, i) ?? return .None
+    if held_until(b, blk, i).is_some() { return .None }
+    let between = statement_loc(b, blk.stmts[i + 1])
+    let last = statement_loc(b, blk.stmts[j])
+    between.end_line = last.end_line
+    between.end_col = last.end_col
+    for x in b.exprs { if x.kind is .Return { .. } | .Break { .. } | .Continue { .. } && within(x.loc, between) { return .None } }
+    let next = if j + 1 < blk.stmts.len() { statement_key(b, blk.stmts[j + 1]) } else if blk.tail != bloodclaat.thir.NONE { last_key(b, blk.tail) } else { return .None }
+    .Some((j, next))
+}
+
+/// Where statement `s` is written: an expression statement has no span of its own, nor has a `let`
+/// that the drop pass made of the value a block answers.
+pub fn statement_loc(b: bloodclaat.thir.Body, s: u64) -> bloodclaat.thir.Loc {
+    match b.stmts[s].kind {
+        .Eval { expr } => b.exprs[expr].loc.clone(),
+        .Let { init, .. } => if b.stmts[s].loc.end_line == 0 && init != bloodclaat.thir.NONE { b.exprs[init].loc.clone() } else { b.stmts[s].loc.clone() },
+    }
+}
+
+/// The `//` comment lines right above `l`, the first time it is asked.
+pub fn World.comments(w: World, mut c: Cx, l: bloodclaat.thir.Loc) -> str {
+    if l.line == 0 || !c.noted.insert(l.line) { return "" }
+    let from = l.line
+    while from > 1 && is_comment(w.line(l.file, from - 1)) { from -= 1 }
+    let out = ""
+    for n in from..l.line { out.push("${unmarked(w.line(l.file, n)).trim()}\n") }
+    out
+}
+
+/// Line `n` of `file`, counting from one.
+pub fn World.line(w: World, file: str, n: u64) -> str {
+    if w.sources.get_view(file) is .Some(lines) { return line_of(lines, n) }
+    if w.kept_sources.get_view(file) is .Some(lines) { return line_of(lines, n) }
+    ""
+}
+
+/// `text` with a space for each control character: the translator marks its own text with them.
+pub fn unmarked(text: str) -> str {
+    let at = 0u64
+    while at < text.len() && (text.byte(at) >= 0x20 || text.byte(at) == 0x0a || text.byte(at) == 0x09) { at += 1 }
+    if at == text.len() { return text.clone() }
+    unmarked("${text[..at]} ${text[at + 1..]}")
+}
+
+fn doc_lines(docs: str) -> str {
+    if docs.len() == 0 { return "" }
+    let out = ""
+    for line in std.text.split_views(unmarked(docs), "\n") { out.push(if line.trim().len() == 0 { "///\n" } else { "/// $line\n" }) }
+    out
+}
+
+fn is_comment(line: str) -> bool {
+    let t = line.trim()
+    t.starts_with("//") && !t.starts_with("///") && !t.starts_with("//!")
+}
+
+fn line_of(lines: Vec<str>, n: u64) -> str { if n == 0 || n > lines.len() { "" } else { lines[n - 1].clone() } }
