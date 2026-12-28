@@ -95,6 +95,22 @@ fn listed(all: &BTreeMap<String, Node>) -> Vec<String> {
     made
 }
 
+/// What is walked is kept: the items are given away, from a list written there and from one a call answers.
+fn walked() -> Vec<Vec<u8>> {
+    let mut kept = Vec::new();
+    for data in [vec![1u8, 2], vec![]] {
+        kept.push(data);
+    }
+    for data in lists(2) {
+        kept.push(data);
+    }
+    kept
+}
+
+fn lists(n: u8) -> Vec<Vec<u8>> {
+    (0..n).map(|i| vec![i; 2]).collect()
+}
+
 fn shown(r: Result<impl std::fmt::Debug>) {
     match r {
         Ok(v) => println!("ok {v:?}"),
@@ -126,5 +142,6 @@ fn main() {
     shown(twice(None, None));
     println!("{:?} {:?}", home(Some("/a/b")), home(None));
     println!("{:?}", listed(&all));
+    println!("{:?}", walked());
     SAID.with(|s| println!("{:?}", s.borrow()));
 }
