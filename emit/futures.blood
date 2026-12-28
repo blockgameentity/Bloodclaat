@@ -547,6 +547,171 @@ priv fn World.wake_fn(w: World, path: str, name: str) -> Option<u64> {
     .None
 }
 
+// `Into::into` or `From::from` given by its name to a type that keeps it, as `body.map_err(Into::into)`: the type is
+// kept over the stored `dyn Fn` of its signature, as one over a closure is.
+
+/// What the function that `x` names converts, and to what, if it is one of these.
+priv fn conversion_of(x: bloodclaat.thir.Expr) -> Option<(bloodclaat.thir.Ty, bloodclaat.thir.Ty)> {
+    let .Zst { path, targs } = x.kind else { return .None }
+    if targs.len() != 2 || x.ty.kind != .FnDef { return .None }
+    match path {
+        "core::convert::Into::into" => .Some((targs[0].clone(), targs[1].clone())),
+        "core::convert::From::from" => .Some((targs[1].clone(), targs[0].clone())),
+        _ => .None,
+    }
+}
+
+/// Whether `t` is a type of the program's over the function `name`, or holds one.
+priv fn World.kept_over(w: World, t: bloodclaat.thir.Ty, name: str) -> bool {
+    let own = t.kind == .Adt && w.type_def(t.name) != bloodclaat.thir.NONE
+    t.args.any { a => own && a.kind == .FnDef && a.name == name || w.kept_over(a, name) }
+}
+
+/// Reads the function `name` as `as_kept` where a type of the program's is over it.
+priv fn World.keep_function(w: World, mut t: bloodclaat.thir.Ty, name: str, as_kept: bloodclaat.thir.Ty) {
+    if !w.kept_over(t, name) { return }
+    let own = t.kind == .Adt && w.type_def(t.name) != bloodclaat.thir.NONE
+    for k in 0..t.args.len() {
+        if own && t.args[k].kind == .FnDef && t.args[k].name == name { t.args[k] = as_kept.clone() } else { w.keep_function(mut t.args[k], name, as_kept) }
+    }
+    bloodclaat.thir.bind_dyn(mut t)
+}
+
+/// What each of these functions is kept as in `b`. A type names the function without what it converts, so one that
+/// `b` names for two conversions is not among them, and what keeps it stays a gap.
+priv fn conversions_in(b: bloodclaat.thir.Body, mut out: Map<str, bloodclaat.thir.Ty>, mut twice: Set<str>) {
+    for x in b.exprs {
+        let .Some((from, to)) = conversion_of(x) else { continue }
+        let ty = bloodclaat.thir.Ty { kind: .Dyn, name: "dyn std::ops::Fn<", args: [from, to] }
+        if out.lookup(x.ty.name) is .Some(other) && other != ty { let _ = twice.insert(x.ty.name.clone()) }
+        out.insert(x.ty.name.clone(), ty)
+    }
+}
+
+/// Makes each of these functions that the body at `path` hands to such a type a value of what it is kept as.
+pub fn World.lower_kept_conversions(w: World, path: str, mut b: bloodclaat.thir.Body) {
+    let kept: Map<str, bloodclaat.thir.Ty> = Map.new()
+    let twice: Set<str> = Set.new()
+    conversions_in(b, mut kept, mut twice)
+    let at = path.clone()
+    while (try at.rfind("::{closure")).ok() is .Some(cut) {
+        at = at[..cut].clone()
+        if !w.has_body(at) { break }
+        conversions_in(w.named_body(at), mut kept, mut twice)
+    }
+    for name in kept.keys() {
+        let .Some(ty) = kept.lookup(name) else { continue }
+        if twice.contains(name) || !(b.exprs.any { x => w.kept_over(x.ty, name) }) { continue }
+        w.keep_conversion(mut b, name, ty)
+    }
+}
+
+priv fn World.keep_conversion(w: World, mut b: bloodclaat.thir.Body, name: str, ty: bloodclaat.thir.Ty) {
+    let size = b.exprs.len()
+    // What is handed over: a field of the type as it is made, or an argument of a call that takes or answers one.
+    let handed: Vec<u64> = []
+    for e in 0..size {
+        let over = w.kept_over(b.exprs[e].ty, name)
+        if !over && b.exprs[e].kind is .Call { args, .. } { for a in args { over = over || w.kept_over(b.exprs[a].ty, name) } }
+        if !over { continue }
+        match b.exprs[e].kind.clone() {
+            .Adt { fields, .. } => for f in fields { handed.push(strip(b, f.value)) },
+            .Call { path, targs, fun, args } => {
+                for a in args { handed.push(strip(b, a)) }
+                for k in 0..targs.len() { if targs[k].kind == .FnDef && targs[k].name == name { targs[k] = ty.clone() } }
+                b.exprs[e].kind = .Call { path, targs, fun, args }
+            }
+            _ => {}
+        }
+    }
+    for e in handed {
+        if b.exprs[e].ty.kind != .FnDef || b.exprs[e].ty.name != name || !(b.exprs[e].kind is .Zst { .. }) { continue }
+        let own = b.exprs[e].ty.clone()
+        let made = push_node(mut b, e, b.exprs[e].kind.clone(), own)
+        b.exprs[e].kind = .Coerce { of: made, how: "Unsize" }
+        b.exprs[e].ty = ty.clone()
+    }
+    for i in 0..b.params.len() {
+        w.keep_function(mut b.params[i].ty, name, ty)
+        w.keep_function_in(mut b.params[i].pat, name, ty)
+    }
+    for e in 0..size {
+        w.keep_function(mut b.exprs[e].ty, name, ty)
+        match b.exprs[e].kind.clone() {
+            .Call { path, targs, fun, args } => {
+                for k in 0..targs.len() { w.keep_function(mut targs[k], name, ty) }
+                b.exprs[e].kind = .Call { path, targs, fun, args }
+            }
+            .Is { value, pat } => {
+                w.keep_function_in(mut pat, name, ty)
+                b.exprs[e].kind = .Is { value, pat }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..b.arms.len() { w.keep_function_in(mut b.arms[i].pat, name, ty) }
+    for i in 0..b.stmts.len() {
+        let .Let { pat, init, otherwise } = b.stmts[i].kind.clone() else { continue }
+        w.keep_function_in(mut pat, name, ty)
+        b.stmts[i].kind = .Let { pat, init, otherwise }
+    }
+    // A body's last expression is the whole of it.
+    if b.exprs.len() > size { b.exprs.push(b.exprs[size - 1].clone()) }
+}
+
+priv fn World.keep_function_in(w: World, mut p: bloodclaat.thir.Pat, name: str, ty: bloodclaat.thir.Ty) {
+    w.keep_function(mut p.ty, name, ty)
+    match p.kind.clone() {
+        .Bind { name: own, id, by_ref, mutable, sub } => {
+            for k in 0..sub.len() { w.keep_function_in(mut sub[k], name, ty) }
+            p.kind = .Bind { name: own, id, by_ref, mutable, sub }
+        }
+        .Variant { path, index, subs, fields } => {
+            for k in 0..subs.len() { w.keep_function_in(mut subs[k], name, ty) }
+            p.kind = .Variant { path, index, subs, fields }
+        }
+        .Leaf { subs, fields } => {
+            for k in 0..subs.len() { w.keep_function_in(mut subs[k], name, ty) }
+            p.kind = .Leaf { subs, fields }
+        }
+        .Or { pats } => {
+            for k in 0..pats.len() { w.keep_function_in(mut pats[k], name, ty) }
+            p.kind = .Or { pats }
+        }
+        .Deref { sub } => {
+            for k in 0..sub.len() { w.keep_function_in(mut sub[k], name, ty) }
+            p.kind = .Deref { sub }
+        }
+        _ => {}
+    }
+}
+
+/// The function written beside the caller for the conversion that `x` names, where it is one: `|value| value.into()`.
+pub fn World.boxed_conversion(w: World, mut c: Cx, x: bloodclaat.thir.Expr) -> Option<str> {
+    let (from, to) = conversion_of(x) ?? return .None
+    let key = "convert ${written(from)} ${written(to)}"
+    if c.boxes.lookup(key) is .Some(made) { return .Some(made) }
+    let .Zst { path, targs } = x.kind.clone() else { return .None }
+    // No local of the caller has this number: those of a closure count from `NONE` up, those of the source from 0.
+    let id = bloodclaat.thir.NONE - 1
+    let value = x.clone()
+    value.kind = .Var { id }
+    value.ty = from.clone()
+    let call = x.clone()
+    call.kind = .Call { path, targs, fun: bloodclaat.thir.NONE, args: [0] }
+    call.ty = to
+    let pat = bloodclaat.thir.Pat { kind: .Bind { name: "value", id, by_ref: false, mutable: false, sub: [] }, ty: from.clone(), loc: x.loc.clone() }
+    let body = bloodclaat.thir.Body { path: "${c.module}::converted", is_const: false, params: [bloodclaat.thir.Param { pat, ty: from }], exprs: [value, call], stmts: [], arms: [], blocks: [] }
+    let n = c.lifted.len()
+    w.lift_body(mut c, bloodclaat.thir.NONE + n, "converted", body, "", Map.new())
+    let own: str = c.lifted[n].name.clone()
+    // The dispatch is in another module.
+    let text = c.lifted_text.pop() ?? ""
+    c.lifted_text.push(bloodclaat.layout.swap(text, "priv fn $own", "pub fn $own"))
+    c.boxes.insert(key, own.clone())
+    .Some(own)
+}
+
 /// Lines that end the receiver `end` at `place`, whose messages have drop work. In flume those left go with the last end of all, a sender or not.
 pub fn World.dispose_receiver(w: World, mut c: Cx, end: bloodclaat.thir.Ty, place: str) -> str {
     let t = end.args[0].clone()

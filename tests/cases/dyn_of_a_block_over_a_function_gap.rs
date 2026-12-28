@@ -1,5 +1,5 @@
 //@ gap: Mapped as dyn
-// `Box<dyn Body>` of a type whose `impl Body` is over a function it holds, as http-body-util's `MapErr<B, F>`: the
+// `Box<dyn Body>` of a type whose `impl Body` is over a function of the program that it holds by its name: the
 // block is a gap, so the enum behind the dyn has no variant for the type. The other body stays one.
 trait Body {
     type Error;
@@ -58,6 +58,10 @@ fn mapped<B, F>(inner: B, f: F) -> Mapped<B, F> {
     Mapped { inner, f }
 }
 
+fn owned(e: &'static str) -> String {
+    e.to_string()
+}
+
 fn boxed<B: Body<Error = String> + 'static>(body: B) -> Box<dyn Body<Error = String>> {
     Box::new(body)
 }
@@ -65,6 +69,6 @@ fn boxed<B: Body<Error = String> + 'static>(body: B) -> Box<dyn Body<Error = Str
 fn main() {
     let mut plain: Box<dyn Body<Error = String>> = Box::new(Counted(0));
     println!("{} {:?}", plain.left(), plain.next());
-    let mut other = boxed(mapped(Short, Into::into));
+    let mut other = boxed(mapped(Short, owned));
     println!("{} {:?}", other.left(), other.next());
 }
