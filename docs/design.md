@@ -1370,6 +1370,11 @@ Rust shows what the library keeps inside (`axum_form_gaps`, `debug_of_a_join_han
 needs effects, called through the trait (`write_char_by_pointer`); reaching into a `RefCell` held by a `task_local!`
 (`tokio_task_local_cell`); an address asked of a generic struct (`address_of_generic_atomics`).
 
+A `write_char` that a writer of the program has of its own is called by its name, and by `write!` for a plain `{}` of a
+`char` (`char_shown_to_a_writer_of_chars`). Known difference: what a width pads with, the `{:?}` of a `char` and what a
+`Display` or `Debug` of the program gives to `f.write_char` reach the writer by `write_str`, as part of the whole text.
+It is the same text unless that `write_char` writes something else than `write_str` would, or counts its calls.
+
 What a reference reaches that Blood cannot lend. Gaps: a `&mut` parameter a trait method answers back
 (`AsLockedWrite`), and a reference to a type parameter answered by a method of a pattern binding
 (`AutoStream::as_inner`).
