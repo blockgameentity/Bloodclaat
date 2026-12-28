@@ -10,7 +10,7 @@ The result type-checks and gives Rust's answers on every opcode, apart from the 
 
 Two real programs run as translated, with nothing edited by hand:
 
-- A command-line archiver, 13,746 of 13,834 items with its external crates. 126 of 132 checks beside the Rust program gave the
+- A command-line archiver, 13,749 of 13,834 items with its external crates. 126 of 132 checks beside the Rust program gave the
   same; the other six are two runs with a file name that is not UTF-8, which stops the program. It takes about as long as the
   original, but up to three times the processor time.
 - A command-line tool with an HTTP server of its own, 1,166 of 1,166 items without its external crates. All 173 calls that were
