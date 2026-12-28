@@ -495,3 +495,127 @@ priv fn World.step_types(w: World, b: bloodclaat.thir.Body, f: u64) -> Option<(b
     let .Zst { targs, .. } = b.exprs[place_of(b, f)].kind else { return .None }
     if short(t.name) == "core::convert::Into::into" && targs.len() == 2 { .Some((targs[0].clone(), targs[1].clone(), "")) } else { .None }
 }
+
+/// Whether the `&mut` of what is made at `of` is given to a call whose answer may hold bytes that the value was made over, as
+/// `PointName::from_der(&mut Reader::new(input))`. It is lent with no name then: Blood takes such an answer for lent by a
+/// local that has one, and refuses it.
+pub fn World.lent_unnamed(w: World, b: bloodclaat.thir.Body, e: u64, of: u64) -> bool {
+    let ty: view bloodclaat.thir.Ty = b.exprs[of].ty
+    if ty.kind != .Adt || w.needs_drop(ty) || !w.holds_slice_view(ty, mut Set.new()) { return false }
+    b.exprs.any { x => x.kind is .Call { args, .. } && (args.any { a => place_of(b, a) == place_of(b, e) }) && w.holds_slice_view(x.ty, mut Set.new()) }
+}
+
+/// Whether `e`, a struct of the program given by value, is a local of nothing but lent bytes and numbers that was lent
+/// before to a call whose answer may hold those bytes: Rust knows them to outlive the local, Blood that the local lent them.
+/// A copy of it is given then, which is the same view.
+pub fn World.lent_before(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let .Var { id } = b.exprs[strip(b, e)].kind else { return false }
+    let i = if b.exprs[e].ty.kind == .Adt { w.type_def(b.exprs[e].ty.name) } else { return false }
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || w.needs_drop(b.exprs[e].ty) { return false }
+    let fields: view Vec<bloodclaat.krate.Field> = w.krate.types[i].variants[0].fields
+    if !(fields.any { f => f.ty.kind == .Ref && f.ty.args[0].kind == .Slice }) || !(fields.all { f => f.ty.kind == .Ref && f.ty.args[0].kind is .Slice | .Str || f.ty.kind == .Prim }) { return false }
+    b.exprs.any { x => x.kind is .Call { args, .. } && w.holds_slice_view(x.ty, mut Set.new()) && (args.any { a => b.exprs[a].ty.kind == .Ref && b.exprs[place_of(b, a)].kind is .Var { id: lent } && lent == id }) }
+}
+
+/// Whether `e` is a part of what a call answers as a value, where Rust has a reference: `self.common().hash_provider`.
+pub fn World.part_of_answered(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let at = place_of(b, e)
+    if !(b.exprs[at].kind is .Field { .. }) { return false }
+    while b.exprs[at].kind is .Field { of, .. } { at = place_of(b, of) }
+    b.exprs[at].kind is .Call { path, .. } && w.fn_at.lookup(path) is .Some(n) && w.krate.fns[n].of_trait.len() == 0 && w.held_ref(b.exprs[at].ty)
+}
+
+/// The structs that keep as a reference what a call answers a copy of (`answers_copy`), as webpki's `VerifiedPath` the
+/// anchor that `build_chain_inner` finds: nothing lends the copy, so the field holds it.
+pub fn Program.hold_answered_copies(mut p: Program, opens: Vec<Open>, named: Map<str, u64>, claimed: Map<u64, str>) needs { std.tasks.Tasks } {
+    let (fn_at, fn_body) = (std.mem.replace(mut p.fn_at, named.clone()), std.mem.replace(mut p.fn_body, claimed.clone()))
+    for o in opens {
+        let answering: Vec<str> = []
+        for path in o.dump.order {
+            if named.lookup(path) is .Some(n) && p.krate.fns[n].output.is_std("Result") && p.world(o).answers_copy(p.krate.fns[n], mut Set.new()) { answering.push(last_name(path)) }
+        }
+        if answering.len() == 0 { continue }
+        let calling = o.dump.order.filter { path => answering.any { name => o.dump.names_word(path, name) } }
+        let found = std.tasks.par_map_dynamic(calling, 32) { path => p.world(o).keeps_copies(path) }
+        for here in found { for name in here { let _ = p.by_value.insert(name.clone()) } }
+    }
+    p.fn_at = fn_at
+    p.fn_body = fn_body
+}
+
+/// The structs that the body at `path` puts such an answer in, itself or by a function that makes the struct of it.
+priv fn World.keeps_copies(w: World, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !w.dump.has(path) { return out }
+    let b = w.named_body(path)
+    let ids: Set<u64> = Set.new()
+    for x in b.exprs {
+        let .Match { on, arms, .. } = x.kind else { continue }
+        if !b.exprs[on].ty.is_std("Result") || !(b.exprs[strip(b, on)].kind is .Call { path: to, .. } && w.fn_at.lookup(to) is .Some(n) && w.answers_copy(w.krate.fns[n], mut Set.new())) { continue }
+        for a in arms { if b.arms[a].pat.kind is .Variant { index: 0, .. } { bound(b.arms[a].pat, mut ids) } }
+    }
+    if ids.len() == 0 { return out }
+    for x in b.exprs {
+        match x.kind {
+            .Adt { path: name, fields, .. } => for f in fields { if b.exprs[place_of(b, f.value)].kind is .Var { id } && ids.contains(id) { w.keeps_in(name, f.field, mut out) } },
+            .Call { path: to, args, .. } => for k in 0..args.len() {
+                if !(b.exprs[place_of(b, args[k])].kind is .Var { id } && ids.contains(id)) || !w.has_body(to) { continue }
+                let maker = w.named_body(to)
+                if k >= maker.params.len() || !(maker.params[k].pat.kind is .Bind { .. }) { continue }
+                let .Bind { id: given, .. } = maker.params[k].pat.kind else { continue }
+                for y in maker.exprs {
+                    let .Adt { path: name, fields, .. } = y.kind else { continue }
+                    for f in fields { if maker.exprs[place_of(maker, f.value)].kind is .Var { id: held } && held == given { w.keeps_in(name, f.field, mut out) } }
+                }
+            },
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Adds struct `name` where its field `n` is a reference to a struct that nothing compares by its address.
+priv fn World.keeps_in(w: World, name: str, n: u64, mut out: Vec<str>) {
+    let i = w.type_def(name)
+    if i == bloodclaat.thir.NONE || w.krate.types[i].is_enum || w.by_value.contains(name) { return }
+    let t: view bloodclaat.thir.Ty = w.krate.types[i].variants[0].fields[n].ty
+    if t.kind == .Ref && t.args[0].kind == .Adt && !w.compared.contains(t.args[0].name) { out.push(w.krate.types[i].path.clone()) }
+}
+
+/// The test and the first line of an arm of an `if` chain over `place`, a local made for it, where the arm takes lent bytes out
+/// of it that the function may answer: `if key is .Ok(_) { let .Ok(plain) = move key else ..`. What such a test binds is a view
+/// of the local to Blood, also once it is copied. Without them the arm stands as it is.
+pub fn World.arm_moved(w: World, b: bloodclaat.thir.Body, mut c: Cx, on: u64, place: str, p: bloodclaat.thir.Pat, tested: str) -> Option<(str, str)> {
+    if is_place(b, on) || !names_only(place) || b.exprs[on].ty.kind != .Adt || !w.holds_slice_view(b.exprs[b.exprs.len() - 1].ty, mut Set.new()) { return .None }
+    let .Variant { subs, .. } = p.kind else { return .None }
+    if subs.len() != 1 || !(subs[0].kind is .Bind { by_ref: false, .. }) || !w.holds_slice_view(subs[0].ty, mut Set.new()) { return .None }
+    let .Bind { id, .. } = subs[0].kind else { return .None }
+    let name: str = c.names.lookup(id) ?? return .None
+    if !tested.starts_with("$place is .") || !tested.ends_with("($name)") || tested.contains(" && ") { return .None }
+    let pattern: str = tested["$place is ".len()..].clone()
+    .Some(("$place is ${pattern[..pattern.len() - name.len() - 1]}_)", "let $pattern = move $place else { return ${c.rt(w, "panic")}(\"unreachable\") }\n"))
+}
+
+/// Whether `e` is `as_bytes` of the text a method of the program answers with. Blood hands that
+/// text out as a copy of its own, so its bytes are answered as a list of their own.
+pub fn World.bytes_of_copy(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
+    let .Call { path, args, .. } = b.exprs[e].kind else { return false }
+    if args.len() != 1 || !short(path).ends_with("::as_bytes") { return false }
+    let at = args[0]
+    loop {
+        match b.exprs[at].kind {
+            .Wrap { of } | .Deref { of } | .Borrow { of, .. } | .Coerce { of, .. } => at = of,
+            // `let s: &str = self.as_ref(); s.as_bytes()`: the name is of that copy too.
+            .Var { id } => {
+                let named = b.stmts.find { s => s.kind is .Let { pat, .. } && pat.kind is .Bind { id: own, mutable: false, .. } && own == id } ?? return false
+                let .Let { init, .. } = named.kind else { return false }
+                if init == bloodclaat.thir.NONE { return false }
+                at = init
+            },
+            _ => break,
+        }
+    }
+    let .Call { args: on, .. } = b.exprs[at].kind else { return false }
+    if on.len() != 1 || w.type_def(b.exprs[on[0]].ty.peel().name) == bloodclaat.thir.NONE { return false }
+    true
+}
