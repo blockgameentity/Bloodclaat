@@ -89,6 +89,7 @@ pub fn World.statements(w: World, b: bloodclaat.thir.Body, mut c: Cx, id: u64, t
         // What was taken out from behind a guard goes back before `drop` releases it.
         if dropped_local(b, blk.stmts[i]) is .Some(guard) && c.backs.contains(guard) { out.push(stored_back(c, guard)) }
         let text = if ends && s.kind is .Eval { expr } { w.tail(b, mut c, expr, typed) } else { w.stmt(b, mut c, s) }
+        text = "${w.unsaid(c, statement_loc(b, blk.stmts[i]), out, text)}$text"
         parted(mut out, text)
         out.push(text)
         if c.restores.len() > 0 && c.restores.remove(after_key(b, blk.stmts[i])) is .Some(lines) { out.push(lines) }
@@ -122,8 +123,8 @@ pub fn World.tail(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, typed: b
     if b.exprs[at].kind is .Block { id } && !b.blocks[id].labelled { return w.block(b, mut c, id, typed) }
     let note = w.comments(mut c, b.exprs[at].loc)
     let o = w.answer_text(b, mut c, e, typed)
-    if b.exprs[e].ty.is_unit() && o.s == "()" { return "$note${o.pre}" }
-    "$note${o.pre}${o.s}\n"
+    let text = if b.exprs[e].ty.is_unit() && o.s == "()" { "$note${o.pre}" } else { "$note${o.pre}${o.s}\n" }
+    "${w.unsaid(c, b.exprs[at].loc, "", text)}$text"
 }
 
 /// `e` as the body of a branch, in braces.
@@ -301,3 +302,99 @@ fn is_comment(line: str) -> bool {
 }
 
 fn line_of(lines: Vec<str>, n: u64) -> str { if n == 0 || n > lines.len() { "" } else { lines[n - 1].clone() } }
+
+/// The author's comments above `l` and inside it that neither `text`, what `l` came to, nor a function beside it has: one inside a
+/// chain of calls, or first in a branch that was put together twice. They go above, by the innermost statement or arm they are in.
+fn World.unsaid(w: World, c: Cx, l: bloodclaat.thir.Loc, before: str, text: str) -> str {
+    if l.line == 0 { return "" }
+    // What a macro makes has the place of the whole call, so each of its statements would say what is inside.
+    let end = if l.expanded || l.end_line < l.line { l.line } else { l.end_line }
+    if w.sources.get_view(l.file) is .Some(lines) { return unsaid_of(lines, l.line, end, before, text, c.lifted_text) }
+    if w.kept_sources.get_view(l.file) is .Some(lines) { return unsaid_of(lines, l.line, end, before, text, c.lifted_text) }
+    ""
+}
+
+fn unsaid_of(lines: Vec<str>, from: u64, to: u64, before: str, text: str, lifted: Vec<str>) -> str {
+    if from == 0 || to > lines.len() { return "" }
+    let first = from
+    while first > 1 && is_comment(lines[first - 2]) { first -= 1 }
+    let out = ""
+    let n = first
+    while n <= to {
+        // Lines on end are one comment, known by the first of them that says something.
+        let run = ""
+        let known: Option<str> = .None
+        while n <= to && is_comment(lines[n - 1]) {
+            let said: str = unmarked(lines[n - 1].trim())
+            run.push("$said\n")
+            if known.is_none() && said.len() > 3 { known = .Some(said.clone()) }
+            n += 1
+        }
+        if known is .Some(said) && !(text.contains(said) || before.contains(said) || out.contains(said) || (lifted.any { one => one.contains(said[2..].trim()) })) { out.push(run) }
+        n += 1
+    }
+    out
+}
+
+/// `text`, a closure's body, without the comments ahead of it where all behind them is one line: a closure of one expression is written
+/// and known as such, and the statement around it says them (`unsaid`).
+pub fn one_expression(text: str) -> str {
+    let from = 0u64
+    while text[from..].starts_with("//") { from += (text[from..].find("\n") ?? return text.clone()) + 1 }
+    if from == 0 || text[from..].contains("\n") || text[from..].starts_with("let ") { text.clone() } else { text[from..].clone() }
+}
+
+/// The comments of `lines` that stand by themselves above the item at line `at`, as `// --- reading` over a group of functions,
+/// and those right above it. The item's own docs and attributes are passed over, and what is above belongs to no other item.
+fn heads_above(lines: Vec<str>, at: u64) -> str {
+    let out: Vec<str> = []
+    let n = at
+    while n > 1 && n <= lines.len() + 1 {
+        let line = lines[n - 2].trim()
+        if is_comment(line) { out.push("${unmarked(line)}\n") } else if line.len() == 0 {
+            if out.len() == 0 || out[out.len() - 1] != "\n" { out.push("\n") }
+        } else if !(line.starts_with("///") || line.starts_with("#[")) { break }
+        n -= 1
+    }
+    if out.len() > 0 && out[out.len() - 1] == "\n" { out.truncate(out.len() - 1) }
+    out.reverse()
+    std.text.join(out, "")
+}
+
+/// Where each item of the program stands, by its number: what is written for it says only the line.
+fn World.item_files(w: World) -> Map<u64, str> {
+    let of: Map<u64, str> = Map.new()
+    for f in w.krate.fns { of.insert(f.at.id, f.at.file.clone()) }
+    for t in w.krate.types { of.insert(t.at.id, t.at.file.clone()) }
+    for k in w.krate.consts { of.insert(k.at.id, k.at.file.clone()) }
+    for t in w.krate.traits { of.insert(t.at.id, t.at.file.clone()) }
+    for i in w.krate.trait_impls { of.insert(i.at.id, i.at.file.clone()) }
+    of
+}
+
+/// The comments that go above piece `p`, each once in `said`.
+fn World.piece_heads(w: World, p: Piece, files: Map<u64, str>, mut said: Set<str>) -> str {
+    let file = files.lookup(p.id) ?? return ""
+    let heads = if w.sources.get_view(file) is .Some(lines) { heads_above(lines, p.line) } else if w.kept_sources.get_view(file) is .Some(lines) { heads_above(lines, p.line) } else { "" }
+    if heads.len() == 0 || p.text.contains(heads) || !said.insert("$file:$heads") { "" } else { heads }
+}
+
+test "a comment that a statement lost goes above it, and one that it has does not" {
+    let lines: Vec<str> = ["// above", "let a = b", "    // inside", "    .c();", "// after"]
+    let none: Vec<str> = []
+    assert(unsaid_of(["// one", "//", "// two", "a()"], 4, 4, "", "a()", none) == "// one\n//\n// two\n")
+    assert(unsaid_of(lines, 2, 4, "", "let a = b.c()", none) == "// above\n// inside\n")
+    assert(unsaid_of(lines, 2, 4, "", "// inside\nlet a = b.c()", none) == "// above\n")
+    assert(unsaid_of(lines, 2, 4, "// above\n", "let a = b.c()", ["/// inside"]) == "")
+}
+
+test "a closure of one expression keeps to it" {
+    assert(one_expression("// why\n// so\nf(a)") == "f(a)")
+    assert(one_expression("// why\nlet b = f(a)\nb") == "// why\nlet b = f(a)\nb")
+}
+
+test "a heading stands above the item after it" {
+    let lines: Vec<str> = ["}", "", "// --- reading", "", "/// Reads.", "#[inline]", "fn a() {", "    // own", "}", "fn b() {}"]
+    assert(heads_above(lines, 7) == "// --- reading\n\n")
+    assert(heads_above(lines, 10) == "")
+}
