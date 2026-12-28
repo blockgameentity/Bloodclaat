@@ -1,5 +1,6 @@
 // `filter`, `map` and `and_then` of an `Option` as methods with closures, on what is lent, copied and owned, one behind the other,
 // and those that must not be: a closure that counts, one that gives a value away, one that lends what it was given, one of steps.
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
@@ -101,6 +102,14 @@ fn asked(net: &Net, name: &str) -> &'static str {
     }
 }
 
+// What is lent is copied whole by the closure, bare or in a `Cow`: the answer is a value, not lent on.
+fn whole(net: &Net, name: &str) -> (Option<Node>, String) {
+    let copied = net.nodes.get(name).map(|n| n.clone());
+    let either = net.nodes.get(name).map(Cow::Borrowed).unwrap_or_else(|| Cow::Owned(Node { ssh: "made".to_owned(), port: None, up: None }));
+    let kept = net.nodes.get(name).filter(|n| n.port.is_some()).and_then(|n| Some(n.clone()));
+    (kept.or(copied), either.ssh.clone())
+}
+
 fn main() {
     let node = |ssh: &str, port, up: Option<&str>| Node { ssh: ssh.to_owned(), port, up: up.map(str::to_owned) };
     let nodes = BTreeMap::from([
@@ -114,6 +123,7 @@ fn main() {
     for name in ["a", "b", "c", "d", "e", "f"] {
         println!("{name}: {:?} {:?} {:?} {:?} {}", ping(&net, name), lent(&net, name), port_of(&net, name), above(&net, name), asked(&net, name));
     }
+    println!("{:?} {:?}", whole(&net, "b"), whole(&net, "f"));
     net.me = "nobody".to_owned();
     println!("{:?} {:?}", ping(&net, "b"), ping(&net, "c"));
     for text in [None, Some("ab"), Some("abc"), Some("not")] {
