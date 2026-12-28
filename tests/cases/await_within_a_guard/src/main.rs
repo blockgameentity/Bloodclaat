@@ -130,8 +130,18 @@ async fn all(list: &mut Vec<u32>) -> Result<u32, String> {
     Ok(sum)
 }
 
+fn part(name: &str, i: u32) -> String {
+    format!("{name} {i}")
+}
+
+async fn joined(first: String, second: String, by: &str) -> String {
+    format!("{first}{by}{second}")
+}
+
 #[tokio::main]
 async fn main() {
+    let both = joined(part("one", 1), part("two", 2), ", ").instrument(Span::new("joined")).await;
+    println!("{both}");
     let mut list = Vec::new();
     println!("{:?}", all(&mut list).await);
     println!("{list:?}");
