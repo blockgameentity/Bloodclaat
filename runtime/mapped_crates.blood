@@ -425,3 +425,112 @@ pub fn ringcons_is_empty(c: view RingCons) -> bool needs { bloodclaat.rt.Rings }
 
 pub fn ringprod_close(p: view RingProd) needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.drop_end(p.n) }
 pub fn ringcons_close(c: view RingCons) needs { bloodclaat.rt.Rings } { bloodclaat.rt.Rings.drop_end(c.n) }
+
+// `event-listener`. An event is a slot with those who listen, and a listener that slot and its number. Whom to wake is
+// answered and told only after the slot is let go, as a waker may be code of the program: the functions around these are
+// written beside the program (`World.event_functions`).
+
+/// One who listens: whether it is notified, by `notify_additional` or not, and whom to wake when it is.
+pub struct Listening<W> { pub id: u64, pub told: bool, pub additional: bool, pub waker: Option<W> }
+
+/// All of an event, in the order they came. Those notified are the first `told`, as each notification goes to the first
+/// that has none. `used` is false before the first `listen` or `notify`, which the crate's `is_notified` tells apart.
+pub struct Listeners<W> { pub list: Vec<Listening<W>>, pub told: u64, pub next: u64, pub used: bool }
+
+@derive(Copy)
+pub struct EventListener { pub at: u64, pub id: u64 }
+
+pub fn Listeners.new<W: std.Storable>() -> Listeners<W> { Listeners<W> { list: [], told: 0, next: 0, used: false } }
+
+pub fn Listeners.listen<W: std.Storable>(mut s: Listeners<W>) -> u64 {
+    let id = s.next
+    s.next += 1
+    s.used = true
+    s.list.push(Listening<W> { id, told: false, additional: false, waker: .None })
+    id
+}
+
+/// Notifies `n`, less those that are notified already unless `additional`: how many now are, and whom to wake.
+pub fn Listeners.notify<W: std.Storable>(mut s: Listeners<W>, n: u64, additional: bool) -> (u64, Vec<W>) {
+    s.used = true
+    let woken: Vec<W> = []
+    let left = if additional { n } else if n < s.told { 0u64 } else { n - s.told }
+    let count = 0u64
+    while count < left && s.told < s.list.len() {
+        let i = s.told
+        s.list[i].told = true
+        s.list[i].additional = additional
+        if std.mem.replace(mut s.list[i].waker, .None) is .Some(waker) { woken.push(waker) }
+        s.told += 1
+        count += 1
+    }
+    (count, woken)
+}
+
+/// Where `id` is: the numbers rise along the list.
+fn Listeners.place<W: std.Storable>(s: Listeners<W>, id: u64) -> Option<u64> {
+    let (low, high) = (0u64, s.list.len())
+    while low < high {
+        let mid = low + (high - low) / 2
+        if s.list[mid].id < id { low = mid + 1 } else { high = mid }
+    }
+    if low < s.list.len() && s.list[low].id == id { .Some(low) } else { .None }
+}
+
+/// Whether `id` is notified, which ends it; else `waker` is told when it is. Also the waker that is kept no longer.
+pub fn Listeners.ask<W: std.Storable>(mut s: Listeners<W>, id: u64, move waker: W) -> (bool, Option<W>) {
+    let i = s.place(id) ?? bloodclaat.rt.panic<u64>("listener was never inserted into the list")
+    if !s.list[i].told {
+        let old = std.mem.replace(mut s.list[i].waker, .Some(waker))
+        return (false, old)
+    }
+    let _ = s.list.remove(i) ?? bloodclaat.rt.panic<Listening<W>>("a listener that is not there")
+    s.told -= 1
+    (true, .Some(waker))
+}
+
+/// Ends `id`: whether it was notified, its waker, and whom to wake as `pass` hands its notification on.
+pub fn Listeners.leave<W: std.Storable>(mut s: Listeners<W>, id: u64, pass: bool) -> (bool, Option<W>, Vec<W>) {
+    let .Some(i) = s.place(id) else { return (false, .None, []) }
+    let gone = s.list.remove(i) ?? bloodclaat.rt.panic<Listening<W>>("a listener that is not there")
+    if !gone.told { return (false, gone.waker, []) }
+    s.told -= 1
+    if !pass { return (true, .None, []) }
+    let (_, woken) = s.notify(1, gone.additional)
+    (true, .None, woken)
+}
+
+pub fn Listeners.notified<W: std.Storable>(s: Listeners<W>) -> bool { s.used && (s.told > 0 || s.list.len() == 0) }
+
+/// What a wait that may run out answers.
+pub fn event_heard(told: bool) -> Option<()> { if told { .Some(()) } else { .None } }
+
+/// The time of the monotonic clock at which a wait of `d` from now ends, and the one `at` names. The largest is never.
+pub fn event_after(d: Duration) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let most = std.u64.MAX - now
+    if d.secs >= most / 1_000_000_000 { std.u64.MAX } else { now + d.secs * 1_000_000_000 + d.nanos.to_u64() }
+}
+pub fn event_at(at: Instant) -> u64 { if at.at.secs >= 18_000_000_000 { std.u64.MAX } else { at.at.secs * 1_000_000_000 + at.at.nanos.to_u64() } }
+
+/// Waits for `s` until the clock is at `until`: whether it was told.
+pub fn event_wait(s: Notify, until: u64) -> bool needs { bloodclaat.rt.Chans, std.sys.Clock } {
+    let n = s.n
+    let (ticket, epoch) = bloodclaat.rt.Chans.notify_enter(n)
+    loop {
+        // Joined before the look: what comes after the look finds the flag and sets it.
+        let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let id = bloodclaat.rt.Chans.join(notify_source(n), std.sync.Shared.share(flag))
+        let told = bloodclaat.rt.Chans.notify_poll(n, ticket, epoch)
+        let now = if until == std.u64.MAX { 0u64 } else { std.sys.Clock.now() }
+        let late = now >= until
+        if !told && !late { let _ = flag.with { f => f.wait_timeout(std.num.min(until - now, 1_000_000_000u64)) } }
+        bloodclaat.rt.Chans.leave(id)
+        end_flag(move flag)
+        if told { return true }
+        if late {
+            bloodclaat.rt.Chans.notify_leave(n, ticket)
+            return false
+        }
+    }
+}

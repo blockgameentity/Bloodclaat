@@ -511,3 +511,111 @@ pub fn World.answers_wrapped(w: World, b: bloodclaat.thir.Body, args: Vec<u64>) 
     let at = sole_answer(b)
     b.exprs[at].kind.clone() is .Call { args: own, .. } && own == args && w.wraps_each(b, at)
 }
+
+// `event-listener`, a mapped crate: an event is a slot with the list of those who listen (`rt.Listeners`), a listener that
+// slot and its number. One function of the program per operation, beside its state: a waker may be a type of the program.
+
+/// The list of an event, of the wakers that this program has.
+priv fn World.listeners(w: World) -> bloodclaat.thir.Ty {
+    let waker = bloodclaat.thir.Ty { kind: .Adt, name: if w.type_def(WAKER) == bloodclaat.thir.NONE { "std::Notify" } else { WAKER } }
+    bloodclaat.thir.Ty { kind: .Adt, name: "std::Listeners", args: [waker] }
+}
+
+/// The function `name` of those below, which the caller then needs.
+pub fn World.event_fn(w: World, mut c: Cx, name: str) -> str {
+    let _ = c.uses.insert("events")
+    c.called(w.krate.name, name)
+    w.spell(mut c, w.krate.name, name)
+}
+
+/// The `poll` of a listener asked at `e` with the context `cx`: it keeps a clone of the waker while nothing notifies it.
+pub fn poll_listener(mut b: bloodclaat.thir.Body, e: u64, on: u64, cx: u64) {
+    let waker = bloodclaat.thir.Ty { kind: .Adt, name: "std::Waker" }
+    let context = push_node(mut b, e, .Deref { of: cx }, b.exprs[cx].ty.args[0].clone())
+    let field = push_node(mut b, e, .Field { of: context, variant: 0, index: 0 }, waker)
+    let lent = push_node(mut b, e, .Borrow { unique: false, of: field }, bloodclaat.thir.Ty { kind: .Ref, args: [waker.clone()] })
+    let copy = push_node(mut b, e, .Call { path: "core::clone::Clone::clone", targs: [waker.clone()], fun: bloodclaat.thir.NONE, args: [lent] }, waker)
+    let cond = push_node(mut b, e, plain_call("bc::event_poll", [on, copy]), bloodclaat.thir.Ty.prim("bool"))
+    let nothing = push_node(mut b, e, .Tuple { items: [] }, bloodclaat.thir.Ty { kind: .Tuple })
+    let answer = b.exprs[e].ty.clone()
+    let yes = push_node(mut b, e, .Adt { path: POLL, variant: 0, fields: [bloodclaat.thir.FieldInit { field: 0, value: nothing }], base: bloodclaat.thir.NONE }, answer)
+    let no = push_node(mut b, e, .Adt { path: POLL, variant: 1, fields: [], base: bloodclaat.thir.NONE }, answer)
+    b.exprs[e].kind = .If { cond, yes, no }
+}
+
+/// A call of the crate. A tag that goes with a notification, and what is asked of a listener on the stack, are gaps.
+pub fn World.call_events(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, path: str, args: Vec<u64>) -> Out {
+    let name = last_name(path)
+    let of: view bloodclaat.thir.Ty = if args.len() > 0 { b.exprs[place_of(b, args[0])].ty.peel() } else { b.exprs[e].ty }
+    if name == "event_poll" || name == "event_await" {
+        let on = if name == "event_poll" { w.expr(b, mut c, args[0], true) } else { w.value(b, mut c, args[0], false) }
+        if name == "event_await" { return atom("{\nlet _ = ${w.event_fn(mut c, "event_listener_wait")}(${on.flat()}, 18446744073709551615u64)\n}") }
+        return atom("${w.event_fn(mut c, name)}(${on.flat()}, move ${w.value(b, mut c, args[1], true).flat()})")
+    }
+    let event = (is_slot(of) || of.is_std("Handle")) && of.args.len() == 1 && of.args[0].is_std("Listeners")  // Behind an `Arc` too.
+    if event && name is "notify" | "notify_additional" | "notify_relaxed" | "notify_additional_relaxed" && args.len() == 2 {
+        // `n.additional().relaxed()`: a fence that is left out is one more than was asked for here, where the slot orders all.
+        let (n, additional) = (strip(b, args[1]), name.contains("additional"))
+        while b.exprs[n].kind is .Call { path: how, args: given, .. } && how.starts_with("event_listener::") && last_name(how) is "additional" | "relaxed" {
+            if last_name(how) == "additional" { additional = true }
+            n = strip(b, given[0])
+        }
+        let t: view bloodclaat.thir.Ty = b.exprs[n].ty
+        // The crate panics at a number below nought.
+        if !t.is_int() || is_wide(t) || t.name.starts_with("i") && !(b.exprs[n].kind is .Int { .. }) { return c.problem("a notification with a tag, or whose number may be negative") }
+        let on = w.expr(b, mut c, args[0], true).flat()
+        let count = w.value(b, mut c, n, true)
+        if !(b.exprs[n].kind is .Int { .. } || t.is_prim("u64") || t.is_prim("usize")) { count = w.cast(mut c, count, t.to_owned(), bloodclaat.thir.Ty.prim("u64")) }
+        let told = "${w.event_fn(mut c, "event_notify")}($on, ${count.flat()}, $additional)"
+        return atom(if b.exprs[e].ty.kind == .Tuple { "{\nlet _ = $told\n}" } else { told })
+    }
+    if event && args.len() == 1 && name is "listen" | "is_notified" | "total_listeners" { return atom("${w.event_fn(mut c, "event_${name}")}(${w.expr(b, mut c, args[0], true).flat()})") }
+    if of.is_std("EventListener") && name is "wait" | "wait_timeout" | "wait_deadline" | "discard" {
+        let on = w.value(b, mut c, args[0], false).flat()
+        if name == "discard" { return atom("${w.event_fn(mut c, "event_listener_end")}($on, false)") }
+        let until = if args.len() == 1 { "18446744073709551615u64" } else { "${c.rt(w, if name == "wait_timeout" { "event_after" } else { "event_at" })}(${w.value(b, mut c, args[1], true).flat()})" }
+        if name == "wait_timeout" { c.need("std.sys.Clock") }
+        let told = "${w.event_fn(mut c, "event_listener_wait")}($on, $until)"
+        return atom(if name == "wait" { "{\nlet _ = $told\n}" } else if b.exprs[e].ty.is_prim("bool") { told } else { "${c.rt(w, "event_heard")}($told)" })
+    }
+    if of.is_std("EventListener") && name is "listens_to" | "same_event" && args.len() == 2 {
+        return Out { pre: "", s: "${w.expr(b, mut c, args[0], true).under(ATOM)}.at == ${w.expr(b, mut c, args[1], true).under(ATOM)}.at", p: 9 }
+    }
+    c.problem("event_listener's $name")
+}
+
+/// Those functions, where one of them is called.
+pub fn World.event_functions(w: World, mut out: Output) -> str {
+    if !out.uses.contains("events") { return "" }
+    let c = w.root_cx("events")
+    let list = w.listeners()
+    let k: str = w.krate.name.clone()
+    let (waker, handle, listener) = (w.ty(mut c, list.args[0]), c.rt(w, "Handle"), c.rt(w, "EventListener"))
+    let take = "let held: ${c.rt(w, "Lease")}<${w.ty(mut c, list)}> = loop {\nif ${w.cell_op(mut c, list, "try_lock")}(on) is .Some(got) { break got }\n${c.rt(w, "pause")}()\n}\n"
+    let back = "${w.cell_op(mut c, list, "back")}(move held)\n"
+    let wake = "for waker in move woken {\n${w.wakes_now(mut c, "waker")}}\n"
+    let of_listener = "let on = $handle { at: listener.at }\n"
+    let last = "if kept is .Some(waker) {\n${if w.needs_drop(list.args[0]) { w.dispose(mut c, list.args[0], "waker") } else { "let _ = waker\n" }}}\n"
+    let (task, over, wait) = (c.rt(w, "waker_new"), c.rt(w, "waker_end"), c.rt(w, "event_wait"))
+    let own = if list.args[0].name == WAKER { "$waker.Task(task)" } else { "task" }
+    c.need("std.sys.Clock")
+    let texts = [
+        ("event_listen", "on: $handle) -> $listener", "Listens from here on. The listener keeps the event's slot.", "${take}let id = held.value.listen()\n${back}$listener { at: ${w.cell_op(mut c, list, "retain")}(on).at, id }\n"),
+        ("event_notify", "on: $handle, n: u64, additional: bool) -> u64", "Notifies those who listened longest, and answers how many. They are woken once the slot is let go.", "${take}let (count, woken) = held.value.notify(n, additional)\n$back${wake}count\n"),
+        ("event_is_notified", "on: $handle) -> bool", "Whether a listener is notified, or none is there to be.", "${take}let told = held.value.notified()\n${back}told\n"),
+        ("event_total_listeners", "on: $handle) -> u64", "How many listen.", "${take}let count = held.value.list.len()\n${back}count\n"),
+        ("event_poll", "listener: $listener, move waker: $waker) -> bool", "Whether the listener is notified, which ends it. Until then it keeps the waker.", "$of_listener${take}let (told, kept) = held.value.ask(listener.id, move waker)\n$back${last}told\n"),
+        ("event_listener_leave", "listener: $listener, pass: bool) -> bool", "Takes the listener out, and says whether it was notified: with `pass` the next one then is.", "$of_listener${take}let (told, kept, woken) = held.value.leave(listener.id, pass)\n$back$last${wake}told\n"),
+        ("event_listener_end", "move listener: $listener, pass: bool) -> bool", "Ends the listener.", "let told = ${k}.event_listener_leave(listener, pass)\n${w.dispose_cell(mut c, bloodclaat.thir.Ty { kind: .Adt, name: "std::Slot", args: [list.clone()] }, "$handle { at: listener.at }")}told\n"),
+        ("event_listener_wait", "move listener: $listener, until: u64) -> bool", "Waits until the listener is notified or the clock is at `until`, and ends it.", "let task = $task()\nlet told = loop {\nif ${k}.event_poll(listener, move $own) { break true }\nif !$wait(task, until) { break ${k}.event_listener_leave(listener, false) }\n}\n$over(task)\nlet _ = ${k}.event_listener_end(move listener, false)\ntold\n"),
+    ]
+    for name in ["event_poll", "event_listener_leave", "event_listener_end"] { c.called(k, name) }
+    let text = ""
+    for (name, head, says, body) in texts {
+        out.effects.insert("$k::$name", c.effect.clone())
+        text.push("\n/// $says\npub fn $name($head${slot("$k::$name")} {\n$body}\n")
+    }
+    for u in c.uses.items_view() { out.uses.insert(u.clone()) }
+    for p in c.problems { out.problems.push(p.clone()) }
+    text
+}
