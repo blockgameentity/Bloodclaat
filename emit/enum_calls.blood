@@ -237,7 +237,9 @@ pub fn World.call_enum(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, nam
             let whole = name == "unwrap_or" && ty.peel().kind == .Slice && (b.exprs[place_of(b, args[1])].ty.peel().kind == .Array || b.exprs[place_of(b, args[1])].kind is .Const { .. })
             let instead = if whole && other.s.starts_with("move ") { "${other.s[5..]}[0..]" } else if whole { "${other.s}[0..]" } else { other.flat() }
             let kept = if copied || view_of == ".to_owned()" { "${c.rt(w, "own")}(v)" } else if view_of == ".clone()" && ty.kind == .Ref && ty.peel().kind == .Slice { "v[0..]" } else { "v$view_of" }
-            return w.picked(from, [".$some(v) => $kept", "$none => $instead"], owned)
+            let arms: [str; 2] = [".$some(v) => $kept", "$none => $instead"]
+            if !borrowed && w.value_or(from, arms, on, ty) is .Some(o) { return o }
+            return w.picked(from, arms, owned)
         }
         _ => {}
     }
@@ -306,7 +308,9 @@ pub fn World.call_enum(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, nam
         }
         "is_some_and" | "is_ok_and" => {
             let f = w.apply(b, mut c, args[1], [good.to_owned()], true)
-            [".$some(${first_bind(f)}) => ${f.body}", "$none => false"]
+            let arms: [str; 2] = [".$some(${first_bind(f)}) => ${f.body}", "$none => false"]
+            if !borrowed && w.holds_and(from, arms) is .Some(o) { return o }
+            arms
         }
         "is_err_and" => {
             let f = w.apply(b, mut c, args[1], [err.to_owned()], true)
@@ -347,113 +351,6 @@ pub fn World.call_enum(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, nam
     }
     w.annotated(mut c, out, ty)
 }
-
-/// Whether `arm` answers what `get_view` of a map lends, as it stands.
-priv fn lends_entry(arm: str) -> bool {
-    let cut = arm.find(" => ") ?? return false
-    let body: view str = arm[cut + 4..].trim()
-    let at = body.find(".get_view(") ?? return false
-    if !body.ends_with(")") || body[..at].contains(" ") || body[..at].contains("\n") { return false }
-    let open = 0u64
-    for k in at + 9..body.len() {
-        if body.byte(k) == 40 { open += 1 }
-        if body.byte(k) == 41 {
-            open -= 1
-            if open == 0 { return k + 1 == body.len() }
-        }
-    }
-    false
-}
-
-/// The arm of `ok` and `err` for the side that is thrown away, which ends there.
-pub fn World.thrown(w: World, mut c: Cx, side: str, ty: bloodclaat.thir.Ty) -> str {
-    if !w.needs_drop(ty) { return "$side(_) => .None" }
-    let lost = c.fresh("lost")
-    "$side($lost) => {\n${w.dispose(mut c, ty, lost)}.None\n}"
-}
-
-/// Whether `body` has a `.Some(name)` that is a value: no pattern, which `is` or a `=>` stands beside.
-priv fn answers_bound(body: str) -> bool {
-    let parts = std.text.split(body, ".Some(")
-    for i in 1..parts.len() {
-        let end = parts[i].find(")") ?? continue
-        let plain = end > 0
-        for k in 0..end { if !(parts[i].byte(k) == 95 || parts[i].byte(k) >= 48 && parts[i].byte(k) <= 57 || parts[i].byte(k) >= 65 && parts[i].byte(k) <= 90 || parts[i].byte(k) >= 97 && parts[i].byte(k) <= 122) { plain = false } }
-        if !plain || parts[i][end + 1..].starts_with(" =>") || parts[i][end + 1..].starts_with(" if ") || parts[i - 1].ends_with(" is ") || parts[i - 1].ends_with("let ") { continue }
-        return true
-    }
-    false
-}
-
-/// Whether a field of the copy of a chosen type for the arguments of `t` has drop work. An argument the
-/// type only names, as `Layer<S>` does in a `PhantomData<S>`, gives it none.
-pub fn World.copy_droppy(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
-    let i = w.type_def(t.name)
-    if i == bloodclaat.thir.NONE || !seen.insert("= ${written(t)}") { return false }
-    let with: Map<str, bloodclaat.thir.Ty> = Map.new()
-    let generics: view Vec<bloodclaat.krate.Generic> = w.krate.types[i].generics
-    for k in 0..std.num.min(generics.len(), t.args.len()) { with.insert(generics[k].name.clone(), t.args[k].clone()) }
-    w.krate.types[i].variants.any { v => v.fields.any { f => w.droppy(substituted(f.ty.clone(), with), mut seen) } }
-}
-
-/// Methods that take a second value or function beside the `Option`.
-priv fn World.with_other(w: World, b: bloodclaat.thir.Body, mut c: Cx, move from: Out, borrowed: bool, name: str, on: bloodclaat.thir.Ty, ty: bloodclaat.thir.Ty, args: Vec<u64>, typed: bool) -> Out {
-    let result = on.is_std("Result")
-    let good: view bloodclaat.thir.Ty = on.args[0]
-    let some = if result { "Ok" } else { "Some" }
-    let none = if result { ".Err(_)" } else { ".None" }
-    let pre = from.pre.clone()
-    let lazy = name is "ok_or_else" | "map_or_else"
-    let other = ""
-    let binds = "_"
-    if lazy {
-        let f = w.apply(b, mut c, args[1], if result { [on.args[1].clone()] } else { [] }, true)
-        binds = first_bind(f)
-        other = f.body.clone()
-    } else {
-        let v = w.owned(b, mut c, args[1])
-        other = v.flat()
-        // Text lent beside the receiver is the answer's own: the owner keeps the original.
-        let lent: view bloodclaat.thir.Ty = b.exprs[args[1]].ty
-        if lent.kind == .Ref && lent.peel().kind == .Str && other.starts_with("move ") && !other.contains("(") { other = "${other[5..]}.clone()" }
-        if name == "ok_or" && !borrowed && w.by_method(from, [".Some(v) => .Ok(v)", ".None => .Err(${plain_move(other)})"], on, ty) is .Some(o) { return o }
-        // Rust evaluates the receiver, then this argument, before it looks at either.
-        if !trivial(b, args[1]) && !own_list_or_empty(b, args) {
-            let held = c.fresh("held")
-            let second = c.fresh("other")
-            // `Ok(None)` says one of its two types, and a variant of a generic enum of the program, as `DecodeError::Invalid`, may say none.
-            let of: view bloodclaat.thir.Ty = b.exprs[args[1]].ty
-            let named: str = if of.is_std("Result") || of.kind == .Adt && of.args.len() > 0 && w.type_def(of.name) != bloodclaat.thir.NONE && !only_names(b, args[1]) { ": ${w.ty(mut c, b.exprs[args[1]].ty)}" } else { "" }
-            pre.push("let $held = ${from.s}${if borrowed && !w.copies(on) { ".clone()" } else { "" }}\nlet $second$named = $other\n")
-            from = atom(if w.copies(on) { held } else { "move $held" })
-            other = if w.copies(b.exprs[args[1]].ty) { second } else { "move $second" }
-        }
-    }
-    let view_of = if borrowed && !w.copies(good) && from.s.len() > 0 { ".clone()" } else { "" }
-    let lost = if result { ".Err($binds)" } else { ".None" }
-    let arms: [str; 2] = match name {
-        "ok_or" | "ok_or_else" => [".Some(v) => .Ok(v$view_of)", "$lost => .Err($other)"],
-        "map_or" | "map_or_else" => {
-            let f = w.apply(b, mut c, args[2], [good.to_owned()], true)
-            [".$some(${first_bind(f)}) => ${f.body}", "${if lazy { lost } else { none.clone() }} => $other"]
-        }
-        "and" => [".$some(_) => $other", ".None => .None"],
-        _ => [".Some(v) => .Some(v)", ".None => $other"],
-    }
-    from.pre = pre
-    let out = w.picked(from, arms, w.given_away(ty))
-    let pair = name is "map_or" | "map_or_else" && ty.kind == .Tuple && (ty.args.any { a => a.is_std("Option") || a.is_std("Result") }) // Taken apart as it is made: nothing else types it.
-    if !pair && (typed || !(builds_variant("core::option::$name") || name is "map_or" | "map_or_else" && ty.is_std("Result"))) { return out }
-    // What was cloned out of a lent `Option` is the answer's own, whatever Rust's type says.
-    let answered = ty.clone()
-    if view_of.len() > 0 && answered.args.len() > 0 {
-        let inner: bloodclaat.thir.Ty = answered.args[0].peel().to_owned()
-        answered.args[0] = inner
-    }
-    w.annotated(mut c, out, answered)
-}
-
-priv fn first_bind(f: Applied) -> str { if f.binds.len() == 0 { "_" } else { f.binds[0].clone() } }
 
 /// The functions behind `panic!`, `todo!`, `unreachable!` and the assertions, with Rust's messages.
 pub fn World.panicking(w: World, b: bloodclaat.thir.Body, mut c: Cx, name: str, args: Vec<u64>, typed: bool) -> Option<Out> {
