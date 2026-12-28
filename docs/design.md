@@ -1302,7 +1302,8 @@ bounding a copied one takes as its argument (`T` of `X: Ops<T>`) is bound too, b
 `Default` is a trait of Blood's too, and needs no second trait: one that needs effects, written by hand or derived for a struct
 that holds a lock, is the plain function `Type.default`, which a call spells the same way (`tests/cases/default_effects.rs`). A
 derive that reaches such a field is written out, so that it passes the effects on. `T::default()` on a type parameter does not
-reach it, and Blood refuses such a type there.
+reach it, so a function with the bound that is given such a type is copied for it (`World.loud_default`,
+`tests/cases/default_asked_by_a_parameter.rs`); given any other type it stays the one generic function.
 
 The formatting traits cannot do this, since formatting is reached through them: an effect in `fmt` stays a gap.
 
