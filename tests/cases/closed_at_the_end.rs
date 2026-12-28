@@ -116,6 +116,21 @@ fn takes(l: Loud) -> u32 {
     l.n
 }
 
+// In a block that `?` takes apart where it stands, and in one that is given to a call.
+fn operand(bad: u32) -> Result<u32, String> {
+    let n = ({
+        let a = loud("operand", 1);
+        asked(a.n, bad)?;
+        asked(2, bad)
+    })? + 1;
+    let c = loud("named", {
+        let b = loud("given to", n);
+        asked(3, bad)?;
+        asked(b.n, bad)?
+    });
+    Ok(n + c.n)
+}
+
 // Given on, on one path or on all.
 fn given(bad: u32) -> Result<u32, String> {
     let a = loud("given", 1);
@@ -165,6 +180,7 @@ pub fn run() -> String {
     let mut out = Vec::new();
     for bad in [0, 1, 2, 3, 5, 6, 7, 9] {
         out.push(format!("{:?} {:?} {:?}", answered(bad), copied(bad), nested(bad)));
+        out.push(format!("{:?}", operand(bad)));
         out.push(format!("{:?} {:?} {:?}", hidden(bad), changed(bad), given(bad)));
         out.push(format!("{:?} {:?} {:?} {:?}", anew(bad), replaced(bad), owned(loud("param", 3), bad), within(bad)));
     }
