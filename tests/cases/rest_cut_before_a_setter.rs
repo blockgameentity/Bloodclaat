@@ -34,12 +34,8 @@ fn first(input: &[u8]) -> Option<Item<'_>> {
 }
 
 fn hours<'a>(input: &'a [u8], parsed: &mut Parsed) -> Option<&'a [u8]> {
-    let mut left = first(input).and_then(|item| item.consume(|hour| parsed.set_hour(hour)))?;
-    if let Some(item) = first(left) {
-        left = item.consume(|hour| parsed.set_hour(hour))?;
-    }
-    let _ = parsed.set_hour(left.len() as u8);
-    Some(left)
+    let item = first(input)?;
+    item.consume(|hour| parsed.set_hour(hour))
 }
 
 fn main() {
