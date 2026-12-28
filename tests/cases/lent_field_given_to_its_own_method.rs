@@ -28,12 +28,8 @@ impl<'cmd, 'w> Template<'cmd, 'w> {
     }
 
     fn write_parts(&mut self, cmd: &'cmd Command, depth: usize) {
-        let mut sorted: Vec<(usize, &'cmd Command)> = Vec::new();
         for part in &cmd.parts {
-            sorted.push((part.name.len(), part));
-        }
-        sorted.sort_by_key(|(n, _)| *n);
-        for (n, part) in sorted {
+            let n = part.name.len();
             let _ = writeln!(self.out, "{}{} ({n})", self.style.mark.repeat(depth), part.name);
             self.write_parts(part, depth + 1);
         }
