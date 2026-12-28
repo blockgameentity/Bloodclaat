@@ -110,6 +110,14 @@ fn in_a_closure(all: &[u32]) -> Vec<Result<u32, String>> {
     (1..4).map(one).collect()
 }
 
+// The error is all there is in the block of its arm.
+fn second(line: &str) -> Result<u16, String> {
+    let code = line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| {
+        format!("bad line {line:?}")
+    })?;
+    Ok(code)
+}
+
 fn main() {
     let all = [4, 5, 6];
     for at in 0..4 {
@@ -118,6 +126,9 @@ fn main() {
         println!("{:?}", within(&all, at));
         println!("{:?}", closed(&all, at));
         println!("{:?}", turned_first(&all, at));
+    }
+    for line in ["a 200 ok", "a", "a b"] {
+        println!("{:?}", second(line));
     }
     println!("{:?} {:?}", in_a_closure(&all), within(&[], 0));
 }
