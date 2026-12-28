@@ -28,11 +28,12 @@ async fn main() {
         }
         seen
     });
+    // A receiver that comes late sees only the newest value, so each has the time a busy machine needs.
     for round in 2..5 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         tx.send_modify(|c| c.round = round);
     }
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let old = tx.send_replace(Config { name: "last".into(), round: 9 });
     println!("{} {}", old.name, old.round);
     rx.changed().await.unwrap();
@@ -41,7 +42,7 @@ async fn main() {
         _ = rx.changed() => println!("changed"),
         _ = tokio::time::sleep(Duration::from_millis(20)) => println!("quiet"),
     }
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     drop(tx);
     println!("{:?}", watcher.await.unwrap());
     match rx.changed().await {
