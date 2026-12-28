@@ -30,9 +30,13 @@
 # compiler stay the same. The Rust program itself runs every time.
 # PASSED=DIR notes there which programs passed: a case whose translation is to the letter one that passed
 # within a day, by the same Blood and against the same answers of Rust, is not built and run again.
+# KEPT=DIR keeps the libraries that packages from crates.io need there, compiled and dumped, a directory for each set of
+# locked libraries: a case that shares its set with an earlier one compiles only its own crates. Directories no case used for
+# three days are removed.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 if [ -n "${KEEP:-}" ]; then mkdir -p "$KEEP"; tmp=$(cd "$KEEP" && pwd); else tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT; fi
+[ -z "${KEPT:-}" ] || { mkdir -p "$KEPT"; KEPT=$(cd "$KEPT" && pwd); export KEPT; find "$KEPT" -mindepth 1 -maxdepth 1 -mtime +3 -exec rm -rf {} +; }
 export here tmp; toolchain=$(rustc -vV); export toolchain; blood_version=$(blood -V); export blood_version
 export BLOODCLAAT_CHECK_PACK=1  # every body is compared with itself unpacked
 . "$here/tools/dumps.sh"; translator "$tmp/bloodclaat" --dev  # it has little to do here, so it need not be fast
@@ -179,14 +183,30 @@ only_gaps_in() {
   allowed=" ($gaps gaps in $crate let through)"
 }
 
+# forget KEPT SRC: takes the crates of the case in SRC, which is about to go, out of KEPT.
+forget() {
+  local names; mapfile -t names < <(cargo metadata --offline --no-deps --format-version 1 --manifest-path "$2/Cargo.toml" 2>/dev/null | jq -r '.packages[].name')
+  CARGO_TARGET_DIR=$1/target cargo clean -q --offline --release --manifest-path "$2/Cargo.toml" "${names[@]/#/-p}" >/dev/null 2>&1 || true
+  local f; for f in "$1"/dumps/*.args; do case "$(head -1 "$f" 2>/dev/null)/" in "$2"/*) rm -f "${f%.args}".*;; esac; done
+}
+
 package() {
   allowed=
   cp -r "$cases/$1" "$d/src"
-  CARGO_TARGET_DIR=$d/target cargo build -q --release --locked --manifest-path "$d/src/Cargo.toml" >"$d/log" 2>&1 || { no "cargo build" "$d/log"; return; }
+  local kept= plain=(env CARGO_TARGET_DIR="$d/target") dumped=(env CARGO_TARGET_DIR="$d/dumped")
+  if [ -n "${KEPT:-}" ]; then
+    kept=$({ echo "$toolchain"; cat tools/rustc-dump tools/names-apart tools/dumps.sh; awk -v RS= '/\nsource = /' "$d/src/Cargo.lock"; } | sha256sum | cut -c1-20)
+    mkdir -p "$KEPT/$kept/dumps"; kept=$(cd "$KEPT/$kept" && pwd); touch "$kept"
+    # One build serves both: what cargo compiles for the Rust program is dumped as it does.
+    plain=(env CARGO_TARGET_DIR="$kept/target" RUSTC_WRAPPER="$here/tools/rustc-dump" BLOODCLAAT_OUT="$kept/dumps")
+    dumped=(env CARGO_TARGET_DIR="$kept/target" KEEP_DUMPS="$kept/dumps")
+  fi
+  "${plain[@]}" cargo build -q --release --locked --manifest-path "$d/src/Cargo.toml" >"$d/log" 2>&1 || { no "cargo build" "$d/log"; return; }
+  [ -z "$kept" ] || { mkdir -p "$d/target/release"; cp "$kept/target/release/$1" "$d/target/release/"; }
   # A case with a file `postgres` has a server of its own (tools/case-pg), each program an empty
   # database of it in `DATABASE_URL`. Without PostgreSQL it is passed over, or fails where NEED_PG is set.
   local pg= serving= run=$BASHPID
-  trap '[ -z "$serving" ] || kill $serving 2>/dev/null || true; [ -z "$pg" ] || { tools/case-pg stop "$pg"; rm -rf "$pg"; }; [ -z "${kv:-}" ] || { tools/case-redis stop "$kv"; rm -rf "$kv"; }' RETURN
+  trap '[ -z "$serving" ] || kill $serving 2>/dev/null || true; [ -z "$pg" ] || { tools/case-pg stop "$pg"; rm -rf "$pg"; }; [ -z "${kv:-}" ] || { tools/case-redis stop "$kv"; rm -rf "$kv"; }; [ -z "$kept" ] || forget "$kept" "$d/src"' RETURN
   if [ -f "$d/src/postgres" ]; then
     pg=$(mktemp -d /tmp/case-pg.XXXXXX)
     setsid tools/case-watch $run case-pg "$pg" </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
@@ -229,13 +249,13 @@ package() {
   [ $status != 124 ] || { no "the Rust program does not end"; return; }
   [ -s "$d/rust.txt" ] || { no "the Rust program printed nothing"; return; }
   if grep -q '^//@ gap: ' "$d/src/src/main.rs" 2>/dev/null; then
-    ! BLOODCLAAT=$tmp/bloodclaat CARGO_TARGET_DIR=$d/dumped tools/translate "$d/src" "$d/out" >"$d/report" 2>&1 || { no "no gap reported" "$d/report"; return; }
+    ! BLOODCLAAT=$tmp/bloodclaat "${dumped[@]}" tools/translate "$d/src" "$d/out" >"$d/report" 2>&1 || { no "no gap reported" "$d/report"; return; }
     while read -r gap; do grep -qF -- "$gap" "$d/report" "$d/out/report.txt" || { no "not reported: $gap" "$d/report"; return; }; done < <(sed -n 's|^//@ gap: ||p' "$d/src/src/main.rs")
     echo "ok   $1"; return
   fi
   local as; as=$(sed -n 's|^//@ as-dependency: ||p' "$d/src/src/main.rs" 2>/dev/null || true)
   local bins=; [ ! -f "$d/src/src/lib.rs" ] || bins=--bins  # its program, not the library beside it
-  AS_DEPENDENCY=$as BLOODCLAAT=$tmp/bloodclaat CARGO_TARGET_DIR=$d/dumped tools/translate "$d/src" "$d/out" $bins >"$d/report" 2>&1 || only_gaps_in "$d" $? || { { grep "^  " "$d/out/report.txt" | tac; cat "$d/report"; } >"$d/gaps" 2>/dev/null; no "not fully translated" "$d/gaps"; return; }  # its own gaps, the last read, first
+  AS_DEPENDENCY=$as BLOODCLAAT=$tmp/bloodclaat "${dumped[@]}" tools/translate "$d/src" "$d/out" $bins >"$d/report" 2>&1 || only_gaps_in "$d" $? || { { grep "^  " "$d/out/report.txt" | tac; cat "$d/report"; } >"$d/gaps" 2>/dev/null; no "not fully translated" "$d/gaps"; return; }  # its own gaps, the last read, first
   while read -r how file text; do
     if grep -qF -- "$text" "$d/out/$file"; then [ $how = has ]; else [ $how = lacks ] && [ -f "$d/out/$file" ]; fi || { no "$file $how not: $text"; return; }
   done < <(sed -n 's|^//@ file-\(has\|lacks\): |\1 |p' "$d/src/src/main.rs" 2>/dev/null)
@@ -266,7 +286,7 @@ several() {
   done
   echo "ok   $n"
 }
-export -f one package several only_gaps_in
+export -f one package forget several only_gaps_in
 (cd "$here" && ls "${CASES:-tests/cases}") | sed '/\.stdin$/d; s/\.rs$//' | LC_ALL=C sort | { grep -E "${1:-.}" || true; } |
   awk -v part="${PART:-1/1}" 'BEGIN { split(part, p, "/") } NR % p[2] == p[1] % p[2]' > "$tmp/names"
 [ -s "$tmp/names" ] || { echo "tests/run: no case matches ${1:-.}" >&2; exit 2; }
