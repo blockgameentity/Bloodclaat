@@ -2,7 +2,7 @@
 //@ gap: a call that may drop a value with drop work
 //@ gap: a handler that takes `std::Option`
 //@ gap: the layer `axum::Extension`
-//@ gap: call to http::extensions::remove
+//@ gap: call to http::extensions::get_mut
 
 use std::sync::{Arc, Mutex};
 
@@ -24,7 +24,9 @@ async fn holding(mut request: Request, next: Next) -> Response {
 }
 
 async fn taking(mut request: Request, next: Next) -> Response {
-    let _ = request.extensions_mut().remove::<Stamp>();
+    if let Some(stamp) = request.extensions_mut().get_mut::<Stamp>() {
+        stamp.0 += 1;
+    }
     next.run(request).await
 }
 

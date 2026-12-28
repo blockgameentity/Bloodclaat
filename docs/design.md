@@ -1498,7 +1498,7 @@ method; it takes `"` in a header's name, and any text without control characters
 no reason for 103 and 425. Its `HeaderMap` answers as that of 1 does, and it has no `QUERY`. Within `http` 1 the runtime goes by the minor version
 (`HTTP_ONE`, `http_minor`): targets that are not ASCII came with 1.3, the methods' other characters and the reason of 425 with 1.2, that of 103 with 1.4,
 `QUERY` as a safe method with 1.5, and refusing a header's value that is not ASCII with 1.6. Not told: 1.3.0 to 1.4.1 take the character DEL in
-a target. Reported: its `Extensions`, `Request`, `Response` and their builders, any `http`
+a target. Its `Extensions` are those of 1, and its `Debug` of them only their name. Reported: its `Request`, `Response` and their builders, any `http`
 before 0.2, and a type that a crate names only as `http::` where both versions are equally near to it. Not told: a header's name with a `"` given
 to a map as text.
 
@@ -1581,7 +1581,8 @@ variants of the root's `AxumState`, so there is one kind of router. `State<T>` i
 counting up the handles in it, or what the program's `FromRef` takes of it. `MethodRouter::with_state` is a gap.
 
 `Extensions` are a list in the request, the answer and their parts, of one enum the translator writes into the runtime, with a
-variant for each type of the program that is inserted or asked for: `get` answers a copy, `insert` what stood there. A type
+variant for each type of the program that is inserted or asked for: `get` answers a copy, `insert` what stood there, `remove` what it
+takes, and `extend` puts in each that the other holds. `Debug` of those of `http` 1 is a gap: from 1.4 on it names the types, in no order. A type
 of a mapped crate is a gap, but for `MatchedPath`, which `axum_dispatch` puts there itself where the program asks for it, and so is one with drop work
 or counted handles, which nothing would end. A function whose type parameter names what is kept is copied per type, and one that reads it so answers a value. `Extension<T>` with no `T` there answers the 500 of `axum` and its text.
 An extractor of the program is its `from_request_parts`, or for a handler's last argument its `from_request`, called in turn
