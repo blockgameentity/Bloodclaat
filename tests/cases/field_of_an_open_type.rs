@@ -1,4 +1,3 @@
-//@ gap: a field whose type is not translated
 // A struct that keeps a buffer sized by the associated type of an associated type, as hmac's `Hmac<D>`.
 use std::marker::PhantomData;
 
