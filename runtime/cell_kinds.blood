@@ -1,0 +1,508 @@
+/// Where the slabs of `cells.blood` lie, and the operations on them that the program calls. The slab of each type of content
+/// lies in a box of its own, made as the program starts, and `Cells` says only which box: so what a function needs is the same
+/// whatever its cells hold, and only its body names their types. A service that named them all had every function near a cell
+/// checked against every one of them.
+namespace bloodclaat.rt
+
+/// The number of the box of each type of content.
+pub shareable service Cells {
+    fn at(n: u64) -> u64
+}
+
+/// The layer copies the numbers from the box `published`, where `cells_publish` put them; so does one that a C callback makes,
+/// on whatever thread it runs.
+pub layer Cells.Store(published: u64): Cells {
+    let slabs: Vec<u64> = cells_taken(published);
+    fn at(n: u64) -> u64 { slabs[n] }
+}
+
+/// A type of content: its number, and the key of its box. The program has a constant for each.
+pub struct CellKind<T> { pub n: u64, pub key: std.hot.BoxKey<Slab<T>> }
+
+/// A slab taken out of its box, which has to go back.
+pub linear struct OpenSlab<T> { lease: std.hot.BoxLease<Slab<T>> }
+
+/// The box of a new slab.
+pub fn CellKind.fresh<T: std.Portable + std.Storable>(k: CellKind<T>) -> u64 {
+    let _ = k.n
+    std.hot.box_new_shared<Slab<T>>(Slab.empty<T>())
+}
+
+/// Ends the slab in the box `raw`.
+pub fn CellKind.end<T: std.Storable>(k: CellKind<T>, raw: u64) {
+    let _ = k.n
+    std.hot.box_drop<Slab<T>>(raw)
+}
+
+/// The slab of `k`, for one operation. Another thread may be at one: that is soon over, so it is asked again at once, and
+/// then with a pause, as the thread that has it may not be running.
+fn CellKind.open<T: std.Storable>(k: CellKind<T>) -> (OpenSlab<T>, Slab<T>) needs { bloodclaat.rt.Cells } {
+    let raw = bloodclaat.rt.Cells.at(k.n)
+    let tries: u64 = 0
+    loop {
+        match std.hot.try_box_lease<Slab<T>>(raw, k.key) {
+            .Claimed { value } => {
+                let (lease, slab) = move value
+                return (OpenSlab<T> { lease }, slab)
+            },
+            .Busy => {
+                tries += 1
+                if tries > 100 { pause() }
+            },
+            .Invalid => { bloodclaat.rt.panic<()>("the cells of the program have ended") },
+        }
+    }
+}
+
+fn OpenSlab.shut<T: std.Storable>(move open: OpenSlab<T>, move slab: Slab<T>) {
+    let OpenSlab { lease } = move open
+    std.hot.box_restore<Slab<T>>(move lease, move slab)
+}
+
+/// Puts the numbers of the boxes where the layers find them.
+pub fn cells_publish(move slabs: Vec<u64>) -> u64 { std.hot.box_new_shared<Vec<u64>>(move slabs) }
+
+/// The numbers of the boxes, as the program ends.
+pub fn cells_retire(published: u64) -> Vec<u64> { std.hot.box_take<Vec<u64>>(published) }
+
+fn cells_taken(published: u64) -> Vec<u64> {
+    loop {
+        match std.hot.try_box_claim<Vec<u64>>(published) {
+            .Claimed { value } => {
+                let own = value.clone()
+                std.hot.box_put<Vec<u64>>(published, move value)
+                return own
+            },
+            .Busy => {},
+            .Invalid => { bloodclaat.rt.panic<()>("a callback from C ran after the program's state was taken down") },
+        }
+    }
+}
+
+// The operations: each takes the slab out, does what `Slab`'s of that name does, and puts it back. No code of the program runs
+// meanwhile: a value that ends is handed out first.
+
+/// `Rc::new(RefCell::new(v))` and its kin.
+pub fn CellKind.put<T: std.Storable>(k: CellKind<T>, move v: T) -> bloodclaat.rt.Handle needs { bloodclaat.rt.Cells } {
+    let given: Option<T> = .Some(v)
+    let (open, slab) = k.open()
+    let out = slab.cell_put(mut given)
+    open.shut(slab)
+    out
+}
+
+/// The loan of a lock or a `borrow_mut` whose end is known.
+pub fn CellKind.take<T: std.Storable>(k: CellKind<T>, h: bloodclaat.rt.Handle) -> bloodclaat.rt.Lease<T> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_take(h)
+    open.shut(slab)
+    out
+}
+
+/// A `&mut` of a handle struct, where a second reach stops the program.
+pub fn CellKind.borrow_mut<T: std.Storable>(k: CellKind<T>, h: bloodclaat.rt.Handle) -> bloodclaat.rt.Lease<T> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_borrow_mut(h)
+    open.shut(slab)
+    out
+}
+
+/// `borrow`: a copy of the value, counted as a reader until `unread`.
+pub fn CellKind.read<T: std.Storable + std.Clone>(k: CellKind<T>, h: bloodclaat.rt.Handle) -> bloodclaat.rt.Lease<T> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_read(h)
+    open.shut(slab)
+    out
+}
+
+/// A ticket for one wait on a `Condvar`.
+pub fn CellKind.cv_enroll(k: CellKind<Waiters>, h: bloodclaat.rt.Handle) -> u64 needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_cv_enroll(h)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.cv_waiting(k: CellKind<Waiters>, h: bloodclaat.rt.Handle, ticket: u64) -> bool needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_cv_waiting(h, ticket)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.cv_wake(k: CellKind<Waiters>, h: bloodclaat.rt.Handle, most: u64) -> u64 needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_cv_wake(h, most)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.cv_cancel(k: CellKind<Waiters>, h: bloodclaat.rt.Handle, ticket: u64) -> bool needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_cv_cancel(h, ticket)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.try_lock<T: std.Storable>(k: CellKind<T>, h: bloodclaat.rt.Handle) -> Option<bloodclaat.rt.Lease<T>> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_try_lock(h)
+    open.shut(slab)
+    out
+}
+
+/// `try_borrow_mut`.
+pub fn CellKind.try_borrow<T: std.Storable>(k: CellKind<T>, h: bloodclaat.rt.Handle) -> Result<bloodclaat.rt.Lease<T>, bloodclaat.rt.BorrowMutError> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_try_borrow(h)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.try_lock_read<T: std.Storable + std.Clone>(k: CellKind<T>, h: bloodclaat.rt.Handle) -> Option<bloodclaat.rt.Lease<T>> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_try_lock_read(h)
+    open.shut(slab)
+    out
+}
+
+/// Ends a loan to write.
+pub fn CellKind.back<T: std.Storable>(k: CellKind<T>, move v: bloodclaat.rt.Lease<T>) needs { bloodclaat.rt.Cells } {
+    let given: Option<bloodclaat.rt.Lease<T>> = .Some(v)
+    let (open, slab) = k.open()
+    slab.cell_back(mut given)
+    open.shut(slab)
+}
+
+/// As `read`, without the copy where nothing else reads.
+pub fn CellKind.lend<T: std.Storable + std.Clone>(k: CellKind<T>, h: bloodclaat.rt.Handle) -> bloodclaat.rt.Lease<T> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_lend(h)
+    open.shut(slab)
+    out
+}
+
+/// Ends a loan to read.
+pub fn CellKind.unread<T: std.Storable>(k: CellKind<T>, move v: bloodclaat.rt.Lease<T>) needs { bloodclaat.rt.Cells } {
+    let given: Option<bloodclaat.rt.Lease<T>> = .Some(v)
+    let (open, slab) = k.open()
+    slab.cell_unread(mut given)
+    open.shut(slab)
+}
+
+/// What a cell filled once holds.
+pub fn CellKind.peek<T: std.Storable + std.Clone>(k: CellKind<Option<T>>, h: bloodclaat.rt.Handle) -> Option<T> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_peek(h)
+    open.shut(slab)
+    out
+}
+
+/// Whether the caller is the one to fill it.
+pub fn CellKind.claim<T: std.Storable>(k: CellKind<Option<T>>, h: bloodclaat.rt.Handle) -> bool needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_claim(h)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.fill<T: std.Storable + std.Clone>(k: CellKind<Option<T>>, h: bloodclaat.rt.Handle, move v: Option<T>) -> Option<T> needs { bloodclaat.rt.Cells } {
+    let given: Option<Option<T>> = .Some(v)
+    let (open, slab) = k.open()
+    let out = slab.cell_fill(h, mut given)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.store<T: std.Storable>(k: CellKind<Option<T>>, h: bloodclaat.rt.Handle, move v: Option<T>) -> bool needs { bloodclaat.rt.Cells } {
+    let given: Option<Option<T>> = .Some(v)
+    let (open, slab) = k.open()
+    let out = slab.cell_store(h, mut given)
+    open.shut(slab)
+    out
+}
+
+/// `Rc::clone`.
+pub fn CellKind.retain<T: std.Storable>(k: CellKind<T>, h: bloodclaat.rt.Handle) -> bloodclaat.rt.Handle needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_retain(h)
+    open.shut(slab)
+    out
+}
+
+/// A copy of what the slot holds: none while a write has it out.
+pub fn CellKind.try_copy<T: std.Storable + std.Clone>(k: CellKind<T>, h: bloodclaat.rt.Handle) -> Option<T> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_try_copy(h)
+    open.shut(slab)
+    out
+}
+
+/// Drops an owner; the last one gives the value out, to be ended by the caller.
+pub fn CellKind.release<T: std.Storable>(k: CellKind<T>, move h: bloodclaat.rt.Handle) -> Option<T> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_release(move h)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.count<T: std.Storable>(k: CellKind<T>, h: bloodclaat.rt.Handle) -> u64 needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_count(h)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.weak_count<T: std.Storable>(k: CellKind<T>, h: bloodclaat.rt.Handle) -> u64 needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_weak_count(h)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.downgrade<T: std.Storable>(k: CellKind<T>, h: bloodclaat.rt.Handle) -> bloodclaat.rt.WeakHandle needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_downgrade(h)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.upgrade<T: std.Storable>(k: CellKind<T>, w: bloodclaat.rt.WeakHandle) -> Option<bloodclaat.rt.Handle> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_upgrade(w)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.count_weak<T: std.Storable>(k: CellKind<T>, w: bloodclaat.rt.WeakHandle) -> u64 needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_count_weak(w)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.retain_weak<T: std.Storable>(k: CellKind<T>, w: bloodclaat.rt.WeakHandle) -> bloodclaat.rt.WeakHandle needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_retain_weak(w)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.release_weak<T: std.Storable>(k: CellKind<T>, move w: bloodclaat.rt.WeakHandle) needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    slab.cell_release_weak(move w)
+    open.shut(slab)
+}
+
+pub fn CellKind.try_unwrap<T: std.Storable>(k: CellKind<T>, move h: bloodclaat.rt.Handle) -> Result<bloodclaat.rt.Owned<T>, bloodclaat.rt.Handle> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_try_unwrap(move h)
+    open.shut(slab)
+    out
+}
+
+/// `RefCell::replace`, `Cell::set`.
+pub fn CellKind.replace<T: std.Storable>(k: CellKind<T>, h: bloodclaat.rt.Handle, move v: T) -> T needs { bloodclaat.rt.Cells } {
+    let given: Option<T> = .Some(v)
+    let (open, slab) = k.open()
+    let out = slab.cell_replace(h, mut given)
+    open.shut(slab)
+    out
+}
+
+/// The handle is dropped either way, and another owner keeps the value.
+pub fn CellKind.into_inner<T: std.Storable>(k: CellKind<T>, move h: bloodclaat.rt.Handle) -> Option<bloodclaat.rt.Owned<T>> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_into_inner(move h)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.thread_get(k: CellKind<ThreadValues>, h: bloodclaat.rt.Handle, index: u64) -> Option<bloodclaat.rt.Handle> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_thread_get(h, index)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.thread_set(k: CellKind<ThreadValues>, h: bloodclaat.rt.Handle, index: u64, own: bloodclaat.rt.Handle) needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    slab.cell_thread_set(h, index, own)
+    open.shut(slab)
+}
+
+/// The length of the list in a slot.
+pub fn CellKind.len<T: std.Storable>(k: CellKind<Vec<T>>, h: bloodclaat.rt.Handle) -> u64 needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_len(h)
+    open.shut(slab)
+    out
+}
+
+/// Where the bytes of the list in a slot lie, for C.
+pub fn CellKind.start(k: CellKind<Vec<u8>>, h: bloodclaat.rt.Handle) -> u64 needs { bloodclaat.rt.Cells, bloodclaat.rt.Mem } {
+    let (open, slab) = k.open()
+    let out = slab.cell_start(h, |list: [u8]| -> u64 { bloodclaat.rt.Mem.address(list) })
+    open.shut(slab)
+    out
+}
+
+/// One element of the list in a slot.
+pub fn CellKind.item<T: std.Storable + std.Clone>(k: CellKind<Vec<T>>, h: bloodclaat.rt.Handle, at: u64) -> T needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_item(h, at)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.cache_take<T: std.Storable>(k: CellKind<Vec<T>>, h: bloodclaat.rt.Handle) -> Option<T> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_cache_take(h)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.cache_keep<T: std.Storable>(k: CellKind<Vec<T>>, h: bloodclaat.rt.Handle, move v: T) needs { bloodclaat.rt.Cells } {
+    let given: Option<T> = .Some(v)
+    let (open, slab) = k.open()
+    slab.cell_cache_keep(h, mut given)
+    open.shut(slab)
+}
+
+// The operations of the pool.
+
+pub fn CellKind.pool_vacant<T: std.Storable>(k: CellKind<SpanPool<T>>, h: bloodclaat.rt.Handle) -> bloodclaat.rt.PoolVacant<T> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_pool_vacant(h)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.pool_fill<T: std.Storable>(k: CellKind<SpanPool<T>>, h: bloodclaat.rt.Handle, at: u64, move v: T) -> u64 needs { bloodclaat.rt.Cells } {
+    let given: Option<T> = .Some(v)
+    let (open, slab) = k.open()
+    let out = slab.cell_pool_fill(h, at, mut given)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.pool_get<T: std.Storable + std.Clone>(k: CellKind<SpanPool<T>>, h: bloodclaat.rt.Handle, key: u64) -> Option<bloodclaat.rt.PoolRef<T>> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_pool_get(h, key)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.pool_release<T: std.Storable>(k: CellKind<SpanPool<T>>, h: bloodclaat.rt.Handle, key: u64) -> Option<T> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_pool_release(h, key)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.pool_mark<T: std.Storable>(k: CellKind<SpanPool<T>>, h: bloodclaat.rt.Handle, key: u64) -> bloodclaat.rt.PoolCleared<T> needs { bloodclaat.rt.Cells } {
+    let (open, slab) = k.open()
+    let out = slab.cell_pool_mark(h, key)
+    open.shut(slab)
+    out
+}
+
+pub fn CellKind.pool_vacate<T: std.Storable>(k: CellKind<SpanPool<T>>, h: bloodclaat.rt.Handle, key: u64, move v: T) needs { bloodclaat.rt.Cells } {
+    let given: Option<T> = .Some(v)
+    let (open, slab) = k.open()
+    slab.cell_pool_vacate(h, key, mut given)
+    open.shut(slab)
+}
+
+const TEXTS: CellKind<str> = CellKind<str> { n: 0, key: std.hot.box_key<Slab<str>>() }
+const LISTS: CellKind<Vec<u64>> = CellKind<Vec<u64>> { n: 1, key: std.hot.box_key<Slab<Vec<u64>>>() }
+const COUNTS: CellKind<u64> = CellKind<u64> { n: 2, key: std.hot.box_key<Slab<u64>>() }
+const ONCES: CellKind<Option<str>> = CellKind<Option<str>> { n: 3, key: std.hot.box_key<Slab<Option<str>>>() }
+
+fn open_kinds() -> u64 { cells_publish([TEXTS.fresh(), LISTS.fresh(), COUNTS.fresh(), ONCES.fresh()]) }
+
+fn end_kinds(published: u64) {
+    let slabs = cells_retire(published)
+    TEXTS.end(slabs[0])
+    LISTS.end(slabs[1])
+    COUNTS.end(slabs[2])
+    ONCES.end(slabs[3])
+}
+
+test "a cell is written, copied and given out by its last owner, and its slot is used again" {
+    let published = open_kinds()
+    provide { bloodclaat.rt.Cells.Store(published) } {
+        let a = TEXTS.put("one")
+        let held = TEXTS.borrow_mut(a)
+        held.value = "two"
+        TEXTS.back(move held)
+        let b = TEXTS.retain(a)
+        assert TEXTS.count(a) == 2
+        assert TEXTS.release(move a) is .None
+        let at = b.at
+        assert TEXTS.release(move b) == .Some("two")
+        assert TEXTS.put("three").at == at
+    }
+    end_kinds(published)
+}
+
+test "a list grows where it is, beside a reader's copy of another" {
+    let published = open_kinds()
+    provide { bloodclaat.rt.Cells.Store(published) } {
+        let (list, other) = (LISTS.put([]), LISTS.put([7]))
+        let read = LISTS.read(other)
+        for n in 0..1000u64 {
+            let held = LISTS.take(list)
+            held.value.push(n)
+            LISTS.back(move held)
+        }
+        assert LISTS.len(list) == 1000
+        assert LISTS.item(list, 999) == 999
+        assert read.value == [7]
+        assert LISTS.try_lock(other) is .None
+        LISTS.unread(move read)
+        assert LISTS.replace(other, [8]) == [7]
+    }
+    end_kinds(published)
+}
+
+test "a cell filled once keeps the first value, and a weak handle ends with the last owner" {
+    let published = open_kinds()
+    provide { bloodclaat.rt.Cells.Store(published) } {
+        let once = ONCES.put(.None)
+        assert ONCES.claim(once)
+        assert !ONCES.claim(once)
+        assert ONCES.fill(once, .Some("a")) == .Some("a")
+        assert !ONCES.store(once, .Some("b"))
+        assert ONCES.peek(once) == .Some("a")
+        let weak = ONCES.downgrade(once)
+        assert ONCES.count_weak(weak) == 1
+        let _ = ONCES.release(move once)
+        assert ONCES.upgrade(weak) is .None
+        ONCES.release_weak(move weak)
+    }
+    end_kinds(published)
+}
+
+test "threads that add to one cell lose nothing" {
+    let published = open_kinds()
+    provide { bloodclaat.rt.Cells.Store(published), std.tasks.PoolTasks } {
+        let sum = COUNTS.put(0)
+        let at = sum.at
+        let _ = std.tasks.par_map_dynamic([0u64, 1u64, 2u64, 3u64], 1) { _ =>
+            for _ in 0..1000u64 {
+                loop {
+                    if COUNTS.try_lock(bloodclaat.rt.Handle { at }) is .Some(held) {
+                        held.value += 1
+                        COUNTS.back(move held)
+                        break
+                    }
+                    pause()
+                }
+            }
+            0u64
+        }
+        assert COUNTS.release(move sum) == .Some(4000)
+    }
+    end_kinds(published)
+}

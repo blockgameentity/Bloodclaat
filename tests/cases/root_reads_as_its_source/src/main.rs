@@ -2,7 +2,7 @@
 //@ file-has: main.blood pub fn main() -> u8
 //@ file-has: main.blood pub struct Loud
 //@ file-lacks: main.blood layer Globals
-//@ file-lacks: main.blood layer Cells
+//@ file-lacks: main.blood fn cells_open
 //@ file-lacks: main.blood layer Spawner
 //@ file-lacks: main.blood enum Dyn
 //@ file-has: main.shared.blood enum Dyn
