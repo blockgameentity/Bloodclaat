@@ -7,7 +7,9 @@ fn number(text: &str) -> Result<u32, String> {
 
 fn main() {
     let good: Result<Arc<u32>, Mutex<String>> = number("12").map(Arc::new).map_err(Mutex::new);
-    println!("{:?}", good.as_ref().map(|n| **n + 1).unwrap());
+    if let Ok(n) = &good {
+        println!("{}", **n + 1);
+    }
     let bad: Result<Arc<u32>, Mutex<String>> = number("x").map(Arc::new).map_err(Mutex::new);
     if let Err(e) = &bad {
         let was = std::mem::replace(&mut *e.lock().unwrap(), "taken".to_string());
