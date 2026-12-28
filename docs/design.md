@@ -407,6 +407,7 @@ Two types that two blocks of one function declare under one name are told apart 
 | a `thread_local!` `UnsafeCell` of an array of integers, reached by `get` in `with` | a `_Thread_local` array in `statics.c`; `get` answers its address, which holds for the thread's life, as in Rust |
 | an `UnsafeCell` of a number, a `bool` or a pointer | the address of memory of its own (`own_cell`), which `get` answers, `new` and a conversion make and `into_inner` frees. One in a struct that ends is not freed. In a `repr(C)` struct, where C finds the value in its place, it is a gap, and `size_of` of what holds one has no answer |
 | a `static mut` of a struct or enum of the program without a `repr` or a raw pointer in it | held by `Globals`: a read is a copy, which no one can tell, since Rust forbids writing it while a reference to it lives, and `STATIC = value` replaces it, ending the old value. Writing only a part of it is a gap |
+| a `static mut` of a `&'static dyn`, as `log`'s `LOGGER`, where no implementer keeps a `Cell` or an atomic in place | held by `Globals` as the value itself, as in a variant above. `Box::leak` of such a `dyn`, only read through, is the value it is given; of one with drop work it is a gap |
 | `&*Arc::into_raw(a)`, `Rc` alike, where the `Arc` is not counted | the value itself, which is never dropped |
 | the same where the `Arc` is counted and what it holds does not change | a copy of what its slot holds; the count is never given back, so the slot stays |
 | `as_ref` of an `Arc` or `Rc` | as `deref`; a `&dyn` answered from a counted slot is a copy, which no one can tell since what is counted does not change |
@@ -1525,7 +1526,7 @@ The method of such a trait hands `self` back in the answer's own impl, so its ro
 
 `PartialEq` of a type with itself, `Ord` and `Hash` are Blood's `std.Eq`, `std.Ord` and `std.Hash`, so
 operators, maps, sorts and derives run them. A `hash` folds what it feeds its hasher into the number
-Blood asks for. `PartialOrd` without `Ord`, `PartialEq` with another type, `TryFrom`, `AsRef`, `Borrow`, `RangeBounds`, `FromStr`, `Index`, `Hasher`, `Sum`, `Product` and the
+Blood asks for. `PartialOrd` without `Ord`, `PartialEq` with another type, `TryFrom`, `AsRef`, `Borrow`, `RangeBounds`, `FromStr`, `Index`, `Hasher` (its own `write_u8` and kin come to `write`), `Sum`, `Product` and the
 optional methods of `Iterator` are functions that the calls name, `parse` among them.
 A `clone` that only rebuilds `self` from clones of its parts is Blood's own, which cannot be overridden;
 any other is reported.
