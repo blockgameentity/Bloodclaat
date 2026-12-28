@@ -14,7 +14,6 @@ struct Style<'a> {
 struct Template<'cmd, 'w> {
     out: &'w mut String,
     cmd: &'cmd Command,
-    inner: Option<&'cmd Command>,
     style: Style<'cmd>,
     deepest: usize,
 }
@@ -22,7 +21,6 @@ struct Template<'cmd, 'w> {
 impl<'cmd, 'w> Template<'cmd, 'w> {
     fn write_all(&mut self) {
         self.write_parts(self.cmd, 0);
-        self.write_inner(self.inner);
         self.write_style(self.style);
         let _ = writeln!(self.out, "deepest {}", self.deepest);
     }
@@ -34,14 +32,6 @@ impl<'cmd, 'w> Template<'cmd, 'w> {
             self.deepest = self.deepest.max(depth + part.parts.len());
         }
         self.deepest = self.deepest.max(depth);
-    }
-
-    fn write_inner(&mut self, inner: Option<&'cmd Command>) {
-        match inner {
-            Some(c) => self.out.push_str(&format!("inner {}\n", c.name)),
-            None => self.out.push_str("no inner\n"),
-        }
-        self.inner = None;
     }
 
     fn write_style(&mut self, style: Style<'cmd>) {
@@ -59,8 +49,8 @@ fn command(name: &str, parts: Vec<Command>) -> Command {
 fn main() {
     let cmd = command("tool", vec![command("remove", vec![command("all", vec![])]), command("add", vec![])]);
     let mut out = String::new();
-    let mut t = Template { out: &mut out, cmd: &cmd, inner: Some(&cmd), style: Style { mark: "- " }, deepest: 0 };
+    let mut t = Template { out: &mut out, cmd: &cmd, style: Style { mark: "- " }, deepest: 0 };
     t.write_all();
-    println!("{} {}", t.inner.is_none(), t.style.mark.len());
+    println!("{}", t.style.mark.len());
     print!("{out}");
 }
