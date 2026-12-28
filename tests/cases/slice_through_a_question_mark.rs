@@ -1,6 +1,5 @@
-//! What Blood cannot say of slices: one lent to be written behind `?`. An empty one beside a list that
-//! has a name is a part of that one, beside one in a field a gap.
-//@ gap: an empty slice beside another one in a tuple
+//! What Blood cannot say of slices: one lent to be written behind `?`. An empty one beside another
+//! list is a part of that one.
 //@ gap: a copy into a slice that a call answers behind `?`
 struct SliceWriter<'a> { bytes: &'a mut [u8], position: usize }
 
