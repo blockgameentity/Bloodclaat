@@ -889,6 +889,7 @@ group open there is the invocation. No such thing written, more than one group o
 The slab of each type of content lies in a box of its own (`std.hot`), made as the program starts (`cells_open`) and ended with
 it (`cells_close`). The program has a constant for each, a `rt.CellKind`, named by the last parts of the type and numbered where
 two come to the same (`cell_labels`); the operations are its methods in `runtime/cell_kinds.blood`: `CELL_Vec_str.borrow_mut(h)`.
+A content that is not `Storable`, as a reference or a closure, has no box and no service of its own: `Slab` demands `Storable`, so it is refused.
 The `Cells` service only says which box is which, so every function near a cell needs the same service and names in its own
 body the types it uses. Before, the service had each operation on each type, and Blood checks a function against all that a
 service it needs can reach: on a server of 269 contents and 874 operations the check passed 10 GB, and takes 5 now. An operation
