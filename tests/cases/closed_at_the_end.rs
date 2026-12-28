@@ -176,6 +176,130 @@ fn within(bad: u32) -> Vec<Result<u32, String>> {
     }).collect()
 }
 
+struct Holder {
+    kept: Loud,
+    size: u32,
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        say(format!("end holder of {}", self.kept.name));
+    }
+}
+
+fn holder(kept: Loud) -> Holder {
+    let size = kept.n + 10;
+    Holder { kept, size }
+}
+
+// Given on in one arm of three, and closed at every other way out.
+fn one_of_three(which: u32, bad: u32) -> Result<u32, String> {
+    let a = loud("three", 1);
+    asked(a.n, bad)?;
+    let got = match which % 3 {
+        0 => a.n,
+        1 => takes(a),
+        _ => {
+            if bad == 6 {
+                return Err(format!("six {}", a.name));
+            }
+            asked(a.n + 1, bad)?
+        }
+    };
+    asked(got, bad)?;
+    Ok(got + 1)
+}
+
+// Given on by all, and then an error: closed by hand up to there, as a `defer` would ask for a copy of it.
+fn straight(bad: u32) -> Result<u32, String> {
+    let a = loud("straight", 1);
+    asked(1, bad)?;
+    asked(2, bad)?;
+    if bad == 5 {
+        return Err(a.name.clone());
+    }
+    let n = takes(a);
+    asked(n + 2, bad)?;
+    Ok(n)
+}
+
+// The second takes the first, and is given on in one arm. No way out closes both.
+fn second_takes_first(which: u32, bad: u32) -> Result<u32, String> {
+    let s = loud("socket", 1);
+    asked(1, bad)?;
+    asked(s.n + 1, bad)?;
+    if bad == 7 {
+        return Err("seven".to_owned());
+    }
+    let r = holder(s);
+    asked(3, bad)?;
+    let n = match which {
+        1 if r.size > 100 => return Err("big".to_owned()),
+        1 => asked(r.size, 11)?,
+        _ => {
+            let whole = r;
+            say(format!("whole {}", whole.kept.name));
+            whole.size
+        }
+    };
+    asked(5, bad)?;
+    Ok(n)
+}
+
+// Its own in each turn, given on in some.
+fn each_turn(bad: u32) -> Result<u32, String> {
+    let mut sum = 0;
+    for n in 1..5 {
+        let a = loud("each", n);
+        if n == 2 {
+            continue;
+        }
+        asked(a.n, bad)?;
+        if n == 3 {
+            sum += takes(a);
+        } else if bad == 9 {
+            break;
+        }
+        asked(n + 4, bad)?;
+        sum += 1;
+    }
+    Ok(sum)
+}
+
+// Made outside of the loop that gives it on, and ended by name on one way.
+fn outside(bad: u32) -> Result<u32, String> {
+    let a = loud("outside", 1);
+    let b = loud("by name", 2);
+    asked(1, bad)?;
+    if bad == 2 {
+        drop(b);
+        say("ended".to_owned());
+        return Err("two".to_owned());
+    }
+    asked(b.n + 1, bad)?;
+    for n in 0..3 {
+        if n + 5 == bad {
+            return Ok(takes(a) + b.n);
+        }
+    }
+    asked(4, bad)?;
+    Ok(a.n)
+}
+
+// What is given beside it may leave first.
+fn beside(bad: u32) -> Result<u32, String> {
+    let a = loud("near", 1);
+    asked(1, bad)?;
+    asked(2, bad)?;
+    let n = both(asked(3, bad)?, a);
+    asked(n, bad)?;
+    Ok(n)
+}
+
+fn both(n: u32, l: Loud) -> u32 {
+    takes(l) + n
+}
+
 pub fn run() -> String {
     let mut out = Vec::new();
     for bad in [0, 1, 2, 3, 5, 6, 7, 9] {
@@ -183,6 +307,11 @@ pub fn run() -> String {
         out.push(format!("{:?}", operand(bad)));
         out.push(format!("{:?} {:?} {:?}", hidden(bad), changed(bad), given(bad)));
         out.push(format!("{:?} {:?} {:?} {:?}", anew(bad), replaced(bad), owned(loud("param", 3), bad), within(bad)));
+    }
+    for bad in 0..12 {
+        out.push(format!("{:?} {:?} {:?}", straight(bad), each_turn(bad), outside(bad)));
+        out.push(format!("{:?} {:?} {:?}", second_takes_first(0, bad), second_takes_first(1, bad), beside(bad)));
+        out.push(format!("{:?} {:?} {:?}", one_of_three(0, bad), one_of_three(1, bad), one_of_three(2, bad)));
     }
     for (stop, skip) in [(9, 9), (3, 1), (1, 2), (4, 2)] {
         out.push(format!("{:?}", looped(stop, skip)));
