@@ -510,3 +510,97 @@ pub fn World.window_mut(w: World, b: bloodclaat.thir.Body, mut c: Cx, args: Vec<
     p.turn = turn
     p
 }
+
+/// A part of a list lent on under a name of its own, as `rt.lent` does.
+pub const LENT_PART: str = "bc::lent_part"
+
+/// Has each branch of `let rest = match .. { Some(_) => rest, None => { ..; &mut block[..] } }` lend its part, as ring pads
+/// the end of a digest: the local is then the view that was chosen, which writes reach the list through.
+pub fn lend_chosen_parts(mut b: bloodclaat.thir.Body) {
+    for s in 0..b.stmts.len() {
+        let .Let { init, .. } = b.stmts[s].kind else { continue }
+        if init == bloodclaat.thir.NONE { continue }
+        let at = strip(b, init); let ty: view bloodclaat.thir.Ty = b.exprs[at].ty
+        if ty.kind != .RefMut || ty.args[0].kind != .Slice || !(b.exprs[at].kind is .If { .. } | .Match { .. }) || !lends_place(b, at) { continue }
+        if b.exprs[at].kind is .Match { on, .. } && is_try(b, on) { continue }
+        lend_ends(mut b, at)
+    }
+}
+
+priv fn lend_ends(mut b: bloodclaat.thir.Body, e: u64) {
+    let at = strip(b, e)
+    // `&mut *{ ..; &mut block[..] }` lends what the block does.
+    if b.exprs[at].kind is .Borrow { of, .. } && b.exprs[strip(b, of)].kind is .Deref { of: inner } && b.exprs[strip(b, inner)].kind is .Block { .. } | .If { .. } | .Match { .. } { lend_ends(mut b, inner); b.exprs[at].kind = .Wrap { of: inner }; return }
+    match b.exprs[at].kind.clone() {
+        .If { yes, no, .. } => { lend_ends(mut b, yes); if no != bloodclaat.thir.NONE { lend_ends(mut b, no) } }
+        .Match { arms, .. } => { for a in arms { lend_ends(mut b, b.arms[a].body) } }
+        .Block { id } => if b.blocks[id].tail != bloodclaat.thir.NONE { lend_ends(mut b, b.blocks[id].tail) },
+        .Borrow { .. } | .Var { .. } if b.exprs[at].ty.kind == .RefMut => {
+            let kind = b.exprs[at].kind.clone(); let ty = b.exprs[at].ty.clone()
+            let own = push_node(mut b, at, kind, ty)
+            b.exprs[at].kind = .Call { path: LENT_PART, targs: [], fun: bloodclaat.thir.NONE, args: [own] }
+        }
+        _ => {}
+    }
+}
+
+/// `Some([first, rest @ ..])` over a part of a list that is written through: the test that so many items are there, and the
+/// lines before the arm, in which each name is the item or the part where it lies.
+pub fn World.items_slot(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, slot: ElementSlot) -> Option<(str, str)> {
+    let .Variant { subs, .. } = pat.kind else { return .None }
+    if subs.len() != 1 { return .None }
+    let on = subs[0].clone()
+    while on.kind is .Deref { sub } { on = sub[0].clone() }
+    let .Slice { prefix, rest, suffix } = on.kind.clone() else { return .None }
+    let (list, from, to) = part_ends(slot.place)?
+    if suffix.len() > 0 { return .None }
+    let copies = ""
+    for i in 0..prefix.len() { if !w.alias_parts(mut c, prefix[i], if i == 0 { "$list[$from]" } else { "$list[$from + $i]" }, true, mut copies) { return .None } }
+    if rest.len() > 0 {
+        let part = rest[0].clone()
+        while part.kind is .Deref { sub } { part = sub[0].clone() }
+        // `rest @ ..` is a name with anything inside.
+        match part.kind {
+            .Wild => {}
+            .Bind { name, id, by_ref: true, sub, .. } => {
+                if !w.stays_put(b, id) || !sub.all({ p => p.kind is .Wild }) { return .None }
+                c.alias(id, name, "$list[$from + ${prefix.len()}..$to]", part.ty)
+            },
+            _ => return .None,
+        }
+    }
+    .Some(("${slot.cond} && $to - $from ${if rest.len() > 0 { ">=" } else { "==" }} ${prefix.len()}", "${slot.inside}$copies"))
+}
+
+/// The list and the two ends that `place`, a part of a list, is written with.
+fn part_ends(place: str) -> Option<(str, str, str)> {
+    if !place.ends_with("]") { return .None }
+    let depth = 0u64; let at = place.len()
+    while at > 0 {
+        at -= 1
+        if place.byte(at) == ']' { depth += 1 }
+        if place.byte(at) == '[' { depth -= 1; if depth == 0 { break } }
+    }
+    let inside = place[at + 1..place.len() - 1].clone()
+    let dots = (try inside.find("..")).ok()?
+    if dots == 0 || dots + 2 == inside.len() { return .None }
+    let from = inside[..dots].clone()
+    let to = inside[dots + 2..].clone()
+    .Some((place[..at].clone(), from, to))
+}
+
+test "the ends of a part of a list are read off its place" {
+    assert part_ends("a[b[0]..from + to]") == .Some(("a", "b[0]", "from + to"))
+    assert part_ends("a[b]").is_none() && part_ends("a[..b]").is_none() && part_ends("a").is_none()
+}
+
+/// The line that gives what is matched for the name that arm `pat` has for all of it, a part of a list that is there after all:
+/// it is only read here.
+pub fn World.named_whole(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, slot: ElementSlot) -> str {
+    let .Bind { name, id, sub, .. } = pat.kind else { return "" }
+    let uses = [e for e in 0..b.exprs.len()].filter({ e => b.exprs[e].kind is .Var { id: used } && used == id })
+    if sub.len() > 0 || uses.len() == 0 { return "" }
+    let reads = [e for e in 0..b.exprs.len()].count({ e => b.exprs[e].kind is .Call { path, args, .. } && args.len() == 1 && short(path) is "core::option::as_deref" | "core::option::is_some" | "core::option::is_none" && root(b, args[0]) == .Some(id) })
+    if reads != uses.len() || part_ends(slot.place) is .None { return "${c.problem("a mutable element matched for that another arm names whole").s}\n" }
+    "let ${c.declare(id, name.clone(), pat.ty)}: ${w.ty(mut c, pat.ty)} = if ${slot.cond} { .Some(${slot.place}) } else { .None }\n"
+}
