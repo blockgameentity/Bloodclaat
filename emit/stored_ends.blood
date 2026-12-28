@@ -483,3 +483,112 @@ pub fn World.bytes_of_copy(w: World, b: bloodclaat.thir.Body, e: u64) -> bool {
     if on.len() != 1 || w.type_def(b.exprs[on[0]].ty.peel().name) == bloodclaat.thir.NONE { return false }
     true
 }
+
+/// `v`, the value of `let (rest, data) = content(i, &header)?`, with the slices of its answer cut from `i` again by where they lie in
+/// it, where `header` is a local that owns memory: Blood takes such an answer for lent of `header` too, whatever the function says of
+/// it, and lets `header` neither end nor be answered beside the slices.
+pub fn World.cut_by_place(w: World, b: bloodclaat.thir.Body, mut c: Cx, pat: bloodclaat.thir.Pat, init: u64, v: Out) -> Option<Out> {
+    let .Leaf { subs, .. } = pat.kind else { return .None }
+    let .Call { path, args, .. } = b.exprs[taken_out_of(b, init)].kind.clone() else { return .None }
+    let f = w.declared_at(path) ?? return .None
+    let parts = pat.ty.args.len()
+    if f.foreign || f.asynchronous || pat.ty.kind != .Tuple || subs.len() != parts || !(pat.ty.args.any { t => bytes_view(t) }) || (pat.ty.args.any { t => !bytes_view(t) && w.holds_view(t, mut Set.new()) }) { return .None }
+    let lenders = [i for i in f.tied if i < args.len() && b.exprs[args[i]].ty.kind == .Ref]
+    if lenders.len() != 1 || !bytes_view(b.exprs[args[lenders[0]]].ty) { return .None }
+    let whole = args[lenders[0]]
+    // What a parameter lends outlives the answer in any case.
+    let ends = [a for a in args if a != whole && b.exprs[a].ty.kind == .Ref && !from_param(b, a) && w.owns_a_list(b.exprs[a].ty.peel(), mut Set.new())]
+    if ends.len() == 0 { return .None }
+    let lent = w.expr(b, mut c, whole, false).flat()
+    if !is_name(lent) { return .None }
+    let place_in = c.rt(w, "place_in")
+    c.need("std.Unsafe")
+    c.need("${w.krate.name}.rt.Mem")
+    let names: Vec<str> = []
+    let places = ""
+    let made: Vec<str> = []
+    for k in 0..parts {
+        let part = c.fresh("part")
+        names.push(part.clone())
+        if !bytes_view(pat.ty.args[k]) { made.push(part); continue }
+        let from = c.fresh("from")
+        let to = c.fresh("to")
+        places.push("let ($from, $to) = $place_in($lent, $part)\n")
+        made.push("$lent[$from..$to]")
+    }
+    .Some(Out { pre: v.pre.clone(), s: "{\nlet (${std.text.join(names, ", ")}): ${w.ty(mut c, pat.ty)} = ${v.s}\n$places(${std.text.join(made, ", ")})\n}", p: ATOM })
+}
+
+/// The function at `path`, or the method that a trait declares there.
+priv fn World.declared_at(w: World, path: str) -> Option<bloodclaat.krate.FnDef> {
+    if w.fn_at.lookup(path) is .Some(i) { return .Some(w.krate.fns[i].clone()) }
+    let cut = path.rfind("::") ?? return .None
+    let t = w.trait_at(path[..cut].clone()) ?? return .None
+    for m in w.krate.traits[t].methods { if m.name == path[cut + 2..] { return .Some(m.clone()) } }
+    .None
+}
+
+/// Whether a value of type `t` owns memory of its own, as one with a `Vec` or a text in it does.
+priv fn World.owns_a_list(w: World, t: bloodclaat.thir.Ty, mut seen: Set<str>) -> bool {
+    if t.kind is .Ref | .RefMut | .Ptr | .Prim | .FnPtr | .FnDef { return false }
+    let i = if t.kind == .Adt { w.type_def(t.name) } else { bloodclaat.thir.NONE }
+    if i == bloodclaat.thir.NONE { return t.kind == .Adt && !(t.is_std("Option") || t.is_std("Result")) || (t.args.any { a => w.owns_a_list(a, mut seen) }) }
+    if !seen.insert(t.name.clone()) { return false }
+    w.krate.types[i].variants.any { v => v.fields.any { f => w.owns_a_list(f.ty, mut seen) } }
+}
+
+/// Makes `content` the pattern of the parameter in `fn f(rem: &[u8], obj: Object) { if let Kind(b) = obj.content {..} }`, where that is
+/// all that `f` does with `obj`, a struct that owns memory and holds a slice, and its answer holds one too: Blood takes such an
+/// answer for lent of what an arm binds, and `obj` ends before it.
+pub fn World.open_matched_params(w: World, mut b: bloodclaat.thir.Body) {
+    if b.exprs.len() == 0 || !w.holds_slice_view(b.exprs[b.exprs.len() - 1].ty, mut Set.new()) { return }
+    for k in 0..b.params.len() {
+        let .Bind { id, by_ref: false, sub, .. } = b.params[k].pat.kind.clone() else { continue }
+        let ty = b.params[k].ty.clone()
+        let i = if ty.kind == .Adt { w.type_def(ty.name) } else { bloodclaat.thir.NONE }
+        if i == bloodclaat.thir.NONE || sub.len() > 0 || w.krate.types[i].variants.len() != 1 || w.has_drop(i) || w.needs_drop(ty) || !w.holds_slice_view(ty, mut Set.new()) || !w.owns_a_list(ty, mut Set.new()) { continue }
+        let uses = [e for e in 0..b.exprs.len() if b.exprs[e].kind is .Var { id: own } && own == id]
+        if uses.len() != 1 { continue }
+        let looks = [on for x in b.exprs if looked_at(x.kind) is .Some(on)]
+        let at = looks.find { on => b.exprs[strip(b, on)].kind is .Field { of, .. } && strip(b, of) == uses[0] } ?? continue
+        let place = strip(b, at)
+        let .Field { index, .. } = b.exprs[place].kind else { continue }
+        let part = b.exprs[place].ty.clone()
+        // A local of its own, numbered past those of the body.
+        let own = id + (27u64 << 44)
+        let name = if w.krate.types[i].variants[0].fields[index].name.len() > 0 { w.krate.types[i].variants[0].fields[index].name.clone() } else { "held" }
+        let bind = bloodclaat.thir.Pat { kind: .Bind { name, id: own, by_ref: false, mutable: false, sub: [] }, ty: part, loc: b.params[k].pat.loc.clone() }
+        b.params[k].pat.kind = .Leaf { subs: [bind], fields: [index] }
+        b.exprs[place].kind = .Var { id: own }
+    }
+}
+
+/// What an `if let` or a `match` looks at.
+priv fn looked_at(k: bloodclaat.thir.Kind) -> Option<u64> {
+    match k {
+        .Is { value, .. } => .Some(value),
+        .Match { on, .. } => .Some(on),
+        _ => .None,
+    }
+}
+
+/// Whether an arm answers the slice of `Cow::Borrowed` out of a local, as `match s.data { Cow::Borrowed(s) => Ok(s), .. }`: such a
+/// `Cow` has a copy of the bytes here, which ends with the local.
+pub fn World.answers_cow_part(w: World, b: bloodclaat.thir.Body, on: u64, arms: Vec<u64>) -> bool {
+    if !w.flagged_cow(b.exprs[on].ty) || b.exprs[on].ty.kind == .Ref || from_param(b, on) || !bytes_view_in(b.exprs[b.exprs.len() - 1].ty) { return false }
+    arms.any { n =>
+        let given = match b.arms[n].pat.kind { .Variant { subs, .. } if subs.len() == 1 => subs[0].kind.clone(), _ => return false }
+        let .Bind { id, .. } = given else { return false }
+        let value = b.exprs[value_of(b, b.arms[n].body)].kind.clone()
+        let own: Vec<u64> = match value {
+            .Var { .. } => [b.arms[n].body],
+            .Adt { fields, .. } => [f.value for f in fields],
+            .Call { path, args, .. } if path.ends_with("::Ok") || path.ends_with("::Some") => args,
+            _ => [],
+        }
+        own.any { x => bytes_view(b.exprs[x].ty) && b.exprs[value_of(b, x)].kind is .Var { id: used } && used == id }
+    }
+}
+
+/// Whether `t` is a `&[u8]`, or an `Option` or a `Result` of one.
+priv fn bytes_view_in(t: bloodclaat.thir.Ty) -> bool { bytes_view(t) || (t.is_std("Option") || t.is_std("Result")) && t.args.len() > 0 && bytes_view(t.args[0]) }
