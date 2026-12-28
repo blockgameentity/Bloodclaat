@@ -19,6 +19,8 @@ fn main() {
         let left = line.remaining.len();
         let second = line.take(3);
         let third = line.take(9);
-        println!("{n}: {first:?} {left} {second:?} {third:?} {:?} {:?}", line.remaining, line.take(1));
+        let end = line.remaining;
+        let none = line.take(1);
+        println!("{n}: {first:?} {left} {second:?} {third:?} {end:?} {none:?}");
     }
 }
