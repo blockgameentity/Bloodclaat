@@ -1,3 +1,4 @@
+//@ reports: method_of_an_unmet_bound: 18 of 18 items translated
 //@ reports: not in Rust: 2 calls of methods whose bounds the type does not meet
 //@ reports: a call of Restart.restart on a Wrap, which does not meet what the trait's block asks: Rust has no such method
 //@ reports: a call of Restart.restart on a Quiet
