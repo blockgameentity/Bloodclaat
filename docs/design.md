@@ -22,6 +22,13 @@ Two types that two blocks of one function declare under one name are told apart 
    put a helper in `runtime/` only when Blood has none.
 5. **Every feature has a case** in `tests/cases` that prints values which would differ if the translation were wrong.
 
+A function of the runtime for a value of a type is declared as that type's method, by Rust's own name: `pub fn Command.args(mut c: Command,
+all: [str])`, a constructor as `Command.new`. In `emit/` it goes by one word, the type in small letters in front: `c.rt(w, "command_args")`,
+called with the value first, marked `mut` or `move` as any argument. The last step (`by_method` in `migrate/written.blood`) writes `cmd.args(..)`
+of that, by the runtime's declaration alone, so nothing in `emit/` spells a method of the runtime. It stays a call by its path,
+`rt.Command.args(..)`, where the value is no place and no chain of calls on one line. A type joins by its name in `OWNERS`; the functions of one
+that has not go by the one word until then. What stands for a `str`, a list or a number is a plain function: Blood has the methods of those.
+
 ## Mapping
 
 | Rust | Blood |

@@ -41,14 +41,23 @@ pub fn add_runtime(mut files: Vec<bloodclaat.emit.File>, move rt: Vec<Part>, roo
         files.push(bloodclaat.emit.File { path: "rt/${rt[i].file}", text: "${rt[i].docs}namespace $root.rt\n\n${texts[i]}" })
     }
     // A module `rt` of the program's own goes by the same path until here, so there the name stays.
-    if files.any({ f => f.path == "main/rt.blood" }) { return }
+    let shared = [f.text.clone() for f in files if f.path == "main/rt.blood"]
+    let now = if shared.len() > 0 { "$root.rt" } else { space.clone() }
+    let methods: Map<str, Method> = Map.new()
+    for p in rt { read_methods(p.text, mut methods) }
+    // A function of its own by such a name is no method.
+    for text in shared { for old in methods.keys() { if text.contains("fn $old(") || text.contains("fn $old<") { let _ = methods.remove(old) } } }
     let written = std.tasks.par_map_dynamic(files, 1) { f =>
-        if own.contains(f.path) {
+        if own.contains(f.path) && shared.len() > 0 {
+            f.text.clone()
+        } else if own.contains(f.path) {
             // A deriver of the runtime names what it calls in strings.
             std.text.replace(std.text.replace(f.text, was, "$space."), "namespace $root.rt\n", "namespace $space\n")
+        } else if shared.len() > 0 && f.path.ends_with(".blood") {
+            by_method(f.text, now, methods)
         } else if f.path.ends_with(".blood") {
             let text = respaced(respaced(f.text, was, "$space."), "$root.bc_native", "$space.bc_native")
-            std.text.replace(text, "namespace $root.rt\n", "namespace $space\n")
+            by_method(std.text.replace(text, "namespace $root.rt\n", "namespace $space\n"), now, methods)
         } else { f.text.clone() }
     }
     let i: u64 = 0
@@ -83,7 +92,7 @@ fn read_rows(text: str, mut rows: Map<str, Vec<str>>) {
         let end = head.find_from(" }", at) ?? continue
         let name: str = head[head.find(" ") ?? 0..head.find("(") ?? head.find(":") ?? head.len()].clone()
         let bare: str = name[..name.find("<") ?? name.len()].clone()
-        let key = if layer { "layer ${service_of(bare)}" } else { last_word(bare) }
+        let key = if layer { "layer ${service_of(bare)}" } else { old_name(bare.trim().clone()) ?? last_word(bare) }
         let row: str = head[at + 9..end].clone()
         for s in row.split(", ") { rows.push_entry(key.clone(), service_of(s)) }
     }
@@ -153,15 +162,16 @@ test "the program and its library lie at the top as in the source, and what they
     assert files == ["extern-crates/serde/de", "lib", "walk/sys", "lib/rt", "lib/main", "main", "args", "main/walk/sys", "main/crates/util/text", "bin/other/args", "crates/util", "crates/util/text"]
 }
 
-/// What a text names: the runtime's items by their path, the words that follow no dot, and every word.
-struct Seen { named: Set<str>, bare: Set<str>, words: Set<str> }
+/// What a text names: the runtime's items by their path, the words that follow no dot, and every word; `called` has the methods the runtime itself calls.
+struct Seen { named: Set<str>, bare: Set<str>, words: Set<str>, called: Set<str> }
 
-fn Seen.new() -> Seen { Seen { named: Set.new(), bare: Set.new(), words: Set.new() } }
+fn Seen.new() -> Seen { Seen { named: Set.new(), bare: Set.new(), words: Set.new(), called: Set.new() } }
 
 /// Takes what more is named. The runtime's files call each other by `bare` names too.
 fn Seen.take(mut s: Seen, more: Seen, bare: bool) {
     for n in more.named.items_view() { let _ = s.named.insert(n.clone()) }
     if bare { for n in more.bare.items_view() { let _ = s.named.insert(n.clone()) } }
+    if bare { for n in more.called.items_view() { let _ = s.called.insert(n.clone()) } }
     for n in more.words.items_view() { let _ = s.words.insert(n.clone()) }
 }
 
@@ -176,6 +186,7 @@ fn seen_in(text: str, lead: str) -> Seen {
             if i == from { i += 1; continue }
             let word: view str = line[from..i]
             if !out.words.contains(word) { let _ = out.words.insert(word.to_owned()) }
+            if from > 0 && line.byte(from - 1) == '.' && i < line.len() && line.byte(i) == '(' && !out.called.contains(word) { let _ = out.called.insert(word.to_owned()) }
             if from == 0 || line.byte(from - 1) != '.' || from > 1 && line.byte(from - 2) == '.' {
                 if !out.bare.contains(word) { let _ = out.bare.insert(word.to_owned()) }
             } else if line[..from].ends_with(lead) && !out.named.contains(word) { let _ = out.named.insert(word.to_owned()) }
@@ -249,6 +260,8 @@ fn Seen.wants(s: Seen, item: Item, types: Set<str>) -> bool {
     }
     if (try head.find(".")).ok() is .Some(cut) {
         let on: str = head[..cut].clone()
+        // The program calls such a method by one word, and only the runtime by its name.
+        if old_name(head.to_owned()) is .Some(old) { return s.named.contains(old) || s.named.contains(on) && s.called.contains(head[cut + 1..]) }
         return (!types.contains(on) || s.named.contains(on)) && (s.words.contains(head[cut + 1..]) || item.text.contains("layer $head"))
     }
     if s.named.contains(head) { return true }
@@ -352,7 +365,9 @@ priv fn entry_of(body: str) -> str { "${ENTRY}    provide { std.sys.Host, std.Un
 test "main provides what the program needs and what that lies on" {
     let rows: Map<str, Vec<str>> = Map.new()
     read_rows("pub layer Chans.Store(published: u64): Chans needs { a.rt.Procs } {\npub fn quiet() {}\nfn failed(e: E) -> u8 needs { a.rt.Mem } {\n", mut rows)
-    let quiet = entry_of("rust_main()\n        0")
+    let quiet = entry_of("rust_main()\n        quiet()\n        0")
+    assert with_needed(quiet, rows).contains("provide { std.sys.Host } {\n        rust_main()")
+    read_rows("pub fn Command.quiet(mut c: Command) needs { a.rt.Procs } {\n", mut rows)
     assert with_needed(quiet, rows).contains("provide { std.sys.Host } {\n        rust_main()")
     let failing = entry_of("match rust_main() { .Ok(_) => 0, .Err(e) => a.rt.failed(e) }")
     assert with_needed(failing, rows).contains("provide { std.sys.Host, a.rt.Mem } {")
@@ -400,4 +415,121 @@ test "what the translator makes for the runtime is kept whole once it is indente
     let got = needed([part_of("uri.blood", made)], "a.rt.", mut of)
     assert got[0].contains("    Nothing,\n}")
     assert got == [made]
+}
+
+// The runtime's functions as methods. Until here all of the translator calls one by the name it would have as a function, its type in
+// front: `rt.command_args(mut c, ["-v"])`. The runtime declares `pub fn Command.args(mut c: Command, ..)`, and that declaration is all
+// there is to say: `c.args(["-v"])` is written from it, last, so that whatever reads the text before sees what is lent and given.
+
+/// The types whose functions are declared as methods.
+const OWNERS: [str; 7] = ["Command", "Child", "ChildStdin", "ChildStdout", "ChildStderr", "ExitStatus", "Stdio"]
+
+/// `command_args` of `Command.args`: what the translator calls it.
+pub fn old_name(head: str) -> Option<str> {
+    let at = head.find(".") ?? return .None
+    if !(OWNERS.any { o => o == head[..at] }) { return .None }
+    .Some("${std.text.lower(head[..at])}_${head[at + 1..]}")
+}
+
+/// A function of a type: `Command.args`, and whether its first parameter is one of that type.
+struct Method { path: str, on_value: bool }
+
+/// The methods that the runtime's `text` declares, by their old names.
+fn read_methods(text: str, mut into: Map<str, Method>) {
+    for line in std.text.split_views(text, "\n") {
+        if !line.starts_with("pub fn ") { continue }
+        let open = line.find("(") ?? continue
+        let whole: str = line[7..open].clone()
+        let path: str = whole[..whole.find("<") ?? whole.len()].clone()
+        let old = old_name(path) ?? continue
+        let first: str = line[open + 1..line.find_from(")", open) ?? continue].clone()
+        first = first[..first.find(",") ?? first.len()].clone()
+        let ty: str = first[if (try first.find(": ")).ok() is .Some(at) { at + 2 } else { first.len() }..].clone()
+        into.insert(old, Method { on_value: last_word(ty[..ty.find("<") ?? ty.len()]) == path[..path.find(".") ?? 0], path })
+    }
+}
+
+struct Cut { from: u64, to: u64, text: str }
+
+/// `text` with the calls of `methods` in it written as such: `c.args(x)` where the value is a place, a call or a chain of both on one
+/// line, and `rt.Command.args(..)` elsewhere, as for what is made there and for a function given by its name.
+fn by_method(text: str, space: str, methods: Map<str, Method>) -> str {
+    if methods.len() == 0 || !text.contains("$space.") { return text.clone() }
+    let all = bloodclaat.layout.words(text).0
+    let cuts: Vec<Cut> = []
+    for n in 0..all.len() {
+        let name = all[n].clone()
+        if !name.field || !text[..name.from - 1].ends_with(space) { continue }
+        let lead = name.from - 1 - space.len()
+        if lead > 0 && (word_byte(text.byte(lead - 1)) || text.byte(lead - 1) == '.' && (lead == 1 || text.byte(lead - 2) != '.')) { continue }
+        let .Some(m) = methods.lookup(text[name.from..name.to]) else { continue }
+        let from = name.to + 1
+        let end = if m.on_value && text[name.to..].starts_with("(") { value_end(text, from) } else { 0 }
+        if end == 0 { cuts.push(Cut { from: name.from, to: name.to, text: m.path.clone() }); continue }
+        let start = from
+        for mark in ["mut ", "move "] { if text[from..].starts_with(mark) { start = from + mark.len() } }
+        cuts.push(Cut { from: lead, to: start, text: "" })
+        let method: str = m.path[m.path.find(".") ?? 0..].clone()
+        cuts.push(Cut { from: end, to: if text.byte(end) == ',' { end + 2 } else { end }, text: "$method(" })
+    }
+    if cuts.len() == 0 { return text.clone() }
+    std.slice.sort_by(mut cuts) { a, b => a.from.cmp(b.from) }
+    let out = std.text.Builder.new()
+    let kept = 0u64
+    for c in cuts {
+        out.push_str(text[kept..c.from])
+        out.push_str(c.text)
+        kept = c.to
+    }
+    out.push_str(text[kept..])
+    out.finish()
+}
+
+/// Where the argument that begins at `from` ends, if a method can be called on it as it stands, or 0. What is lent to be written or
+/// given away has to be a place.
+fn value_end(text: str, from: u64) -> u64 {
+    let place = text[from..].starts_with("mut ") || text[from..].starts_with("move ")
+    let i = if place { from + (text[from..].find(" ") ?? 0) + 1 } else { from }
+    let begin = i
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' || b == '[' {
+            if i == begin || b == '(' && place { return 0 }
+            let close = bloodclaat.layout.statement_end(text, i + 1)
+            if close >= text.len() || !(text.byte(close) is ')' | ']') || text[i..close].contains("\n") { return 0 }
+            i = close + 1
+        } else if b == ' ' && !place && text[i..].starts_with(" { ") && calls_with(text[begin..i]) {
+            let close = bloodclaat.layout.statement_end(text, i + 2)
+            if close >= text.len() || text.byte(close) != '}' || text[i..close].contains("\n") { return 0 }
+            i = close + 1
+        } else if word_byte(b) || b == '#' || b == '?' && !place && i > begin && text.byte(i - 1) != '?' || b == '.' && i > begin && text.byte(i + 1) != '.' { i += 1 } else { break }
+    }
+    if i >= text.len() || i == begin || text.byte(begin) >= '0' && text.byte(begin) <= '9' { return 0 }
+    if text.byte(i) == ')' || text[i..].starts_with(", ") { i } else { 0 }
+}
+
+/// Whether `chain` ends in the name of a method, so that a block behind it is a closure given to that: `f(x).map_err`.
+fn calls_with(chain: str) -> bool {
+    let at = chain.rfind(".") ?? return false
+    at > 0 && at + 1 < chain.len() && chain.byte(at - 1) is ')' | ']' | '?' && chain.byte(at + 1) >= 'a' && chain.byte(at + 1) <= 'z'
+}
+
+test "a function of the runtime is written as the method it is" {
+    let methods: Map<str, Method> = Map.new()
+    read_methods("pub fn Command.new(program: str) -> Command {\npub fn Command.args(mut c: Command, all: [str]) { }\npub fn ExitStatus.success(s: ExitStatus) -> bool { s.raw == 0 }\npub fn Child.wait(mut c: Child) -> u8 {\npub fn Child.close(move c: a.rt.Child) {\npub fn Fast.go(f: Fast) {\npub fn child_age(c: Child) {\n", mut methods)
+    assert methods.len() == 5
+    for (was, now) in [
+        ("rt.command_args(mut c, [\"a\", b(1)])", "c.args([\"a\", b(1)])"),
+        ("let c = rt.command_new(name)", "let c = rt.Command.new(name)"),
+        ("rt.command_args(mut h.all[n + 1].c, x)", "h.all[n + 1].c.args(x)"),
+        ("if !rt.exitstatus_success(rt.child_wait(mut child).map_err { move e => E.Io(e) }?) {", "if !child.wait().map_err { move e => E.Io(e) }?.success() {"),
+        ("rt.exitstatus_success(rt.child_wait(mut child)?)", "child.wait()?.success()"),
+        ("defer rt.child_close(move child)", "defer child.close()"),
+        ("rt.child_close(move (match x { _ => y }))", "rt.Child.close(move (match x { _ => y }))"),
+        ("rt.exitstatus_success(rt.ExitStatus { raw: 0 })", "rt.ExitStatus.success(rt.ExitStatus { raw: 0 })"),
+        ("all.map(rt.exitstatus_success)", "all.map(rt.ExitStatus.success)"),
+        ("\"rt.child_wait(mut c) $${rt.child_wait(mut c)}\" // rt.child_wait(mut c)", "\"rt.child_wait(mut c) $${c.wait()}\" // rt.child_wait(mut c)"),
+        ("rt.child_age(c) + my.rt.child_wait(mut c)", "rt.child_age(c) + my.rt.child_wait(mut c)")
+    ] { assert by_method(was, "rt", methods) == now }
+    assert by_method("..a.rt.child_wait(mut c)", "a.rt", methods) == "..c.wait()"
 }
