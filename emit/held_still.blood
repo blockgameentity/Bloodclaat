@@ -558,3 +558,70 @@ pub fn World.wraps_given(w: World, f: bloodclaat.krate.FnDef, b: bloodclaat.thir
     }
     false
 }
+
+/// The pointer, a local, that the local `e` was made of by `from_raw_parts`, where neither is given another value.
+priv fn memory_behind(b: bloodclaat.thir.Body, e: u64) -> Option<u64> {
+    let .Var { id } = b.exprs[place_of(b, e)].kind else { return .None }
+    for s in b.stmts {
+        let .Let { pat, init, .. } = s.kind else { continue }
+        if !(pat.kind is .Bind { id: own, by_ref, .. } && own == id && !by_ref) || init == bloodclaat.thir.NONE { continue }
+        let .Call { path, args, .. } = b.exprs[under(b, init)].kind else { return .None }
+        if args.len() != 2 || short(path) != "core::slice::raw::from_raw_parts" { return .None }
+        let p = under(b, args[0])
+        while b.exprs[p].kind is .Cast { of } | .Coerce { of, .. } && b.exprs[of].ty.kind == .Ptr { p = under(b, of) }
+        let .Var { id: from } = b.exprs[p].kind else { return .None }
+        let again = b.exprs.any { x =>
+            let written = match x.kind {
+                .Assign { lhs, .. } | .OpAssign { lhs, .. } => lhs,
+                .Borrow { unique, of } => if unique { of } else { bloodclaat.thir.NONE },
+                .RawBorrow { of } => of,
+                _ => bloodclaat.thir.NONE,
+            }
+            written != bloodclaat.thir.NONE && b.exprs[strip(b, written)].kind is .Var { id: v } && (v == id || v == from)
+        }
+        return if again { .None } else { .Some(p) }
+    }
+    .None
+}
+
+/// Whether the slice `e` is such a local or a part of one.
+pub fn lies_in_memory(b: bloodclaat.thir.Body, e: u64) -> bool {
+    if cut_of(b, place_of(b, e)) is .Some((of, _)) { lies_in_memory(b, of) } else { memory_behind(b, e).is_some() }
+}
+
+/// The address of the first item of the slice `e` that lies in memory, a local or a part of one.
+pub fn World.start_in_memory(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, of: bloodclaat.thir.Ty) -> Option<Out> {
+    if !lies_in_memory(b, e) { return .None }
+    if memory_behind(b, e) is .Some(p) { return .Some(w.expr(b, mut c, p, false)) }
+    let (size, _) = w.layout(of) ?? return .None
+    let part = w.part_in_memory(b, mut c, e, size) ?? return .None
+    .Some(Out { pre: part.pre.clone(), s: "${c.rt(w, "Ptr")} { addr: ${part.s}.at }", p: ATOM })
+}
+
+priv fn World.part_in_memory(w: World, b: bloodclaat.thir.Body, mut c: Cx, e: u64, size: u64) -> Option<Out> {
+    let at = place_of(b, e)
+    if memory_behind(b, at) is .Some(p) { return .Some(atom("${c.rt(w, "Slice")} { at: ${w.expr(b, mut c, p, false).under(ATOM)}.addr, len: ${w.expr(b, mut c, at, false).under(ATOM)}.len() }")) }
+    let (of, by) = cut_of(b, at) ?? return .None
+    let from = w.part_in_memory(b, mut c, of, size) ?? return .None
+    let whole = c.fresh("whole")
+    let (lo, hi) = w.bounds(b, mut c, by, "$whole.len") ?? return .None
+    .Some(Out { pre: "${from.pre}let $whole = ${from.s}\n", s: "${c.rt(w, "raw_part")}($whole, $lo, $hi, $size)", p: ATOM })
+}
+
+/// What `b` has worked out before it comes to `e`: the statements ahead of it. Nothing where a loop comes back to `e`.
+pub fn done_before(b: bloodclaat.thir.Body, e: u64) -> Set<u64> {
+    let above = expr_parents(b)
+    let out: Set<u64> = Set.new()
+    let way: Vec<u64> = [e]
+    while above.get_cloned(way[way.len() - 1]) is .Some(p) { way.push(p) }
+    if way.any({ n => b.exprs[n].kind is .Loop { .. } }) { return out }
+    for k in b.blocks {
+        let ahead: Vec<u64> = []
+        for s in k.stmts {
+            let n = match b.stmts[s].kind { .Eval { expr } => expr, .Let { init, .. } => init }
+            if way.contains(n) { for x in ahead { let _ = out.insert(x) } }
+            if n != bloodclaat.thir.NONE { for x in within_tree(b, n) { ahead.push(x) } }
+        }
+    }
+    out
+}
