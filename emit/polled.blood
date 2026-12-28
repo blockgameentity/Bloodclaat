@@ -397,12 +397,13 @@ pub fn within_tree(b: bloodclaat.thir.Body, e: u64) -> Vec<u64> {
 
 /// `?` of a `Poll`, whose `Pending` it hands on as the value, or in a function that answers one.
 /// Only the error of the `Result` in it returns.
-pub fn World.poll_question(w: World, mut c: Cx, e: u64, from: bloodclaat.thir.Ty, to: bloodclaat.thir.Ty, scrutinee: Out, cleanup: str, value: bloodclaat.thir.Ty) -> Out {
+pub fn World.poll_question(w: World, mut c: Cx, e: u64, from: bloodclaat.thir.Ty, to: bloodclaat.thir.Ty, move scrutinee: Out, cleanup: str, value: bloodclaat.thir.Ty, beside: bool) -> Out {
     let _ = e
     let (asks, inner) = result_in(from) ?? return c.problem("`?` on ${from.name}")
     let (answers, outer) = result_in(to) ?? return c.problem("`?` on ${from.name} in a function that answers a ${to.name}")
     let failed = c.fresh("failed")
     let error = w.converted(mut c, inner.args[1], outer.args[1], failed)
+    if beside { if scrutinee.s.starts_with("move ") { scrutinee.s = scrutinee.s[5..].clone() }; error = if error == failed { "$failed.clone()" } else { error.replace("(move $failed)", "($failed.clone())") } }
     let gone = wrapped_in(answers, ".Err($error)")
     let leave = "${wrapped_in(asks, ".Err($failed)")} => ${if cleanup.len() > 0 { "{\n${cleanup}return $gone\n}" } else { "return $gone" }}"
     if asks.len() == 0 {
@@ -457,45 +458,6 @@ pub fn lent_by_arms(b: bloodclaat.thir.Body, e: u64) -> Vec<u64> {
         out.push(id)
     }
     out
-}
-
-/// Opens `match map.get(k) { Some(Array(s)) => s, .. }` one layer at a time where a list lent by a parameter stays a
-/// view: Blood lends nothing from two layers down.
-pub fn World.open_lent_layers(w: World, mut b: bloodclaat.thir.Body) {
-    if b.exprs.len() == 0 || !w.holds_view(b.exprs[b.exprs.len() - 1].ty, mut Set.new()) { return }
-    let last = b.exprs.len() - 1
-    for s in 0..b.stmts.len() {
-        let .Let { init, .. } = b.stmts[s].kind else { continue }
-        if init == bloodclaat.thir.NONE || b.exprs[init].ty.kind != .Ref || !b.exprs[init].ty.args[0].is_std("Vec") || lent_by_arms(b, init).len() != 1 { continue }
-        let at = only(b, init)
-        let .Match { on, arms, .. } = b.exprs[at].kind.clone() else { continue }
-        let whole: bloodclaat.thir.Ty = b.exprs[on].ty.clone()
-        if !whole.is_std("Option") || whole.args[0].kind != .Ref || arms.len() < 2 || arms.len() > 3 || (arms.any { a => b.arms[a].guard != bloodclaat.thir.NONE }) { continue }
-        let .Variant { index: 1, subs, fields, .. } = b.arms[arms[0]].pat.kind.clone() else { continue }
-        if subs.len() != 1 || subs[0].kind is .Bind { .. } | .Wild { continue }
-        let rest = b.arms[arms[arms.len() - 1]].clone()
-        let plain = match rest.pat.kind {
-            .Wild => true,
-            .Bind { id, .. } => !(b.exprs.any { x => x.kind is .Var { id: used } && used == id }),
-            _ => false,
-        }
-        if !plain || arms.len() == 3 && !(b.arms[arms[1]].pat.kind is .Variant { index: 0, .. }) { continue }
-        let loc = b.arms[arms[0]].loc.clone()
-        rest.pat.kind = .Wild
-        let inner_rest = rest.clone()
-        inner_rest.pat.ty = subs[0].ty.clone()
-        let id = (1u64 << 44) + at
-        let entry = push_node(mut b, at, .Var { id }, whole.args[0].clone())
-        b.arms.push(bloodclaat.thir.Arm { pat: subs[0].clone(), guard: bloodclaat.thir.NONE, body: b.arms[arms[0]].body, loc: loc.clone() })
-        b.arms.push(inner_rest)
-        let inner = push_node(mut b, at, .Match { on: entry, arms: [b.arms.len() - 2, b.arms.len() - 1], for_loop: false }, b.exprs[at].ty.clone())
-        let bound = bloodclaat.thir.Pat { kind: .Bind { name: "entry", id, by_ref: false, mutable: false, sub: [] }, ty: whole.args[0].clone(), loc: loc.clone() }
-        b.arms.push(bloodclaat.thir.Arm { pat: bloodclaat.thir.Pat { kind: .Variant { path: "std::Option", index: 1, subs: [bound], fields }, ty: whole, loc: loc.clone() }, guard: bloodclaat.thir.NONE, body: inner, loc })
-        let first = b.arms.len() - 1
-        b.arms.push(rest)
-        b.exprs[at].kind = .Match { on, arms: [first, if arms.len() == 3 { arms[1] } else { b.arms.len() - 1 }], for_loop: false }
-    }
-    if b.exprs.len() > last + 1 { b.exprs.push(b.exprs[last].clone()) }
 }
 
 /// What the `AtomicWaker` of `atomic-waker` and of `futures-core` is here: a slot with an `Option<Waker>`, as a lock's.
@@ -597,4 +559,33 @@ pub fn World.lent_waker(w: World, b: bloodclaat.thir.Body, mut c: Cx, arg: u64) 
         }
     }
     Out { pre: v.pre.clone(), s: copy, p: ATOM }
+}
+
+/// `o.get_or_insert_with(f);`, whose `&mut` goes unused.
+pub fn World.only_fill(w: World, b: bloodclaat.thir.Body, mut c: Cx, at: u64) -> str {
+    if tree_call(b, at) is .Some(t) {
+        let .Some(taken) = w.take_from_tree(b, mut c, t) else { return c.problem("a `&mut` into a `BTreeMap` that is no place").s }
+        let found = c.fresh("found")
+        return "${taken.pre}let $found = ${taken.value}\n${taken.map}.insert(${taken.key}, $found)\n"
+    }
+    let .Some((pre, _)) = w.filled(b, mut c, at) else { return c.problem("a `&mut` into an `Option` that is no place").s }
+    pre
+}
+
+/// The entry `start` of the Debug builder `d` for `o.as_ref().map(|s| &s.part)`, a part of a type parameter: `o` itself,
+/// shown by its part. Blood keeps no `Option` of a view that a `match` made of such a one.
+pub fn World.shown_by_part(w: World, b: bloodclaat.thir.Body, mut c: Cx, start: str, d: str, e: u64, f: str) -> Option<str> {
+    let at = place_of(b, e)
+    let of: view bloodclaat.thir.Ty = b.exprs[at].ty
+    if !of.is_std("Option") || of.args[0].kind != .Ref || of.args[0].args[0].kind != .Param { return .None }
+    let .Call { path, args, .. } = b.exprs[at].kind.clone() else { return .None }
+    if short(path) != "core::option::map" || closure_at(b, args[1]).len() == 0 { return .None }
+    let .Call { path: lent, args: held, .. } = b.exprs[strip(b, args[0])].kind.clone() else { return .None }
+    if short(lent) != "core::option::as_ref" || !is_place(b, held[0]) { return .None }
+    let on = w.expr(b, mut c, held[0], false)
+    let part = w.apply(b, mut c, args[1], [b.exprs[args[0]].ty.args[0].clone()], true)
+    if part.binds.len() != 1 || part.body.contains("\n") { return .None }
+    let done = c.fresh("done")
+    let head = "(mut $f: ${c.rt(w, "Formatter")}, ${part.binds[0]}: ${w.ty(mut c, b.exprs[held[0]].ty.peel().args[0])}) -> ${w.std_result(c)}<(), ${c.rt(w, "FmtError")}>"
+    .Some("${on.pre}if $start {\nlet $done = ${c.rt(w, "debug_option_by")}(mut $f, ${on.s}) { $head => ${c.rt(w, "debug_lent")}(${part.body}, mut $f) }\n$d.end(mut $f, $done)\n}\n")
 }
