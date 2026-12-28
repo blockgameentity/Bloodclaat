@@ -1,4 +1,6 @@
-//@ gap: a call of Restart.restart on a Wrap, which does not meet what the trait's block asks: Rust has no such method
+//@ reports: not in Rust: 2 calls of methods whose bounds the type does not meet
+//@ reports: a call of Restart.restart on a Wrap, which does not meet what the trait's block asks: Rust has no such method
+//@ reports: a call of Restart.restart on a Quiet
 //! A method that a blanket has only where `Self: Restart`, on a type that has it only where its core does: for a core without
 //! it there is no such method, as `Mac::reset` of hmac's `CoreWrapper<HmacCore>` without the feature `reset`.
 trait Feed { fn feed(&mut self, n: u32); fn total(&self) -> u32; }
